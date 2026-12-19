@@ -2,7 +2,68 @@
 
 Measured on 2026-12-19 on one Windows desktop with an RTX 3060. The measurements cover language model updates, native classifier epochs and low-level PyTorch training loops. They do not estimate time to useful accuracy, full data loading, inference or distributed training.
 
+## Long-context training
+
+We fine-tuned rank-4 Q and V adapters on a 12 GB RTX 3060 with batch size one. The native runtime has no PyTorch dependency. The comparison uses Transformers, PEFT, PyTorch SDPA and fused AdamW. Both paths use BF16, CUDA Graphs, block checkpointing and a frozen output head processed in slices of 256 tokens. Both see the same randomly generated token IDs, masked targets and adapter initialization. [Run the comparison](native/LLM.md#reproduce-long-context-measurements).
+
+### Throughput and memory
+
+Each link contains all seven steps. Warm throughput divides input length by median step time after four warm-up steps. The last column measures the largest absolute difference in per-step training loss. GPU memory is the change in device-wide free memory from before model loading to the final live step. It includes other activity and allocator effects and cannot establish peak VRAM.
+
+| Model and input tokens | First engine | Swage tokens/s | PyTorch tokens/s | Swage GiB | PyTorch GiB | Max loss gap |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| [Qwen2.5-3B, 2,048](results/swage-long-qwen-2048.json) | PyTorch | 767.49 | 533.42 | 8.465 | 7.326 | 0.0114178 |
+| [Qwen2.5-3B, 2,048](results/swage-long-reuse-qwen-2048.json) | Swage | 785.37 | 719.49 | 7.332 | 7.298 | 0.0107500 |
+| [Qwen2.5-Coder-3B, 2,048](results/swage-long-coder-2048.json) | PyTorch | 900.04 | 776.88 | 7.490 | 7.326 | 0.0174748 |
+| [Qwen2.5-Coder-3B, 2,048](results/swage-long-reuse-coder-2048.json) | Swage | 773.72 | 793.32 | 7.332 | 7.298 | 0.0170065 |
+| [SmolLM2-1.7B, 4,096](results/swage-long-smol-4096.json) | PyTorch | 1368.36 | 1174.77 | 5.568 | 4.597 | 0.0167721 |
+| [SmolLM2-1.7B, 4,096](results/swage-long-reuse-smol-4096.json) | Swage | 1378.82 | 1086.37 | 5.478 | 4.582 | 0.0148686 |
+| [SmolLM2-1.7B, 8,192](results/swage-long-smol-8192.json) | PyTorch | 724.99 | 850.51 | 7.490 | 5.804 | 0.0316417 |
+
+For each model at 2,048 and 4,096 tokens, the PyTorch-first run used Swage with paired MLP projections. The Swage-first run used the final code, which also reuses BF16 scratch and writes the loss gradient directly in BF16. The 8,192-token run used the final code. Order and implementation both changed, so keep the individual results separate. Reversing the engine list also reverses the loss reference in the JSON. The absolute gap above is symmetric.
+
+At 2,048 tokens both Qwen2.5-3B trials favored Swage on warm throughput. The Coder result changed direction across runs. Each final Qwen run used about 34 MiB more resident memory than PyTorch, a small difference on a shared GPU. Both 4,096-token runs favored Swage for speed and PyTorch for memory.
+
+At 8,192 tokens Swage completed training and trailed PyTorch in both metrics. The full seven steps took 69.08 seconds on Swage including tuning versus 58.91 seconds on PyTorch. These totals include warm-up and capture and exclude model loading.
+
+Use these measurements as a guide for a local test. Both Qwen checkpoints use the same architecture. The comparison covers LoRA on one GPU. It cannot establish full-parameter speed or performance on other hardware.
+
+On a [small export test](results/swage-long-qwen-long-demo.json), Swage trained 921,600 Qwen2.5-3B adapter parameters for six updates on 12 uppercase prompts. Validation loss fell from 0.67687 to 0.50998. Native reload reproduced the final loss. Transformers and PEFT in BF16 gave 0.57740, an absolute gap of 0.06742.
+
+This passed the 0.1 smoke-test tolerance. The difference is material and the validation set has only 12 supervised tokens. This test checks that the adapter loads and runs. It gives little evidence of downstream quality.
+
+### Isolated attention
+
+[CUDA events](results/swage-long-kernel.json) time one forward and all three input gradients on eight heads of width 64. The [benchmark](native/bench_flash.cu) alternates order for eight pairs after one warm-up per kernel. Both kernels receive identical BF16-representable inputs. The [old implementation](native/flash.cuh) runs in FP32. The [new implementation](native/flash_bf16.cuh) uses BF16 Tensor Core operations and FP32 accumulation. These speedups include the change in precision.
+
+| Tokens | Earlier FP32, ms | BF16, ms | Speedup |
+| ---: | ---: | ---: | ---: |
+| 512 | 1.770 | 0.281 | 6.29x |
+| 1,024 | 6.355 | 0.736 | 8.63x |
+| 2,048 | 23.094 | 2.032 | 11.36x |
+| 4,096 | 89.688 | 7.227 | 12.41x |
+| 8,192 | 369.188 | 28.004 | 13.18x |
+
+The largest relative L2 error across outputs and Q, K and V gradients was below 0.00174. These timings exclude QKV packing, projections, the output head, optimizer and transfers. They compare two Swage kernels. They cannot predict a full step or a speedup over PyTorch. See [FlashAttention-2](https://arxiv.org/abs/2307.08691) for the algorithm and the [PTX ISA](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#matrix-instructions) for warp-level matrix instructions.
+
+### Development measurements at 1,024 tokens
+
+Each row uses SmolLM2-1.7B. The first four links also include separate Swage runs with block checkpointing. The columns below use the standard PyTorch graph and Swage without checkpointing.
+
+| Stage | Warm samples per engine | PyTorch tokens/s | Swage tokens/s | Swage GiB |
+| --- | ---: | ---: | ---: | ---: |
+| [Original FP32 Flash kernel](results/swage-long-base-1024.json) | 1 | 1351.42 | 816.69 | 7.342 |
+| [Stream frozen logits](results/swage-long-chunk-1024.json) | 3 | 2077.14 | 1057.48 | 6.990 |
+| [Use BF16 Tensor Cores](results/swage-long-mma-1024.json) | 8 | 2050.20 | 1999.10 | 6.695 |
+| [Combine frozen MLP projections](results/swage-long-smol-1024.json) | 8 | 1844.72 | 1266.52 | 5.860 |
+
+The last two stages ran twice in opposite orders. Combining projections reduced memory. Its median throughput fell, with warm step medians of 1.313 and 0.496 seconds across the two rounds. The shared desktop showed substantial timing variation even for unchanged controls. Treat these as short engineering trials. They do not establish convergence or response quality.
+
+In an [earlier checkpointed Qwen2.5-3B trial](results/swage-long-qwen-1024.json) before combining the projections, Swage trailed PyTorch at 713.46 versus 798.95 tokens/s. It used more GPU memory, 8.480 versus 7.041 GiB.
+
 ## BF16 and FlashAttention
+
+The following short-context numbers describe the earlier build at commit `f0dfd84`. The current BF16 path uses the Tensor Core kernel above.
 
 [Swage Native](native/LLM.md#bf16-and-flashattention) supports mixed BF16, a tiled causal FlashAttention kernel and optional cuBLASLt kernel selection. All runs below use rank-4 LoRA on Q and V, batch size one and fixed token shapes.
 
@@ -64,7 +125,7 @@ The 135M full update run showed a regression in mixed precision. Its validation 
 
 Swage and Transformers with PEFT reloaded all three exports in FP32. Their validation losses differed by less than 0.000001. This checks interoperability on 13 to 17 supervised tokens per run. It does not establish model quality.
 
-See [reproduction commands](native/LLM.md#reproduce-the-bf16-benchmarks) for the training and measurement setup.
+See [reproduction commands](native/LLM.md#reproduce-the-earlier-bf16-benchmarks) for the training and measurement setup.
 
 ## Language models
 

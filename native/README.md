@@ -2,7 +2,7 @@
 
 **Train language models and dense classifiers on CUDA without PyTorch.**
 
-[Train a language model](LLM.md) | [Fine-tune a LoRA adapter](LLM.md#run-a-first-experiment) | [Train a classifier](#train-on-csv-files) | [BF16 and FlashAttention](LLM.md#bf16-and-flashattention) | [Benchmark results](../SWAGE-BENCH.md#bf16-and-flashattention)
+[Train a language model](LLM.md) | [Fine-tune a LoRA adapter](LLM.md#run-a-first-experiment) | [Train a classifier](#train-on-csv-files) | [BF16 and FlashAttention](LLM.md#bf16-and-flashattention) | [Long-context results](../SWAGE-BENCH.md#long-context-training)
 
 The C++ engine runs forward and backward passes, computes cross entropy and updates AdamW moments and weights on the GPU. It uses cuBLAS for matrix multiplication. Swage supplies the CUDA kernels for activations, gradients, loss and the optimizer update. CUDA Graphs replay fixed shapes. The decoder masks unused targets, and the classifier handles a short final batch separately.
 

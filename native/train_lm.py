@@ -12,7 +12,7 @@ from safetensors import safe_open
 from safetensors.numpy import save_file
 from tokenizers import Tokenizer
 
-from decoder import Decoder, read_config, shape
+from decoder import Decoder, read_config, shape, weight_files
 
 
 def records(path, tokenizer, eos, length):
@@ -98,8 +98,8 @@ def fit(a):
         raise ValueError("Training from scratch requires full updates")
     cfg = read_config(a.base)
     dims = shape(cfg, a.batch, a.length, a.rank)
-    if a.flash and dims[2] // dims[3] != 64:
-        raise ValueError("Flash attention requires head dimension 64")
+    if a.flash and dims[2] // dims[3] not in ((64, 128) if a.bf16 else (64,)):
+        raise ValueError("Flash attention requires head dimension 64 or BF16 with dimension 128")
     eos = cfg["eos_token_id"]
     if type(eos) is not int or not 0 <= eos < cfg["vocab_size"]:
         raise ValueError("Expected one EOS token ID")
@@ -111,7 +111,10 @@ def fit(a):
     train, valid = [records(p, tokenizer, eos, a.length) for p in (a.train, a.valid)]
     files = [a.base / "config.json", a.base / "tokenizer.json", a.train, a.valid]
     if not a.scratch:
-        files.append(a.base / "model.safetensors")
+        weights, mapping = weight_files(a.base)
+        if mapping is not None:
+            files.append(a.base / "model.safetensors.index.json")
+        files.extend(weights)
     sig = dict(files=list(map(fingerprint, files)), scratch=a.scratch, rank=a.rank,
                seed=a.seed, lr=a.lr, wd=a.wd, batch=a.batch, length=a.length, graph=not a.no_graph)
     if a.bf16 or a.flash:
@@ -173,7 +176,7 @@ def parser():
     p.add_argument("--resume", action="store_true")
     p.add_argument("--bf16", action="store_true", help="BF16 matrix products with FP32 accumulation")
     p.add_argument("--tune", action="store_true", help="Profile cuBLASLt kernels once before BF16 LoRA")
-    p.add_argument("--flash", action="store_true", help="Tiled causal attention for head dimension 64")
+    p.add_argument("--flash", action="store_true", help="Tiled causal attention for head dimension 64 or BF16 with dimension 128")
     p.add_argument("--checkpoint-blocks", action="store_true",
                    help="Recompute each block during backward to save activation memory")
     p.add_argument("--no-graph", action="store_true")

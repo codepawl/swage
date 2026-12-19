@@ -1,0 +1,118 @@
+{
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "torch": "2.11.0+cu128",
+  "torch_cuda": "12.8",
+  "transformers": "5.18.0",
+  "peft": "0.22.0",
+  "accelerate": "1.16.0",
+  "fabric": "2.6.1",
+  "model": "SmolLM2-1.7B",
+  "base_revision": "effd688a12921b4cc83e3312b6feb579f70f9c71",
+  "length": 1024,
+  "bf16": true,
+  "reference": "torch_graph",
+  "loss_tolerance": 0.1,
+  "steps": 5,
+  "rounds": 1,
+  "cases": [
+    {
+      "rank": 4,
+      "lr": 0.0001,
+      "summary": {
+        "torch_graph": {
+          "warm_step_s": 0.757716900028754,
+          "input_tokens_per_s": 1351.4282180602559,
+          "total_with_tuning_s": 7.2737755999551155,
+          "resident_delta_bytes": 6966738944,
+          "tuning_s": 0,
+          "total_s": 7.2737755999551155,
+          "max_abs_loss_delta": 0.0
+        },
+        "native_flash_tuned": {
+          "warm_step_s": 1.253833399969153,
+          "input_tokens_per_s": 816.6954238299861,
+          "total_with_tuning_s": 8.767829999967944,
+          "resident_delta_bytes": 7883194368,
+          "tuning_s": 2.504326599999331,
+          "total_s": 6.263503399968613,
+          "max_abs_loss_delta": 0.01548924604740698
+        },
+        "native_flash_checkpoint_tuned": {
+          "warm_step_s": 1.2948073000297882,
+          "input_tokens_per_s": 790.851271827431,
+          "total_with_tuning_s": 9.7501907000551,
+          "resident_delta_bytes": 4762632192,
+          "tuning_s": 2.7563177999691106,
+          "total_s": 6.993872900085989,
+          "max_abs_loss_delta": 0.01604678066276044
+        }
+      },
+      "trials": [
+        {
+          "torch_graph": {
+            "losses": [
+              12.122666358947754,
+              12.249678611755371,
+              12.988984107971191,
+              12.211429595947266,
+              12.128167152404785
+            ],
+            "seconds": [
+              2.2252649999572895,
+              1.4270317000336945,
+              1.4104983999859542,
+              1.4532635999494232,
+              0.757716900028754
+            ],
+            "torch_peak_allocated": 6624607744,
+            "trainable_dtypes": [
+              "torch.float32"
+            ],
+            "resident_delta_bytes": 6966738944,
+            "max_abs_loss_delta": 0.0
+          },
+          "native_flash_tuned": {
+            "losses": [
+              12.121991372667253,
+              12.248630125618167,
+              13.004473354018598,
+              12.20603939695293,
+              12.125361634418368
+            ],
+            "seconds": [
+              1.292154999973718,
+              1.2920375000103377,
+              1.1825781000079587,
+              1.2428994000074454,
+              1.253833399969153
+            ],
+            "tuning_s": 2.504326599999331,
+            "plans": 5,
+            "resident_delta_bytes": 7883194368,
+            "max_abs_loss_delta": 0.01548924604740698
+          },
+          "native_flash_checkpoint_tuned": {
+            "losses": [
+              12.12236441206187,
+              12.248311943322681,
+              13.005030888633952,
+              12.207283424000082,
+              12.125664011575282
+            ],
+            "seconds": [
+              1.6135037000058219,
+              1.479767200013157,
+              1.307589900039602,
+              1.2982047999976203,
+              1.2948073000297882
+            ],
+            "tuning_s": 2.7563177999691106,
+            "plans": 7,
+            "resident_delta_bytes": 4762632192,
+            "max_abs_loss_delta": 0.01604678066276044
+          }
+        }
+      ]
+    }
+  ]
+}

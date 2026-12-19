@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
-// Fixed-shape Llama decoder. Dense tensors are row-major. Attention uses [B,H,T,D].
+// Fixed-shape Llama and Qwen2 decoder. Dense tensors are row-major. Attention uses [B,H,T,D].
 #include "runtime.cuh"
 #include <functional>
 #include <cfloat>
 #include <cuda_bf16.h>
 #include "flash.cuh"
+#include "flash_bf16.cuh"
 #include "projection.cuh"
 
 namespace {
@@ -72,8 +73,8 @@ __global__ void rms(const float* x, const float* w, float* y, float* dx,
 }
 
 // Expand grouped keys/values during packing. Fold each group in the reverse pass.
-template<bool Back>
-__global__ void layout(float* flat, float* packed, int count, int heads, int kv,
+template<bool Back, class T>
+__global__ void layout(float* flat, T* packed, int count, int heads, int kv,
                        int time, int d, const float* rope) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
@@ -87,7 +88,7 @@ __global__ void layout(float* flat, float* packed, int count, int heads, int kv,
         c = rope[t*d + j % (d/2)];
         s = rope[t*d + j % (d/2) + d/2] * (shift > 0 ? -1.f : 1.f);
     }
-    if (!Back) {
+    if constexpr (!Back) {
         packed[i] = c * flat[pos] + s * flat[pos + shift];
     } else if (head % group == 0) {
         float g = 0;
@@ -134,14 +135,38 @@ __global__ void swiglu(const float* gate, const float* up, float* out, float* dg
     } else out[i] = g * sig * up[i];
 }
 
+// gate_proj and up_proj occupy adjacent rows of the frozen weight buffer.
+// Save the packed BF16 preactivations for backward. Both products use
+// FP32 accumulation and the same gate/up ordering in the reverse pass.
+template<bool Back>
+__global__ void gated_pair(const BF* pair, BF* out, const float* dy, int ff, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i>=n) return;
+    int j = i + i/ff*ff;
+    float g = __bfloat162float(pair[j]), u = __bfloat162float(pair[j+ff]);
+    float sig = 1.f/(1.f+expf(-g));
+    if constexpr (Back) {
+        out[j] = __float2bfloat16(dy[i]*u*sig*(1.f+g*(1.f-sig)));
+        out[j+ff] = __float2bfloat16(dy[i]*g*sig);
+    } else out[i] = __float2bfloat16(u*g*sig);
+}
+
 __global__ void add(float* dst, const float* src, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] += src[i];
 }
 
+template<bool Back>
+__global__ void projection_bias(float* y, float* bias, int n, int width) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    if (Back) atomicAdd(bias + i % width, y[i]);
+    else y[i] += bias[i % width];
+}
+
 // -100 marks prompt and padding positions. Denominator counts supervised tokens.
-__global__ void cross_entropy(const float* logits, const int* labels, int vocab,
-                              float* grad, float* loss, int* step, float* scale, float lr) {
+__global__ void cross_entropy(const float* logits, const int* labels, const int* total, int vocab,
+                              float* grad, BF* compact_grad, float* loss, int* step, float* scale, float lr) {
     int row = blockIdx.x, y = labels[row];
     if (step && !row && !threadIdx.x) {
         int t = ++*step;
@@ -150,8 +175,11 @@ __global__ void cross_entropy(const float* logits, const int* labels, int vocab,
     }
     logits += row * vocab;
     if (grad) grad += row * vocab;
+    if (compact_grad) compact_grad += row * vocab;
     if (y < 0) {
         if (grad) for (int j = threadIdx.x; j < vocab; j += threads) grad[j] = 0;
+        if (compact_grad) for (int j = threadIdx.x; j < vocab; j += threads)
+            compact_grad[j] = __float2bfloat16(0.f);
         if (!threadIdx.x) loss[row] = 0;
         return;
     }
@@ -167,13 +195,17 @@ __global__ void cross_entropy(const float* logits, const int* labels, int vocab,
     z = reduce(z);
     if (!threadIdx.x) loss[row] = logf(z) + (hi - logits[y]);
     if (grad) for (int j = threadIdx.x; j < vocab; j += threads)
-        grad[j] = (grad[j] / z - float(j == y)) / labels[gridDim.x];
+        grad[j] = (grad[j] / z - float(j == y)) / *total;
+    // Frozen BF16 head consumes dY directly. Recomputing exp avoids an
+    // extra full-size FP32 gradient buffer and a separate conversion pass.
+    if (compact_grad) for (int j = threadIdx.x; j < vocab; j += threads)
+        compact_grad[j] = __float2bfloat16((expf(logits[j]-hi)/z - float(j==y)) / *total);
 }
 
 // Operations record a static forward and reverse program. CUDA Graphs capture
 // the entire update after a real warm-up. Activations never cross into Python.
 struct Tensor { float *x, *g; int width; BF* low = nullptr; };
-struct Param { Tensor tensor; int count; bool loaded; };
+struct Param { Tensor tensor; int count; bool loaded; bool paired = false; };
 
 // Chunk allocation avoids one cudaMalloc per activation. Buffers stay put
 // across graph launches, including the final partial (masked) minibatch.
@@ -208,17 +240,18 @@ struct Decoder {
     Arena values, grads, work, recomputed;
     Buffer<BF> frozen16, input16, weight16, dy16;
     Buffer<float> carry, logit_grad;
-    bool bf16, flash, checkpoint;
+    bool bf16, flash, checkpoint, qkv_bias;
     Tuning tuning;
     Buffer<float> base, trainable, derivative, m, v, loss, scale, rope;
     Buffer<int> tokens, step;
     std::vector<Param> params;
     std::vector<std::function<void()>> forward, backward;
     int rows, batch, time, h, heads, kv, d, ff, vocab, rank;
-    int train_count = 0, frozen_count = 0, updates = 0;
+    int train_count = 0, updates = 0, chunk = 0;
+    size_t frozen_count = 0;
     bool replay;
     float lr, wd, eps;
-    Tensor logits{};
+    Tensor logits{}, final_hidden{}, head_weight{};
 
     ~Decoder() {
         if (stream) cudaStreamSynchronize(stream);
@@ -258,19 +291,24 @@ struct Decoder {
 
     Tensor param(int out, int in, bool adapter=false, bool scale_vector=false) {
         bool train = !rank || adapter;
-        int& offset = train ? train_count : frozen_count;
+        size_t offset = train ? train_count : frozen_count;
         size_t n = size_t(out) * in;
         bool compact = !train && bf16;
         size_t capacity = train ? trainable.capacity : (compact ? frozen16.capacity : base.capacity);
-        require(n + offset <= capacity, "Unexpected parameter layout");
+        require(n < INT_MAX && n + offset <= capacity, "Unexpected parameter layout");
         Tensor w{nullptr, train ? derivative.p + offset : nullptr, out};
         if (compact && !scale_vector) w.low = frozen16.p + offset;
         else if (compact) w.x = values.take(n); // RMSNorm scales stay in FP32.
         else w.x = (train ? trainable.p : base.p) + offset;
         params.push_back({w, int(n), false});
-        offset += int(n);
+        if (train) train_count += int(n);
+        else frozen_count += n;
         return w;
     }
+
+    // Frozen layers never need the BF16 input and output gradient at the
+    // same time. Full updates need both operands for dW.
+    Buffer<BF>& inputs() { return rank ? dy16 : input16; }
 
     // Column-major view of contiguous row-major matrices.
     void gemm(bool ta, bool tb, int a, int b, int k, float* x, float* y,
@@ -286,7 +324,7 @@ struct Decoder {
     }
 
     void mixed(bool ta, bool tb, int a, int b, int k, BF* x, BF* y, float* out, bool add=false) {
-        if (tuning.lt && !tb && (uintptr_t(x) % 256)==0) {
+        if (tuning.lt && b==rows && !tb && (uintptr_t(x) % 256)==0) {
             auto it = tuning.plans.find({ta,a,k});
             if (it != tuning.plans.end() && it->second.selected) {
                 check(tuning.launch(it->second,it->second.algo,x,y,out,add,stream));
@@ -304,16 +342,17 @@ struct Decoder {
         tuning.prepare();
         // Only temporary buffers are overwritten. No optimizer steps are taken.
         Buffer<float> out;
-        size_t largest = std::max(input16.capacity,dy16.capacity);
+        // Fused gate/up and streamed heads do not use the tuner.
+        size_t largest = size_t(rows)*std::max(h,chunk<rows ? ff : std::max(ff,vocab));
         out.reserve(largest);
         for (auto& p : params) {
             auto w = p.tensor;
-            if (!w.low || uintptr_t(w.low)%256) continue;
+            if (p.paired || !w.low || (chunk < rows && w.width == vocab) || uintptr_t(w.low)%256) continue;
             require(p.loaded,"Load weights before tuning");
             int a=p.count/w.width,b=w.width;
             if (a%8 || b%8) continue;
-            tuning.choose(true,b,rows,a,w.low,input16.p,out.p,stream,[&] {
-                mixed(true,false,b,rows,a,w.low,input16.p,out.p);
+            tuning.choose(true,b,rows,a,w.low,inputs().p,out.p,stream,[&] {
+                mixed(true,false,b,rows,a,w.low,inputs().p,out.p);
             });
             tuning.choose(false,a,rows,b,w.low,dy16.p,out.p,stream,[&] {
                 mixed(false,false,a,rows,b,w.low,dy16.p,out.p,true);
@@ -335,16 +374,16 @@ struct Decoder {
         // retain FP32 master weights and reuse one BF16 conversion buffer.
         if (w.low || (bf16 && !rank)) {
             int a = x.width, b = w.width;
-            input16.reserve(rows*a);
+            inputs().reserve(rows*a);
             dy16.reserve(rows*b);
             if (!w.low) weight16.reserve(size_t(a)*b);
             forward.emplace_back([=] {
                 auto weights = w.low ? w.low : cast(w.x,weight16.p,a*b);
-                mixed(true,false,b,rows,a,weights,cast(x.x,input16.p,rows*a),y.x);
+                mixed(true,false,b,rows,a,weights,cast(x.x,inputs().p,rows*a),y.x);
             });
             backward.emplace_back([=] {
                 auto dy = cast(y.g,dy16.p,rows*b);
-                if (w.g) mixed(false,true,a,b,rows,cast(x.x,input16.p,rows*a),dy,w.g);
+                if (w.g) mixed(false,true,a,b,rows,cast(x.x,inputs().p,rows*a),dy,w.g);
                 auto weights = w.low ? w.low : cast(w.x,weight16.p,a*b);
                 mixed(false,false,a,rows,b,weights,dy,x.g,accumulate);
             });
@@ -375,9 +414,20 @@ struct Decoder {
     // In reverse order V initializes the attention input gradient, K and Q
     // add to it. Likewise the up projection runs before the gate. With LoRA,
     // the low-rank branch runs before the base projection.
-    Tensor project(Tensor x, int out, bool adapt=false, bool transient=false, bool accumulate=false) {
+    Tensor project(Tensor x, int out, bool adapt=false, bool transient=false, bool accumulate=false, bool biased=false) {
         bool lora = adapt && rank;
         auto y = linear(x, param(out, x.width), transient, false, accumulate || lora);
+        if (biased) {
+            auto bias = param(1, out, false, true);
+            int n = rows*out;
+            forward.emplace_back([=] {
+                projection_bias<false><<<blocks(n),threads,0,stream>>>(y.x,bias.x,n,out);
+            });
+            if (bias.g) backward.emplace_back([=] {
+                check(cudaMemsetAsync(bias.g,0,out*sizeof(float),stream));
+                projection_bias<true><<<blocks(n),threads,0,stream>>>(y.g,bias.g,n,out);
+            });
+        }
         if (!lora) return y;
         auto a = linear(x, param(rank, x.width, true), false, false, accumulate);
         return plus(y, linear(a, param(out, rank, true),true)); // LoRA alpha = rank
@@ -396,10 +446,20 @@ struct Decoder {
     }
 
     Tensor pack(Tensor x, int groups, bool rotate) {
-        auto y = tmp(h);
+        Tensor y{};
+        if (flash && bf16) {
+            // Forward packs each distinct KV head only once. Backward expands
+            // only in scratch storage shared by all decoder layers.
+            auto& storage = checkpoint ? recomputed : values;
+            y.low = reinterpret_cast<BF*>(storage.take(size_t(rows)*groups*d/2));
+            y.g = grads.take(rows*h);
+        } else y = tmp(h);
         int n = rows * h;
         forward.emplace_back([=] {
-            layout<false><<<blocks(n),threads,0,stream>>>(x.x,y.x,n,heads,groups,time,d,rotate ? rope.p : nullptr);
+            if (y.low) {
+                int count=rows*groups*d;
+                layout<false><<<blocks(count),threads,0,stream>>>(x.x,y.low,count,groups,groups,time,d,rotate ? rope.p : nullptr);
+            } else layout<false><<<blocks(n),threads,0,stream>>>(x.x,y.x,n,heads,groups,time,d,rotate ? rope.p : nullptr);
         });
         backward.emplace_back([=] {
             layout<true><<<blocks(n),threads,0,stream>>>(x.g,y.g,n,heads,groups,time,d,rotate ? rope.p : nullptr);
@@ -408,14 +468,19 @@ struct Decoder {
     }
 
     Tensor attention(Tensor input) {
-        auto q = pack(project(input, h, true,true,true), heads, true);
-        auto k = pack(project(input, kv*d,false,true,true), kv, true);
-        auto val = pack(project(input, kv*d, true,true), kv, false);
+        auto q = pack(project(input, h, true,true,true,qkv_bias), heads, true);
+        auto k = pack(project(input, kv*d,false,true,true,qkv_bias), kv, true);
+        auto val = pack(project(input, kv*d, true,true,false,qkv_bias), kv, false);
         auto p = tmp(flash ? heads : heads*time), context = tmp(h,!flash), y = tmp(h,rank!=0);
         int groups = batch * heads, n = rows*h;
         float factor = 1.f / std::sqrt(float(d));
+        tile::Data data{q.low,k.low,val.low,context.x,p.x,p.g,q.g,k.g,val.g,
+                        q.low ? reinterpret_cast<BF*>(grads.take(n/2)) : nullptr,time,heads/kv,groups};
         forward.emplace_back([=] {
-            if (flash) {
+            if (q.low) {
+                if (d==64) tile::run<64>(data,stream);
+                else tile::run<128>(data,stream);
+            } else if (flash) {
                 flash_forward<<<blocks(rows*heads*32),threads,0,stream>>>(
                     pair64(q.x),pair64(k.x),pair64(val.x),pair64(context.x),p.x,time,rows*heads);
             } else {
@@ -427,6 +492,11 @@ struct Decoder {
         });
         backward.emplace_back([=] {
             layout<false><<<blocks(n),threads,0,stream>>>(y.g,context.g,n,heads,heads,time,d,nullptr);
+            if (q.low) {
+                if (d==64) tile::run<64>(data,stream,context.g);
+                else tile::run<128>(data,stream,context.g);
+                return;
+            }
             if (flash) {
                 int grid = blocks(rows*heads*32);
                 flash_dq<<<grid,threads,0,stream>>>(pair64(q.x),pair64(k.x),pair64(val.x),
@@ -444,7 +514,39 @@ struct Decoder {
         return project(y,h);
     }
 
+    Tensor frozen_mlp(Tensor input) {
+        auto gate=param(ff,h);
+        params.back().paired=true;
+        auto up=param(ff,h);
+        params.back().paired=true;
+        require(up.low==gate.low+size_t(ff)*h,"Noncontiguous gate projections");
+        auto down=param(h,ff);
+        auto output=tmp(h);
+        int n=rows*ff;
+        auto& storage=checkpoint ? recomputed : values;
+        auto pair=reinterpret_cast<BF*>(storage.take(n));
+        float* grad=grads.take(n);
+        inputs().reserve(size_t(rows)*std::max(ff,h));
+        dy16.reserve(size_t(rows)*std::max(2*ff,h));
+        forward.emplace_back([=] {
+            const float one=1,zero=0;
+            auto x=cast(input.x,inputs().p,rows*h);
+            check(cublasGemmEx(blas,CUBLAS_OP_T,CUBLAS_OP_N,2*ff,rows,h,&one,
+                gate.low,CUDA_R_16BF,h,x,CUDA_R_16BF,h,&zero,pair,CUDA_R_16BF,2*ff,
+                CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
+            gated_pair<false><<<blocks(n),threads,0,stream>>>(pair,inputs().p,nullptr,ff,n);
+            mixed(true,false,h,rows,ff,down.low,inputs().p,output.x);
+        });
+        backward.emplace_back([=] {
+            mixed(false,false,ff,rows,h,down.low,cast(output.g,dy16.p,rows*h),grad);
+            gated_pair<true><<<blocks(n),threads,0,stream>>>(pair,dy16.p,grad,ff,n);
+            mixed(false,false,h,rows,2*ff,gate.low,dy16.p,input.g);
+        });
+        return output;
+    }
+
     Tensor mlp(Tensor input) {
+        if (bf16 && rank && flash && int64_t(rows)*ff*2<INT_MAX) return frozen_mlp(input);
         auto gate = project(input, ff,false,false,true), up = project(input, ff), product = tmp(ff,rank!=0);
         int n = rows * ff;
         forward.emplace_back([=] {
@@ -456,7 +558,7 @@ struct Decoder {
         return project(product,h);
     }
 
-    void init(const int* shape, int frozen, int train, const float* rotary,
+    void init(const int* shape, size_t frozen, int train, const float* rotary,
               float epsilon, float rate, float decay, bool capture, int start) {
         batch=shape[0]; time=shape[1]; h=shape[2]; heads=shape[3]; kv=shape[4];
         ff=shape[5]; vocab=shape[6]; rank=shape[7]; int depth=shape[8];
@@ -464,13 +566,18 @@ struct Decoder {
             require(shape[i] >= (i==7 ? 0 : 1) && shape[i] <= (1<<20), "Invalid dimension");
         require(depth<=256 && h%heads==0 && heads%kv==0 && (h/heads)%2==0 &&
                 int64_t(batch)*time <= 65536 && int64_t(heads)*time < INT_MAX &&
-                int64_t(batch)*time*vocab < INT_MAX && frozen>=0 && train>0 &&
+                int64_t(batch)*time*std::max(h,ff) < INT_MAX && train>0 &&
                 (rank==0 || frozen>0) && start>=0, "Invalid decoder shape");
         bf16=shape[9]!=0; flash=shape[10]!=0;
         const bool tied = shape[11]!=0;
         checkpoint = shape[12]!=0;
+        qkv_bias = shape[13]!=0;
         rows=batch*time; d=h/heads; lr=rate; wd=decay; eps=epsilon; replay=capture; updates=start;
-        require(!flash || d==64, "Flash attention needs head dimension 64");
+        chunk = rank && bf16 ? std::min(rows,256) : rows;
+        require(int64_t(chunk)*vocab < INT_MAX && (flash || int64_t(rows)*time*heads < INT_MAX),
+                "Dense output or attention tensor too large");
+        require(!flash || d==64 || (bf16 && d==128), "Unsupported Flash head dimension");
+        require(!flash || int64_t(batch)*heads<=65535, "Too many Flash heads");
         require(lr>0 && wd>=0 && eps>0 && std::isfinite(eps+lr+wd), "Invalid optimizer or epsilon");
         check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         check(cublasCreate(&blas));
@@ -484,7 +591,7 @@ struct Decoder {
             frozen16.reserve(frozen);
         } else base.reserve(frozen);
         carry.reserve(rows*h);
-        logit_grad.reserve(rows*vocab);
+        if (chunk==rows) logit_grad.reserve(chunk*vocab);
         trainable.reserve(train);
         derivative.reserve(train);
         m.reserve(train); v.reserve(train);
@@ -512,8 +619,12 @@ struct Decoder {
             x=plus(attention(norm(x)),x);
             x=boundary(plus(mlp(norm(x,rank!=0)),x),begin);
         }
-        auto final=norm(x,rank!=0);
-        logits=linear(final,tied ? table : param(vocab,h),false,true);
+        final_hidden=norm(x,rank!=0);
+        head_weight=tied ? table : param(vocab,h);
+        if (chunk < rows) {
+            dy16.reserve(chunk*vocab);
+            logits={values.take(chunk*vocab),logit_grad.p,vocab};
+        } else logits=linear(final_hidden,head_weight,false,true);
         require(train_count==train && frozen_count==frozen, "Unused weights");
     }
 
@@ -522,8 +633,19 @@ struct Decoder {
         // Matrix gradients overwrite their buffers. Tied embedding scatter runs
         // after the output GEMM. Only RMSNorm needs explicit parameter clears.
         if (training) check(cudaMemsetAsync(carry.p,0,rows*h*sizeof(float),stream));
-        cross_entropy<<<rows,threads,0,stream>>>(logits.x,tokens.p+rows,vocab,
-            training ? logits.g : nullptr,loss.p,training ? step.p : nullptr,scale.p,lr);
+        // A frozen head only needs dX. Consume each slice before reusing the
+        // logits and dY buffers. Normalize once across all supervised tokens.
+        for (int start=0; start<rows; start+=chunk) {
+            int n=std::min(chunk,rows-start);
+            if (chunk < rows)
+                mixed(true,false,vocab,n,h,head_weight.low,
+                      cast(final_hidden.x+start*h,inputs().p,n*h),logits.x);
+            cross_entropy<<<n,threads,0,stream>>>(logits.x,tokens.p+rows+start,tokens.p+2*rows,vocab,
+                training ? logits.g : nullptr, training && chunk<rows ? dy16.p : nullptr,
+                loss.p+start,training && !start ? step.p : nullptr,scale.p,lr);
+            if (training && chunk < rows)
+                mixed(false,false,h,n,vocab,head_weight.low,dy16.p,final_hidden.g+start*h);
+        }
         if (training) {
             for (auto it=backward.rbegin();it!=backward.rend();++it) (*it)();
             adamw<<<blocks(train_count),threads,0,stream>>>(trainable.p,derivative.p,m.p,v.p,
@@ -561,14 +683,14 @@ struct Decoder {
         } else run(training);
         if (training) ++updates;
         check(cudaMemcpyAsync(losses,loss.p,rows*sizeof(float),cudaMemcpyDeviceToHost,stream));
-        if (last) check(cudaMemcpyAsync(last,logits.x+(rows-1)*vocab,vocab*sizeof(float),
+        if (last) check(cudaMemcpyAsync(last,logits.x+((rows-1)%chunk)*vocab,vocab*sizeof(float),
                                         cudaMemcpyDeviceToHost,stream));
         check(cudaStreamSynchronize(stream));
     }
 };
 } // namespace
 
-API const char* lm_create_v2(void** out,const int* shape,int frozen,int train,const float* rotary,
+API const char* lm_create_v3(void** out,const int* shape,size_t frozen,int train,const float* rotary,
                           float eps,float lr,float wd,int graph,int start) {
     return guarded([&] {
         auto e=std::make_unique<Decoder>();

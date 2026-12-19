@@ -1,4 +1,4 @@
-"""FP32 and mixed BF16 Llama training and LoRA without a tensor framework."""
+"""FP32 and mixed BF16 Llama and Qwen2 training and LoRA without a tensor framework."""
 from __future__ import annotations
 
 import ctypes as ct
@@ -16,11 +16,13 @@ from swage_native import _library, _check
 
 def shape(config, batch, length, rank):
     c = config
-    if (c["model_type"] != "llama" or type(c.get("tie_word_embeddings")) is not bool
+    if (c["model_type"] not in ("llama", "qwen2") or type(c.get("tie_word_embeddings")) is not bool
             or c.get("hidden_act") != "silu" or c.get("attention_bias") or c.get("mlp_bias")
             or c.get("rope_scaling") or c.get("rope_interleaved") or c.get("attention_dropout")
-            or c.get("rope_parameters") or c.get("sliding_window")):
-        raise ValueError("Expected bias-free Llama with standard RoPE, SiLU and no dropout")
+            or c.get("rope_parameters") or c.get("use_sliding_window") or c.get("use_mrope")
+            or (c.get("sliding_window") and c.get("use_sliding_window") is not False)
+            or any(t != "full_attention" for t in (c.get("layer_types") or []))):
+        raise ValueError("Expected Llama or Qwen2 with standard RoPE, SiLU and no dropout")
     h, heads = c["hidden_size"], c["num_attention_heads"]
     kv = c.get("num_key_value_heads", heads)
     dims = (batch, length, h, heads, kv, c["intermediate_size"], c["vocab_size"],
@@ -29,12 +31,12 @@ def shape(config, batch, length, rank):
         raise ValueError("Invalid dimensions")
     if (h % heads or heads % kv or (h // heads) % 2 or c.get("head_dim", h // heads) != h // heads
             or length > c["max_position_embeddings"] or batch * length > 65536
-            or dims[-1] > 256 or batch * length * max(h, dims[5], dims[6], length * heads) >= 2**31):
+            or dims[-1] > 256 or batch * length * max(h, dims[5], rank) >= 2**31):
         raise ValueError("Invalid head grouping, length or tensor size")
     return dims
 
 
-def specs(dims, tied=True):
+def specs(dims, tied=True, qkv_bias=False):
     """Parameter order matches the CUDA builder. LoRA uses alpha equal to rank."""
     _, _, h, heads, kv, ff, vocab, rank, depth = dims
     yield "model.embed_tokens.weight", (vocab, h)
@@ -44,6 +46,8 @@ def specs(dims, tied=True):
         for name, out in (("q", h), ("k", kv*h//heads), ("v", kv*h//heads), ("o", h)):
             proj = prefix + f"self_attn.{name}_proj."
             yield proj + "weight", (out, h)
+            if qkv_bias and name != "o":
+                yield proj + "bias", (out,)
             if rank and name in ("q", "v"):
                 yield proj + "lora_A.weight", (rank, h)
                 yield proj + "lora_B.weight", (out, rank)
@@ -57,6 +61,8 @@ def specs(dims, tied=True):
 
 
 def initial(name, size, rng, std):
+    if name.endswith(".bias"):
+        return np.zeros(size, dtype=np.float32)
     if len(size) == 1:
         return np.ones(size, dtype=np.float32)
     if ".lora_B." in name:
@@ -70,15 +76,32 @@ def read_config(folder):
     return json.loads((Path(folder) / "config.json").read_text(encoding="utf8"))
 
 
+def weight_files(base):
+    """Validate a local shard map before opening any model files."""
+    base = Path(base).resolve()
+    index = base / "model.safetensors.index.json"
+    if not index.is_file():
+        return [base / "model.safetensors"], None
+    mapping = json.loads(index.read_text(encoding="utf8"))["weight_map"]
+    paths = []
+    for name in sorted(set(mapping.values())):
+        path = base / name
+        if (path.name != name or path.suffix != ".safetensors" or ":" in name
+                or "\\" in name or path.resolve().parent != base):
+            raise ValueError("Invalid local safetensors shard path")
+        paths.append(path)
+    return paths, mapping
+
+
 def _lib():
     lib = _library()
-    if not hasattr(lib, "lm_create_v2"):
+    if not hasattr(lib, "lm_create_v3"):
         raise RuntimeError("Rebuild Swage Native with native/build.ps1")
     p, i, f = ct.c_void_p, ct.c_int, ct.c_float
-    lib.lm_create_v2.argtypes = [ct.POINTER(p), p, i, i, p, f, f, f, i, i]
+    lib.lm_create_v3.argtypes = [ct.POINTER(p), p, ct.c_size_t, i, p, f, f, f, i, i]
     lib.lm_tensor_v2.argtypes = [p, i, p, i, i, i]
     lib.lm_batch.argtypes = [p, p, i, p, p]
-    for fn in (lib.lm_create_v2, lib.lm_tensor_v2, lib.lm_batch):
+    for fn in (lib.lm_create_v3, lib.lm_tensor_v2, lib.lm_batch):
         fn.restype = ct.c_char_p
     lib.lm_tune.argtypes = [p, ct.POINTER(i)]
     lib.lm_tune.restype = ct.c_char_p
@@ -91,17 +114,24 @@ class Decoder:
     def __init__(self, config, batch, length, *, rank=0, base=None, lr=1e-4, wd=0.01,
                  graph=True, seed=42, step=0, adapter=None, bf16=False, flash=False, checkpoint_blocks=False):
         self._dims = shape(config, batch, length, rank)
-        if flash and self._dims[2] // self._dims[3] != 64:
-            raise ValueError("Flash attention requires head dimension 64")
+        if flash and self._dims[2] // self._dims[3] not in ((64, 128) if bf16 else (64,)):
+            raise ValueError("Flash attention requires head dimension 64 or BF16 with dimension 128")
         self._compact = bool(bf16 and rank)
         self._rows = batch * length
         self._vocab = config["vocab_size"]
-        self._spec = dict(specs(self.dims, config["tie_word_embeddings"]))
+        head_rows = min(self._rows, 256) if self._compact else self._rows
+        if (head_rows * self._vocab >= 2**31 or
+                (not flash and self._rows * length * self._dims[3] >= 2**31)):
+            raise ValueError("Dense tensor too large. Use BF16 LoRA with FlashAttention.")
+        qkv_bias = config["model_type"] == "qwen2"
+        self._spec = dict(specs(self.dims, config["tie_word_embeddings"], qkv_bias))
         self._index = {k: i for i, k in enumerate(self._spec)}
         self.names = tuple(k for k in self._spec if not rank or ".lora_" in k)
         self.count = sum(math.prod(self._spec[k]) for k in self.names)
         frozen = sum(map(math.prod, self._spec.values())) - self.count
-        if max(self.count, frozen) >= 2**31 or type(step) is not int or not 0 <= step < 2**31:
+        if any(math.prod(s) >= 2**31 for s in self._spec.values()):
+            raise ValueError("Parameter tensor exceeds native limits")
+        if self.count >= 2**31 or frozen >= 2**63 or type(step) is not int or not 0 <= step < 2**31:
             raise ValueError("Parameter count or step exceeds native limits")
         d = self.dims[2] // self.dims[3]
         theta = config.get("rope_theta", 10000.)
@@ -110,12 +140,12 @@ class Decoder:
         angles = np.outer(np.arange(length), theta ** (-np.arange(0, d, 2, dtype=np.float64) / d))
         rope = np.concatenate([np.cos(angles), np.sin(angles)], axis=1).astype(np.float32)
         layout = np.asarray((*self.dims, int(bf16), int(flash), int(config["tie_word_embeddings"]),
-                             int(checkpoint_blocks)), dtype=np.int32)
+                             int(checkpoint_blocks), int(qkv_bias)), dtype=np.int32)
         self._owner = threading.get_ident()
         self._ptr, self._lib = ct.c_void_p(), _lib()
         self.step = step
         self._loss = np.empty(self._rows, np.float32)
-        _check(self._lib.lm_create_v2(ct.byref(self._ptr), layout.ctypes.data, frozen, self.count,
+        _check(self._lib.lm_create_v3(ct.byref(self._ptr), layout.ctypes.data, frozen, self.count,
                                    rope.ctypes.data, config["rms_norm_eps"], lr, wd, graph, step))
         try:
             self._initialize(config, base, seed, adapter)
@@ -133,12 +163,16 @@ class Decoder:
             import ml_dtypes  # Registers BF16 for safetensors.numpy.
             if read_config(base) != config:
                 raise ValueError("Base configuration mismatch")
-            with safe_open(Path(base) / "model.safetensors", framework="numpy") as f:
-                expected = {k for k in self._spec if ".lora_" not in k}
-                if set(f.keys()) != expected:
-                    raise ValueError("Unexpected base weights or missing tensors")
-                for key in self._spec:
-                    if key in expected:
+            paths, mapping = weight_files(base)
+            expected = {k for k in self._spec if ".lora_" not in k}
+            if mapping is not None and set(mapping) != expected:
+                raise ValueError("Unexpected base weights or missing tensors in index")
+            for path in paths:
+                keys = expected if mapping is None else {k for k in expected if mapping[k] == path.name}
+                with safe_open(path, framework="numpy") as f:
+                    if set(f.keys()) != keys:
+                        raise ValueError("Unexpected base weights or missing tensors")
+                    for key in f.keys():
                         self.write(key, f.get_tensor(key))
         for key, size in self._spec.items():
             if base is None or ".lora_" in key:

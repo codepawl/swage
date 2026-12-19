@@ -1,0 +1,40 @@
+{
+  "model": "Qwen2.5-3B",
+  "base_revision": "3aab1f1954e9cc14eb9509a215f9e5ca08227a9b",
+  "example": "native/lm_example.py",
+  "batch": 2,
+  "length": 512,
+  "rank": 4,
+  "lr": 0.0001,
+  "checkpoint_blocks": true,
+  "training": [
+    {
+      "step": 0,
+      "trainable": 921600,
+      "initial_valid_loss": 0.6768715924117714
+    },
+    {
+      "epoch": 1,
+      "step": 6,
+      "train_loss": 0.6904090131350434,
+      "valid_loss": 0.5099845520323166,
+      "best_loss": 0.5099845520323166,
+      "bf16": true,
+      "flash": true,
+      "tune": false
+    }
+  ],
+  "verification": [
+    {
+      "run": "qwen-long-demo",
+      "adapter": true,
+      "targets": 12,
+      "native": 0.5099845520323166,
+      "bf16": true,
+      "training_precision_loss": 0.5099845520323166,
+      "reference": 0.57740318775177,
+      "absolute_error": 0.06741863571945339
+    }
+  ],
+  "exit_code": 0
+}

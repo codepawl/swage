@@ -9,7 +9,7 @@ from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
 
-from decoder import Decoder, read_config, shape
+from decoder import Decoder, read_config, shape, weight_files
 from train_lm import batches, checkpoint, records, restore
 
 CFG = dict(model_type="llama", tie_word_embeddings=True, hidden_act="silu",
@@ -118,6 +118,70 @@ class DecoderTests(unittest.TestCase):
                     actual, expected = flash.read(-1), dense.read(-1)
                     self.assertLess(np.linalg.norm(actual-expected)/np.linalg.norm(expected),
                                     0.03 if bf16 else 0.0003)
+
+    def test_qwen_flash_and_chunk_tail(self):
+        # Two sequences cross the 256-row output boundary. The final row
+        # and all targets in the first chunk except one are masked.
+        cfg = dict(CFG, model_type="qwen2", hidden_size=256, num_attention_heads=2,
+                   num_key_value_heads=1, intermediate_size=384, max_position_embeddings=512,
+                   initializer_range=0.023, sliding_window=512, use_sliding_window=False)
+        rng = np.random.default_rng(93)
+        x = rng.integers(0, 37, (2, 143))
+        y = np.full_like(x, -100)
+        y[0, 31], y[1, 113:-1] = 17, x[1, 114:]
+        for rank in (0, 4):
+            opts = dict(bf16=True, rank=rank)
+            with Decoder(cfg, 2, 143, **opts) as dense, \
+                 Decoder(cfg, 2, 143, flash=True, checkpoint_blocks=True, **opts) as flash:
+                for key in ("q", "k", "v"):
+                    name = f"model.layers.0.self_attn.{key}_proj.bias"
+                    b = rng.normal(0, 0.1, size=dense.read(name).shape)
+                    dense.write(name, b)
+                    flash.write(name, b)
+                for _ in range(3):
+                    expected, logits = dense.run(x, y, last_logits=True)
+                    actual, tail = flash.run(x, y, last_logits=True)
+                    self.assertLess(abs(expected-actual), 0.012)
+                    np.testing.assert_allclose(tail, logits, atol=0.04)
+                    g = dense.read(-1)
+                    self.assertLess(np.linalg.norm(flash.read(-1)-g)/np.linalg.norm(g), 0.05)
+
+    def test_chunked_head_matches_single_slice(self):
+        cfg = dict(CFG, max_position_embeddings=512)
+        x = np.random.default_rng(15).integers(0, 37, (1, 149))
+        y = np.roll(x, -1, axis=1)
+        y[:, :120] = -100
+        xx, yy = np.tile(x, (2, 1)), np.tile(y, (2, 1))
+        yy[0] = -100
+        opts = dict(rank=4, bf16=True, lr=0.002)
+        with Decoder(cfg, 1, 149, **opts) as single, Decoder(cfg, 2, 149, **opts) as chunked:
+            for train in (False, True, True, True):
+                loss, tail = single.run(x, y, train=train, last_logits=True)
+                result, logits = chunked.run(xx, yy, train=train, last_logits=True)
+                np.testing.assert_allclose(result, loss, atol=1e-4)
+                np.testing.assert_allclose(logits, tail, atol=0.001)
+                np.testing.assert_allclose(chunked.read(-1), single.read(-1), atol=1e-5)
+                self.assertEqual(chunked.step, single.step)
+
+    def test_local_shards(self):
+        from safetensors.numpy import save_file
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            (base / "config.json").write_text(json.dumps(CFG), encoding="utf8")
+            with Decoder(CFG, 2, 5) as model:
+                state = {k: model.read(k) for k in model.names}
+                expected = model.run(self.x, self.y, train=False)
+            index = base / "model.safetensors.index.json"
+            mapping = {k: f"part{i%2}.safetensors" for i, k in enumerate(state)}
+            for name in set(mapping.values()):
+                save_file({k: v for k, v in state.items() if mapping[k] == name}, base / name)
+            index.write_text(json.dumps({"weight_map": mapping}), encoding="utf8")
+            with Decoder(CFG, 2, 5, base=base) as model:
+                self.assertEqual(model.run(self.x, self.y, train=False), expected)
+            mapping["model.norm.weight"] = "../outside.safetensors"
+            index.write_text(json.dumps({"weight_map": mapping}), encoding="utf8")
+            with self.assertRaises(ValueError):
+                weight_files(base)
 
     def test_untied_head(self):
         with Decoder(dict(CFG, tie_word_embeddings=False), 2, 5) as model:

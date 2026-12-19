@@ -1,0 +1,97 @@
+{
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "torch": "2.11.0+cu128",
+  "torch_cuda": "12.8",
+  "transformers": "5.18.0",
+  "peft": "0.22.0",
+  "accelerate": "1.16.0",
+  "fabric": "2.6.1",
+  "model": "Qwen2.5-3B",
+  "base_revision": "3aab1f1954e9cc14eb9509a215f9e5ca08227a9b",
+  "length": 2048,
+  "bf16": true,
+  "reference": "native_flash_checkpoint_tuned",
+  "loss_tolerance": 0.1,
+  "steps": 7,
+  "rounds": 1,
+  "cases": [
+    {
+      "rank": 4,
+      "lr": 0.0001,
+      "summary": {
+        "native_flash_checkpoint_tuned": {
+          "warm_step_s": 2.6076575000188313,
+          "input_tokens_per_s": 785.3792148643794,
+          "total_with_tuning_s": 17.464056300057564,
+          "resident_delta_bytes": 7872708608,
+          "tuning_s": 0.7951377999852411,
+          "total_s": 16.668918500072323,
+          "max_abs_loss_delta": 0.0
+        },
+        "torch_checkpoint_graph": {
+          "warm_step_s": 2.8464317999896593,
+          "input_tokens_per_s": 719.4973018526002,
+          "total_with_tuning_s": 23.456510799995158,
+          "resident_delta_bytes": 7837057024,
+          "tuning_s": 0,
+          "total_s": 23.456510799995158,
+          "max_abs_loss_delta": 0.010750062537915994
+        }
+      },
+      "trials": [
+        {
+          "native_flash_checkpoint_tuned": {
+            "losses": [
+              13.385652631986886,
+              13.273255675958318,
+              13.293849272928396,
+              13.33381013427212,
+              13.332096470054239,
+              13.244057760159446,
+              13.380725614952318
+            ],
+            "seconds": [
+              2.3456167999538593,
+              2.257778600032907,
+              2.231352200033143,
+              2.281843700038735,
+              2.3186395000084303,
+              2.626030199986417,
+              2.6076575000188313
+            ],
+            "tuning_s": 0.7951377999852411,
+            "plans": 3,
+            "resident_delta_bytes": 7872708608,
+            "max_abs_loss_delta": 0.0
+          },
+          "torch_checkpoint_graph": {
+            "losses": [
+              13.383312225341797,
+              13.274787902832031,
+              13.298049926757812,
+              13.340656280517578,
+              13.341763496398926,
+              13.251572608947754,
+              13.391475677490234
+            ],
+            "seconds": [
+              4.12952449999284,
+              3.709087700000964,
+              3.473280399979558,
+              3.3278764999704435,
+              2.8464317999896593,
+              2.6832392000360414,
+              3.2870707000256516
+            ],
+            "torch_peak_allocated": 7818652160,
+            "trainable_dtypes": [
+              "torch.float32"
+            ],
+            "resident_delta_bytes": 7837057024,
+            "max_abs_loss_delta": 0.010750062537915994
+          }
+        }
+      ]
+    }
+  ]
+}

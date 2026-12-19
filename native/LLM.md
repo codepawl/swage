@@ -4,13 +4,15 @@
 
 Swage runs the decoder, backward pass and AdamW update in C++ and CUDA. It uses cuBLAS for matrix multiplication. Python handles tokenization, data order and checkpoints. The training dependencies are NumPy, safetensors, ml-dtypes and tokenizers.
 
-[Measurements](../SWAGE-BENCH.md#language-models) | [Decoder source](decoder.cu) | [Python API](decoder.py)
+[Measurements](../SWAGE-BENCH.md#long-context-training) | [Decoder source](decoder.cu) | [Python API](decoder.py)
 
 ## Requirements
 
 The source preview targets a single NVIDIA GPU. We tested Windows x64, CUDA Toolkit 13.5, Visual Studio 2026 with C++ tools, Python 3.13 and an RTX 3060 with 12 GB. The v0.3.0 wheel uses the separate PyTorch backend.
 
-The decoder supports bias-free Llama models with tied or separate output embeddings. It uses standard split-half RoPE, RMSNorm, SiLU and grouped key/value heads. It expects one `model.safetensors` file and zero dropout. Qwen3.5, GGUF, quantized training, sharded checkpoints and distributed execution are outside this preview.
+The decoder supports bias-free Llama models and Qwen2 models with Q, K and V biases, including the two Qwen2.5 checkpoints below. It accepts tied or separate output embeddings, standard split-half RoPE, RMSNorm, SiLU, grouped key/value heads and zero dropout. Use `model.safetensors` or a local `model.safetensors.index.json` with all its shards in the same directory.
+
+Sliding-window attention, scaled RoPE, Qwen3.5, GGUF, quantized training and distributed execution are outside this preview. The loader uses 64-bit offsets for frozen weights. Each tensor and the total trainable parameter count must fit in a signed 32-bit index. Use LoRA for the 3B models.
 
 By default, BF16 checkpoint tensors expand to FP32. Full training needs about 16 bytes per parameter for weights, gradients and optimizer moments, before activations and workspaces. Use [BF16 and FlashAttention](#bf16-and-flashattention) to reduce memory for LoRA. Start with short sequences.
 
@@ -84,17 +86,19 @@ Rebuild `native/build.ps1` after updating an existing checkout. The decoder libr
 | Option | What changes |
 | --- | --- |
 | `--bf16` | Use BF16 inputs for large matrix products and FP32 accumulation on NVIDIA GPUs with compute capability 8.0 or higher. |
-| `--flash` | Use Swage's tiled implementation of the FlashAttention algorithm for causal attention with 64 channels per head. |
+| `--flash` | Run causal FlashAttention at head width 64. With `--bf16`, use Tensor Cores at width 64 or 128. |
 | `--checkpoint-blocks` | Keep block boundaries and recompute internal activations during backward. This saves GPU memory at the cost of another forward pass through each block. |
 | `--tune` | Benchmark cuBLASLt projection kernels on the local GPU before BF16 LoRA training. |
 
 The default is FP32 with dense attention. You can enable BF16 and FlashAttention independently. In LoRA mode, frozen matrices stay in BF16 and normalization scales, adapters, accumulated gradients and AdamW state stay in FP32. Full training preserves the FP32 master weights. It uses conversion buffers, so BF16 can increase memory for full updates.
 
-The [CUDA attention kernel](flash.cuh) processes eight keys at a time using an online softmax. It retains row log-normalizers and reconstructs probabilities during backward. The attention arithmetic stays in FP32. Swage also reuses scratch gradients between decoder blocks. Dense attention still stores a quadratic score matrix. Sequence length affects speed and memory on both paths.
+The [BF16 kernel](flash_bf16.cuh) assigns 16 rows to each warp. It processes visible 16 by 16 tiles with Tensor Core instructions, online softmax and FP32 accumulators. Backward recomputes probabilities from the row log-normalizers. Query heads share packed keys and values.
 
-For short 32-token runs, try `--bf16 --flash`. At 128 tokens, dense attention with `--bf16 --tune` gave the highest warm throughput on both tested models.
+The [FP32 path](flash.cuh) remains available with `--flash` alone. Both paths use linear attention storage. Computation still grows quadratically with sequence length.
 
-For a memory-constrained run, try `--bf16 --checkpoint-blocks` and measure with and without `--flash`. Block checkpointing operates in GPU memory. The separate `last.safetensors` file handles restarts.
+For BF16 LoRA, Swage processes the frozen output layer in slices of up to 256 tokens. Each slice uses the same count of supervised targets across the batch. With FlashAttention enabled, Swage also combines the frozen gate and up projections and stores their activations in BF16. Expect some numerical drift relative to dense attention. Check validation loss on your own data.
+
+For long inputs, start with `--bf16 --flash --checkpoint-blocks`. Remove `--checkpoint-blocks` if you have enough VRAM to keep activations. The separate `last.safetensors` file handles restarts. Rebuild before using this version and start a new run when comparing kernels.
 
 ### Tune a larger adapter
 
@@ -106,9 +110,18 @@ uv @uvArgs native/train_lm.py data/SmolLM2-1.7B @pairs data/large --base-id Hugg
 
 We also tested [TinyLlama-1.1B-Chat-v1.0](https://huggingface.co/TinyLlama/TinyLlama-1.1B-Chat-v1.0/tree/fe8a4ea1ffedaf415f4da2f062534de366a451e6). Change both the directory and `--base-id` when switching models.
 
+### Fine-tune Qwen2.5 at 2,048 tokens
+
+Download the config, tokenizer JSON, safetensors index and both weight shards for [Qwen2.5-3B](https://huggingface.co/Qwen/Qwen2.5-3B/tree/3aab1f1954e9cc14eb9509a215f9e5ca08227a9b) or [Qwen2.5-Coder-3B](https://huggingface.co/Qwen/Qwen2.5-Coder-3B/tree/09d9bc5d376b0cfa0100a0694ea7de7232525803). Keep the original filenames together. The example uses the same PowerShell session as the first experiment. Replace the two JSONL paths with your own data.
+
+```powershell
+$name = 'Qwen2.5-3B'
+uv @uvArgs native/train_lm.py "data/$name" data/train.jsonl data/valid.jsonl data/qwen-run --base-id "Qwen/$name" --rank 4 --batch 1 --length 2048 --bf16 --flash --checkpoint-blocks --tune
+```
+
 Tuning uses an 8 MiB workspace plus temporary buffers. It runs once per process without updating weights. The first JSON record reports the selection time and the number of selected plans. Tuning can cost more than it saves on short runs. Keep the same flags when resuming. Tuning runs again after restart and can select different kernels.
 
-[See the BF16 benchmarks](../SWAGE-BENCH.md#bf16-and-flashattention) for measured times, loss changes and GPU memory. Validate on your own data before committing to a longer run.
+[See the BF16 benchmarks](../SWAGE-BENCH.md#long-context-training) for measured times, loss changes and GPU memory. Validate on your own data before committing to a longer run.
 
 ## Use your own data
 
@@ -132,7 +145,9 @@ The trainer shuffles examples by epoch and masks unused rows of the last minibat
 | `best/` with full training | Model weights, configuration and tokenizer from the lowest validation loss |
 | `best/` with LoRA | PEFT adapter weights and configuration. Reload with the original base revision. |
 
-Only the optional comparison and export verification scripts require PyTorch. For mixed precision or FlashAttention, the verification script reloads both exports in FP32 and reports the original training loss separately. [The results](../results/swage-lm-validation.json) include both the native loss and the loss after a separate Transformers or PEFT reload.
+Only the optional comparison and export verification scripts require PyTorch. By default, the verification script compares mixed precision or FlashAttention exports in FP32 and reports the original training loss separately.
+
+A 3B FP32 reload can exceed 12 GB even when BF16 LoRA fits. For a LoRA export, add `--bf16` to reload both sides in BF16 with a sliced output head. The absolute validation loss tolerance is 0.1 in that mode and 0.0001 in FP32. [The results](../results/swage-lm-validation.json) include both the native loss and the loss after a separate Transformers or PEFT reload.
 
 ## Reproduce the comparisons
 
@@ -148,7 +163,29 @@ uv @ref native/compare_lm.py $base results/local-lm.json --base-revision $rev
 uv @ref native/compare_lm.py data/SmolLM2-1.7B results/local-large.json --base-revision effd688a12921b4cc83e3312b6feb579f70f9c71 --ranks 4 --steps 8 --length 32 --rounds 2
 ```
 
-### Reproduce the BF16 benchmarks
+### Reproduce long-context measurements
+
+The [long-context results](../SWAGE-BENCH.md#long-context-training) identify the model revisions, rounds and steps. The checkpointed PyTorch control uses SDPA, non-reentrant block checkpointing, CUDA Graphs and the same 256-token loss slices. The standalone kernel benchmark compares an attention forward and backward pass against the older FP32 implementation with CUDA events. Run these from the repository root. Swap the two names in `$engines` to run Swage first. Use a new result path on each run.
+
+```powershell
+pwsh -File native/build.ps1 -Arch sm_86 -BenchFlash
+./build/native/bench_flash.exe
+$opts = @('--bf16','--ranks','4','--loss-tolerance','0.1','--rounds','1','--steps','7')
+$engines = @('--engines','torch_checkpoint_graph','native_flash_checkpoint_tuned')
+uv @ref native/compare_lm.py data/Qwen2.5-3B results/local-qwen.json --length 2048 --base-revision 3aab1f1954e9cc14eb9509a215f9e5ca08227a9b @opts @engines
+uv @ref native/compare_lm.py data/SmolLM2-1.7B results/local-smol.json --length 4096 --base-revision effd688a12921b4cc83e3312b6feb579f70f9c71 @opts @engines
+```
+
+To check the small adapter export example on Qwen2.5, use the uppercase pairs generated above and run the following in the same session.
+
+```powershell
+uv @uvArgs native/train_lm.py data/Qwen2.5-3B @pairs data/qwen-demo --base-id Qwen/Qwen2.5-3B --rank 4 --batch 2 --length 512 --bf16 --flash --checkpoint-blocks --lr 0.0001
+uv @ref native/check_lm_export.py data/qwen-demo data/words/valid.jsonl --base data/Qwen2.5-3B --length 512 --batch 2 --bf16
+```
+
+### Reproduce the earlier BF16 benchmarks
+
+The original short-context results used commit `f0dfd84`. Rebuild that revision to reproduce its FP32 attention behavior.
 
 The following commands use the reference environment above. Set `$small` to the TinyLlama-1.1B-Chat-v1.0 directory and `$large` to SmolLM2-1.7B. The [published result files](../SWAGE-BENCH.md#bf16-and-flashattention) record the original model revisions. Choose new output paths each time.
 

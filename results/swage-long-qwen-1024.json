@@ -1,0 +1,97 @@
+{
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "torch": "2.11.0+cu128",
+  "torch_cuda": "12.8",
+  "transformers": "5.18.0",
+  "peft": "0.22.0",
+  "accelerate": "1.16.0",
+  "fabric": "2.6.1",
+  "model": "Qwen2.5-3B",
+  "base_revision": "3aab1f1954e9cc14eb9509a215f9e5ca08227a9b",
+  "length": 1024,
+  "bf16": true,
+  "reference": "torch_checkpoint_graph",
+  "loss_tolerance": 0.1,
+  "steps": 7,
+  "rounds": 1,
+  "cases": [
+    {
+      "rank": 4,
+      "lr": 0.0001,
+      "summary": {
+        "torch_checkpoint_graph": {
+          "warm_step_s": 1.2816762999864295,
+          "input_tokens_per_s": 798.9536827753171,
+          "total_with_tuning_s": 17.512303699972108,
+          "resident_delta_bytes": 7560232960,
+          "tuning_s": 0,
+          "total_s": 17.512303699972108,
+          "max_abs_loss_delta": 0.0
+        },
+        "native_flash_checkpoint_tuned": {
+          "warm_step_s": 1.4352501999819651,
+          "input_tokens_per_s": 713.464453802457,
+          "total_with_tuning_s": 16.89933669997845,
+          "resident_delta_bytes": 9105281024,
+          "tuning_s": 1.2444204000057653,
+          "total_s": 15.654916299972683,
+          "max_abs_loss_delta": 0.007566629908978939
+        }
+      },
+      "trials": [
+        {
+          "torch_checkpoint_graph": {
+            "losses": [
+              13.495990753173828,
+              13.522927284240723,
+              13.2518949508667,
+              13.401591300964355,
+              13.374749183654785,
+              13.402626037597656,
+              13.464329719543457
+            ],
+            "seconds": [
+              1.9775292999693193,
+              1.8407185000251047,
+              4.380958100024145,
+              2.4105426999740303,
+              1.2192169000045396,
+              1.2816762999864295,
+              4.4016618999885395
+            ],
+            "torch_peak_allocated": 7107625472,
+            "trainable_dtypes": [
+              "torch.float32"
+            ],
+            "resident_delta_bytes": 7560232960,
+            "max_abs_loss_delta": 0.0
+          },
+          "native_flash_checkpoint_tuned": {
+            "losses": [
+              13.496180667541921,
+              13.516790522857844,
+              13.252321691662365,
+              13.399047429834827,
+              13.367182553745806,
+              13.395078058233475,
+              13.460002311755067
+            ],
+            "seconds": [
+              1.9828533999971114,
+              3.9534702000091784,
+              1.9954055999987759,
+              1.4009745999937877,
+              1.3733401999925263,
+              1.4352501999819651,
+              3.5136220999993384
+            ],
+            "tuning_s": 1.2444204000057653,
+            "plans": 8,
+            "resident_delta_bytes": 9105281024,
+            "max_abs_loss_delta": 0.007566629908978939
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -13,14 +13,15 @@ import peft
 import torch
 import transformers
 from torch.nn import functional as F
-from transformers import LlamaForCausalLM
+from transformers import AutoModelForCausalLM
 
 from decoder import Decoder, initial, read_config, shape, specs
 
 
 def reference(base, config, rank, bf16=False):
-    model = LlamaForCausalLM.from_pretrained(base, local_files_only=True, dtype=torch.bfloat16 if bf16 and rank else torch.float32,
-                                            attn_implementation="sdpa").cuda()
+    dtype = torch.bfloat16 if bf16 and rank else torch.float32
+    model = AutoModelForCausalLM.from_pretrained(base, local_files_only=True, dtype=dtype,
+                                                 attn_implementation="sdpa").cuda()
     model.config.use_cache = False
     if rank:
         cfg = peft.LoraConfig(task_type="CAUSAL_LM", r=rank, lora_alpha=rank,
@@ -39,7 +40,12 @@ def reference(base, config, rank, bf16=False):
 def torch_trial(name, base, config, rank, batches, accel, fabric, lr, bf16):
     torch.cuda.reset_peak_memory_stats()
     model = reference(base, config, rank, bf16)
-    graph_mode = name == "torch_graph"
+    graph_mode = name.endswith("_graph")
+    chunked = name in ("torch_chunk_graph", "torch_checkpoint_graph")
+    if name == "torch_checkpoint_graph":
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={
+            "use_reentrant": False, "preserve_rng_state": False,
+        })
     opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],
                             lr=lr, weight_decay=0.01, fused=True, capturable=graph_mode)
     backward = torch.Tensor.backward
@@ -53,6 +59,25 @@ def torch_trial(name, base, config, rank, batches, accel, fabric, lr, bf16):
 
     def update():
         opt.zero_grad(set_to_none=True)
+        if chunked:
+            # Match the native frozen-head memory bound without retaining an
+            # autograd graph for every logits slice. No dropout in this benchmark.
+            base_model = model.get_base_model()
+            h = base_model.model(input_ids=x, use_cache=False).last_hidden_state
+            dx = torch.empty_like(h)
+            total = y.ne(-100).sum()
+            loss = torch.zeros((), dtype=torch.float32, device=x.device)
+            for start in range(0, x.size(1), 256):
+                ix = slice(start, start+256)
+                part = h[:, ix].detach().requires_grad_(True)
+                scores = base_model.lm_head(part).float().flatten(0, 1)
+                value = F.cross_entropy(scores, y[:, ix].reshape(-1), reduction="sum") / total
+                dx[:, ix].copy_(torch.autograd.grad(value, part)[0])
+                loss.add_(value.detach())
+                del scores, value
+            h.backward(dx)
+            opt.step()
+            return loss
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=bf16 and not rank, cache_enabled=False):
             logits = model(input_ids=x, use_cache=False).logits
         loss = F.cross_entropy(logits.float().flatten(0, 1), y.flatten(), ignore_index=-100)
@@ -177,7 +202,8 @@ if __name__ == "__main__":
     defaults = ["torch", "accelerate", "fabric", "torch_graph", "native", "native_graph"]
     p.add_argument("--bf16", action="store_true")
     p.add_argument("--engines", nargs="+", default=defaults, choices=defaults+["native_flash","native_tuned","native_flash_tuned",
-                     "native_checkpoint_tuned","native_flash_checkpoint_tuned"],
+                     "native_checkpoint_tuned","native_flash_checkpoint_tuned",
+                     "torch_chunk_graph","torch_checkpoint_graph"],
                    help="The first entry provides the loss reference")
     p.add_argument("--loss-tolerance", type=float, default=0.01)
     args = p.parse_args()
@@ -185,6 +211,9 @@ if __name__ == "__main__":
         p.error("Choose distinct engines and a positive finite loss tolerance")
     if any(k.endswith("tuned") for k in args.engines) and (not args.bf16 or min(args.ranks) <= 0):
         p.error("Tuned engines require --bf16 and positive --ranks")
+    if set(args.engines) & {"torch_chunk_graph", "torch_checkpoint_graph"} and (
+            not args.bf16 or min(args.ranks) <= 0):
+        p.error("Chunked PyTorch engines require BF16 LoRA")
     if args.output.exists() or args.steps < 5 or args.rounds < 1 or args.length < 4:
         p.error("Choose a new path, at least five steps, four tokens and one round")
     torch.backends.cuda.matmul.allow_tf32 = False
