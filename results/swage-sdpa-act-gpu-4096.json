@@ -1,0 +1,209 @@
+{
+  "model": "SmolLM2-1.7B",
+  "base_revision": "effd688a12921b4cc83e3312b6feb579f70f9c71",
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "steps": 7,
+  "length": 4096,
+  "rank": 4,
+  "batch": 1,
+  "bf16": true,
+  "checkpoint_blocks": true,
+  "seed": 19,
+  "lr": 0.0001,
+  "warmup": 4,
+  "loss_tolerance": 0.1,
+  "poll_interval_ms": 10,
+  "workspace_mib": 256,
+  "trials": [
+    {
+      "torch": {
+        "losses": [
+          12.706949234008789,
+          12.016167640686035,
+          12.425740242004395,
+          13.327635765075684,
+          12.416964530944824,
+          12.001286506652832,
+          13.308606147766113
+        ],
+        "seconds": [
+          10.457471800036728,
+          9.008769700012635,
+          9.024800800019875,
+          12.328349799965508,
+          7.5743521000258625,
+          3.9397835999843664,
+          4.595042700006161
+        ],
+        "free_bytes": 6845104128,
+        "torch_peak_allocated": 4558414336,
+        "trainable_dtypes": [
+          "torch.float32"
+        ],
+        "live_bytes": 7658872832,
+        "torch": "2.11.0+cu128",
+        "cuda": "12.8",
+        "transformers": "5.18.0",
+        "peft": "0.22.0",
+        "cudnn": 91900,
+        "exit_code": 0,
+        "wall_s": 65.63079590001144,
+        "start_bytes": 3273117696,
+        "samples": 4053,
+        "sampled_peak_delta_bytes": 4792336384,
+        "resident_delta_bytes": 4385755136,
+        "warm_tokens_s": 891.3954161937403,
+        "updates_s": 56.92857050005114,
+        "max_abs_loss_delta": 0.0
+      },
+      "compact": {
+        "attention": {
+          "selected": "cudnn",
+          "candidates": {
+            "native": {
+              "ms": 210.2118377685547,
+              "workspace_bytes": 0,
+              "version": null,
+              "relative_l2": 0.0,
+              "skipped": null
+            },
+            "cudnn": {
+              "ms": 99.59935760498047,
+              "workspace_bytes": 67633280,
+              "version": 92900,
+              "relative_l2": 0.0018892697989940643,
+              "skipped": null
+            },
+            "cutlass": {
+              "ms": 162.37158203125,
+              "workspace_bytes": 33587200,
+              "version": 490,
+              "relative_l2": 0.0035950299352407455,
+              "skipped": null
+            }
+          }
+        },
+        "buffer_bytes": {
+          "values": 83886080,
+          "recomputed": 146800640,
+          "scales": 4194304,
+          "grads": 427819008,
+          "dy16": 25165824,
+          "carry": 33554432,
+          "attention_scratch": 0,
+          "frozen16": 3422752768,
+          "pinned_host": 0,
+          "pair_workspace": 134217728,
+          "boundaries": 402653184
+        },
+        "activation_storage": "bf16",
+        "setup_s": 4.118485099985264,
+        "plans": 3,
+        "tuning_s": 7.591272399993613,
+        "losses": [
+          12.715961082023568,
+          12.014881902445513,
+          12.433274144012868,
+          13.34314170618847,
+          12.404156863107346,
+          11.997159802084004,
+          13.303711863570406
+        ],
+        "seconds": [
+          16.136118600028567,
+          4.681684400013182,
+          2.872703100030776,
+          4.2778088000486605,
+          5.115344799996819,
+          16.40722440002719,
+          16.014740000013262
+        ],
+        "live_bytes": 7605313536,
+        "torch_imported": false,
+        "exit_code": 0,
+        "wall_s": 86.09895450004842,
+        "start_bytes": 2600366080,
+        "samples": 5240,
+        "sampled_peak_delta_bytes": 5361045504,
+        "resident_delta_bytes": 5004947456,
+        "warm_tokens_s": 255.76437706741464,
+        "updates_s": 65.50562410015846,
+        "max_abs_loss_delta": 0.015505941112786914
+      },
+      "auto": {
+        "attention": {
+          "selected": "cudnn",
+          "candidates": {
+            "native": {
+              "ms": 215.53561401367188,
+              "workspace_bytes": 0,
+              "version": null,
+              "relative_l2": 0.0,
+              "skipped": null
+            },
+            "cudnn": {
+              "ms": 108.4221420288086,
+              "workspace_bytes": 67633280,
+              "version": 92900,
+              "relative_l2": 0.0018892697989940643,
+              "skipped": null
+            },
+            "cutlass": {
+              "ms": 170.83392333984375,
+              "workspace_bytes": 33587200,
+              "version": 490,
+              "relative_l2": 0.0035950299352407455,
+              "skipped": null
+            }
+          }
+        },
+        "buffer_bytes": {
+          "values": 83886080,
+          "recomputed": 146800640,
+          "scales": 4194304,
+          "grads": 427819008,
+          "dy16": 25165824,
+          "carry": 33554432,
+          "attention_scratch": 0,
+          "frozen16": 3422752768,
+          "pinned_host": 0,
+          "pair_workspace": 134217728,
+          "boundaries": 805306368
+        },
+        "activation_storage": "gpu",
+        "setup_s": 4.306775200006086,
+        "plans": 4,
+        "tuning_s": 1.4291918000089936,
+        "losses": [
+          12.716092816437595,
+          12.01562474172776,
+          12.433144040030855,
+          13.343403274145622,
+          12.402126957429573,
+          11.99686320494674,
+          13.299134515469751
+        ],
+        "seconds": [
+          3.2656539999879897,
+          2.879981099977158,
+          7.6262395000085235,
+          9.781869900005404,
+          9.77626789995702,
+          9.74554029997671,
+          9.731752399995457
+        ],
+        "live_bytes": 7732408320,
+        "torch_imported": false,
+        "exit_code": 0,
+        "wall_s": 68.76000410004053,
+        "start_bytes": 2707714048,
+        "samples": 3869,
+        "sampled_peak_delta_bytes": 5712572416,
+        "resident_delta_bytes": 5024694272,
+        "warm_tokens_s": 420.2948091046105,
+        "updates_s": 52.80730509990826,
+        "max_abs_loss_delta": 0.015767509069938512
+      }
+    }
+  ]
+}

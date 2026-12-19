@@ -4,7 +4,7 @@
 
 Swage runs the decoder, backward pass and AdamW update in C++ and CUDA. It uses cuBLAS for matrix multiplication. Python handles tokenization, data order and checkpoints. The training dependencies are NumPy, safetensors, ml-dtypes and tokenizers.
 
-[Measurements](../SWAGE-BENCH.md#long-context-training) | [Decoder source](decoder.cu) | [Python API](decoder.py)
+[Measurements](../SWAGE-BENCH.md#activation-memory) | [Decoder source](decoder.cu) | [Python API](decoder.py)
 
 ## Requirements
 
@@ -91,6 +91,7 @@ Rebuild `native/build.ps1` after updating an existing checkout. The decoder libr
 | `--backend native`, `cudnn` or `cutlass` | Pin a backend for a controlled experiment. A forced vendor backend fails if unsupported. |
 | `--workspace-mib 256` | Limit additional workspace for each SDPA candidate in MiB. This does not cap total GPU memory. |
 | `--checkpoint-blocks` | Keep block boundaries and recompute internal activations during backward. This saves GPU memory at the cost of another forward pass through each block. |
+| `--activation-storage gpu`, `bf16` or `host` | Select where BF16 Flash LoRA keeps block checkpoints. The default keeps FP32 residuals on the GPU. |
 | `--tune` | Benchmark cuBLASLt projection kernels on the local GPU before BF16 LoRA training. |
 
 The default is FP32 with dense attention. You can enable BF16 and FlashAttention independently. In LoRA mode, frozen matrices stay in BF16 and normalization scales, adapters, accumulated gradients and AdamW state stay in FP32. Full training preserves the FP32 master weights. It uses conversion buffers, so BF16 can increase memory for full updates.
@@ -102,6 +103,26 @@ The [FP32 path](flash.cuh) remains available with `--flash` alone. Both paths us
 For BF16 LoRA, Swage processes the frozen output layer in slices of up to 256 tokens. Each slice uses the same count of supervised targets across the batch. With FlashAttention enabled, Swage also combines the frozen gate and up projections and stores their activations in BF16. Expect some numerical drift relative to dense attention. Check validation loss on your own data.
 
 For long inputs, start with `--bf16 --flash --checkpoint-blocks`. Remove `--checkpoint-blocks` if you have enough VRAM to keep activations. The separate `last.safetensors` file handles restarts. Rebuild before using this version and start a new run when comparing kernels.
+
+### Reduce activation memory
+
+Rebuild the native library before using these options. With BF16 Flash LoRA, Swage fuses RMSNorm and conversion to BF16 before the gate and up projections. It overwrites the packed pair with its own gradients. During block checkpointing, the same allocation also serves as attention workspace.
+
+Swage reuses the unpacked Q, K and V projection buffer in both directions. The LoRA B projection adds its result directly to the base projection. These changes apply automatically.
+
+Use `--rank 4 --bf16 --flash --checkpoint-blocks` with one of the following settings. All modes keep AdamW state and adapter weights in FP32.
+
+| Storage | Block residuals | Tradeoff |
+| --- | --- | --- |
+| `--activation-storage gpu` | FP32 on GPU | Default precision, no transfers to host memory |
+| `--activation-storage bf16` | BF16 on GPU | Half the checkpoint bytes. The skip addition rounds each block output once. Forward and backward both use the rounded value, which can change loss and gradients. |
+| `--activation-storage host` | FP32 in pinned RAM with two GPU slots | Preserves FP32 residuals. Requires at least three blocks and adds transfers in both directions during training. |
+
+For batch size B, length T, hidden width H and depth L, host mode pins `4 * B * T * H * (L - 1)` bytes until the decoder closes. Check available system RAM first. On SmolLM2-1.7B with batch one this takes 736 MiB at 4K and 1,472 MiB at 8K. The core copies each interior checkpoint on the compute stream. Validation skips the transfers.
+
+Pass `activation_storage="bf16"` or `activation_storage="host"` to `Decoder` for the same behavior in Python. Start a new run when changing checkpoint precision. You can switch between FP32 storage locations on resume.
+
+The initial training JSON and `Decoder.buffer_bytes` expose selected allocation capacities in bytes. `pinned_host` is CPU memory. `pair_workspace` includes shared attention scratch. This breakdown excludes driver allocations and some model state. Use the [benchmark](../SWAGE-BENCH.md#activation-memory) for device-wide peaks.
 
 ### Automatic attention selection
 
@@ -198,12 +219,15 @@ Build with `-Vendor` and run [compare_sdpa.py](compare_sdpa.py) with the referen
 ```powershell
 $smol = 'effd688a12921b4cc83e3312b6feb579f70f9c71'
 $qwen = '3aab1f1954e9cc14eb9509a215f9e5ca08227a9b'
-uv @ref native/compare_sdpa.py data/SmolLM2-1.7B results/auto4k.json --base-revision $smol --length 4096 --engines torch auto
-uv @ref native/compare_sdpa.py data/SmolLM2-1.7B results/auto8k.json --base-revision $smol --length 8192 --engines torch auto
+uv @ref native/compare_sdpa.py data/SmolLM2-1.7B results/auto4k.json --base-revision $smol --length 4096 --engines torch compact offload auto
+uv @ref native/compare_sdpa.py data/SmolLM2-1.7B results/repeat4k.json --base-revision $smol --length 4096 --engines compact torch
+uv @ref native/compare_sdpa.py data/SmolLM2-1.7B results/auto8k.json --base-revision $smol --length 8192 --engines compact torch offload
 uv @ref native/compare_sdpa.py data/Qwen2.5-3B results/qwen2k.json --base-revision $qwen --length 2048 --engines torch auto
 ```
 
-You can include `native`, `cudnn` and `cutlass` after `--engines` to force each training backend. The older `compare_lm.py` harness keeps its original native backend for reproducibility.
+The JSON records two memory measurements. `dedicated_peak_bytes` uses the Windows GPU Process Memory counter for the worker PID. If the counter is unavailable this field is null. `sampled_peak_delta_bytes` uses device-wide NVML samples relative to the reading before each worker started. Both methods can miss short peaks.
+
+For Swage, `auto`, `compact` and `offload` all profile attention. They select `gpu`, `bf16` and `host` activation storage respectively. You can include `native`, `cudnn` and `cutlass` after `--engines` to force each training backend. The older `compare_lm.py` harness keeps its original native backend for reproducibility.
 
 ### Reproduce long-context measurements
 

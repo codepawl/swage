@@ -17,6 +17,43 @@ class Memory(ct.Structure):
     _fields_ = [(k, ct.c_ulonglong) for k in ("total", "free", "used")]
 
 
+class DedicatedMemory:
+    """Optional WDDM process counter, independent of other desktop applications."""
+
+    class Item(ct.Structure):
+        _fields_ = [("name", ct.c_wchar_p), ("status", ct.c_uint), ("value", ct.c_longlong)]
+
+    def __init__(self):
+        self.pdh = ct.WinDLL("pdh.dll")
+        self.query, self.counter = ct.c_void_p(), ct.c_void_p()
+        self.enabled = False
+        if not self.pdh.PdhOpenQueryW(None, 0, ct.byref(self.query)):
+            path = r"\GPU Process Memory(*)\Dedicated Usage"
+            self.enabled = not self.pdh.PdhAddEnglishCounterW(self.query, path, 0, ct.byref(self.counter))
+
+    def close(self):
+        if self.query:
+            self.pdh.PdhCloseQuery(self.query)
+
+    def sample(self, pid):
+        if not self.enabled or self.pdh.PdhCollectQueryData(self.query):
+            return None
+        n, count = ct.c_uint(), ct.c_uint()
+        # PDH_FMT_LARGE. The set of active processes can change between calls.
+        args = self.counter, 0x400, ct.byref(n), ct.byref(count)
+        fetch = self.pdh.PdhGetFormattedCounterArrayW
+        fetch(*args, None)
+        if not n.value:
+            return None
+        data = ct.create_string_buffer(n.value)
+        if fetch(*args, data):
+            return None
+        items = ct.cast(data, ct.POINTER(self.Item))
+        prefix = f"pid_{pid}_"
+        sizes = [i.value for i in items[:count.value] if i.status in (0, 1) and i.name.startswith(prefix)]
+        return sum(sizes) if sizes else None
+
+
 class Monitor:
     def __init__(self):
         self.lib = ct.WinDLL("nvml.dll")
@@ -68,9 +105,10 @@ def worker(args, backend, pipe):
                           transformers=transformers.__version__, peft=peft.__version__,
                           cudnn=torch.backends.cudnn.version())
         else:
+            storage = {"offload": "host", "compact": "bf16"}.get(backend, "gpu")
             with Decoder(config, 1, args.length, rank=4, base=args.base, lr=1.e-4, bf16=True,
-                         flash=True, checkpoint_blocks=True, backend=backend,
-                         workspace_mib=args.workspace_mib) as model:
+                         flash=True, checkpoint_blocks=True, backend=backend if storage == "gpu" else "auto",
+                         activation_storage=storage, workspace_mib=args.workspace_mib) as model:
                 start = perf_counter()
                 plans = model.tune()
                 tune_s = perf_counter()-start
@@ -79,7 +117,8 @@ def worker(args, backend, pipe):
                     start = perf_counter()
                     losses.append(model.run(x, y))
                     times.append(perf_counter()-start)
-                result = dict(attention=model.attention, setup_s=model.setup_s, plans=plans,
+                result = dict(attention=model.attention, buffer_bytes=model.buffer_bytes,
+                              activation_storage=storage, setup_s=model.setup_s, plans=plans,
                               tuning_s=tune_s, losses=losses, seconds=times, live_bytes=monitor.used(),
                               torch_imported="torch" in sys.modules)
         pipe.send(result)
@@ -95,15 +134,24 @@ def run(args, backend, monitor):
     ctx = mp.get_context("spawn")
     recv, send = ctx.Pipe(duplex=False)
     process = ctx.Process(target=worker, args=(args, backend, send))
+    dedicated = DedicatedMemory()
+    per_process = []
     sleep(0.5)
     before = peak = monitor.used()
     start = perf_counter()
     process.start()
     send.close()
     samples = 0
+    next_sample = start
     while not recv.poll(0.01) and process.is_alive():
         peak = max(peak, monitor.used())
         samples += 1
+        if perf_counter() >= next_sample:
+            size = dedicated.sample(process.pid)
+            if size is not None:
+                per_process.append(size)
+            next_sample = perf_counter() + 0.1
+    dedicated.close()
     try:
         row = recv.recv()
     except EOFError:
@@ -111,7 +159,8 @@ def run(args, backend, monitor):
     process.join()
     recv.close()
     row.update(exit_code=process.exitcode, wall_s=perf_counter()-start,
-               start_bytes=before, samples=samples,
+               start_bytes=before, samples=samples, dedicated_samples=len(per_process),
+               dedicated_peak_bytes=max(per_process, default=None),
                sampled_peak_delta_bytes=max(peak, row.get("live_bytes", 0))-before)
     if process.exitcode or "error" in row:
         row.setdefault("error", "Worker failed")
@@ -134,7 +183,7 @@ def main():
     p.add_argument("--steps", type=int, default=7)
     p.add_argument("--rounds", type=int, default=1)
     p.add_argument("--workspace-mib", type=int, default=256)
-    p.add_argument("--engines", nargs="+", choices=["torch", *BACKENDS], default=["torch", "auto"])
+    p.add_argument("--engines", nargs="+", choices=["torch", "offload", "compact", *BACKENDS], default=["torch", "auto"])
     args = p.parse_args()
     if (args.output.exists() or args.steps < 5 or args.rounds < 1 or args.length < 4
             or len(set(args.engines)) != len(args.engines) or "torch" not in args.engines):

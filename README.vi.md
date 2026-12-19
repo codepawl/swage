@@ -10,7 +10,7 @@ Mỗi lần chạy có một thư mục riêng chứa cấu hình, số liệu v
 
 | Phiên bản | Phạm vi |
 | --- | --- |
-| [Swage Native](native/README.md) | [Huấn luyện mô hình ngôn ngữ hoặc fine-tune bằng LoRA](native/LLM.md) trên GPU NVIDIA mà không cần PyTorch. Với Llama và Qwen2, [bản BF16 mở rộng](native/LLM.md#automatic-attention-selection) tự đo trên GPU rồi chọn cách tính attention của Swage, cuDNN hoặc CUTLASS. Có thể huấn luyện cả mạng phân loại. [Xem kết quả đo với ngữ cảnh dài](SWAGE-BENCH.md#automatic-attention). |
+| [Swage Native](native/README.md) | [Huấn luyện mô hình ngôn ngữ hoặc fine-tune bằng LoRA](native/LLM.md) trên GPU NVIDIA mà không cần PyTorch. Với Llama và Qwen2, [bản BF16 mở rộng](native/LLM.md#automatic-attention-selection) tự đo trên GPU rồi chọn cách tính attention của Swage, cuDNN hoặc CUTLASS. Có thể huấn luyện cả mạng phân loại. [Xem kết quả đo với ngữ cảnh dài](SWAGE-BENCH.md#activation-memory). |
 | [Swage v0.3.0](#chạy-thử) | Dùng PyTorch để [phân loại CSV](README.md#train-on-csv-data), [fine-tune mô hình ngôn ngữ với LoRA](README.md#lora-and-language-models) hoặc huấn luyện mô hình riêng. |
 
 > [!NOTE]

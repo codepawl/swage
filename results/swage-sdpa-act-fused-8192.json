@@ -1,0 +1,215 @@
+{
+  "model": "SmolLM2-1.7B",
+  "base_revision": "effd688a12921b4cc83e3312b6feb579f70f9c71",
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "steps": 7,
+  "length": 8192,
+  "rank": 4,
+  "batch": 1,
+  "bf16": true,
+  "checkpoint_blocks": true,
+  "seed": 19,
+  "lr": 0.0001,
+  "warmup": 4,
+  "loss_tolerance": 0.1,
+  "poll_interval_ms": 10,
+  "workspace_mib": 256,
+  "trials": [
+    {
+      "compact": {
+        "attention": {
+          "selected": "cudnn",
+          "candidates": {
+            "native": {
+              "ms": 502.5771484375,
+              "workspace_bytes": 0,
+              "version": null,
+              "relative_l2": 0.0,
+              "skipped": null
+            },
+            "cudnn": {
+              "ms": 233.6890869140625,
+              "workspace_bytes": 135266432,
+              "version": 92900,
+              "relative_l2": 0.0018662610091269016,
+              "skipped": null
+            },
+            "cutlass": {
+              "ms": 388.3376770019531,
+              "workspace_bytes": 67174400,
+              "version": 490,
+              "relative_l2": 0.0031272629275918007,
+              "skipped": null
+            }
+          }
+        },
+        "buffer_bytes": {
+          "values": 117440512,
+          "recomputed": 281018368,
+          "scales": 4194304,
+          "grads": 436207616,
+          "dy16": 33554432,
+          "carry": 67108864,
+          "attention_scratch": 0,
+          "frozen16": 3422752768,
+          "pinned_host": 0,
+          "pair_workspace": 268435456,
+          "boundaries": 805306368
+        },
+        "activation_storage": "bf16",
+        "setup_s": 9.650633900018875,
+        "plans": 3,
+        "tuning_s": 7.04381620005006,
+        "losses": [
+          13.239488818042446,
+          13.092949536414013,
+          12.91596560245323,
+          13.561333766829648,
+          13.525239089445677,
+          12.837992646379533,
+          12.886500855912802
+        ],
+        "seconds": [
+          9.787775099975988,
+          7.343703099992126,
+          6.832506599952467,
+          6.636841200001072,
+          5.399036700022407,
+          5.394007399969269,
+          5.459909999975935
+        ],
+        "live_bytes": 7839862784,
+        "torch_imported": false,
+        "exit_code": 0,
+        "wall_s": 75.3089456000016,
+        "start_bytes": 2657611776,
+        "samples": 3814,
+        "dedicated_samples": 649,
+        "dedicated_peak_bytes": 5646524416,
+        "sampled_peak_delta_bytes": 6337187840,
+        "resident_delta_bytes": 5182251008,
+        "warm_tokens_s": 1517.30770786685,
+        "updates_s": 46.85378009988926,
+        "max_abs_loss_delta": 0.035905739350710064
+      },
+      "torch": {
+        "losses": [
+          13.227361679077148,
+          13.088561058044434,
+          12.928211212158203,
+          13.56823444366455,
+          13.561144828796387,
+          12.838951110839844,
+          12.9193115234375
+        ],
+        "seconds": [
+          6.8945534999947995,
+          6.540314599988051,
+          6.836684599984437,
+          10.369439699978102,
+          10.639574100030586,
+          9.876555899973027,
+          9.590441999956965
+        ],
+        "free_bytes": 5549064192,
+        "torch_peak_allocated": 5768208896,
+        "trainable_dtypes": [
+          "torch.float32"
+        ],
+        "live_bytes": 8670961664,
+        "torch": "2.11.0+cu128",
+        "cuda": "12.8",
+        "transformers": "5.18.0",
+        "peft": "0.22.0",
+        "cudnn": 91900,
+        "exit_code": 0,
+        "wall_s": 76.57251020002877,
+        "start_bytes": 2188554240,
+        "samples": 3652,
+        "dedicated_samples": 623,
+        "dedicated_peak_bytes": 6342778880,
+        "sampled_peak_delta_bytes": 6990405632,
+        "resident_delta_bytes": 6482407424,
+        "warm_tokens_s": 829.4389342769146,
+        "updates_s": 60.74756439990597,
+        "max_abs_loss_delta": 0.0
+      },
+      "offload": {
+        "attention": {
+          "selected": "cudnn",
+          "candidates": {
+            "native": {
+              "ms": 129.2165069580078,
+              "workspace_bytes": 0,
+              "version": null,
+              "relative_l2": 0.0,
+              "skipped": null
+            },
+            "cudnn": {
+              "ms": 61.97126388549805,
+              "workspace_bytes": 135266432,
+              "version": 92900,
+              "relative_l2": 0.0018662610091269016,
+              "skipped": null
+            },
+            "cutlass": {
+              "ms": 103.2284164428711,
+              "workspace_bytes": 67174400,
+              "version": 490,
+              "relative_l2": 0.003127312520518899,
+              "skipped": null
+            }
+          }
+        },
+        "buffer_bytes": {
+          "values": 117440512,
+          "recomputed": 281018368,
+          "scales": 4194304,
+          "grads": 436207616,
+          "dy16": 33554432,
+          "carry": 67108864,
+          "attention_scratch": 0,
+          "frozen16": 3422752768,
+          "pinned_host": 1543503872,
+          "pair_workspace": 268435456,
+          "boundaries": 134217728
+        },
+        "activation_storage": "host",
+        "setup_s": 3.1418210999690928,
+        "plans": 4,
+        "tuning_s": 2.750153800006956,
+        "losses": [
+          13.241274666041136,
+          13.095943129058286,
+          12.915118265384866,
+          13.557595580819909,
+          13.528320252837148,
+          12.836874202732464,
+          12.891233549770128
+        ],
+        "seconds": [
+          5.954707199998666,
+          5.947667200001888,
+          5.803294699988328,
+          6.053995800029952,
+          6.017048699955922,
+          6.0424747000215575,
+          5.917236400011461
+        ],
+        "live_bytes": 7552520192,
+        "torch_imported": false,
+        "exit_code": 0,
+        "wall_s": 56.03033400001004,
+        "start_bytes": 2454212608,
+        "samples": 3238,
+        "dedicated_samples": 489,
+        "dedicated_peak_bytes": 4978458624,
+        "sampled_peak_delta_bytes": 5154242560,
+        "resident_delta_bytes": 5098307584,
+        "warm_tokens_s": 1361.4647991896777,
+        "updates_s": 41.736424700007774,
+        "max_abs_loss_delta": 0.032824575959239155
+      }
+    }
+  ]
+}

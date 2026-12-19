@@ -34,6 +34,7 @@ def verify(run, valid, base, length, batch, bf16=False):
         rank = json.loads((export / "adapter_config.json").read_text(encoding="utf8"))["r"] if adapter else 0
         with Decoder(config, batch, length, base=source, rank=rank, bf16=bf16,
                      flash=bf16 and best.get("flash", False), checkpoint_blocks=bf16,
+                     activation_storage=best.get("activation_storage", "gpu") if bf16 else "gpu",
                      adapter=export / "adapter_model.safetensors" if adapter else None) as decoder:
             expected = epoch(decoder, rows, range(len(rows)), False)
     dtype = torch.bfloat16 if bf16 else torch.float32

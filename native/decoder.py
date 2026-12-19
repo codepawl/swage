@@ -97,6 +97,7 @@ def weight_files(base):
 
 
 BACKENDS = ("native", "cudnn", "cutlass", "auto")
+ACTIVATION_STORAGE = ("gpu", "host", "bf16")
 
 
 @lru_cache(maxsize=1)
@@ -133,18 +134,20 @@ def _cudnn():
 
 def _lib():
     lib = _library()
-    if not hasattr(lib, "lm_create_v4"):
+    if not hasattr(lib, "lm_create_v5"):
         raise RuntimeError("Rebuild Swage Native with native/build.ps1")
     p, i, f = ct.c_void_p, ct.c_int, ct.c_float
+    lib.lm_memory.argtypes = [p, ct.POINTER(ct.c_size_t)]
+    lib.lm_memory.restype = None
     lib.lm_has_vendor.argtypes = []
     lib.lm_has_vendor.restype = i
-    lib.lm_create_v4.argtypes = [ct.POINTER(p), p, ct.c_size_t, i, p, f, f, f, i, i, p]
+    lib.lm_create_v5.argtypes = [ct.POINTER(p), p, ct.c_size_t, i, p, f, f, f, i, i, p]
     lib.lm_sdpa.argtypes = [p, i, ct.POINTER(i), ct.POINTER(f), ct.POINTER(f),
                            ct.POINTER(ct.c_size_t), ct.POINTER(ct.c_size_t)]
     lib.lm_sdpa.restype = ct.c_char_p
     lib.lm_tensor_v2.argtypes = [p, i, p, i, i, i]
     lib.lm_batch.argtypes = [p, p, i, p, p]
-    for fn in (lib.lm_create_v4, lib.lm_tensor_v2, lib.lm_batch):
+    for fn in (lib.lm_create_v5, lib.lm_tensor_v2, lib.lm_batch):
         fn.restype = ct.c_char_p
     lib.lm_tune.argtypes = [p, ct.POINTER(i)]
     lib.lm_tune.restype = ct.c_char_p
@@ -153,16 +156,26 @@ def _lib():
     return lib
 
 
+def validate_storage(storage, bf16, flash, rank, checkpoint, depth):
+    if storage not in ACTIVATION_STORAGE:
+        raise ValueError("Unknown activation storage")
+    if storage != "gpu" and not (bf16 and flash and rank and checkpoint):
+        raise ValueError("Host or BF16 checkpoints require BF16 Flash LoRA with block checkpointing")
+    if storage == "host" and depth < 3:
+        raise ValueError("Offload requires at least three blocks")
+
+
 class Decoder:
     def __init__(self, config, batch, length, *, rank=0, base=None, lr=1e-4, wd=0.01,
                  graph=True, seed=42, step=0, adapter=None, bf16=False, flash=False, checkpoint_blocks=False,
-                 backend="auto", workspace_mib=256):
+                 backend="auto", workspace_mib=256, activation_storage="gpu"):
         if backend not in BACKENDS or type(workspace_mib) is not int or not 0 <= workspace_mib < 2**31:
             raise ValueError("Invalid attention backend or workspace limit")
         if backend in ("cudnn", "cutlass") and not (bf16 and flash):
             raise ValueError("Vendor attention requires BF16 and FlashAttention")
         mode = BACKENDS.index(backend) if bf16 and flash else 0
         self._dims = shape(config, batch, length, rank)
+        validate_storage(activation_storage, bf16, flash, rank, checkpoint_blocks, self._dims[-1])
         if flash and self._dims[2] // self._dims[3] not in ((64, 128) if bf16 else (64,)):
             raise ValueError("Flash attention requires head dimension 64 or BF16 with dimension 128")
         self._compact = bool(bf16 and rank)
@@ -189,7 +202,8 @@ class Decoder:
         angles = np.outer(np.arange(length), theta ** (-np.arange(0, d, 2, dtype=np.float64) / d))
         rope = np.concatenate([np.cos(angles), np.sin(angles)], axis=1).astype(np.float32)
         layout = np.asarray((*self.dims, int(bf16), int(flash), int(config["tie_word_embeddings"]),
-                             int(checkpoint_blocks), int(qkv_bias), mode, workspace_mib), dtype=np.int32)
+                             int(checkpoint_blocks), int(qkv_bias), mode, workspace_mib,
+                             ACTIVATION_STORAGE.index(activation_storage)), dtype=np.int32)
         self._owner = threading.get_ident()
         self._ptr, self._lib = ct.c_void_p(), _lib()
         self.step = step
@@ -197,12 +211,17 @@ class Decoder:
         start = perf_counter()
         vendor = self._lib.lm_has_vendor()
         runtime = _cudnn() if vendor and mode in (1, 3) else None
-        _check(self._lib.lm_create_v4(ct.byref(self._ptr), layout.ctypes.data, frozen, self.count,
+        _check(self._lib.lm_create_v5(ct.byref(self._ptr), layout.ctypes.data, frozen, self.count,
                                    rope.ctypes.data, config["rms_norm_eps"], lr, wd, graph, step,
                                    runtime[0]._handle if runtime else None))
         try:
             self.setup_s = perf_counter() - start
             self.attention = self._selection() if bf16 and flash else None
+            fields = ("values", "recomputed", "scales", "grads", "dy16", "carry",
+                      "attention_scratch", "frozen16", "pinned_host", "pair_workspace", "boundaries")
+            sizes = (ct.c_size_t * len(fields))()
+            self._lib.lm_memory(self._ptr, sizes)
+            self.buffer_bytes = dict(zip(fields, sizes))
             self._initialize(config, base, seed, adapter)
         except BaseException:
             self.close()

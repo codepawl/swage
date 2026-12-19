@@ -2,6 +2,60 @@
 
 Measured on 2026-12-19 on one Windows desktop with an RTX 3060. The measurements cover language model updates, native classifier epochs and low-level PyTorch training loops. They do not estimate time to useful accuracy, full data loading, inference or distributed training.
 
+## Activation memory
+
+These runs repeat the [attention study](#automatic-attention) on SmolLM2-1.7B with batch size one and rank-four Q and V adapters. Both engines used BF16 matrix products, checkpointed blocks, sliced loss and CUDA Graphs. Each engine trained for seven updates on the same seeded random tokens at each length. Warm throughput divides the input length by the median time of the last three steps. Wall time covers worker startup through shutdown, including selection, loading, tuning and graph capture.
+
+[Storage options](native/LLM.md#reduce-activation-memory) affect block residuals. FP32 GPU is the Swage default. BF16 GPU rounds the output of each block on device. FP32 host preserves precision and pins 736 MiB of CPU memory at 4K or 1,472 MiB at 8K. PyTorch keeps its checkpoints on the GPU. Only the GPU rows compare modes without host transfers.
+
+Process GiB is the peak dedicated GPU memory sampled for each worker PID through the Windows [performance counters](https://learn.microsoft.com/en-us/windows/win32/api/pdh/nf-pdh-pdhgetformattedcounterarrayw) about every 100 ms. NVML delta is the peak increase across the whole GPU sampled about every 10 ms. Other applications can increase or decrease this delta. Both methods can miss brief peaks. The rows follow execution order within each length.
+
+| Run | Engine and residual storage | Warm tok/s | Process GiB | NVML delta GiB | Wall s | Max loss gap |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| [4K](results/swage-sdpa-act-fused-4096.json) | PyTorch | 461.43 | 4.700 | 5.537 | 55.30 | ref |
+| [4K](results/swage-sdpa-act-fused-4096.json) | Swage BF16 GPU | 564.52 | 4.356 | 5.471 | 47.55 | 0.015286 |
+| [4K](results/swage-sdpa-act-fused-4096.json) | Swage FP32 host | 859.05 | 4.045 | 3.653 | 57.00 | 0.016615 |
+| [4K](results/swage-sdpa-act-fused-4096.json) | Swage FP32 GPU | 1373.37 | 4.731 | 5.300 | 64.58 | 0.016345 |
+| [4K repeat](results/swage-sdpa-act-reverse-4096.json) | Swage BF16 GPU | 550.11 | 4.356 | 5.087 | 46.48 | 0.016296 |
+| [4K repeat](results/swage-sdpa-act-reverse-4096.json) | PyTorch | 373.24 | 4.700 | 5.540 | 73.67 | ref |
+| [8K](results/swage-sdpa-act-fused-8192.json) | Swage BF16 GPU | 1517.31 | 5.259 | 5.902 | 75.31 | 0.035906 |
+| [8K](results/swage-sdpa-act-fused-8192.json) | PyTorch | 829.44 | 5.907 | 6.510 | 76.57 | ref |
+| [8K](results/swage-sdpa-act-fused-8192.json) | Swage FP32 host | 1361.46 | 4.637 | 4.800 | 56.03 | 0.032825 |
+
+At 8K, BF16 GPU used 10.97% less dedicated memory than PyTorch. Warm throughput was 1.83 times that of PyTorch, while total time for the seven updates including setup differed by only 1.26 seconds. FP32 host had the smallest dedicated peak. It traded transfer time and pinned memory for more VRAM headroom. All Swage trials here selected cuDNN.
+
+At 4K, the first PyTorch and BF16 GPU runs slowed sharply in the last two steps. The default FP32 GPU mode still used about 32 MiB more than PyTorch and had the longest wall time. Both final 4K orders measured 4.356 GiB for BF16 GPU and 4.700 GiB for PyTorch. Swage led warm throughput in both orders, but the size of the lead varied with desktop load.
+
+The absolute loss gap stayed below 0.036 on the 1.7B comparisons. A separate [12-update text check](results/swage-sdpa-act-demo.json) used SmolLM2-135M at length 512 with BF16 residuals. Validation loss fell from 4.0093 to 3.8822. PEFT reloaded the adapter at 3.9659, a gap of 0.0837 against the 0.1 tolerance. With just 13 supervised validation tokens this checks export compatibility. It does not establish comparable downstream quality.
+
+### Where the memory went
+
+These are capacities in MiB for selected decoder buffers. The totals exclude frozen weights, optimizer state, CUDA driver and library overhead. Comparing them with the [previous allocation snapshot](results/swage-sdpa-act-before.json) isolates storage changes from background desktop use. The snapshot includes FP32 block checkpoints.
+
+| Buffers | Old 4K | BF16 GPU 4K | Old 8K | BF16 GPU 8K |
+| --- | ---: | ---: | ---: | ---: |
+| Persistent values, scales and block boundaries | 948 | 468 | 1,748 | 884 |
+| Recomputed values, paired MLP storage and attention scratch | 364.50 | 268 | 717.00 | 524 |
+| Transient work, gradient arena, BF16 conversion and carry | 908 | 264 | 1,804 | 512 |
+| Total | 2,220.50 | 1,000 | 4,269.00 | 1,920 |
+
+The [decoder](native/decoder.cu) keeps the incoming gradient in a separate buffer during recomputation. Temporary projections can then reuse gradient storage. The gate and up pair shares storage with attention workspace. BF16 checkpoints halve the remaining block storage. This rounding affects training, so check validation quality on your data.
+
+### Development runs at 4K
+
+The [original buffer capacities](results/swage-sdpa-act-before.json) were measured on the previous decoder before training. The first change shared MLP and attention storage, fused RMSNorm and conversion to BF16 and added host storage. The second added compact GPU checkpoints. Both predate the fused LoRA addition, reuse of the Q, K and V projection buffer and per-process sampling.
+
+| Run | Engine and residual storage | Warm tok/s | Process GiB | NVML delta GiB | Wall s | Max loss gap |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| [First](results/swage-sdpa-act-4096.json) | Swage FP32 host | 1550.81 | n/a | 4.236 | 27.49 | 0.017875 |
+| [First](results/swage-sdpa-act-4096.json) | Swage FP32 GPU | 524.19 | n/a | 5.955 | 51.16 | 0.016323 |
+| [First](results/swage-sdpa-act-4096.json) | PyTorch | 399.61 | n/a | 5.561 | 80.92 | ref |
+| [Second](results/swage-sdpa-act-gpu-4096.json) | PyTorch | 891.40 | n/a | 4.463 | 65.63 | ref |
+| [Second](results/swage-sdpa-act-gpu-4096.json) | Swage BF16 GPU | 255.76 | n/a | 4.993 | 86.10 | 0.015506 |
+| [Second](results/swage-sdpa-act-gpu-4096.json) | Swage FP32 GPU | 420.29 | n/a | 5.320 | 68.76 | 0.015768 |
+
+The first GPU run slowed from 2.68 to over seven seconds per step. In the second comparison Swage lost on both throughput and device-wide peak. Its BF16 step times ranged from 2.87 to 16.41 seconds. Background load on this desktop makes these timings unsuitable for attributing speed changes to one kernel. The [reproduction commands](native/LLM.md#compare-training-backends) use the final implementation.
+
 ## Automatic attention
 
 The [optional Windows build](native/LLM.md#automatic-attention-selection) runs the built-in CUDA kernel, [cuDNN SDPA](native/sdpa_cudnn.cpp) and [CUTLASS fused attention](native/sdpa_cutlass.cu) on the actual GPU. The [selector](native/sdpa_select.cuh) uses the decoder's batch size, head layout, sequence length, checkpointing and CUDA Graph settings. The default workspace cap is 256 MiB. Each result file records the selected plan, candidate times, workspace and relative errors.

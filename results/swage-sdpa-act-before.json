@@ -1,0 +1,33 @@
+{
+  "model": "SmolLM2-1.7B",
+  "phase": "before",
+  "rank": 4,
+  "batch": 1,
+  "bf16": true,
+  "flash": true,
+  "checkpoint_blocks": true,
+  "buffer_bytes": {
+    "4096": {
+      "values": 994050048,
+      "recomputed": 314572800,
+      "work": 234881024,
+      "grads": 549453824,
+      "dy16": 134217728,
+      "carry": 33554432,
+      "attention_scratch": 67633280,
+      "frozen16": 3422752768,
+      "pinned_host": 0
+    },
+    "8192": {
+      "values": 1832910848,
+      "recomputed": 616562688,
+      "work": 469762048,
+      "grads": 1086324736,
+      "dy16": 268435456,
+      "carry": 67108864,
+      "attention_scratch": 135266432,
+      "frozen16": 3422752768,
+      "pinned_host": 0
+    }
+  }
+}

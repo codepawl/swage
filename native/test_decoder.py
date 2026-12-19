@@ -1,4 +1,6 @@
 """Numerical and state tests in a standalone environment."""
+from contextlib import redirect_stdout
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -10,7 +12,7 @@ from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
 
 from decoder import Decoder, read_config, shape, weight_files, _lib
-from train_lm import batches, checkpoint, records, restore
+from train_lm import batches, checkpoint, fit, parser, records, restore
 
 CFG = dict(model_type="llama", tie_word_embeddings=True, hidden_act="silu",
            hidden_size=16, num_attention_heads=4, num_key_value_heads=2,
@@ -247,6 +249,108 @@ class DecoderTests(unittest.TestCase):
                 for key in (*saved.names, -1, -2):
                     np.testing.assert_allclose(saved.read(key), recomputed.read(key),
                                                atol=2e-6, rtol=1e-4, err_msg=str(key))
+
+    def test_fused_lora_vs_merged_projection(self):
+        # Use nonzero B so both LoRA branches contribute on the first step.
+        cfg = dict(CFG, model_type="qwen2")
+        rng = np.random.default_rng(99)
+        with Decoder(cfg, 2, 5, rank=3, checkpoint_blocks=True) as lora, Decoder(cfg, 2, 5) as dense:
+            weights = {}
+            for name in lora.names:
+                if ".lora_B." in name:
+                    lora.write(name, rng.normal(0, 0.05, lora.read(name).shape))
+                weights[name] = lora.read(name)
+            for name in dense.names:
+                w = lora.read(name)
+                prefix = name.removesuffix("weight")
+                if prefix+"lora_A.weight" in weights:
+                    w += weights[prefix+"lora_B.weight"] @ weights[prefix+"lora_A.weight"]
+                dense.write(name, w)
+            self.assertAlmostEqual(lora.run(self.x, self.y), dense.run(self.x, self.y), places=5)
+            moments, offset, expected = dense.read(-1), 0, []
+            for name in dense.names:
+                w = dense.read(name)
+                g = moments[offset:offset+w.size].reshape(w.shape)
+                offset += w.size
+                prefix = name.removesuffix("weight")
+                if prefix+"lora_A.weight" in weights:
+                    expected.extend([(weights[prefix+"lora_B.weight"].T @ g).ravel(),
+                                     (g @ weights[prefix+"lora_A.weight"].T).ravel()])
+            np.testing.assert_allclose(lora.read(-1), np.concatenate(expected), rtol=1e-4, atol=1e-7)
+
+    def test_offloaded_replay(self):
+        rng = np.random.default_rng(108)
+        cfg = dict(CFG, hidden_size=128, num_attention_heads=2, num_key_value_heads=1,
+                   intermediate_size=512, initializer_range=0.02, num_hidden_layers=5,
+                   max_position_embeddings=512)
+        opts = dict(rank=4, bf16=True, flash=True, backend="native")
+        with self.assertRaises(ValueError):
+            Decoder(cfg, 1, 2, activation_storage="host", **opts)
+        for graph in (False, True):
+            with Decoder(cfg, 1, 263, graph=graph, **opts) as ref, \
+                 Decoder(cfg, 1, 263, graph=graph, checkpoint_blocks=True,
+                         activation_storage="host", **opts) as model:
+                size = 263*128*4
+                self.assertEqual(model.buffer_bytes["pinned_host"], 4*size)
+                self.assertEqual(model.buffer_bytes["boundaries"], 2*size)
+                self.assertEqual(ref.buffer_bytes["pinned_host"], 0)
+                for train in (True, True, False, True):
+                    x = rng.integers(0, 37, (1, 263))
+                    y = np.roll(x, -1, axis=1)
+                    y[:, :31] = -100
+                    loss, tail = ref.run(x, y, train=train, last_logits=True)
+                    actual, logits = model.run(x, y, train=train, last_logits=True)
+                    self.assertEqual(actual, loss)
+                    np.testing.assert_array_equal(logits, tail)
+                    for key in (*ref.names, -1, -2):
+                        np.testing.assert_array_equal(model.read(key), ref.read(key))
+                # Exercise the wide down projection with a small head buffer.
+                if not graph:
+                    self.assertGreaterEqual(model.tune(), 0)
+
+    def test_compact_residuals(self):
+        cfg = dict(CFG, model_type="qwen2", hidden_size=128, num_attention_heads=2,
+                   num_key_value_heads=1, intermediate_size=512, initializer_range=0.02,
+                   num_hidden_layers=5, max_position_embeddings=512)
+        opts = dict(rank=4, bf16=True, flash=True, checkpoint_blocks=True, backend="native")
+        with self.assertRaises(ValueError):
+            Decoder(cfg, 1, 2, activation_storage="bad", **opts)
+        rng = np.random.default_rng(20)
+        with Decoder(cfg, 1, 265, **opts) as ref, \
+             Decoder(cfg, 1, 265, activation_storage="bf16", **opts) as model:
+            self.assertEqual(model.buffer_bytes["pinned_host"], 0)
+            self.assertEqual(model.buffer_bytes["boundaries"]*2, ref.buffer_bytes["boundaries"])
+            for _ in range(4):
+                x = rng.integers(0, 37, (1, 265))
+                y = np.roll(x, -1, axis=1)
+                y[:, :33] = -100
+                self.assertLess(abs(model.run(x, y)-ref.run(x, y)), 0.01)
+                grad = ref.read(-1)
+                self.assertLess(np.linalg.norm(model.read(-1)-grad)/np.linalg.norm(grad), 0.04)
+
+    def test_activation_storage_resume(self):
+        cfg = dict(CFG, hidden_size=128, num_attention_heads=2, num_key_value_heads=1,
+                   intermediate_size=192, initializer_range=0.02, num_hidden_layers=3)
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            base = Path(tmp) / "base"
+            with Decoder(cfg, 1, 8) as engine:
+                engine.export(base, cfg, "tiny")
+            tok = Tokenizer(WordLevel({"<eos>": 0, "a": 1, "b": 2}))
+            tok.pre_tokenizer = Whitespace()
+            tok.save(str(base / "tokenizer.json"))
+            data = Path(tmp) / "words.jsonl"
+            data.write_text('{"text":"a b a"}\n', encoding="utf8")
+            run = Path(tmp) / "adapter"
+            args = [str(base), str(data), str(data), str(run), "--length", "8", "--rank", "4",
+                    "--bf16", "--flash", "--checkpoint-blocks", "--backend", "native"]
+            fit(parser().parse_args(args))
+            args += ["--resume", "--epochs", "2", "--activation-storage"]
+            with self.assertRaisesRegex(ValueError, "settings changed"):
+                fit(parser().parse_args(args + ["bf16"]))
+            fit(parser().parse_args(args + ["host"]))
+            rows = json.loads((run / "metrics.json").read_text(encoding="utf8"))
+            self.assertEqual([row["activation_storage"] for row in rows], ["gpu", "host"])
+            self.assertEqual(rows[-1]["step"], 2)
 
     def test_bf16_storage_and_flash_guard(self):
         with self.assertRaises(ValueError):

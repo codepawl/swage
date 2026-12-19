@@ -1,0 +1,209 @@
+{
+  "model": "SmolLM2-1.7B",
+  "base_revision": "effd688a12921b4cc83e3312b6feb579f70f9c71",
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "steps": 7,
+  "length": 4096,
+  "rank": 4,
+  "batch": 1,
+  "bf16": true,
+  "checkpoint_blocks": true,
+  "seed": 19,
+  "lr": 0.0001,
+  "warmup": 4,
+  "loss_tolerance": 0.1,
+  "poll_interval_ms": 10,
+  "workspace_mib": 256,
+  "trials": [
+    {
+      "offload": {
+        "attention": {
+          "selected": "cudnn",
+          "candidates": {
+            "native": {
+              "ms": 85.25414276123047,
+              "workspace_bytes": 0,
+              "version": null,
+              "relative_l2": 0.0,
+              "skipped": null
+            },
+            "cudnn": {
+              "ms": 43.30495834350586,
+              "workspace_bytes": 67633280,
+              "version": 92900,
+              "relative_l2": 0.0018892697989940643,
+              "skipped": null
+            },
+            "cutlass": {
+              "ms": 67.0719985961914,
+              "workspace_bytes": 33587200,
+              "version": 490,
+              "relative_l2": 0.0035950299352407455,
+              "skipped": null
+            }
+          }
+        },
+        "buffer_bytes": {
+          "values": 83886080,
+          "recomputed": 146800640,
+          "scales": 4194304,
+          "grads": 427819008,
+          "dy16": 25165824,
+          "carry": 33554432,
+          "attention_scratch": 0,
+          "frozen16": 3422752768,
+          "pinned_host": 771751936,
+          "pair_workspace": 134217728,
+          "boundaries": 67108864
+        },
+        "offload_activations": true,
+        "setup_s": 1.6931882000062615,
+        "plans": 4,
+        "tuning_s": 1.3756615000311285,
+        "losses": [
+          12.716092816437595,
+          12.015277458256126,
+          12.432249686283546,
+          13.34345605884238,
+          12.402860771282576,
+          11.997303514515524,
+          13.29955429103704
+        ],
+        "seconds": [
+          2.6373813000391237,
+          2.615094400011003,
+          2.562858299992513,
+          2.5771509999758564,
+          2.641205899999477,
+          2.6476582000032067,
+          2.5399618999799713
+        ],
+        "live_bytes": 6550798336,
+        "torch_imported": false,
+        "exit_code": 0,
+        "wall_s": 27.48736369999824,
+        "start_bytes": 2111574016,
+        "samples": 1762,
+        "sampled_peak_delta_bytes": 4548538368,
+        "resident_delta_bytes": 4439224320,
+        "warm_tokens_s": 1550.8067735275054,
+        "updates_s": 18.22131100000115,
+        "max_abs_loss_delta": 0.017875461918551494
+      },
+      "auto": {
+        "attention": {
+          "selected": "cudnn",
+          "candidates": {
+            "native": {
+              "ms": 32.714752197265625,
+              "workspace_bytes": 0,
+              "version": null,
+              "relative_l2": 0.0,
+              "skipped": null
+            },
+            "cudnn": {
+              "ms": 16.545791625976562,
+              "workspace_bytes": 67633280,
+              "version": 92900,
+              "relative_l2": 0.0018892697989940643,
+              "skipped": null
+            },
+            "cutlass": {
+              "ms": 25.807872772216797,
+              "workspace_bytes": 33587200,
+              "version": 490,
+              "relative_l2": 0.0035950299352407455,
+              "skipped": null
+            }
+          }
+        },
+        "buffer_bytes": {
+          "values": 83886080,
+          "recomputed": 146800640,
+          "scales": 4194304,
+          "grads": 427819008,
+          "dy16": 25165824,
+          "carry": 33554432,
+          "attention_scratch": 0,
+          "frozen16": 3422752768,
+          "pinned_host": 0,
+          "pair_workspace": 134217728,
+          "boundaries": 805306368
+        },
+        "offload_activations": false,
+        "setup_s": 1.0011746000382118,
+        "plans": 3,
+        "tuning_s": 1.4212592999683693,
+        "losses": [
+          12.716092816437595,
+          12.01569314230056,
+          12.432849271855357,
+          13.341903899370124,
+          12.402810776955448,
+          11.997102300296918,
+          13.29888595181322
+        ],
+        "seconds": [
+          2.835345099971164,
+          2.679292400018312,
+          6.374329900019802,
+          7.614770799991675,
+          7.813929600000847,
+          8.214731800020672,
+          7.577745999966282
+        ],
+        "live_bytes": 7860379648,
+        "torch_imported": false,
+        "exit_code": 0,
+        "wall_s": 51.15758410003036,
+        "start_bytes": 1996738560,
+        "samples": 3291,
+        "sampled_peak_delta_bytes": 6394163200,
+        "resident_delta_bytes": 5863641088,
+        "warm_tokens_s": 524.1920787204886,
+        "updates_s": 43.110145599988755,
+        "max_abs_loss_delta": 0.01632330244629543
+      },
+      "torch": {
+        "losses": [
+          12.706949234008789,
+          12.016436576843262,
+          12.426654815673828,
+          13.325580596923828,
+          12.415179252624512,
+          12.000961303710938,
+          13.30856990814209
+        ],
+        "seconds": [
+          9.682913800003007,
+          9.268747199967038,
+          11.632106699980795,
+          9.952259799989406,
+          5.383861300011631,
+          10.25006220000796,
+          13.376588999992236
+        ],
+        "free_bytes": 6845104128,
+        "torch_peak_allocated": 4558414336,
+        "trainable_dtypes": [
+          "torch.float32"
+        ],
+        "live_bytes": 8319680512,
+        "torch": "2.11.0+cu128",
+        "cuda": "12.8",
+        "transformers": "5.18.0",
+        "peft": "0.22.0",
+        "cudnn": 91900,
+        "exit_code": 0,
+        "wall_s": 80.91603810002562,
+        "start_bytes": 2572251136,
+        "samples": 5176,
+        "sampled_peak_delta_bytes": 5970771968,
+        "resident_delta_bytes": 5747429376,
+        "warm_tokens_s": 399.6073311630069,
+        "updates_s": 69.54653999995207,
+        "max_abs_loss_delta": 0.0
+      }
+    }
+  ]
+}

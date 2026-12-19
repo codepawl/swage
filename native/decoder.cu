@@ -52,8 +52,8 @@ __global__ void embed(const int* ids, float* table, float* x, int n, int h) {
     else x[i] = table[j];
 }
 
-template<bool Back>
-__global__ void rms(const float* x, const float* w, float* y, float* dx,
+template<bool Back, class Out, class In>
+__global__ void rms(const In* x, const float* w, Out* y, float* dx,
                     float* dw, const float* dy, int h, float eps) {
     int row = blockIdx.x * h;
     float s = 0, dot = 0;
@@ -67,9 +67,9 @@ __global__ void rms(const float* x, const float* w, float* y, float* dx,
     for (int j = threadIdx.x; j < h; j += threads) {
         int i = row + j;
         if (Back) {
-            dx[i] += inv * (dy[i] * w[j] - x[i] * dot);
-            if (dw) atomicAdd(dw + j, dy[i] * x[i] * inv);
-        } else y[i] = x[i] * inv * w[j];
+            dx[i] += inv * (dy[i] * w[j] - float(x[i]) * dot);
+            if (dw) atomicAdd(dw + j, dy[i] * float(x[i]) * inv);
+        } else y[i] = float(x[i]) * inv * w[j];
     }
 }
 
@@ -152,9 +152,10 @@ __global__ void gated_pair(const BF* pair, BF* out, const float* dy, int ff, int
     } else out[i] = __float2bfloat16(u*g*sig);
 }
 
-__global__ void add(float* dst, const float* src, int n) {
+template<class In, class Out>
+__global__ void add(const float* projected, const In* skip, Out* dst, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] += src[i];
+    if (i < n) dst[i] = projected[i] + float(skip[i]);
 }
 
 template<bool Back>
@@ -213,6 +214,11 @@ struct Param { Tensor tensor; int count; bool loaded; bool paired = false; };
 struct Arena {
     std::vector<std::unique_ptr<Buffer<float>>> chunks;
     size_t left = 0, next = 0;
+    size_t bytes() const {
+        size_t total=0;
+        for (const auto& chunk : chunks) total+=chunk->capacity*sizeof(float);
+        return total;
+    }
     void rewind() { left = next = 0; }
     float* take(size_t n) {
         n = (n + 63) & ~size_t(63);
@@ -238,7 +244,18 @@ struct Decoder {
     cudaStream_t stream = nullptr;
     cublasHandle_t blas = nullptr;
     cudaGraphExec_t graph = nullptr;
-    Arena values, grads, work, recomputed;
+    Arena values, grads, recomputed, scales;
+    // Gate/up storage can double as SDPA workspace only when block
+    // activations are rematerialized before each backward pass.
+    Buffer<float> pair_space, boundaries;
+    float* mlp_grad = nullptr;
+    BF* tuning_input = nullptr;
+    float* host = nullptr;
+    size_t host_bytes = 0;
+    bool fused_mlp = false, training_step = false, compact = false;
+    void* attention_workspace() const {
+        return pair_space.p ? pair_space.p : sdpa.workspace();
+    }
     Buffer<BF> frozen16, input16, weight16, dy16;
     Buffer<float> carry, logit_grad;
     bool bf16, flash, checkpoint, qkv_bias;
@@ -258,6 +275,7 @@ struct Decoder {
     ~Decoder() {
         if (stream) cudaStreamSynchronize(stream);
         if (graph) cudaGraphExecDestroy(graph);
+        if (host) cudaFreeHost(host);
         sdpa.plan.reset();
         if (blas) cublasDestroy(blas);
         if (stream) cudaStreamDestroy(stream);
@@ -265,31 +283,48 @@ struct Decoder {
 
     Tensor tmp(int width, bool transient=false) {
         require(width > 0 && int64_t(width) * rows < INT_MAX, "Activation too large");
-        auto& storage = transient ? work : (checkpoint ? recomputed : values);
-        return {storage.take(rows * width), grads.take(rows * width), width};
+        // Transient outputs have no backward readers. During checkpoint
+        // replay the incoming gradient still lives in carry, outside grads.
+        float* g = grads.take(rows * width);
+        auto& storage = checkpoint ? recomputed : values;
+        return {transient ? g : storage.take(rows * width), g, width};
     }
 
     // Reverse execution consumes a block before the preceding block needs
     // its gradients. Only the gradient of the residual crosses the boundary.
-    Tensor boundary(Tensor out, size_t begin) {
+    Tensor boundary(Tensor out, size_t begin, int layer, int depth) {
         const size_t end = forward.size();
         float* saved = out.x;
         if (checkpoint) {
             // Keep the residual, reuse the other activations. The decoder has
             // no stochastic layers and no weights change until backward ends.
-            saved = values.take(rows*h);
-            forward.emplace_back([=] {
-                check(cudaMemcpyAsync(saved,out.x,rows*h*sizeof(float),cudaMemcpyDeviceToDevice,stream));
+            if (!fused_mlp) {
+                saved = values.take(rows*h);
+                forward.emplace_back([=] {
+                    check(cudaMemcpyAsync(saved,out.x,rows*h*sizeof(float),cudaMemcpyDeviceToDevice,stream));
+                });
+            }
+            // Copy only interior boundaries. The embedding and last output
+            // stay on device. Copies share the graph's compute stream.
+            if (host && layer+1<depth) forward.emplace_back([=] {
+                if (training_step)
+                    check(cudaMemcpyAsync(host+size_t(layer)*rows*h,saved,rows*h*sizeof(float),
+                                          cudaMemcpyDeviceToHost,stream));
             });
             recomputed.rewind();
         }
         backward.emplace_back([=] {
+            if (host && layer) {
+                auto input=boundaries.p+size_t((layer-1)%2)*rows*h;
+                check(cudaMemcpyAsync(input,host+size_t(layer-1)*rows*h,rows*h*sizeof(float),
+                                      cudaMemcpyHostToDevice,stream));
+            }
             if (checkpoint) for (size_t j=begin; j<end; ++j) forward[j]();
-            check(cudaMemcpyAsync(out.g,carry.p,rows*h*sizeof(float),cudaMemcpyDeviceToDevice,stream));
+            if (out.g!=carry.p)
+                check(cudaMemcpyAsync(out.g,carry.p,rows*h*sizeof(float),cudaMemcpyDeviceToDevice,stream));
         });
         grads.rewind();
-        work.rewind();
-        return {saved,carry.p,h};
+        return {out.low ? nullptr : saved,carry.p,h,out.low};
     }
 
     Tensor param(int out, int in, bool adapter=false, bool scale_vector=false) {
@@ -301,7 +336,7 @@ struct Decoder {
         require(n < INT_MAX && n + offset <= capacity, "Unexpected parameter layout");
         Tensor w{nullptr, train ? derivative.p + offset : nullptr, out};
         if (compact && !scale_vector) w.low = frozen16.p + offset;
-        else if (compact) w.x = values.take(n); // RMSNorm scales stay in FP32.
+        else if (compact) w.x = scales.take(n); // RMSNorm scales stay in FP32.
         else w.x = (train ? trainable.p : base.p) + offset;
         params.push_back({w, int(n), false});
         if (train) train_count += int(n);
@@ -347,18 +382,24 @@ struct Decoder {
         Buffer<float> out;
         // Fused gate/up and streamed heads do not use the tuner.
         size_t largest = size_t(rows)*std::max(h,chunk<rows ? ff : std::max(ff,vocab));
-        out.reserve(largest);
+        // The MLP scratch is idle until the first update.
+        if (!mlp_grad || largest>size_t(rows)*ff) out.reserve(largest);
+        float* dst=out.p ? out.p : mlp_grad;
+        // The down projection has a wider input than the regular dY buffer.
+        // Its packed gate/up array is unused during tuning.
+        BF* src=dy16.capacity>=largest ? dy16.p : tuning_input;
+        require(src && (src==dy16.p || largest<=size_t(rows)*ff),"Insufficient tuner storage");
         for (auto& p : params) {
             auto w = p.tensor;
             if (p.paired || !w.low || (chunk < rows && w.width == vocab) || uintptr_t(w.low)%256) continue;
             require(p.loaded,"Load weights before tuning");
             int a=p.count/w.width,b=w.width;
             if (a%8 || b%8) continue;
-            tuning.choose(true,b,rows,a,w.low,inputs().p,out.p,stream,[&] {
-                mixed(true,false,b,rows,a,w.low,inputs().p,out.p);
+            tuning.choose(true,b,rows,a,w.low,src,dst,stream,[&] {
+                mixed(true,false,b,rows,a,w.low,src,dst);
             });
-            tuning.choose(false,a,rows,b,w.low,dy16.p,out.p,stream,[&] {
-                mixed(false,false,a,rows,b,w.low,dy16.p,out.p,true);
+            tuning.choose(false,a,rows,b,w.low,src,dst,stream,[&] {
+                mixed(false,false,a,rows,b,w.low,src,dst,true);
             });
         }
         int selected=0;
@@ -371,8 +412,8 @@ struct Decoder {
         return dst;
     }
 
-    Tensor linear(Tensor x, Tensor w, bool transient=false, bool output=false, bool accumulate=false) {
-        Tensor y = output ? Tensor{values.take(rows*w.width), logit_grad.p, w.width} : tmp(w.width,transient);
+    Tensor linear(Tensor x, Tensor w, bool accumulate=false, Tensor dst={}, bool add_output=false) {
+        Tensor y = dst.x ? dst : tmp(w.width);
         // Small trainable adapters stay FP32. All full-training matrices
         // retain FP32 master weights and reuse one BF16 conversion buffer.
         if (w.low || (bf16 && !rank)) {
@@ -392,7 +433,7 @@ struct Decoder {
             });
         } else {
             forward.emplace_back([=] {
-                gemm(true, false, w.width, rows, x.width, w.x, x.x, y.x);
+                gemm(true, false, w.width, rows, x.width, w.x, x.x, y.x, add_output);
             });
             backward.emplace_back([=] {
                 if (w.g) gemm(false, true, x.width, w.width, rows, x.x, y.g, w.g);
@@ -405,7 +446,13 @@ struct Decoder {
     // y is a fresh linear output. Its reverse operation needs only y.g.
     Tensor plus(Tensor y, Tensor x) {
         int n = rows * x.width;
-        forward.emplace_back([=] { add<<<blocks(n),threads,0,stream>>>(y.x, x.x, n); });
+        forward.emplace_back([=] {
+            // Round the block output once, at the skip addition. Both
+            // forward and replay consume the same rounded residual.
+            if (y.low) add<<<blocks(n),threads,0,stream>>>(y.x,x.x,y.low,n);
+            else if (x.low) add<<<blocks(n),threads,0,stream>>>(y.x,x.low,y.x,n);
+            else add<<<blocks(n),threads,0,stream>>>(y.x,x.x,y.x,n);
+        });
         // The skip edge writes x.g first. A subsequent RMSNorm reverse adds
         // its contribution. A LoRA branch instead has just this one edge.
         backward.emplace_back([=] {
@@ -417,9 +464,10 @@ struct Decoder {
     // In reverse order V initializes the attention input gradient, K and Q
     // add to it. Likewise the up projection runs before the gate. With LoRA,
     // the low-rank branch runs before the base projection.
-    Tensor project(Tensor x, int out, bool adapt=false, bool transient=false, bool accumulate=false, bool biased=false) {
+    Tensor project(Tensor x, int out, bool adapt=false, bool accumulate=false,
+                   bool biased=false, float* flat=nullptr) {
         bool lora = adapt && rank;
-        auto y = linear(x, param(out, x.width), transient, false, accumulate || lora);
+        auto y = linear(x, param(out, x.width), accumulate || lora, {flat,flat,out});
         if (biased) {
             auto bias = param(1, out, false, true);
             int n = rows*out;
@@ -432,18 +480,27 @@ struct Decoder {
             });
         }
         if (!lora) return y;
-        auto a = linear(x, param(rank, x.width, true), false, false, accumulate);
-        return plus(y, linear(a, param(out, rank, true),true)); // LoRA alpha = rank
+        // Alpha equals rank. Use beta=1 for the FP32 B projection and
+        // feed its gradient directly to both branches without a copy.
+        auto a = linear(x, param(rank, x.width, true), accumulate);
+        return linear(a, param(out, rank, true), false, y, true);
     }
 
-    Tensor norm(Tensor x, bool transient=false) {
+    Tensor norm(Tensor x, bool transient=false, bool pack_mlp=false) {
         auto w = param(1, h, false, true), y = tmp(h,transient);
         forward.emplace_back([=] {
-            rms<false><<<rows,threads,0,stream>>>(x.x, w.x, y.x, nullptr, nullptr, nullptr, h, eps);
+            // Frozen gate/up GEMM consumes BF16 directly. Backward needs
+            // the original residual and scale, never the normalized output.
+            if (pack_mlp)
+                rms<false><<<rows,threads,0,stream>>>(x.x,w.x,inputs().p,nullptr,nullptr,nullptr,h,eps);
+            else if (x.low)
+                rms<false><<<rows,threads,0,stream>>>(x.low,w.x,y.x,nullptr,nullptr,nullptr,h,eps);
+            else rms<false><<<rows,threads,0,stream>>>(x.x, w.x, y.x, nullptr, nullptr, nullptr, h, eps);
         });
         backward.emplace_back([=] {
             if (w.g) check(cudaMemsetAsync(w.g,0,h*sizeof(float),stream));
-            rms<true><<<rows,threads,0,stream>>>(x.x, w.x, nullptr, x.g, w.g, y.g, h, eps);
+            if (x.low) rms<true,float><<<rows,threads,0,stream>>>(x.low,w.x,nullptr,x.g,w.g,y.g,h,eps);
+            else rms<true,float><<<rows,threads,0,stream>>>(x.x,w.x,nullptr,x.g,w.g,y.g,h,eps);
         });
         return y;
     }
@@ -476,12 +533,16 @@ struct Decoder {
     }
 
     Tensor attention(Tensor input) {
-        auto q = pack(project(input, h, true,true,true,qkv_bias), heads, true);
-        auto k = pack(project(input, kv*d,false,true,true,qkv_bias), kv, true);
-        auto val = pack(project(input, kv*d, true,true,false,qkv_bias), kv, false);
+        // Each projection is packed before the next starts. In reverse,
+        // unpacking immediately precedes the corresponding projection VJP.
+        auto flat = grads.take(rows*h);
+        auto q = pack(project(input,h,true,true,qkv_bias,flat), heads, true);
+        auto k = pack(project(input,kv*d,false,true,qkv_bias,flat), kv, true);
+        auto val = pack(project(input,kv*d,true,false,qkv_bias,flat), kv, false);
         auto p = tmp(flash ? heads : heads*time);
         // Vendor kernels consume and produce BF16 directly in the layout kernels.
-        auto context = tmp(sdpa.plan ? h/2 : h,!flash), y = tmp(h,rank!=0);
+        auto context = tmp(sdpa.plan ? h/2 : h,!flash);
+        auto y = rank ? Tensor{flat,flat,h} : tmp(h);
         int groups = batch * heads, n = rows*h;
         float factor = 1.f / std::sqrt(float(d));
         tile::Data data{q.low,k.low,val.low,context.x,p.x,p.g,q.g,k.g,val.g,
@@ -489,7 +550,7 @@ struct Decoder {
         swage::IO io{q.low,k.low,val.low,context.x,p.x,context.g,q.g,k.g,val.g,p.g};
         forward.emplace_back([=] {
             if (sdpa.plan) {
-                sdpa.plan->run(io,false,sdpa.workspace());
+                sdpa.plan->run(io,false,attention_workspace());
                 layout<true><<<blocks(n),threads,0,stream>>>(y.x,(BF*)context.x,n,heads,heads,time,d,nullptr);
                 return;
             }
@@ -509,7 +570,7 @@ struct Decoder {
         backward.emplace_back([=] {
             if(sdpa.plan) {
                 layout<false><<<blocks(n),threads,0,stream>>>(y.g,(BF*)context.g,n,heads,heads,time,d,nullptr);
-                sdpa.plan->run(io,true,sdpa.workspace());
+                sdpa.plan->run(io,true,attention_workspace());
                 return;
             }
             layout<false><<<blocks(n),threads,0,stream>>>(y.g,context.g,n,heads,heads,time,d,nullptr);
@@ -532,43 +593,59 @@ struct Decoder {
             gemm(false,false,d,time,time,k.x,p.g,q.g,false,groups);
             gemm(false,true,d,time,time,q.x,p.g,k.g,false,groups);
         });
+        // The output projection's skip gradient is live during MLP
+        // backward. Keep it outside the reused first gradient chunk.
+        if (mlp_grad && grads.next==1) grads.left=0;
         return project(y,h);
     }
 
-    Tensor frozen_mlp(Tensor input) {
+    Tensor frozen_mlp(Tensor input, int layer) {
         auto gate=param(ff,h);
         params.back().paired=true;
         auto up=param(ff,h);
         params.back().paired=true;
         require(up.low==gate.low+size_t(ff)*h,"Noncontiguous gate projections");
         auto down=param(h,ff);
-        auto output=tmp(h);
+        // FP32 writes directly to the checkpoint. In compact mode the
+        // skip kernel packs the projection result into the BF16 checkpoint.
+        // The down projection consumes carry before the attention skip
+        // replaces it. Compact mode stages the projection in the still
+        // unused post-attention norm gradient.
+        Tensor output{nullptr,carry.p,h};
+        if (!checkpoint) output.x=values.take(rows*h);
+        else if (compact) {
+            output.x=input.g;
+            output.low=reinterpret_cast<BF*>(boundaries.p)+size_t(layer)*rows*h;
+        } else output.x=boundaries.p+size_t(host ? layer%2 : layer)*rows*h;
         int n=rows*ff;
-        auto& storage=checkpoint ? recomputed : values;
-        auto pair=reinterpret_cast<BF*>(storage.take(n));
-        float* grad=grads.take(n);
-        inputs().reserve(size_t(rows)*std::max(ff,h));
-        dy16.reserve(size_t(rows)*std::max(2*ff,h));
+        auto pair=reinterpret_cast<BF*>(checkpoint ? pair_space.p : values.take(n));
+        tuning_input=pair;
+        // Attention derivatives and the MLP product have disjoint lifetimes.
+        float* grad=mlp_grad;
+        auto product=reinterpret_cast<BF*>(grad);
+        dy16.reserve(size_t(rows)*h);
         forward.emplace_back([=] {
             const float one=1,zero=0;
-            auto x=cast(input.x,inputs().p,rows*h);
+            auto x=inputs().p;
             check(cublasGemmEx(blas,CUBLAS_OP_T,CUBLAS_OP_N,2*ff,rows,h,&one,
                 gate.low,CUDA_R_16BF,h,x,CUDA_R_16BF,h,&zero,pair,CUDA_R_16BF,2*ff,
                 CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
-            gated_pair<false><<<blocks(n),threads,0,stream>>>(pair,inputs().p,nullptr,ff,n);
-            mixed(true,false,h,rows,ff,down.low,inputs().p,output.x);
+            gated_pair<false><<<blocks(n),threads,0,stream>>>(pair,product,nullptr,ff,n);
+            mixed(true,false,h,rows,ff,down.low,product,output.x);
         });
         backward.emplace_back([=] {
             mixed(false,false,ff,rows,h,down.low,cast(output.g,dy16.p,rows*h),grad);
-            gated_pair<true><<<blocks(n),threads,0,stream>>>(pair,dy16.p,grad,ff,n);
-            mixed(false,false,h,rows,2*ff,gate.low,dy16.p,input.g);
+            // Each thread reads both values of its own pair before
+            // replacing them with their two BF16 derivatives.
+            gated_pair<true><<<blocks(n),threads,0,stream>>>(pair,pair,grad,ff,n);
+            mixed(false,false,h,rows,2*ff,gate.low,pair,input.g);
         });
         return output;
     }
 
-    Tensor mlp(Tensor input) {
-        if (bf16 && rank && flash && int64_t(rows)*ff*2<INT_MAX) return frozen_mlp(input);
-        auto gate = project(input, ff,false,false,true), up = project(input, ff), product = tmp(ff,rank!=0);
+    Tensor mlp(Tensor input, int layer) {
+        if (fused_mlp) return frozen_mlp(input,layer);
+        auto gate = project(input, ff,false,true), up = project(input, ff), product = tmp(ff,rank!=0);
         int n = rows * ff;
         forward.emplace_back([=] {
             swiglu<false><<<blocks(n),threads,0,stream>>>(gate.x,up.x,product.x,nullptr,nullptr,nullptr,n);
@@ -627,6 +704,29 @@ struct Decoder {
             require(flash && bf16 && shape[15]>=0,"Auto SDPA requires BF16 Flash");
             sdpa.choose({batch,heads,kv,time,d,stream},shape[14],library,size_t(shape[15])<<20,checkpoint,replay);
         }
+        fused_mlp=bf16 && rank && flash && int64_t(rows)*ff*2<INT_MAX;
+        bool offload=shape[16]==1;
+        compact=shape[16]==2;
+        require(shape[16]>=0 && shape[16]<=2 && (!compact || (checkpoint && fused_mlp)),
+                "Invalid checkpoint storage for this decoder");
+        require(!offload || (checkpoint && fused_mlp && depth>2),
+                "Host checkpoints require BF16 Flash LoRA and at least three blocks");
+        if (fused_mlp) {
+            // Reserve a contiguous prefix for attention gradients. The
+            // MLP uses this region before those gradients are produced.
+            mlp_grad=grads.take(size_t(rows)*ff);
+            grads.rewind();
+            if (checkpoint) {
+                size_t scratch=sdpa.scratch ? sdpa.scratch->capacity : 0;
+                sdpa.scratch.reset();
+                pair_space.reserve(std::max(size_t(rows)*ff,(scratch+3)/4));
+                boundaries.reserve(size_t(rows)*h*(offload ? 2 : depth)/(compact ? 2 : 1));
+                if (offload) {
+                    host_bytes=size_t(depth-1)*rows*h*sizeof(float);
+                    check(cudaMallocHost(&host,host_bytes));
+                }
+            }
+        }
         auto table=param(vocab,h);
         Tensor input{values.take(rows*h),carry.p,h};
         int n=rows*h;
@@ -642,18 +742,19 @@ struct Decoder {
         for (int i=0;i<depth;++i) {
             size_t begin=forward.size();
             x=plus(attention(norm(x)),x);
-            x=boundary(plus(mlp(norm(x,rank!=0)),x),begin);
+            x=boundary(plus(mlp(norm(x,rank!=0,fused_mlp),i),x),begin,i,depth);
         }
         final_hidden=norm(x,rank!=0);
         head_weight=tied ? table : param(vocab,h);
         if (chunk < rows) {
             dy16.reserve(chunk*vocab);
             logits={values.take(chunk*vocab),logit_grad.p,vocab};
-        } else logits=linear(final_hidden,head_weight,false,true);
+        } else logits=linear(final_hidden,head_weight,false,{values.take(rows*vocab),logit_grad.p,vocab});
         require(train_count==train && frozen_count==frozen, "Unused weights");
     }
 
     void run(bool training) {
+        training_step=training;
         for (auto& f : forward) f();
         // Matrix gradients overwrite their buffers. Tied embedding scatter runs
         // after the output GEMM. Only RMSNorm needs explicit parameter clears.
@@ -715,7 +816,7 @@ struct Decoder {
 };
 } // namespace
 
-API const char* lm_create_v4(void** out,const int* shape,size_t frozen,int train,const float* rotary,
+API const char* lm_create_v5(void** out,const int* shape,size_t frozen,int train,const float* rotary,
                           float eps,float lr,float wd,int graph,int start,void* library) {
     return guarded([&] {
         auto e=std::make_unique<Decoder>();
@@ -748,6 +849,20 @@ API const char* lm_tensor_v2(void* handle,int idx,void* data,int n,int read,int 
 }
 API const char* lm_batch(void* handle,const int* input,int train,float* loss,float* last) {
     return guarded([&] { static_cast<Decoder*>(handle)->process(input,train,loss,last); });
+}
+API void lm_memory(void* handle,size_t* sizes) {
+    auto& e=*static_cast<Decoder*>(handle);
+    sizes[0]=e.values.bytes();
+    sizes[1]=e.recomputed.bytes();
+    sizes[2]=e.scales.bytes();
+    sizes[3]=e.grads.bytes();
+    sizes[4]=e.dy16.capacity*sizeof(BF);
+    sizes[5]=e.carry.capacity*sizeof(float);
+    sizes[6]=e.sdpa.scratch ? e.sdpa.scratch->capacity : 0;
+    sizes[7]=e.frozen16.capacity*sizeof(BF);
+    sizes[8]=e.host_bytes;
+    sizes[9]=e.pair_space.capacity*sizeof(float);
+    sizes[10]=e.boundaries.capacity*sizeof(float);
 }
 API int lm_has_vendor() {
 #ifdef SWAGE_VENDOR

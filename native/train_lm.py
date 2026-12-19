@@ -12,7 +12,7 @@ from safetensors import safe_open
 from safetensors.numpy import save_file
 from tokenizers import Tokenizer
 
-from decoder import BACKENDS, Decoder, read_config, shape, weight_files
+from decoder import ACTIVATION_STORAGE, BACKENDS, Decoder, read_config, shape, validate_storage, weight_files
 
 
 def records(path, tokenizer, eos, length):
@@ -100,6 +100,7 @@ def fit(a):
         raise ValueError("Training from scratch requires full updates")
     cfg = read_config(a.base)
     dims = shape(cfg, a.batch, a.length, a.rank)
+    validate_storage(a.activation_storage, a.bf16, a.flash, a.rank, a.checkpoint_blocks, dims[-1])
     if a.flash and dims[2] // dims[3] not in ((64, 128) if a.bf16 else (64,)):
         raise ValueError("Flash attention requires head dimension 64 or BF16 with dimension 128")
     eos = cfg["eos_token_id"]
@@ -125,6 +126,9 @@ def fit(a):
         sig.update(backend=a.backend, workspace_mib=a.workspace_mib)
     if a.checkpoint_blocks:
         sig["checkpoint_blocks"] = True
+    # Host and GPU keep identical precision, so either can resume the other.
+    if a.activation_storage == "bf16":
+        sig["activation_storage"] = "bf16"
     signature = json.dumps(sig, sort_keys=True)
     path = a.output / "last.safetensors"
     step, history = 0, []
@@ -145,9 +149,11 @@ def fit(a):
     with Decoder(cfg, a.batch, a.length, base=None if a.scratch else a.base, rank=a.rank,
                  lr=a.lr, wd=a.wd, graph=not a.no_graph, step=step, seed=a.seed,
                  bf16=a.bf16, flash=a.flash, checkpoint_blocks=a.checkpoint_blocks,
-                 backend=a.backend, workspace_mib=a.workspace_mib) as engine:
+                 backend=a.backend, workspace_mib=a.workspace_mib,
+                 activation_storage=a.activation_storage) as engine:
         if engine.attention:
-            print(json.dumps(dict(attention=engine.attention, setup_s=engine.setup_s)), flush=True)
+            print(json.dumps(dict(attention=engine.attention, setup_s=engine.setup_s,
+                                  activation_storage=a.activation_storage, buffer_bytes=engine.buffer_bytes)), flush=True)
         if a.resume:
             restore(path, engine)
         if a.tune:
@@ -170,7 +176,7 @@ def fit(a):
             if a.bf16 or a.flash:
                 row.update(bf16=a.bf16, flash=a.flash, tune=a.tune)
             if engine.attention:
-                row.update(attention=engine.attention)
+                row.update(attention=engine.attention, activation_storage=a.activation_storage, buffer_bytes=engine.buffer_bytes)
             history.append(row)
             checkpoint(path, engine, signature, history)
             tmp = a.output / "metrics.tmp"
@@ -193,6 +199,8 @@ def parser():
     p.add_argument("--backend", choices=BACKENDS, default="auto",
                    help="BF16 Flash training backend. Auto profiles the installed kernels")
     p.add_argument("--workspace-mib", type=int, default=256, help="Limit extra SDPA workspace per decoder")
+    p.add_argument("--activation-storage", choices=ACTIVATION_STORAGE, default="gpu",
+                   help="Block residuals for BF16 Flash LoRA. FP32 on GPU (default), pinned host RAM or BF16 on GPU")
     p.add_argument("--checkpoint-blocks", action="store_true",
                    help="Recompute each block during backward to save activation memory")
     p.add_argument("--no-graph", action="store_true")
