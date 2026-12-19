@@ -22,7 +22,7 @@ $packages = @('--python','3.13','--index','https://download.pytorch.org/whl/cu12
     '--with','torch==2.11.0+cu128','--with','numpy')
 if ($Offline) { $packages += '--offline' }
 if ($Test) {
-    $task = @('tests/test_swage.py','-v')
+    $task = @('-m','unittest','discover','-s','tests','-v')
 } else {
     $packages += @('--with','torchvision==0.26.0+cu128','--with','transformers==5.18.0','--with','peft==0.22.0','--with','accelerate==1.16.0')
     $packages += @('--with','lightning-fabric==2.6.1')
