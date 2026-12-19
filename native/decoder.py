@@ -1,4 +1,4 @@
-"""FP32 Llama training and LoRA without a tensor framework."""
+"""FP32 and mixed BF16 Llama training and LoRA without a tensor framework."""
 from __future__ import annotations
 
 import ctypes as ct
@@ -16,11 +16,11 @@ from swage_native import _library, _check
 
 def shape(config, batch, length, rank):
     c = config
-    if (c["model_type"] != "llama" or not c.get("tie_word_embeddings")
+    if (c["model_type"] != "llama" or type(c.get("tie_word_embeddings")) is not bool
             or c.get("hidden_act") != "silu" or c.get("attention_bias") or c.get("mlp_bias")
             or c.get("rope_scaling") or c.get("rope_interleaved") or c.get("attention_dropout")
             or c.get("rope_parameters") or c.get("sliding_window")):
-        raise ValueError("Expected bias-free tied Llama with standard RoPE, SiLU and no dropout")
+        raise ValueError("Expected bias-free Llama with standard RoPE, SiLU and no dropout")
     h, heads = c["hidden_size"], c["num_attention_heads"]
     kv = c.get("num_key_value_heads", heads)
     dims = (batch, length, h, heads, kv, c["intermediate_size"], c["vocab_size"],
@@ -34,7 +34,7 @@ def shape(config, batch, length, rank):
     return dims
 
 
-def specs(dims):
+def specs(dims, tied=True):
     """Parameter order matches the CUDA builder. LoRA uses alpha equal to rank."""
     _, _, h, heads, kv, ff, vocab, rank, depth = dims
     yield "model.embed_tokens.weight", (vocab, h)
@@ -52,6 +52,8 @@ def specs(dims):
         yield prefix + "mlp.up_proj.weight", (ff, h)
         yield prefix + "mlp.down_proj.weight", (h, ff)
     yield "model.norm.weight", (h,)
+    if not tied:
+        yield "lm_head.weight", (vocab, h)
 
 
 def initial(name, size, rng, std):
@@ -70,12 +72,16 @@ def read_config(folder):
 
 def _lib():
     lib = _library()
+    if not hasattr(lib, "lm_create_v2"):
+        raise RuntimeError("Rebuild Swage Native with native/build.ps1")
     p, i, f = ct.c_void_p, ct.c_int, ct.c_float
-    lib.lm_create.argtypes = [ct.POINTER(p), p, i, i, p, f, f, f, i, i]
-    lib.lm_tensor.argtypes = [p, i, p, i, i]
+    lib.lm_create_v2.argtypes = [ct.POINTER(p), p, i, i, p, f, f, f, i, i]
+    lib.lm_tensor_v2.argtypes = [p, i, p, i, i, i]
     lib.lm_batch.argtypes = [p, p, i, p, p]
-    for fn in (lib.lm_create, lib.lm_tensor, lib.lm_batch):
+    for fn in (lib.lm_create_v2, lib.lm_tensor_v2, lib.lm_batch):
         fn.restype = ct.c_char_p
+    lib.lm_tune.argtypes = [p, ct.POINTER(i)]
+    lib.lm_tune.restype = ct.c_char_p
     lib.lm_close.argtypes = [p]
     lib.lm_close.restype = None
     return lib
@@ -83,11 +89,14 @@ def _lib():
 
 class Decoder:
     def __init__(self, config, batch, length, *, rank=0, base=None, lr=1e-4, wd=0.01,
-                 graph=True, seed=42, step=0, adapter=None):
+                 graph=True, seed=42, step=0, adapter=None, bf16=False, flash=False, checkpoint_blocks=False):
         self._dims = shape(config, batch, length, rank)
+        if flash and self._dims[2] // self._dims[3] != 64:
+            raise ValueError("Flash attention requires head dimension 64")
+        self._compact = bool(bf16 and rank)
         self._rows = batch * length
         self._vocab = config["vocab_size"]
-        self._spec = dict(specs(self.dims))
+        self._spec = dict(specs(self.dims, config["tie_word_embeddings"]))
         self._index = {k: i for i, k in enumerate(self._spec)}
         self.names = tuple(k for k in self._spec if not rank or ".lora_" in k)
         self.count = sum(math.prod(self._spec[k]) for k in self.names)
@@ -100,12 +109,13 @@ class Decoder:
             raise ValueError("Invalid rope_theta")
         angles = np.outer(np.arange(length), theta ** (-np.arange(0, d, 2, dtype=np.float64) / d))
         rope = np.concatenate([np.cos(angles), np.sin(angles)], axis=1).astype(np.float32)
-        layout = np.asarray(self.dims, dtype=np.int32)
+        layout = np.asarray((*self.dims, int(bf16), int(flash), int(config["tie_word_embeddings"]),
+                             int(checkpoint_blocks)), dtype=np.int32)
         self._owner = threading.get_ident()
         self._ptr, self._lib = ct.c_void_p(), _lib()
         self.step = step
         self._loss = np.empty(self._rows, np.float32)
-        _check(self._lib.lm_create(ct.byref(self._ptr), layout.ctypes.data, frozen, self.count,
+        _check(self._lib.lm_create_v2(ct.byref(self._ptr), layout.ctypes.data, frozen, self.count,
                                    rope.ctypes.data, config["rms_norm_eps"], lr, wd, graph, step))
         try:
             self._initialize(config, base, seed, adapter)
@@ -150,21 +160,31 @@ class Decoder:
     def _transfer(self, name, value=None):
         index, size = ((name, (self.count,)) if name in (-1, -2)
                        else (self._index[name], self._spec[name]))
-        buf = (np.empty(size, np.float32) if value is None
-               else np.require(value, dtype=np.float32, requirements=["C", "A"]))
+        dtype = np.float32
+        if self._compact and len(size) == 2 and name not in self.names:
+            from ml_dtypes import bfloat16
+            dtype = bfloat16
+        buf = (np.empty(size, dtype) if value is None
+               else np.require(value, dtype=dtype, requirements=["C", "A"]))
         if (buf.shape != size or (value is not None and not np.isfinite(buf).all())
                 or (name == -2 and value is not None and (buf < 0).any())):
             raise ValueError(f"Invalid tensor {name}")
-        _check(self._lib.lm_tensor(self._handle(), index, buf.ctypes.data, buf.size, value is None))
+        _check(self._lib.lm_tensor_v2(self._handle(), index, buf.ctypes.data, buf.size, value is None, buf.itemsize))
         if value is None and not np.isfinite(buf).all():
             raise FloatingPointError(f"Nonfinite tensor {name}")
-        return buf
+        return buf.astype(np.float32, copy=False) if value is None else buf
 
     def write(self, name, value):
         self._transfer(name, value)
 
     def read(self, name):
         return self._transfer(name)
+
+    def tune(self):
+        """Select BF16 LoRA projection kernels before the first training step."""
+        count = ct.c_int()
+        _check(self._lib.lm_tune(self._handle(), ct.byref(count)))
+        return count.value
 
     def run(self, tokens, targets, *, train=True, last_logits=False):
         x, y = np.asarray(tokens), np.asarray(targets)

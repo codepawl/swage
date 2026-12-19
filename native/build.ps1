@@ -7,6 +7,6 @@ $root = Split-Path $PSScriptRoot
 $out = New-Item -Force -ItemType Directory -Path (Join-Path $root 'build/native')
 Push-Location $out.FullName
 try {
-    & cmd.exe /d /c "call `"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && nvcc -std=c++17 -O3 -arch=$Arch --shared ..\..\native\engine.cu ..\..\native\decoder.cu -lcublas -o swage_native.dll"
+    & cmd.exe /d /c "call `"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && nvcc -std=c++17 -O3 -arch=$Arch --shared ..\..\native\engine.cu ..\..\native\decoder.cu -lcublas -lcublasLt -o swage_native.dll"
     if ($LASTEXITCODE) { throw 'CUDA build failed.' }
 } finally { Pop-Location }

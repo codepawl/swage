@@ -2,6 +2,70 @@
 
 Measured on 2026-12-19 on one Windows desktop with an RTX 3060. The measurements cover language model updates, native classifier epochs and low-level PyTorch training loops. They do not estimate time to useful accuracy, full data loading, inference or distributed training.
 
+## BF16 and FlashAttention
+
+[Swage Native](native/LLM.md#bf16-and-flashattention) supports mixed BF16, a tiled causal FlashAttention kernel and optional cuBLASLt kernel selection. All runs below use rank-4 LoRA on Q and V, batch size one and fixed token shapes.
+
+### Warm throughput
+
+The table reports input tokens per second. Higher is faster. Both frameworks use BF16 projection inputs, FP32 adapter weights and CUDA Graphs. Swage keeps FP32 attention arithmetic. The reference uses Transformers with PyTorch SDPA. Swage selects projection kernels before the timed updates.
+
+| Model and input length | PyTorch graph | Swage dense | Swage FlashAttention |
+| --- | ---: | ---: | ---: |
+| [TinyLlama 1.1B, 32](results/swage-bf16-1.1b-32.json) | 1127.5 | n/a | 1252.9 |
+| [TinyLlama 1.1B, 128](results/swage-bf16-1.1b-128.json) | 2653.2 | 2704.4 | 2461.9 |
+| [SmolLM2 1.7B, 32](results/swage-bf16-1.7b-32.json) | 795.2 | n/a | 818.7 |
+| [SmolLM2 1.7B, 128](results/swage-bf16-1.7b-128.json) | 1702.1 | 1850.5 | 1740.8 |
+| [SmolLM2 1.7B, 512](results/swage-bf16-1.7b-512.json) | 1962.1 | 1984.8 | 1382.8 |
+
+At 32 tokens we also tested Swage without tuning. Dense attention reached 1034.4 tokens/s on TinyLlama and 757.6 on SmolLM2. FlashAttention reached 1147.1 and 798.8 respectively. We did not measure tuned dense attention at 32 tokens in this final suite.
+
+On TinyLlama at 32 tokens, PyTorch eager recorded 132.2 tokens/s, Accelerate 133.3 and Lightning Fabric 186.2. Host timings varied substantially. The median eager step took 164 ms in one round and 480 ms in the other. The graph control is the stronger baseline here.
+
+### Setup cost and GPU memory
+
+The table shows the median change in free device memory in GiB while the trained model and graph were still live. Lower is better. This device-wide snapshot includes allocator and library effects. Other processes can change it. It does not measure peak usage.
+
+| Model and input length | PyTorch graph | Swage dense | Swage FlashAttention |
+| --- | ---: | ---: | ---: |
+| TinyLlama 1.1B, 32 | 2.299 | n/a | 2.180 |
+| TinyLlama 1.1B, 128 | 2.500 | 2.510 | 2.516 |
+| SmolLM2 1.7B, 32 | 3.580 | n/a | 3.363 |
+| SmolLM2 1.7B, 128 | 3.816 | 3.801 | 3.814 |
+| SmolLM2 1.7B, 512 | 4.926 | 6.100 | 5.523 |
+
+In a [separate pilot](results/swage-bf16-resident.json), we compared the previous FP32 build with the first BF16 implementation. At 32 tokens, the SmolLM2-1.7B resident delta fell from 6.791 GiB to 3.404 GiB. We sampled free memory before loading the model and after the final step.
+
+Tuning costs time on every launch. For 20 SmolLM2 steps at 32 tokens, Swage with FlashAttention spent 0.820 s on updates and 0.471 s on tuning. Their combined time of 1.291 s exceeded PyTorch's 1.206 s. Skipping tuning reduced the Swage total to 0.954 s. The [earlier ablation](results/swage-bf16-ablation.json) includes a case where tuning dense attention reduced warm throughput.
+
+### Activation checkpointing
+
+A [separate 512-token run](results/swage-bf16-checkpoint.json) used `--checkpoint-blocks` on SmolLM2-1.7B. Recomputing each block during backward reduced the Swage memory footprint. The reference repeated PyTorch SDPA without activation checkpointing. We did not benchmark PyTorch checkpointing.
+
+| BF16 graph | Resident delta (GiB) | Warm input tokens/s |
+| --- | ---: | ---: |
+| PyTorch SDPA | 4.926 | 2110.9 |
+| Swage dense with recomputation | 3.943 | 1414.8 |
+| Swage FlashAttention with recomputation | 3.906 | 1064.8 |
+
+Dense attention with recomputation used about 38 MiB more than the tiled version and ran faster. Even the PyTorch control changed from 1962.1 to 2110.9 tokens/s between the two suites. Small differences in throughput deserve a longer run on dedicated hardware.
+
+### Measurement protocol
+
+Each case ran twice in opposite engine orders on the same Windows RTX 3060. The 32-token trials used 20 steps, the 128-token trials used 12 and the 512-token trials used eight. Throughput divides input length by median step time after excluding four warmup steps. Total step times include capture, input copies and one loss read per step. They exclude loading weights, validation, export and tokenization. Tuning times appear separately in the raw records.
+
+Each engine saw the same seeded input IDs, initial weights and masks. We checked every loss against PyTorch graphs with a tolerance of 0.1 in absolute mean token loss. BF16 rounding and different accumulation paths produce numerical differences. Two short trials on a shared desktop cannot establish a general speed ranking or time to useful quality.
+
+### Validation and portability
+
+The [text tests](results/swage-bf16-validation.json) used the same 12 training pairs and four held-out pairs as the FP32 smoke test. Validation loss fell from 2.032 to 1.802 for SmolLM2 and from 3.070 to 2.651 for TinyLlama.
+
+The 135M full update run showed a regression in mixed precision. Its validation loss rose from 4.01076 to 4.01222. Reloading the FP32 master weights gave 3.67334. The precision used for evaluation can change checkpoint rankings.
+
+Swage and Transformers with PEFT reloaded all three exports in FP32. Their validation losses differed by less than 0.000001. This checks interoperability on 13 to 17 supervised tokens per run. It does not establish model quality.
+
+See [reproduction commands](native/LLM.md#reproduce-the-bf16-benchmarks) for the training and measurement setup.
+
 ## Language models
 
 Swage Native runs the decoder in C++ and CUDA without PyTorch. The reference engines use Transformers 5.18.0 with PyTorch 2.11.0+cu128, SDPA and PEFT 0.22.0 for LoRA. Accelerate 1.16.0 and Lightning Fabric 2.6.1 wrap the same eager model and optimizer. We also measured a direct PyTorch CUDA Graph and uncaptured Swage.

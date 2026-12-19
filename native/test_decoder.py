@@ -91,6 +91,69 @@ class DecoderTests(unittest.TestCase):
                 model.run(self.x, self.y)
                 np.testing.assert_array_equal(model.read(-1), latest)
 
+    def test_flash_recomputes_causal_gradients(self):
+        # Two GQA heads, a non-tile boundary, masked rows and a real replay.
+        cfg = dict(CFG, hidden_size=128, num_attention_heads=2, num_key_value_heads=1,
+                   intermediate_size=192, initializer_range=0.025)
+        rng = np.random.default_rng(47)
+        for bf16, rank in [(False, 0), (True, 0), (True, 4)]:
+            with Decoder(cfg, 2, 19, bf16=bf16, rank=rank) as dense, \
+                 Decoder(cfg, 2, 19, bf16=bf16, rank=rank, flash=True) as flash:
+                if rank:
+                    # Tuning must leave the parameters, moments and step unchanged.
+                    params = [flash.read(k) for k in flash.names]
+                    flash.tune()
+                    self.assertEqual(flash.step, 0)
+                    for k, p in zip(flash.names, params):
+                        np.testing.assert_array_equal(flash.read(k), p)
+                    self.assertFalse(flash.read(-1).any())
+                for i in range(3):
+                    x = rng.integers(0, cfg["vocab_size"], (2, 19))
+                    y = np.roll(x, -1, axis=1)
+                    y[:, :i] = -100
+                    y[1, 13:] = -100
+                    lhs = dense.run(x, y)
+                    rhs = flash.run(x, y)
+                    self.assertLess(abs(lhs-rhs), 0.003 if bf16 else 1e-5)
+                    actual, expected = flash.read(-1), dense.read(-1)
+                    self.assertLess(np.linalg.norm(actual-expected)/np.linalg.norm(expected),
+                                    0.03 if bf16 else 0.0003)
+
+    def test_untied_head(self):
+        with Decoder(dict(CFG, tie_word_embeddings=False), 2, 5) as model:
+            table = model.read("model.embed_tokens.weight")
+            head = model.read("lm_head.weight")
+            self.assertFalse(np.array_equal(table, head))
+            for _ in range(2):
+                model.run(self.x, self.y)
+            # Token 36 never occurs in the inputs. Only its output row has a
+            # gradient, even after reuse of the gradient buffer.
+            self.assertFalse(model.read(-1)[:table.size].reshape(table.shape)[36].any())
+            self.assertTrue(model.read(-1)[-head.size:].reshape(head.shape)[36].any())
+
+    def test_block_checkpointing(self):
+        cfg = dict(CFG, hidden_size=128, num_attention_heads=2, num_key_value_heads=1,
+                   intermediate_size=192, initializer_range=0.025, num_hidden_layers=3)
+        for rank, flash in [(0, False), (3, True)]:
+            opts = dict(rank=rank, flash=flash, bf16=bool(rank))
+            with Decoder(cfg, 2, 5, **opts) as saved, \
+                 Decoder(cfg, 2, 5, checkpoint_blocks=True, **opts) as recomputed:
+                for _ in range(3):
+                    self.assertAlmostEqual(saved.run(self.x, self.y), recomputed.run(self.x, self.y), places=5)
+                for key in (*saved.names, -1, -2):
+                    np.testing.assert_allclose(saved.read(key), recomputed.read(key),
+                                               atol=2e-6, rtol=1e-4, err_msg=str(key))
+
+    def test_bf16_storage_and_flash_guard(self):
+        with self.assertRaises(ValueError):
+            Decoder(CFG, 2, 5, flash=True)
+        with Decoder(CFG, 2, 5, bf16=True, rank=2) as model:
+            key = "model.embed_tokens.weight"
+            initial = model.read(key)
+            self.assertFalse((initial.view(np.uint32) & 0xffff).any())
+            model.run(self.x, self.y)
+            np.testing.assert_array_equal(initial, model.read(key))
+
     def test_text_and_prompt_shift(self):
         tok = Tokenizer(WordLevel({"a": 1, "b": 2, "c": 3, "d": 4}))
         tok.pre_tokenizer = Whitespace()

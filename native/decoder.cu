@@ -3,9 +3,23 @@
 #include "runtime.cuh"
 #include <functional>
 #include <cfloat>
+#include <cuda_bf16.h>
+#include "flash.cuh"
+#include "projection.cuh"
 
 namespace {
 constexpr int threads = 256;
+using BF = __nv_bfloat16;
+
+__global__ void cast_bf16(const float* x, BF* y, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = __float2bfloat16(x[i]);
+}
+
+__global__ void gather_bf16(const int* ids, const BF* table, float* x, int n, int h) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = __bfloat162float(table[size_t(ids[i / h])*h + i % h]);
+}
 
 template<bool Max = false>
 __device__ float reduce(float x) {
@@ -158,38 +172,44 @@ __global__ void cross_entropy(const float* logits, const int* labels, int vocab,
 
 // Operations record a static forward and reverse program. CUDA Graphs capture
 // the entire update after a real warm-up. Activations never cross into Python.
-struct Tensor { float *x, *g; int width; };
+struct Tensor { float *x, *g; int width; BF* low = nullptr; };
 struct Param { Tensor tensor; int count; bool loaded; };
 
 // Chunk allocation avoids one cudaMalloc per activation. Buffers stay put
 // across graph launches, including the final partial (masked) minibatch.
 struct Arena {
     std::vector<std::unique_ptr<Buffer<float>>> chunks;
-    size_t left = 0;
+    size_t left = 0, next = 0;
+    void rewind() { left = next = 0; }
     float* take(size_t n) {
         n = (n + 63) & ~size_t(63);
         if (n > left) {
-            auto buf = std::make_unique<Buffer<float>>();
-            left = std::max(n, size_t(1 << 22));
-            buf->reserve(left);
-            chunks.push_back(std::move(buf));
+            // Never move a previously issued pointer, even for a larger request.
+            while (next < chunks.size() && chunks[next]->capacity < n) ++next;
+            if (next == chunks.size()) {
+                auto buf = std::make_unique<Buffer<float>>();
+                buf->reserve(std::max(n, size_t(1 << 20)));
+                chunks.push_back(std::move(buf));
+            }
+            left = chunks[next++]->capacity;
         }
-        auto& chunk = *chunks.back();
+        auto& chunk = *chunks[next-1];
         float* result = chunk.p + chunk.capacity - left;
         left -= n;
         return result;
     }
-    void zero(cudaStream_t stream) {
-        for (auto& chunk : chunks)
-            check(cudaMemsetAsync(chunk->p, 0, chunk->capacity * sizeof(float), stream));
-    }
+
 };
 
 struct Decoder {
     cudaStream_t stream = nullptr;
     cublasHandle_t blas = nullptr;
     cudaGraphExec_t graph = nullptr;
-    Arena values, grads;
+    Arena values, grads, work, recomputed;
+    Buffer<BF> frozen16, input16, weight16, dy16;
+    Buffer<float> carry, logit_grad;
+    bool bf16, flash, checkpoint;
+    Tuning tuning;
     Buffer<float> base, trainable, derivative, m, v, loss, scale, rope;
     Buffer<int> tokens, step;
     std::vector<Param> params;
@@ -207,18 +227,46 @@ struct Decoder {
         if (stream) cudaStreamDestroy(stream);
     }
 
-    Tensor tmp(int width) {
+    Tensor tmp(int width, bool transient=false) {
         require(width > 0 && int64_t(width) * rows < INT_MAX, "Activation too large");
-        return {values.take(rows * width), grads.take(rows * width), width};
+        auto& storage = transient ? work : (checkpoint ? recomputed : values);
+        return {storage.take(rows * width), grads.take(rows * width), width};
     }
 
-    Tensor param(int out, int in, bool adapter=false) {
+    // Reverse execution consumes a block before the preceding block needs
+    // its gradients. Only the gradient of the residual crosses the boundary.
+    Tensor boundary(Tensor out, size_t begin) {
+        const size_t end = forward.size();
+        float* saved = out.x;
+        if (checkpoint) {
+            // Keep the residual, reuse the other activations. The decoder has
+            // no stochastic layers and no weights change until backward ends.
+            saved = values.take(rows*h);
+            forward.emplace_back([=] {
+                check(cudaMemcpyAsync(saved,out.x,rows*h*sizeof(float),cudaMemcpyDeviceToDevice,stream));
+            });
+            recomputed.rewind();
+        }
+        backward.emplace_back([=] {
+            if (checkpoint) for (size_t j=begin; j<end; ++j) forward[j]();
+            check(cudaMemcpyAsync(out.g,carry.p,rows*h*sizeof(float),cudaMemcpyDeviceToDevice,stream));
+        });
+        grads.rewind();
+        work.rewind();
+        return {saved,carry.p,h};
+    }
+
+    Tensor param(int out, int in, bool adapter=false, bool scale_vector=false) {
         bool train = !rank || adapter;
         int& offset = train ? train_count : frozen_count;
-        auto& buf = train ? trainable : base;
         size_t n = size_t(out) * in;
-        require(n + offset <= buf.capacity, "Unexpected parameter layout");
-        Tensor w{buf.p + offset, train ? derivative.p + offset : nullptr, out};
+        bool compact = !train && bf16;
+        size_t capacity = train ? trainable.capacity : (compact ? frozen16.capacity : base.capacity);
+        require(n + offset <= capacity, "Unexpected parameter layout");
+        Tensor w{nullptr, train ? derivative.p + offset : nullptr, out};
+        if (compact && !scale_vector) w.low = frozen16.p + offset;
+        else if (compact) w.x = values.take(n); // RMSNorm scales stay in FP32.
+        else w.x = (train ? trainable.p : base.p) + offset;
         params.push_back({w, int(n), false});
         offset += int(n);
         return w;
@@ -237,15 +285,78 @@ struct Decoder {
                   a*k, y, tb ? b : k, b*k, &beta, z, a, a*b, count));
     }
 
-    Tensor linear(Tensor x, Tensor w) {
-        Tensor y = tmp(w.width);
-        forward.emplace_back([=] {
-            gemm(true, false, w.width, rows, x.width, w.x, x.x, y.x);
-        });
-        backward.emplace_back([=] {
-            if (w.g) gemm(false, true, x.width, w.width, rows, x.x, y.g, w.g);
-            gemm(false, false, x.width, rows, w.width, w.x, y.g, x.g, true);
-        });
+    void mixed(bool ta, bool tb, int a, int b, int k, BF* x, BF* y, float* out, bool add=false) {
+        if (tuning.lt && !tb && (uintptr_t(x) % 256)==0) {
+            auto it = tuning.plans.find({ta,a,k});
+            if (it != tuning.plans.end() && it->second.selected) {
+                check(tuning.launch(it->second,it->second.algo,x,y,out,add,stream));
+                return;
+            }
+        }
+        const float one = 1, beta = add ? 1.f : 0.f;
+        check(cublasGemmEx(blas,ta ? CUBLAS_OP_T : CUBLAS_OP_N,tb ? CUBLAS_OP_T : CUBLAS_OP_N,
+                           a,b,k,&one,x,CUDA_R_16BF,ta ? k : a,y,CUDA_R_16BF,tb ? b : k,
+                           &beta,out,CUDA_R_32F,a,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
+    }
+
+    int tune() {
+        require(bf16 && rank && !graph && !tuning.lt, "Tune BF16 LoRA once before capture");
+        tuning.prepare();
+        // Only temporary buffers are overwritten. No optimizer steps are taken.
+        Buffer<float> out;
+        size_t largest = std::max(input16.capacity,dy16.capacity);
+        out.reserve(largest);
+        for (auto& p : params) {
+            auto w = p.tensor;
+            if (!w.low || uintptr_t(w.low)%256) continue;
+            require(p.loaded,"Load weights before tuning");
+            int a=p.count/w.width,b=w.width;
+            if (a%8 || b%8) continue;
+            tuning.choose(true,b,rows,a,w.low,input16.p,out.p,stream,[&] {
+                mixed(true,false,b,rows,a,w.low,input16.p,out.p);
+            });
+            tuning.choose(false,a,rows,b,w.low,dy16.p,out.p,stream,[&] {
+                mixed(false,false,a,rows,b,w.low,dy16.p,out.p,true);
+            });
+        }
+        int selected=0;
+        for (const auto& item : tuning.plans) selected += item.second.selected;
+        return selected;
+    }
+
+    BF* cast(const float* x, BF* dst, int n) {
+        cast_bf16<<<blocks(n),threads,0,stream>>>(x,dst,n);
+        return dst;
+    }
+
+    Tensor linear(Tensor x, Tensor w, bool transient=false, bool output=false, bool accumulate=false) {
+        Tensor y = output ? Tensor{values.take(rows*w.width), logit_grad.p, w.width} : tmp(w.width,transient);
+        // Small trainable adapters stay FP32. All full-training matrices
+        // retain FP32 master weights and reuse one BF16 conversion buffer.
+        if (w.low || (bf16 && !rank)) {
+            int a = x.width, b = w.width;
+            input16.reserve(rows*a);
+            dy16.reserve(rows*b);
+            if (!w.low) weight16.reserve(size_t(a)*b);
+            forward.emplace_back([=] {
+                auto weights = w.low ? w.low : cast(w.x,weight16.p,a*b);
+                mixed(true,false,b,rows,a,weights,cast(x.x,input16.p,rows*a),y.x);
+            });
+            backward.emplace_back([=] {
+                auto dy = cast(y.g,dy16.p,rows*b);
+                if (w.g) mixed(false,true,a,b,rows,cast(x.x,input16.p,rows*a),dy,w.g);
+                auto weights = w.low ? w.low : cast(w.x,weight16.p,a*b);
+                mixed(false,false,a,rows,b,weights,dy,x.g,accumulate);
+            });
+        } else {
+            forward.emplace_back([=] {
+                gemm(true, false, w.width, rows, x.width, w.x, x.x, y.x);
+            });
+            backward.emplace_back([=] {
+                if (w.g) gemm(false, true, x.width, w.width, rows, x.x, y.g, w.g);
+                gemm(false, false, x.width, rows, w.width, w.x, y.g, x.g, accumulate);
+            });
+        }
         return y;
     }
 
@@ -253,19 +364,27 @@ struct Decoder {
     Tensor plus(Tensor y, Tensor x) {
         int n = rows * x.width;
         forward.emplace_back([=] { add<<<blocks(n),threads,0,stream>>>(y.x, x.x, n); });
-        backward.emplace_back([=] { add<<<blocks(n),threads,0,stream>>>(x.g, y.g, n); });
+        // The skip edge writes x.g first. A subsequent RMSNorm reverse adds
+        // its contribution. A LoRA branch instead has just this one edge.
+        backward.emplace_back([=] {
+            check(cudaMemcpyAsync(x.g,y.g,n*sizeof(float),cudaMemcpyDeviceToDevice,stream));
+        });
         return y;
     }
 
-    Tensor project(Tensor x, int out, bool adapt=false) {
-        auto y = linear(x, param(out, x.width));
-        if (!adapt || !rank) return y;
-        auto a = linear(x, param(rank, x.width, true));
-        return plus(y, linear(a, param(out, rank, true))); // LoRA alpha = rank
+    // In reverse order V initializes the attention input gradient, K and Q
+    // add to it. Likewise the up projection runs before the gate. With LoRA,
+    // the low-rank branch runs before the base projection.
+    Tensor project(Tensor x, int out, bool adapt=false, bool transient=false, bool accumulate=false) {
+        bool lora = adapt && rank;
+        auto y = linear(x, param(out, x.width), transient, false, accumulate || lora);
+        if (!lora) return y;
+        auto a = linear(x, param(rank, x.width, true), false, false, accumulate);
+        return plus(y, linear(a, param(out, rank, true),true)); // LoRA alpha = rank
     }
 
-    Tensor norm(Tensor x) {
-        auto w = param(1, h), y = tmp(h);
+    Tensor norm(Tensor x, bool transient=false) {
+        auto w = param(1, h, false, true), y = tmp(h,transient);
         forward.emplace_back([=] {
             rms<false><<<rows,threads,0,stream>>>(x.x, w.x, y.x, nullptr, nullptr, nullptr, h, eps);
         });
@@ -289,20 +408,33 @@ struct Decoder {
     }
 
     Tensor attention(Tensor input) {
-        auto q = pack(project(input, h, true), heads, true);
-        auto k = pack(project(input, kv*d), kv, true);
-        auto val = pack(project(input, kv*d, true), kv, false);
-        auto p = tmp(heads*time), context = tmp(h), y = tmp(h);
+        auto q = pack(project(input, h, true,true,true), heads, true);
+        auto k = pack(project(input, kv*d,false,true,true), kv, true);
+        auto val = pack(project(input, kv*d, true,true), kv, false);
+        auto p = tmp(flash ? heads : heads*time), context = tmp(h,!flash), y = tmp(h,rank!=0);
         int groups = batch * heads, n = rows*h;
         float factor = 1.f / std::sqrt(float(d));
         forward.emplace_back([=] {
-            gemm(true,false,time,time,d,k.x,q.x,p.x,false,groups);
-            causal<false><<<rows*heads,threads,0,stream>>>(p.x,nullptr,time,factor);
-            gemm(false,false,d,time,time,val.x,p.x,context.x,false,groups);
+            if (flash) {
+                flash_forward<<<blocks(rows*heads*32),threads,0,stream>>>(
+                    pair64(q.x),pair64(k.x),pair64(val.x),pair64(context.x),p.x,time,rows*heads);
+            } else {
+                gemm(true,false,time,time,d,k.x,q.x,p.x,false,groups);
+                causal<false><<<rows*heads,threads,0,stream>>>(p.x,nullptr,time,factor);
+                gemm(false,false,d,time,time,val.x,p.x,context.x,false,groups);
+            }
             layout<true><<<blocks(n),threads,0,stream>>>(y.x,context.x,n,heads,heads,time,d,nullptr);
         });
         backward.emplace_back([=] {
             layout<false><<<blocks(n),threads,0,stream>>>(y.g,context.g,n,heads,heads,time,d,nullptr);
+            if (flash) {
+                int grid = blocks(rows*heads*32);
+                flash_dq<<<grid,threads,0,stream>>>(pair64(q.x),pair64(k.x),pair64(val.x),
+                    pair64(context.x),pair64(context.g),p.x,p.g,pair64(q.g),time,rows*heads);
+                flash_dkv<<<grid,threads,0,stream>>>(pair64(q.x),pair64(k.x),pair64(val.x),
+                    pair64(context.g),p.x,p.g,pair64(k.g),pair64(val.g),time,rows*heads);
+                return;
+            }
             gemm(false,true,d,time,time,context.g,p.x,val.g,false,groups);
             gemm(true,false,time,time,d,val.x,context.g,p.g,false,groups);
             causal<true><<<rows*heads,threads,0,stream>>>(p.x,p.g,time,factor);
@@ -313,7 +445,7 @@ struct Decoder {
     }
 
     Tensor mlp(Tensor input) {
-        auto gate = project(input, ff), up = project(input, ff), product = tmp(ff);
+        auto gate = project(input, ff,false,false,true), up = project(input, ff), product = tmp(ff,rank!=0);
         int n = rows * ff;
         forward.emplace_back([=] {
             swiglu<false><<<blocks(n),threads,0,stream>>>(gate.x,up.x,product.x,nullptr,nullptr,nullptr,n);
@@ -334,13 +466,25 @@ struct Decoder {
                 int64_t(batch)*time <= 65536 && int64_t(heads)*time < INT_MAX &&
                 int64_t(batch)*time*vocab < INT_MAX && frozen>=0 && train>0 &&
                 (rank==0 || frozen>0) && start>=0, "Invalid decoder shape");
+        bf16=shape[9]!=0; flash=shape[10]!=0;
+        const bool tied = shape[11]!=0;
+        checkpoint = shape[12]!=0;
         rows=batch*time; d=h/heads; lr=rate; wd=decay; eps=epsilon; replay=capture; updates=start;
+        require(!flash || d==64, "Flash attention needs head dimension 64");
         require(lr>0 && wd>=0 && eps>0 && std::isfinite(eps+lr+wd), "Invalid optimizer or epsilon");
         check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         check(cublasCreate(&blas));
         check(cublasSetStream(blas, stream));
-        check(cublasSetMathMode(blas, CUBLAS_PEDANTIC_MATH));
-        base.reserve(frozen);
+        check(cublasSetMathMode(blas, bf16 ? CUBLAS_DEFAULT_MATH : CUBLAS_PEDANTIC_MATH));
+        if (bf16) {
+            int device, major;
+            check(cudaGetDevice(&device));
+            check(cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,device));
+            require(major>=8,"BF16 requires compute capability 8.0 or later");
+            frozen16.reserve(frozen);
+        } else base.reserve(frozen);
+        carry.reserve(rows*h);
+        logit_grad.reserve(rows*vocab);
         trainable.reserve(train);
         derivative.reserve(train);
         m.reserve(train); v.reserve(train);
@@ -351,19 +495,25 @@ struct Decoder {
         check(cudaMemcpyAsync(rope.p,rotary,time*d*sizeof(float),cudaMemcpyHostToDevice,stream));
         check(cudaMemcpyAsync(step.p,&start,sizeof(int),cudaMemcpyHostToDevice,stream));
         check(cudaStreamSynchronize(stream));
-        auto table=param(vocab,h), input=tmp(h);
+        auto table=param(vocab,h);
+        Tensor input{values.take(rows*h),carry.p,h};
         int n=rows*h;
-        forward.emplace_back([=] { embed<false><<<blocks(n),threads,0,stream>>>(tokens.p,table.x,input.x,n,h); });
+        if (table.low) forward.emplace_back([=] {
+            gather_bf16<<<blocks(n),threads,0,stream>>>(tokens.p,table.low,input.x,n,h);
+        });
+        else forward.emplace_back([=] { embed<false><<<blocks(n),threads,0,stream>>>(tokens.p,table.x,input.x,n,h); });
         if (!rank) backward.emplace_back([=] {
+            if (!tied) check(cudaMemsetAsync(table.g,0,size_t(vocab)*h*sizeof(float),stream));
             embed<true><<<blocks(n),threads,0,stream>>>(tokens.p,table.g,input.g,n,h);
         });
         auto x = input;
         for (int i=0;i<depth;++i) {
+            size_t begin=forward.size();
             x=plus(attention(norm(x)),x);
-            x=plus(mlp(norm(x)),x);
+            x=boundary(plus(mlp(norm(x,rank!=0)),x),begin);
         }
-        auto final=norm(x);
-        logits=linear(final,table);
+        auto final=norm(x,rank!=0);
+        logits=linear(final,tied ? table : param(vocab,h),false,true);
         require(train_count==train && frozen_count==frozen, "Unused weights");
     }
 
@@ -371,7 +521,7 @@ struct Decoder {
         for (auto& f : forward) f();
         // Matrix gradients overwrite their buffers. Tied embedding scatter runs
         // after the output GEMM. Only RMSNorm needs explicit parameter clears.
-        if (training) grads.zero(stream);
+        if (training) check(cudaMemsetAsync(carry.p,0,rows*h*sizeof(float),stream));
         cross_entropy<<<rows,threads,0,stream>>>(logits.x,tokens.p+rows,vocab,
             training ? logits.g : nullptr,loss.p,training ? step.p : nullptr,scale.p,lr);
         if (training) {
@@ -418,7 +568,7 @@ struct Decoder {
 };
 } // namespace
 
-API const char* lm_create(void** out,const int* shape,int frozen,int train,const float* rotary,
+API const char* lm_create_v2(void** out,const int* shape,int frozen,int train,const float* rotary,
                           float eps,float lr,float wd,int graph,int start) {
     return guarded([&] {
         auto e=std::make_unique<Decoder>();
@@ -426,19 +576,24 @@ API const char* lm_create(void** out,const int* shape,int frozen,int train,const
         *out=e.release();
     });
 }
-API const char* lm_tensor(void* handle,int idx,float* data,int n,int read) {
+API const char* lm_tensor_v2(void* handle,int idx,void* data,int n,int read,int bytes) {
     return guarded([&] {
         auto& e=*static_cast<Decoder*>(handle);
-        float* device;
+        void* device;
+        int element=sizeof(float);
         if (idx<0) {
             require((idx==-1 || idx==-2) && n==e.train_count, "Invalid moment buffer");
             device=idx==-1 ? e.m.p : e.v.p;
         } else {
             auto& p=e.params.at(idx);
             require(p.count==n && (!read || p.loaded), "Unexpected parameter size or missing weights");
-            device=p.tensor.x;
+            if (p.tensor.low) {
+                device=p.tensor.low;
+                element=sizeof(BF);
+            } else device=p.tensor.x;
         }
-        check(cudaMemcpyAsync(read ? data : device, read ? device : data, size_t(n)*sizeof(float),
+        require(element==bytes,"Mismatched tensor dtype");
+        check(cudaMemcpyAsync(read ? data : device, read ? device : data, size_t(n)*element,
                               read ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice,e.stream));
         check(cudaStreamSynchronize(e.stream));
         if (!read && idx>=0) e.params[idx].loaded=true;
@@ -446,5 +601,8 @@ API const char* lm_tensor(void* handle,int idx,float* data,int n,int read) {
 }
 API const char* lm_batch(void* handle,const int* input,int train,float* loss,float* last) {
     return guarded([&] { static_cast<Decoder*>(handle)->process(input,train,loss,last); });
+}
+API const char* lm_tune(void* handle,int* selected) {
+    return guarded([&] { *selected=static_cast<Decoder*>(handle)->tune(); });
 }
 API void lm_close(void* handle) { delete static_cast<Decoder*>(handle); }

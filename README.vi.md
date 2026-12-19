@@ -10,7 +10,7 @@ Mỗi lần chạy có một thư mục riêng chứa cấu hình, số liệu v
 
 | Phiên bản | Phạm vi |
 | --- | --- |
-| [Swage Native](native/README.md) | [Huấn luyện mô hình ngôn ngữ hoặc fine-tune bằng LoRA](native/LLM.md) trên GPU NVIDIA mà không cần PyTorch. Hỗ trợ cả mạng phân loại. [Xem kết quả đo](SWAGE-BENCH.md#language-models). |
+| [Swage Native](native/README.md) | [Huấn luyện mô hình ngôn ngữ hoặc fine-tune bằng LoRA](native/LLM.md) trên GPU NVIDIA mà không cần PyTorch. Hỗ trợ [BF16 và FlashAttention](native/LLM.md#bf16-and-flashattention) cùng mạng phân loại. [Xem kết quả đo](SWAGE-BENCH.md#bf16-and-flashattention). |
 | [Swage v0.3.0](#chạy-thử) | Dùng PyTorch để [phân loại CSV](README.md#train-on-csv-data), [fine-tune mô hình ngôn ngữ với LoRA](README.md#lora-and-language-models) hoặc huấn luyện mô hình riêng. |
 
 > [!NOTE]

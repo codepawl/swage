@@ -5,6 +5,7 @@ import json
 import math
 from pathlib import Path
 import shutil
+from time import perf_counter
 
 import numpy as np
 from safetensors import safe_open
@@ -91,10 +92,14 @@ def restore(path, engine):
 def fit(a):
     if a.epochs <= 0 or a.length <= 0 or a.batch <= 0 or a.seed < 0:
         raise ValueError("Use positive epochs, length and batch, and a nonnegative seed")
+    if a.tune and not (a.bf16 and a.rank > 0):
+        raise ValueError("--tune requires --bf16 and a positive --rank")
     if a.scratch and a.rank:
         raise ValueError("Training from scratch requires full updates")
     cfg = read_config(a.base)
-    shape(cfg, a.batch, a.length, a.rank)
+    dims = shape(cfg, a.batch, a.length, a.rank)
+    if a.flash and dims[2] // dims[3] != 64:
+        raise ValueError("Flash attention requires head dimension 64")
     eos = cfg["eos_token_id"]
     if type(eos) is not int or not 0 <= eos < cfg["vocab_size"]:
         raise ValueError("Expected one EOS token ID")
@@ -109,6 +114,10 @@ def fit(a):
         files.append(a.base / "model.safetensors")
     sig = dict(files=list(map(fingerprint, files)), scratch=a.scratch, rank=a.rank,
                seed=a.seed, lr=a.lr, wd=a.wd, batch=a.batch, length=a.length, graph=not a.no_graph)
+    if a.bf16 or a.flash:
+        sig.update(bf16=a.bf16, flash=a.flash, tune=a.tune)
+    if a.checkpoint_blocks:
+        sig["checkpoint_blocks"] = True
     signature = json.dumps(sig, sort_keys=True)
     path = a.output / "last.safetensors"
     step, history = 0, []
@@ -123,9 +132,14 @@ def fit(a):
     else:
         a.output.mkdir(parents=True, exist_ok=False)
     with Decoder(cfg, a.batch, a.length, base=None if a.scratch else a.base, rank=a.rank,
-                 lr=a.lr, wd=a.wd, graph=not a.no_graph, step=step, seed=a.seed) as engine:
+                 lr=a.lr, wd=a.wd, graph=not a.no_graph, step=step, seed=a.seed,
+                 bf16=a.bf16, flash=a.flash, checkpoint_blocks=a.checkpoint_blocks) as engine:
         if a.resume:
             restore(path, engine)
+        if a.tune:
+            started = perf_counter()
+            plans = engine.tune()
+            print(json.dumps(dict(selected_plans=plans, tuning_seconds=perf_counter()-started)), flush=True)
         before = epoch(engine, valid, range(len(valid)), False)
         print(json.dumps(dict(step=step, trainable=engine.count, initial_valid_loss=before)), flush=True)
         best = min((r["valid_loss"] for r in history), default=math.inf)
@@ -139,6 +153,8 @@ def fit(a):
                     shutil.copyfile(a.base / "tokenizer.json", a.output / "best/tokenizer.json")
                 best = val
             row = dict(epoch=i, step=engine.step, train_loss=loss, valid_loss=val, best_loss=best)
+            if a.bf16 or a.flash:
+                row.update(bf16=a.bf16, flash=a.flash, tune=a.tune)
             history.append(row)
             checkpoint(path, engine, signature, history)
             tmp = a.output / "metrics.tmp"
@@ -155,6 +171,11 @@ def parser():
     p.add_argument("--rank", type=int, default=0, help="Positive rank enables LoRA on Q and V")
     p.add_argument("--base-id", help="Base identifier for the exported adapter metadata")
     p.add_argument("--resume", action="store_true")
+    p.add_argument("--bf16", action="store_true", help="BF16 matrix products with FP32 accumulation")
+    p.add_argument("--tune", action="store_true", help="Profile cuBLASLt kernels once before BF16 LoRA")
+    p.add_argument("--flash", action="store_true", help="Tiled causal attention for head dimension 64")
+    p.add_argument("--checkpoint-blocks", action="store_true",
+                   help="Recompute each block during backward to save activation memory")
     p.add_argument("--no-graph", action="store_true")
     p.add_argument("--epochs", type=int, default=1)
     p.add_argument("--length", type=int, default=64)

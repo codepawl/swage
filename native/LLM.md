@@ -10,9 +10,9 @@ Swage runs the decoder, backward pass and AdamW update in C++ and CUDA. It uses 
 
 The source preview targets a single NVIDIA GPU. We tested Windows x64, CUDA Toolkit 13.5, Visual Studio 2026 with C++ tools, Python 3.13 and an RTX 3060 with 12 GB. The v0.3.0 wheel uses the separate PyTorch backend.
 
-The decoder supports bias-free Llama models with tied embeddings, standard split-half RoPE, RMSNorm, SiLU, causal attention and grouped key/value heads. It expects one `model.safetensors` file and zero dropout. Qwen3.5, GGUF, quantized training, sharded checkpoints and distributed execution are outside this preview.
+The decoder supports bias-free Llama models with tied or separate output embeddings. It uses standard split-half RoPE, RMSNorm, SiLU and grouped key/value heads. It expects one `model.safetensors` file and zero dropout. Qwen3.5, GGUF, quantized training, sharded checkpoints and distributed execution are outside this preview.
 
-BF16 checkpoint tensors expand to FP32. Full training needs about 16 bytes per parameter for weights, gradients and optimizer moments, before activations and workspaces. LoRA retains FP32 base weights. Attention memory grows quadratically with sequence length. Start with short sequences.
+By default, BF16 checkpoint tensors expand to FP32. Full training needs about 16 bytes per parameter for weights, gradients and optimizer moments, before activations and workspaces. Use [BF16 and FlashAttention](#bf16-and-flashattention) to reduce memory for LoRA. Start with short sequences.
 
 ## Run a first experiment
 
@@ -77,6 +77,39 @@ uv @uvArgs native/train_lm.py data/words @pairs data/scratch --scratch --epochs 
 
 For [SmolLM2-1.7B](https://huggingface.co/HuggingFaceTB/SmolLM2-1.7B/tree/effd688a12921b4cc83e3312b6feb579f70f9c71), use its own three files. We tested `--length 32 --batch 1 --rank 4 --lr 0.0001`. Full training at that size exceeds the test GPU's memory.
 
+## BF16 and FlashAttention
+
+Rebuild `native/build.ps1` after updating an existing checkout. The decoder library interface has changed. Python reports a rebuild error if the old DLL is still present.
+
+| Option | What changes |
+| --- | --- |
+| `--bf16` | Use BF16 inputs for large matrix products and FP32 accumulation on NVIDIA GPUs with compute capability 8.0 or higher. |
+| `--flash` | Use Swage's tiled implementation of the FlashAttention algorithm for causal attention with 64 channels per head. |
+| `--checkpoint-blocks` | Keep block boundaries and recompute internal activations during backward. This saves GPU memory at the cost of another forward pass through each block. |
+| `--tune` | Benchmark cuBLASLt projection kernels on the local GPU before BF16 LoRA training. |
+
+The default is FP32 with dense attention. You can enable BF16 and FlashAttention independently. In LoRA mode, frozen matrices stay in BF16 and normalization scales, adapters, accumulated gradients and AdamW state stay in FP32. Full training preserves the FP32 master weights. It uses conversion buffers, so BF16 can increase memory for full updates.
+
+The [CUDA attention kernel](flash.cuh) processes eight keys at a time using an online softmax. It retains row log-normalizers and reconstructs probabilities during backward. The attention arithmetic stays in FP32. Swage also reuses scratch gradients between decoder blocks. Dense attention still stores a quadratic score matrix. Sequence length affects speed and memory on both paths.
+
+For short 32-token runs, try `--bf16 --flash`. At 128 tokens, dense attention with `--bf16 --tune` gave the highest warm throughput on both tested models.
+
+For a memory-constrained run, try `--bf16 --checkpoint-blocks` and measure with and without `--flash`. Block checkpointing operates in GPU memory. The separate `last.safetensors` file handles restarts.
+
+### Tune a larger adapter
+
+The example below assumes the same PowerShell setup and JSONL files as the first experiment. Supply a local [SmolLM2-1.7B](https://huggingface.co/HuggingFaceTB/SmolLM2-1.7B/tree/effd688a12921b4cc83e3312b6feb579f70f9c71) directory with the same three filenames as the 135M model.
+
+```powershell
+uv @uvArgs native/train_lm.py data/SmolLM2-1.7B @pairs data/large --base-id HuggingFaceTB/SmolLM2-1.7B --rank 4 --length 32 --lr 0.0001 --bf16 --flash --tune
+```
+
+We also tested [TinyLlama-1.1B-Chat-v1.0](https://huggingface.co/TinyLlama/TinyLlama-1.1B-Chat-v1.0/tree/fe8a4ea1ffedaf415f4da2f062534de366a451e6). Change both the directory and `--base-id` when switching models.
+
+Tuning uses an 8 MiB workspace plus temporary buffers. It runs once per process without updating weights. The first JSON record reports the selection time and the number of selected plans. Tuning can cost more than it saves on short runs. Keep the same flags when resuming. Tuning runs again after restart and can select different kernels.
+
+[See the BF16 benchmarks](../SWAGE-BENCH.md#bf16-and-flashattention) for measured times, loss changes and GPU memory. Validate on your own data before committing to a longer run.
+
 ## Use your own data
 
 Each line in a UTF-8 JSONL file contains one of these records.
@@ -99,7 +132,7 @@ The trainer shuffles examples by epoch and masks unused rows of the last minibat
 | `best/` with full training | Model weights, configuration and tokenizer from the lowest validation loss |
 | `best/` with LoRA | PEFT adapter weights and configuration. Reload with the original base revision. |
 
-Only the optional comparison and export verification scripts require PyTorch. [The results](../results/swage-lm-validation.json) include both the native loss and the loss after a separate Transformers or PEFT reload.
+Only the optional comparison and export verification scripts require PyTorch. For mixed precision or FlashAttention, the verification script reloads both exports in FP32 and reports the original training loss separately. [The results](../results/swage-lm-validation.json) include both the native loss and the loss after a separate Transformers or PEFT reload.
 
 ## Reproduce the comparisons
 
@@ -113,4 +146,22 @@ $ref = @('run','--no-project','--python','3.13','--with-requirements','native/re
 uv @ref native/check_lm_export.py data/tuned data/words/valid.jsonl --base $base --length 32 --batch 2
 uv @ref native/compare_lm.py $base results/local-lm.json --base-revision $rev
 uv @ref native/compare_lm.py data/SmolLM2-1.7B results/local-large.json --base-revision effd688a12921b4cc83e3312b6feb579f70f9c71 --ranks 4 --steps 8 --length 32 --rounds 2
+```
+
+### Reproduce the BF16 benchmarks
+
+The following commands use the reference environment above. Set `$small` to the TinyLlama-1.1B-Chat-v1.0 directory and `$large` to SmolLM2-1.7B. The [published result files](../SWAGE-BENCH.md#bf16-and-flashattention) record the original model revisions. Choose new output paths each time.
+
+```powershell
+$small = 'data/TinyLlama-1.1B-Chat-v1.0'
+$large = 'data/SmolLM2-1.7B'
+$common = @('--bf16','--ranks','4','--loss-tolerance','0.1','--rounds','2')
+$short = @('--length','32','--steps','20','--engines','torch_graph','native_flash_tuned','native_flash','native_graph')
+$long = @('--engines','torch_graph','native_flash_tuned','native_tuned')
+uv @ref native/compare_lm.py $small results/small32.json @common @short torch accelerate fabric
+uv @ref native/compare_lm.py $large results/large32.json @common @short
+uv @ref native/compare_lm.py $small results/small128.json @common --length 128 --steps 12 @long
+uv @ref native/compare_lm.py $large results/large128.json @common --length 128 --steps 12 @long
+uv @ref native/compare_lm.py $large results/large512.json @common --length 512 --steps 8 @long
+uv @ref native/compare_lm.py $large results/checkpoint.json @common --length 512 --steps 8 --engines torch_graph native_flash_checkpoint_tuned native_checkpoint_tuned
 ```

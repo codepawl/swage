@@ -1,0 +1,151 @@
+{
+  "data": "native/lm_example.py",
+  "train_rows": 12,
+  "valid_rows": 4,
+  "seed": 42,
+  "length": 32,
+  "training_torch": false,
+  "runs": [
+    {
+      "model": "SmolLM2-135M",
+      "output": "bf16-full",
+      "args": "--lr 0.000001 --batch 2 --bf16 --flash",
+      "history": [
+        {
+          "step": 0,
+          "trainable": 134515008,
+          "initial_valid_loss": 4.010764303115698
+        },
+        {
+          "epoch": 1,
+          "step": 6,
+          "train_loss": 4.326171102002263,
+          "valid_loss": 4.012217856370485,
+          "best_loss": 4.012217856370485,
+          "bf16": true,
+          "flash": true,
+          "tune": false
+        }
+      ]
+    },
+    {
+      "model": "SmolLM2-1.7B",
+      "output": "bf16-large",
+      "args": "--rank 4 --lr 0.0001 --bf16 --flash --tune",
+      "history": [
+        {
+          "selected_plans": 5,
+          "tuning_seconds": 0.335735599976033
+        },
+        {
+          "step": 0,
+          "trainable": 786432,
+          "initial_valid_loss": 2.0316695102777045
+        },
+        {
+          "epoch": 1,
+          "step": 12,
+          "train_loss": 2.0137874420952837,
+          "valid_loss": 1.8019700625624795,
+          "best_loss": 1.8019700625624795,
+          "bf16": true,
+          "flash": true,
+          "tune": true
+        }
+      ]
+    },
+    {
+      "model": "TinyLlama-1.1B-Chat-v1.0",
+      "output": "bf16-tiny",
+      "args": "--base-id TinyLlama/TinyLlama-1.1B-Chat-v1.0 --rank 4 --lr 0.0001 --bf16 --flash --tune",
+      "history": [
+        {
+          "selected_plans": 7,
+          "tuning_seconds": 0.24269340001046658
+        },
+        {
+          "step": 0,
+          "trainable": 563200,
+          "initial_valid_loss": 3.070164869703791
+        },
+        {
+          "epoch": 1,
+          "step": 12,
+          "train_loss": 2.7700956728053736,
+          "valid_loss": 2.651444128495367,
+          "best_loss": 2.651444128495367,
+          "bf16": true,
+          "flash": true,
+          "tune": true
+        }
+      ]
+    }
+  ],
+  "reloads": [
+    {
+      "run": "bf16-full",
+      "adapter": false,
+      "targets": 13,
+      "native": 3.673344061924861,
+      "training_precision_loss": 4.012217856370485,
+      "reference": 3.673344685481145,
+      "absolute_error": 6.235562839407294e-07
+    },
+    {
+      "run": "bf16-large",
+      "adapter": true,
+      "targets": 13,
+      "native": 1.806862160581379,
+      "training_precision_loss": 1.8019700625624795,
+      "reference": 1.8068627210763784,
+      "absolute_error": 5.60494999302108e-07
+    },
+    {
+      "run": "bf16-tiny",
+      "adapter": true,
+      "targets": 17,
+      "native": 2.647294265437214,
+      "training_precision_loss": 2.651444128495367,
+      "reference": 2.647295166464413,
+      "absolute_error": 9.010271990739227e-07
+    }
+  ],
+  "resume_check": {
+    "model": "SmolLM2-135M",
+    "args": "--bf16 --flash --checkpoint-blocks --rank 4 --batch 2 --length 32 --lr 0.0003",
+    "start": [
+      {
+        "step": 0,
+        "trainable": 230400,
+        "initial_valid_loss": 4.010764303115698
+      },
+      {
+        "epoch": 1,
+        "step": 6,
+        "train_loss": 4.248620726854393,
+        "valid_loss": 3.8160847906882944,
+        "best_loss": 3.8160847906882944,
+        "bf16": true,
+        "flash": true,
+        "tune": false
+      }
+    ],
+    "resume": [
+      {
+        "step": 6,
+        "trainable": 230400,
+        "initial_valid_loss": 3.8160847906882944
+      },
+      {
+        "epoch": 2,
+        "step": 12,
+        "train_loss": 3.978439931218561,
+        "valid_loss": 3.49850056721614,
+        "best_loss": 3.49850056721614,
+        "bf16": true,
+        "flash": true,
+        "tune": false
+      }
+    ]
+  }
+}

@@ -10,7 +10,7 @@ Each run has its own directory with the settings, metrics and checkpoints. Choos
 
 | Engine | Use it for |
 | --- | --- |
-| [Swage Native](native/README.md) | [Train a language model or fine-tune with LoRA](native/LLM.md) on NVIDIA GPUs without PyTorch. Also supports dense classifiers. [View measurements](SWAGE-BENCH.md#language-models). |
+| [Swage Native](native/README.md) | [Train a language model or fine-tune with LoRA](native/LLM.md) on NVIDIA GPUs without PyTorch. Supports [BF16 and FlashAttention](native/LLM.md#bf16-and-flashattention) and dense classifiers. [View measurements](SWAGE-BENCH.md#bf16-and-flashattention). |
 | [Swage v0.3.0](#quick-start) | Use the PyTorch trainer for [CSV data](#train-on-csv-data), [language models and LoRA](#lora-and-language-models) or your own model and loss function. |
 
 > [!NOTE]
