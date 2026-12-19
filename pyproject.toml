@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "swage-train"
+version = "0.1.0"
+description = "Single-device PyTorch training loops with weighted microbatches and optional CUDA replay"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["torch>=2.11", "numpy"]
+license = "MIT"
+authors = [{name = "CodePawl"}]
+classifiers = ["Development Status :: 3 - Alpha"]
+
+[project.scripts]
+swage = "swage.__main__:main"
+
+[project.urls]
+Repository = "https://github.com/codepawl/swage"
+Releases = "https://github.com/codepawl/swage/releases"
+Issues = "https://github.com/codepawl/swage/issues"
+
+[project.optional-dependencies]
+benchmark = ["torchvision==0.26.0", "accelerate==1.16.0", "lightning-fabric==2.6.1", "transformers==5.18.0", "peft==0.22.0"]
+
+[tool.setuptools]
+packages = ["swage"]
+package-dir = {"" = "src"}

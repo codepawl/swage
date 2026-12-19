@@ -1,0 +1,61 @@
+# Swage benchmark
+
+Measured on 2026-12-19 on one Windows desktop with an RTX 3060. These measurements characterize update loops. They do not estimate time to useful accuracy, full data loading, inference or distributed training.
+
+## What changed
+
+The eager loop accepts an arbitrary scalar PyTorch loss. The replay loop captures forward, backward and fused AdamW together. The first three updates warm up on a side stream. There is no host loss read at each step. A direct PyTorch graph produced similar performance, so the measured benefit comes primarily from graph capture.
+
+## Strict comparison
+
+Median elapsed seconds over five rotations of 96 updates. The timer begins before optimizer construction and framework wrapping. It includes warmup, capture and the final device synchronization. Each method occupied every position once. All 100 trials matched the untimed PyTorch reference exactly on all 96 losses, final parameters and buffers, AdamW counters and both moment tensors. [Raw measurements](results/swage-strict.json).
+
+| Model | PyTorch | Accelerate | Fabric | Swage Loop | Swage Replay |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Causal decoder | 0.7263134000240825 | 0.7601725999847986 | 0.7102261999971233 | 0.7315341000212356 | 0.3749132999801077 |
+| BERT LoRA | 0.8175487000262365 | 0.8851905000046827 | 0.827954700042028 | 0.8021344000007957 | 0.31665629998315126 |
+| ResNet-18 | 1.0335802999907173 | 1.0394204999902286 | 1.0261280999984592 | 1.024889299995266 | 0.984023500001058 |
+| Audio CNN | 0.18193319998681545 | 0.2445991999702528 | 0.19236809998983517 | 0.1756094999727793 | 0.16304940002737567 |
+
+These are fixed-shape, device-resident FP32 microbenchmarks. There is no dropout, scheduler, gradient clipping, metric synchronization between individual steps or data transfer pipeline. The benchmark instantiates Accelerate and Fabric once outside the timer. It excludes library imports, model construction, transfer of model and batches, and hashing. Each trial clones the same initial model and resets the optimizer and RNG. Eight synthetic batches cycle in order. We time the first five updates separately and also retain throughput after those steps. No pretrained weights were loaded.
+
+## Direct graph control
+
+Median seconds over four alternating rotations of 96 steps. The [native control](scripts/bench_swage.py) implements static input copies, three warmup updates, capture and replay with the same optimizer. All 32 runs matched the eager reference. [Raw measurements](results/swage-paired.json).
+
+| Model | PyTorch graph | Swage Replay |
+| --- | ---: | ---: |
+| Causal decoder | 0.37694730001385324 | 0.3770004499820061 |
+| BERT LoRA | 0.31629769995925017 | 0.31207949997042306 |
+| ResNet-18 | 0.979125150013715 | 0.9857992500183173 |
+| Audio CNN | 0.15910710001480766 | 0.15853049998986535 |
+
+Swage was slightly slower on the causal decoder and ResNet-18 and slightly faster on BERT LoRA and audio. Differences of this size on a shared desktop do not establish a speed ranking. Use replay when fixed shapes and optimizer settings permit. Keep the eager loop when inputs or learning rates vary.
+
+## Workloads and memory
+
+The language decoder uses a causal mask, four transformer blocks and a next-token loss. The BERT classifier tunes rank-eight PEFT adapters on query and value plus its classification head. ResNet-18 uses ten classes. The one-dimensional CNN classifies synthetic waveforms into twelve classes. All except BERT train every parameter.
+
+| Model | Input | Parameters | Tuned | PyTorch bytes | Replay bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Causal decoder | 8 x 96 | 1331712 | 1331712 | 57058816 | 57029120 |
+| BERT LoRA | 8 x 96 | 1155208 | 16900 | 25563648 | 26707968 |
+| ResNet-18 | 8 x 3 x 64 x 64 | 11181642 | 11181642 | 196774400 | 195418112 |
+| Audio CNN | 16 x 1 x 4096 | 146092 | 146092 | 13323776 | 13540352 |
+
+Memory columns show median extra PyTorch allocation in bytes from immediately before moving a cloned model to the device through its last update. CUDA context, driver memory, cached allocator reservations and the resident inputs are outside this delta. The first graph grew persistent device allocation on the causal task. Reusing the same side stream stabilized subsequent measurements. The JSON retains absolute peak and starting allocation. Replay uses more incremental memory on BERT and audio.
+
+## Experiments that changed the protocol
+
+- The [ten-step smoke run](results/swage-smoke.json) passed 20 of 20 trials. Replay took longer than direct eager PyTorch on BERT, ResNet-18 and audio.
+- The [first 96-step run](results/swage-matrix.json) passed 97 of 100 trials. The causal task diverged in Replay rounds two and five and Fabric round five. Its first differing loss was at step 21, 64 and 9 respectively. We exclude those series from speed claims. The peak increased after new side streams, so that run cannot support cross-engine memory comparisons.
+- The strict repeat required deterministic algorithms, set CUBLAS_WORKSPACE_CONFIG to `:4096:8`, reused a stream and recorded incremental bytes. These changes were made together. The strict causal baseline was slower than the prior baseline. We cannot identify a single cause for the earlier differences.
+- The [PyTorch CUDA Graphs guidance](https://docs.pytorch.org/docs/2.11/notes/cuda.html#cuda-graphs) informed stream handling, static storage and capture restrictions. The measurements are specific to the installed stack recorded below and in each JSON file.
+
+torch 2.11.0+cu128, cuda 12.8, accelerate 1.16.0, fabric 2.6.1, transformers 5.18.0, peft 0.22.0, torchvision 0.26.0+cu128.
+
+## Reproduction
+
+See [setup](README.md). The original smoke used `-Steps 10 -Rounds 1` and the failed matrix used `-Steps 96 -Rounds 5`, both without `-Strict`. Use fresh result names. The first two files predate the optional stream parameter and additional memory fields.
+
+The archived benchmark files use the release name for the framework and eager engine. All numerical data, reference digests, errors and run order are unchanged.
