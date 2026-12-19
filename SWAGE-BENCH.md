@@ -1,6 +1,47 @@
 # Swage benchmark
 
-Measured on 2026-12-19 on one Windows desktop with an RTX 3060. These measurements cover the native training epoch and the PyTorch update loop. They do not estimate time to useful accuracy, full data loading, inference or distributed training.
+Measured on 2026-12-19 on one Windows desktop with an RTX 3060. The measurements cover language model updates, native classifier epochs and low-level PyTorch training loops. They do not estimate time to useful accuracy, full data loading, inference or distributed training.
+
+## Language models
+
+Swage Native runs the decoder in C++ and CUDA without PyTorch. The reference engines use Transformers 5.18.0 with PyTorch 2.11.0+cu128, SDPA and PEFT 0.22.0 for LoRA. Accelerate 1.16.0 and Lightning Fabric 2.6.1 wrap the same eager model and optimizer. We also measured a direct PyTorch CUDA Graph and uncaptured Swage.
+
+### Training throughput
+
+Median warm throughput in input tokens per second on one RTX 3060. Higher is faster. Compare engines within one column. Each column has its own model, update type and sequence length.
+
+| Engine | SmolLM2-135M full | SmolLM2-135M LoRA | SmolLM2-1.7B LoRA |
+| --- | ---: | ---: | ---: |
+| PyTorch eager | 519.85 | 738.14 | 404.54 |
+| Accelerate | 500.31 | 739.25 | 424.78 |
+| Lightning Fabric | 625.68 | 702.95 | 410.54 |
+| PyTorch CUDA Graph | 1883.62 | 3300.05 | 483.76 |
+| Swage Native | 1773.85 | 2932.45 | 467.42 |
+| Swage Native CUDA Graph | 2073.02 | 3889.64 | 469.73 |
+
+- [135M raw results](results/swage-lm.json) cover six rotations of all engines, 12 updates per trial and 64 input tokens per update. Native graphs led the PyTorch graph in five of six full-training rounds and all six LoRA rounds.
+- [1.7B raw results](results/swage-lm-1.7b.json) cover two opposite engine orders, eight updates per trial and 32 input tokens per update. PyTorch graphs led both rounds. Swage graph throughput was 2.9% lower. Median total time for eight updates was 0.739 s for Swage graphs and 0.622 s for PyTorch graphs. Accelerate and Fabric also finished those eight steps faster than Swage.
+
+Each trial starts from the same pretrained weights and uses FP32, batch size one and fused AdamW. LoRA uses identical rank-4 matrices on query and value projections. Input IDs come from a seeded generator. Each step masks zero to three targets at the start. An absolute loss tolerance of 0.01 applied to each step against eager PyTorch. The largest observed difference was 0.0000019678993830041236.
+
+We divide sequence length by median step time after excluding the first four updates. Timing includes the input copy, forward pass, backward pass, optimizer update and synchronized loss read. Total times include graph capture. Both measures exclude model loading, tokenization, validation and checkpoint writes. The native build uses CUDA 13.5. Library versions and other activity on the shared desktop can affect timing.
+
+These short, single-sequence trials do not measure long-context training, mixed precision or time to a target quality.
+
+### Text training and export checks
+
+[Run records](results/swage-lm-validation.json) cover 12 training examples and four held-out examples from the [formatting task](native/lm_example.py). Only 13 held-out tokens contribute to validation loss. These checks test training and interoperability. They cannot establish language quality.
+
+| Run | Trainable parameters | Initial validation loss | Best validation loss |
+| --- | ---: | ---: | ---: |
+| Random initialization, two layers | 6,636,160 | 10.86134 | 9.61864 |
+| SmolLM2-135M full fine-tuning | 134,515,008 | 4.01358 | 3.67044 |
+| SmolLM2-135M LoRA | 230,400 | 4.01358 | 3.50521 |
+| SmolLM2-1.7B LoRA | 786,432 | 2.03439 | 1.80683 |
+
+Transformers and PEFT reloaded all four exports. The maximum absolute validation loss difference was 0.0000020976249990312112. The 135M adapter run resumed at step six. After step twelve, all 120 adapter tensors and both AdamW moment buffers matched an uninterrupted run exactly.
+
+See the [native language model guide](native/LLM.md) for setup, model revisions and reproduction commands.
 
 ## Native CUDA preview
 

@@ -1,0 +1,225 @@
+"""FP32 Llama training and LoRA without a tensor framework."""
+from __future__ import annotations
+
+import ctypes as ct
+import json
+import math
+from pathlib import Path
+import threading
+
+import numpy as np
+from safetensors import safe_open
+from safetensors.numpy import save_file
+
+from swage_native import _library, _check
+
+
+def shape(config, batch, length, rank):
+    c = config
+    if (c["model_type"] != "llama" or not c.get("tie_word_embeddings")
+            or c.get("hidden_act") != "silu" or c.get("attention_bias") or c.get("mlp_bias")
+            or c.get("rope_scaling") or c.get("rope_interleaved") or c.get("attention_dropout")
+            or c.get("rope_parameters") or c.get("sliding_window")):
+        raise ValueError("Expected bias-free tied Llama with standard RoPE, SiLU and no dropout")
+    h, heads = c["hidden_size"], c["num_attention_heads"]
+    kv = c.get("num_key_value_heads", heads)
+    dims = (batch, length, h, heads, kv, c["intermediate_size"], c["vocab_size"],
+            rank, c["num_hidden_layers"])
+    if any(type(n) is not int or not (0 if i == 7 else 1) <= n <= 2**20 for i, n in enumerate(dims)):
+        raise ValueError("Invalid dimensions")
+    if (h % heads or heads % kv or (h // heads) % 2 or c.get("head_dim", h // heads) != h // heads
+            or length > c["max_position_embeddings"] or batch * length > 65536
+            or dims[-1] > 256 or batch * length * max(h, dims[5], dims[6], length * heads) >= 2**31):
+        raise ValueError("Invalid head grouping, length or tensor size")
+    return dims
+
+
+def specs(dims):
+    """Parameter order matches the CUDA builder. LoRA uses alpha equal to rank."""
+    _, _, h, heads, kv, ff, vocab, rank, depth = dims
+    yield "model.embed_tokens.weight", (vocab, h)
+    for i in range(depth):
+        prefix = f"model.layers.{i}."
+        yield prefix + "input_layernorm.weight", (h,)
+        for name, out in (("q", h), ("k", kv*h//heads), ("v", kv*h//heads), ("o", h)):
+            proj = prefix + f"self_attn.{name}_proj."
+            yield proj + "weight", (out, h)
+            if rank and name in ("q", "v"):
+                yield proj + "lora_A.weight", (rank, h)
+                yield proj + "lora_B.weight", (out, rank)
+        yield prefix + "post_attention_layernorm.weight", (h,)
+        yield prefix + "mlp.gate_proj.weight", (ff, h)
+        yield prefix + "mlp.up_proj.weight", (ff, h)
+        yield prefix + "mlp.down_proj.weight", (h, ff)
+    yield "model.norm.weight", (h,)
+
+
+def initial(name, size, rng, std):
+    if len(size) == 1:
+        return np.ones(size, dtype=np.float32)
+    if ".lora_B." in name:
+        return np.zeros(size, dtype=np.float32)
+    if ".lora_A." in name:
+        return rng.uniform(-1/math.sqrt(size[1]), 1/math.sqrt(size[1]), size).astype(np.float32)
+    return rng.standard_normal(size, dtype=np.float32) * np.float32(std)
+
+
+def read_config(folder):
+    return json.loads((Path(folder) / "config.json").read_text(encoding="utf8"))
+
+
+def _lib():
+    lib = _library()
+    p, i, f = ct.c_void_p, ct.c_int, ct.c_float
+    lib.lm_create.argtypes = [ct.POINTER(p), p, i, i, p, f, f, f, i, i]
+    lib.lm_tensor.argtypes = [p, i, p, i, i]
+    lib.lm_batch.argtypes = [p, p, i, p, p]
+    for fn in (lib.lm_create, lib.lm_tensor, lib.lm_batch):
+        fn.restype = ct.c_char_p
+    lib.lm_close.argtypes = [p]
+    lib.lm_close.restype = None
+    return lib
+
+
+class Decoder:
+    def __init__(self, config, batch, length, *, rank=0, base=None, lr=1e-4, wd=0.01,
+                 graph=True, seed=42, step=0, adapter=None):
+        self._dims = shape(config, batch, length, rank)
+        self._rows = batch * length
+        self._vocab = config["vocab_size"]
+        self._spec = dict(specs(self.dims))
+        self._index = {k: i for i, k in enumerate(self._spec)}
+        self.names = tuple(k for k in self._spec if not rank or ".lora_" in k)
+        self.count = sum(math.prod(self._spec[k]) for k in self.names)
+        frozen = sum(map(math.prod, self._spec.values())) - self.count
+        if max(self.count, frozen) >= 2**31 or type(step) is not int or not 0 <= step < 2**31:
+            raise ValueError("Parameter count or step exceeds native limits")
+        d = self.dims[2] // self.dims[3]
+        theta = config.get("rope_theta", 10000.)
+        if not math.isfinite(theta) or theta <= 0:
+            raise ValueError("Invalid rope_theta")
+        angles = np.outer(np.arange(length), theta ** (-np.arange(0, d, 2, dtype=np.float64) / d))
+        rope = np.concatenate([np.cos(angles), np.sin(angles)], axis=1).astype(np.float32)
+        layout = np.asarray(self.dims, dtype=np.int32)
+        self._owner = threading.get_ident()
+        self._ptr, self._lib = ct.c_void_p(), _lib()
+        self.step = step
+        self._loss = np.empty(self._rows, np.float32)
+        _check(self._lib.lm_create(ct.byref(self._ptr), layout.ctypes.data, frozen, self.count,
+                                   rope.ctypes.data, config["rms_norm_eps"], lr, wd, graph, step))
+        try:
+            self._initialize(config, base, seed, adapter)
+        except BaseException:
+            self.close()
+            raise
+
+    @property
+    def dims(self):
+        return self._dims
+
+    def _initialize(self, config, base, seed, adapter):
+        rng = np.random.default_rng(seed)
+        if base is not None:
+            import ml_dtypes  # Registers BF16 for safetensors.numpy.
+            if read_config(base) != config:
+                raise ValueError("Base configuration mismatch")
+            with safe_open(Path(base) / "model.safetensors", framework="numpy") as f:
+                expected = {k for k in self._spec if ".lora_" not in k}
+                if set(f.keys()) != expected:
+                    raise ValueError("Unexpected base weights or missing tensors")
+                for key in self._spec:
+                    if key in expected:
+                        self.write(key, f.get_tensor(key))
+        for key, size in self._spec.items():
+            if base is None or ".lora_" in key:
+                self.write(key, initial(key, size, rng, config.get("initializer_range", 0.02)))
+        if adapter is not None:
+            if not self.dims[7] or base is None:
+                raise ValueError("Adapters require a base and a positive rank")
+            with safe_open(adapter, framework="numpy") as f:
+                if set(f.keys()) != {"base_model.model." + k for k in self.names}:
+                    raise ValueError("Unexpected adapter targets")
+                for name in self.names:
+                    self.write(name, f.get_tensor("base_model.model." + name))
+
+    def _handle(self):
+        if not self._ptr or self._owner != threading.get_ident():
+            raise RuntimeError("Closed decoder or wrong thread")
+        return self._ptr
+
+    def _transfer(self, name, value=None):
+        index, size = ((name, (self.count,)) if name in (-1, -2)
+                       else (self._index[name], self._spec[name]))
+        buf = (np.empty(size, np.float32) if value is None
+               else np.require(value, dtype=np.float32, requirements=["C", "A"]))
+        if (buf.shape != size or (value is not None and not np.isfinite(buf).all())
+                or (name == -2 and value is not None and (buf < 0).any())):
+            raise ValueError(f"Invalid tensor {name}")
+        _check(self._lib.lm_tensor(self._handle(), index, buf.ctypes.data, buf.size, value is None))
+        if value is None and not np.isfinite(buf).all():
+            raise FloatingPointError(f"Nonfinite tensor {name}")
+        return buf
+
+    def write(self, name, value):
+        self._transfer(name, value)
+
+    def read(self, name):
+        return self._transfer(name)
+
+    def run(self, tokens, targets, *, train=True, last_logits=False):
+        x, y = np.asarray(tokens), np.asarray(targets)
+        if (x.shape != self.dims[:2] or y.shape != x.shape or x.dtype.kind not in "iu"
+                or y.dtype.kind not in "iu" or x.min() < 0 or x.max() >= self._vocab
+                or np.any((y != -100) & ((y < 0) | (y >= self._vocab)))):
+            raise ValueError("Invalid token IDs, labels or batch shape")
+        count = int(np.count_nonzero(y != -100))
+        if not count:
+            raise ValueError("Batch has no supervised tokens")
+        buf = np.empty(2 * self._rows + 1, dtype=np.int32)
+        buf[:self._rows], buf[self._rows:-1], buf[-1] = x.ravel(), y.ravel(), count
+        last = np.empty(self._vocab, np.float32) if last_logits else None
+        handle = self._handle()
+        try:
+            _check(self._lib.lm_batch(handle, buf.ctypes.data, train, self._loss.ctypes.data,
+                                      last.ctypes.data if last_logits else None))
+        except RuntimeError:
+            self.close()
+            raise
+        self.step += int(train)
+        loss = float(self._loss.sum(dtype=np.float64) / count)
+        if not math.isfinite(loss):
+            self.close()
+            raise FloatingPointError("Nonfinite loss. Restore a checkpoint.")
+        return (loss, last) if last_logits else loss
+
+    def export(self, output, config, base_id):
+        output = Path(output)
+        rank = self.dims[7]
+        if rank:
+            meta = dict(peft_type="LORA", task_type="CAUSAL_LM", base_model_name_or_path=base_id,
+                        r=rank, lora_alpha=rank, lora_dropout=0., bias="none",
+                        target_modules=["q_proj", "v_proj"], inference_mode=True)
+            prefix, filename, cfg = "base_model.model.", "adapter_model", "adapter_config"
+        else:
+            meta = dict(config, torch_dtype="float32")
+            prefix, filename, cfg = "", "model", "config"
+        weights = {prefix+k: self.read(k) for k in self.names}
+        output.mkdir(parents=True, exist_ok=True)
+        temp = output / (filename + ".tmp")
+        save_file(weights, temp, metadata={"format": "pt"})
+        temp.replace(output / (filename + ".safetensors"))
+        tmp_config = output / (cfg + ".tmp")
+        tmp_config.write_text(json.dumps(meta, indent=2), encoding="utf8")
+        tmp_config.replace(output / (cfg + ".json"))
+
+    def close(self):
+        if self._ptr:
+            self._lib.lm_close(self._handle())
+            self._ptr = None
+
+    def __enter__(self):
+        self._handle()
+        return self
+
+    def __exit__(self, *args):
+        self.close()

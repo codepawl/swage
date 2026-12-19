@@ -2,7 +2,7 @@
 
 **A single-device framework for training and fine-tuning.**
 
-[Quick start](#quick-start) | [Installation](#install-in-a-project) | [Python API](#python-api) | [LoRA](#lora-and-language-models) | [Benchmarks](SWAGE-BENCH.md) | [Tiếng Việt](README.vi.md)
+[Quick start](#quick-start) | [Installation](#install-in-a-project) | [Python API](#python-api) | [Native LLM training](native/LLM.md) | [Benchmarks](SWAGE-BENCH.md) | [Tiếng Việt](README.vi.md)
 
 The last epoch is not always the best one. Swage keeps both. You can resume from the last completed epoch and export the weights with the lowest validation loss.
 
@@ -10,7 +10,7 @@ Each run has its own directory with the settings, metrics and checkpoints. Choos
 
 | Engine | Use it for |
 | --- | --- |
-| [Swage Native](native/README.md) | Train dense classifiers directly on NVIDIA GPUs with C++ and CUDA. This source preview runs without PyTorch. [View measurements](SWAGE-BENCH.md#native-cuda-preview). |
+| [Swage Native](native/README.md) | [Train a language model or fine-tune with LoRA](native/LLM.md) on NVIDIA GPUs without PyTorch. Also supports dense classifiers. [View measurements](SWAGE-BENCH.md#language-models). |
 | [Swage v0.3.0](#quick-start) | Use the PyTorch trainer for [CSV data](#train-on-csv-data), [language models and LoRA](#lora-and-language-models) or your own model and loss function. |
 
 > [!NOTE]
@@ -19,6 +19,8 @@ Each run has its own directory with the settings, metrics and checkpoints. Choos
 > The release wheel uses PyTorch. Swage Native currently builds from source only. We are still fixing bugs and tuning performance across models and devices. [See what we tested](#platforms) or [report an issue](https://github.com/codepawl/swage/issues/new).
 
 ## Quick start
+
+For a CUDA language model, start with the [native training guide](native/LLM.md). The CPU example below uses the PyTorch wheel.
 
 One command takes you from sample data to a classifier you can use for predictions. The demo runs on CPU with [uv](https://docs.astral.sh/uv/) and generates its own data. The first run downloads Swage, PyTorch and NumPy into an isolated environment.
 
@@ -184,6 +186,8 @@ Your application manages any custom sampler or external callback state.
 
 ## LoRA and language models
 
+The following recipe uses the PyTorch wheel. For independent C++ and CUDA training, see [Swage Native](native/LLM.md).
+
 The language model recipe supports full fine-tuning and LoRA through Transformers and PEFT.
 
 Install the optional NLP dependencies in your uv project.
@@ -231,7 +235,7 @@ LoRA exports need their original base. Review adapter metadata for local paths b
 
 ### What the benchmarks measure
 
-The [benchmarks](SWAGE-BENCH.md) cover synthetic training epochs for Swage Native and optimizer updates for the PyTorch backend. They include CUDA graph setup costs and numerical checks. They do not measure data loading, validation or time to a target accuracy.
+The [benchmarks](SWAGE-BENCH.md) cover language model training steps, synthetic classifier epochs and low-level optimizer updates. They include CUDA graph setup costs and numerical checks. They do not measure data loading, validation or time to a target accuracy.
 
 ## Low-level loops
 

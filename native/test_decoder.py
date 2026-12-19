@@ -1,0 +1,108 @@
+"""Numerical and state tests in a standalone environment."""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+import numpy as np
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Whitespace
+
+from decoder import Decoder, read_config, shape
+from train_lm import batches, checkpoint, records, restore
+
+CFG = dict(model_type="llama", tie_word_embeddings=True, hidden_act="silu",
+           hidden_size=16, num_attention_heads=4, num_key_value_heads=2,
+           intermediate_size=25, num_hidden_layers=2, vocab_size=37, rms_norm_eps=1e-5,
+           max_position_embeddings=32, rope_theta=10000., initializer_range=0.12, eos_token_id=0)
+
+
+class DecoderTests(unittest.TestCase):
+    def setUp(self):
+        self.x = np.array([[1, 2, 1, 4, 6], [0, 2, 7, 8, 9]])
+        self.y = np.array([[2, 1, 4, -100, -100], [-100, 7, 8, 9, 0]])
+
+    def test_gradient(self):
+        # All trainable tensors, including the embedding used twice. Compare the
+        # largest first-moment entries against central finite differences.
+        with Decoder(CFG, 2, 5, graph=False) as model:
+            state = {name: model.read(name) for name in model.names}
+            model.run(self.x, self.y)
+            g = model.read(-1) * 10
+            for name, w in state.items():
+                model.write(name, w)
+            offset = 0
+            for name, w in state.items():
+                grad = g[offset:offset + w.size]
+                idx = np.argmax(np.abs(grad))
+                offset += w.size
+                p = w.copy()
+                p.flat[idx] += 0.001
+                model.write(name, p)
+                hi = model.run(self.x, self.y, train=False)
+                p.flat[idx] -= 0.002
+                model.write(name, p)
+                lo = model.run(self.x, self.y, train=False)
+                model.write(name, w)
+                np.testing.assert_allclose((hi - lo) / 0.002, grad[idx], rtol=0.015,
+                                           atol=0.0005, err_msg=name)
+
+    def test_masking(self):
+        with Decoder(CFG, 2, 5) as model:
+            y = np.full_like(self.y, -100)
+            y[0, 1] = 7
+            expected = model.run(self.x, y, train=False)
+            x = self.x.copy()
+            x[0, 2:] = 13
+            x[1] = 14
+            self.assertEqual(model.run(x, y, train=False), expected)
+            self.assertEqual(model.step, 0)
+            for invalid in (np.full_like(y, -100), y - 1, y.astype(float)):
+                with self.assertRaises(ValueError):
+                    model.run(x, invalid)
+        with self.assertRaises(ValueError):
+            shape(dict(CFG, rope_scaling={"type": "linear"}), 2, 5, 0)
+
+    def test_lora_and_restart(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            with Decoder(CFG, 2, 5) as base:
+                base.export(path, CFG, "tiny")
+            cfg = read_config(path)
+            args = dict(rank=3, base=path, lr=0.002)
+            with Decoder(cfg, 2, 5, **args) as model:
+                frozen = model.read("model.embed_tokens.weight")
+                key = "model.layers.0.self_attn.q_proj.lora_A.weight"
+                init = model.read(key)
+                for _ in range(3):
+                    model.run(self.x, self.y)
+                self.assertFalse(np.array_equal(model.read(key), init))
+                np.testing.assert_array_equal(model.read("model.embed_tokens.weight"), frozen)
+                checkpoint(path / "state", model, "test", [])
+                model.export(path / "tuned", cfg, "tiny")
+                expected = model.run(self.x, self.y, train=False)
+                model.run(self.x, self.y)
+                latest = model.read(-1)
+            with Decoder(cfg, 2, 5, adapter=path / "tuned/adapter_model.safetensors", **args) as model:
+                self.assertEqual(model.run(self.x, self.y, train=False), expected)
+            with Decoder(cfg, 2, 5, step=3, **args) as model:
+                restore(path / "state", model)
+                model.run(self.x, self.y)
+                np.testing.assert_array_equal(model.read(-1), latest)
+
+    def test_text_and_prompt_shift(self):
+        tok = Tokenizer(WordLevel({"a": 1, "b": 2, "c": 3, "d": 4}))
+        tok.pre_tokenizer = Whitespace()
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "rows.jsonl"
+            path.write_text(json.dumps({"text": "a b c d"}) + "\n" +
+                            json.dumps({"prompt": "a b", "completion": "c"}), encoding="utf8")
+            rows = records(path, tok, 0, 3)
+            self.assertEqual(rows, [([1, 2, 3], [2, 3, 4]), ([4], [0]), ([1, 2, 3], [-100, 3, 0])])
+            _, y = list(batches(rows, 2, 3, range(3)))[1]
+            self.assertTrue((y[1] == -100).all())
+
+
+if __name__ == "__main__":
+    unittest.main()

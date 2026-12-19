@@ -1,0 +1,181 @@
+{
+  "task": "Uppercase a word (native/lm_example.py)",
+  "training_rows": 12,
+  "validation_rows": 4,
+  "seed": 42,
+  "length": 32,
+  "hardware": "RTX 3060",
+  "torch_in_training": false,
+  "models": {
+    "SmolLM2-135M": {
+      "revision": "93efa2f097d58c2a74874c7e644dbc9b0cee75a2",
+      "sha256": "80521b40281d6ce74e35c9282c22539e75aa0ac8578892b2a59955ef78d55da1"
+    },
+    "SmolLM2-1.7B": {
+      "revision": "effd688a12921b4cc83e3312b6feb579f70f9c71",
+      "sha256": "1193528982f4ac0c0b707ce36fd7dc03a0ef6f3e1a432deb886dce2e90c300c0"
+    }
+  },
+  "trials": [
+    {
+      "model": "scratch",
+      "output": "tiny",
+      "arguments": "--scratch --lr 0.001 --epochs 2 --batch 2",
+      "records": [
+        {
+          "step": 0,
+          "trainable": 6636160,
+          "initial_valid_loss": 10.861341403080868
+        },
+        {
+          "epoch": 1,
+          "step": 6,
+          "train_loss": 10.23479077690526,
+          "valid_loss": 10.014885095449594,
+          "best_loss": 10.014885095449594
+        },
+        {
+          "epoch": 2,
+          "step": 12,
+          "train_loss": 9.143397030077482,
+          "valid_loss": 9.618644090799185,
+          "best_loss": 9.618644090799185
+        }
+      ]
+    },
+    {
+      "model": "SmolLM2-135M",
+      "output": "full",
+      "arguments": "--lr 0.000001 --batch 2",
+      "records": [
+        {
+          "step": 0,
+          "trainable": 134515008,
+          "initial_valid_loss": 4.013577050887621
+        },
+        {
+          "epoch": 1,
+          "step": 6,
+          "train_loss": 4.1696089530657785,
+          "valid_loss": 3.6704417444192448,
+          "best_loss": 3.6704417444192448
+        }
+      ]
+    },
+    {
+      "model": "SmolLM2-135M",
+      "output": "adapter",
+      "arguments": "--lr 0.0003 --rank 4 --batch 2",
+      "records": [
+        {
+          "step": 0,
+          "trainable": 230400,
+          "initial_valid_loss": 4.013577050887621
+        },
+        {
+          "epoch": 1,
+          "step": 6,
+          "train_loss": 4.247002457219519,
+          "valid_loss": 3.817145533286608,
+          "best_loss": 3.817145533286608
+        }
+      ]
+    },
+    {
+      "model": "SmolLM2-135M",
+      "output": "adapter",
+      "arguments": "--lr 0.0003 --rank 4 --batch 2 --resume --epochs 2",
+      "records": [
+        {
+          "step": 6,
+          "trainable": 230400,
+          "initial_valid_loss": 3.817145533286608
+        },
+        {
+          "epoch": 2,
+          "step": 12,
+          "train_loss": 3.9743029679122723,
+          "valid_loss": 3.5052052850906668,
+          "best_loss": 3.5052052850906668
+        }
+      ]
+    },
+    {
+      "model": "SmolLM2-1.7B",
+      "output": "large",
+      "arguments": "--lr 0.0001 --rank 4",
+      "records": [
+        {
+          "step": 0,
+          "trainable": 786432,
+          "initial_valid_loss": 2.0343931956897277
+        },
+        {
+          "epoch": 1,
+          "step": 12,
+          "train_loss": 2.016314439414265,
+          "valid_loss": 1.806825729427286,
+          "best_loss": 1.806825729427286
+        }
+      ]
+    }
+  ],
+  "reload": [
+    {
+      "run": "tiny",
+      "adapter": false,
+      "targets": 13,
+      "native": 9.618644090799185,
+      "reference": 9.618644714355469,
+      "absolute_error": 6.235562839407294e-07
+    },
+    {
+      "run": "full",
+      "adapter": false,
+      "targets": 13,
+      "native": 3.6704417444192448,
+      "reference": 3.6704396467942457,
+      "absolute_error": 2.0976249990312112e-06
+    },
+    {
+      "run": "adapter",
+      "adapter": true,
+      "targets": 13,
+      "native": 3.5052052850906668,
+      "reference": 3.505204567542443,
+      "absolute_error": 7.175482239496489e-07
+    },
+    {
+      "run": "large",
+      "adapter": true,
+      "targets": 13,
+      "native": 1.806825729427286,
+      "reference": 1.806826298053448,
+      "absolute_error": 5.686261619342048e-07
+    }
+  ],
+  "training_versions": {
+    "tokenizers": "0.22.2",
+    "python": "3.13",
+    "cuda_toolkit": "13.5",
+    "numpy": "2.5.5",
+    "ml_dtypes": "0.7.0",
+    "safetensors": "0.8.0"
+  },
+  "reference_versions": {
+    "transformers": "5.18.0",
+    "peft": "0.22.0",
+    "torch": "2.11.0+cu128",
+    "tokenizers": "0.23.3"
+  },
+  "resume_check": {
+    "resumed": "adapter",
+    "uninterrupted_epochs": 2,
+    "args": "--lr 0.0003 --rank 4 --batch 2 --length 32 --epochs 2",
+    "uninterrupted_tokenizers": "0.23.3",
+    "matched_step": 12,
+    "matching_checkpoint_tensors": 122,
+    "matching_adapter_tensors": 120,
+    "max_abs_delta": 0.0
+  }
+}

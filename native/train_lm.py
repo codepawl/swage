@@ -1,0 +1,169 @@
+"""Train a native causal decoder on text or prompt/completion JSONL."""
+import argparse
+import hashlib
+import json
+import math
+from pathlib import Path
+import shutil
+
+import numpy as np
+from safetensors import safe_open
+from safetensors.numpy import save_file
+from tokenizers import Tokenizer
+
+from decoder import Decoder, read_config, shape
+
+
+def records(path, tokenizer, eos, length):
+    """Shift exactly once. The last input of a chunk predicts the next chunk's first token."""
+    rows = []
+    with path.open(encoding="utf-8-sig") as src:
+        for line, raw in enumerate(src, 1):
+            row = json.loads(raw)
+            if not isinstance(row, dict):
+                raise ValueError(f"Expected an object at {path.name}:{line}")
+            if set(row) == {"text"} and isinstance(row["text"], str):
+                ids = tokenizer.encode(row["text"], add_special_tokens=False).ids
+                if not ids:
+                    raise ValueError(f"Empty text at line {line}")
+                start = 0
+            elif set(row) == {"prompt", "completion"} and all(isinstance(s, str) for s in row.values()):
+                prompt, answer = [tokenizer.encode(row[k], add_special_tokens=False).ids
+                                  for k in ("prompt", "completion")]
+                if not prompt or not answer or len(prompt) + len(answer) > length:
+                    raise ValueError(f"Empty or oversized pair at line {line}. Check --length.")
+                ids, start = prompt + answer, len(prompt) - 1
+            else:
+                raise ValueError(f"Expected text or prompt and completion at {path.name}:{line}")
+            ids.append(eos)
+            for begin in range(0, len(ids) - 1, length):
+                chunk = ids[begin:begin + length + 1]
+                x, y = chunk[:-1], chunk[1:]
+                y[:start] = [-100] * start
+                rows.append((x, y))
+    if not rows:
+        raise ValueError(f"Empty dataset {path.name}")
+    return rows
+
+
+def batches(rows, batch, length, order):
+    for begin in range(0, len(order), batch):
+        x = np.zeros((batch, length), np.int32)
+        y = np.full_like(x, -100)
+        for i, idx in enumerate(order[begin:begin + batch]):
+            tokens, labels = rows[idx]
+            x[i, :len(tokens)], y[i, :len(labels)] = tokens, labels
+        yield x, y
+
+
+def epoch(model, rows, order, train):
+    total, count = 0., 0
+    for x, y in batches(rows, *model.dims[:2], order):
+        n = int(np.count_nonzero(y != -100))
+        total += n * model.run(x, y, train=train)
+        count += n
+    return total / count
+
+
+def fingerprint(path):
+    with path.open("rb") as src:
+        return hashlib.file_digest(src, "sha256").hexdigest()
+
+
+def checkpoint(path, engine, signature, history):
+    meta = {"signature": signature, "step": str(engine.step), "history": json.dumps(history)}
+    state = {name: engine.read(name) for name in engine.names}
+    state["adam.m"] = engine.read(-1)
+    state["adam.v"] = engine.read(-2)
+    tmp = path.with_suffix(".tmp")
+    save_file(state, tmp, metadata=meta)
+    tmp.replace(path)
+
+
+def restore(path, engine):
+    with safe_open(path, framework="numpy") as f:
+        for name in engine.names:
+            engine.write(name, f.get_tensor(name))
+        engine.write(-1, f.get_tensor("adam.m"))
+        engine.write(-2, f.get_tensor("adam.v"))
+
+
+def fit(a):
+    if a.epochs <= 0 or a.length <= 0 or a.batch <= 0 or a.seed < 0:
+        raise ValueError("Use positive epochs, length and batch, and a nonnegative seed")
+    if a.scratch and a.rank:
+        raise ValueError("Training from scratch requires full updates")
+    cfg = read_config(a.base)
+    shape(cfg, a.batch, a.length, a.rank)
+    eos = cfg["eos_token_id"]
+    if type(eos) is not int or not 0 <= eos < cfg["vocab_size"]:
+        raise ValueError("Expected one EOS token ID")
+    tokenizer = Tokenizer.from_file(str(a.base / "tokenizer.json"))
+    if max(tokenizer.get_vocab().values()) >= cfg["vocab_size"]:
+        raise ValueError("Tokenizer emits IDs outside the model vocabulary")
+    tokenizer.no_truncation()
+    tokenizer.no_padding()
+    train, valid = [records(p, tokenizer, eos, a.length) for p in (a.train, a.valid)]
+    files = [a.base / "config.json", a.base / "tokenizer.json", a.train, a.valid]
+    if not a.scratch:
+        files.append(a.base / "model.safetensors")
+    sig = dict(files=list(map(fingerprint, files)), scratch=a.scratch, rank=a.rank,
+               seed=a.seed, lr=a.lr, wd=a.wd, batch=a.batch, length=a.length, graph=not a.no_graph)
+    signature = json.dumps(sig, sort_keys=True)
+    path = a.output / "last.safetensors"
+    step, history = 0, []
+    if a.resume:
+        with safe_open(path, framework="numpy") as f:
+            meta = f.metadata()
+            if meta["signature"] != signature:
+                raise ValueError("Inputs or settings changed since checkpoint")
+            step, history = int(meta["step"]), json.loads(meta["history"])
+            if a.epochs <= len(history):
+                raise ValueError("Increase total epochs to resume")
+    else:
+        a.output.mkdir(parents=True, exist_ok=False)
+    with Decoder(cfg, a.batch, a.length, base=None if a.scratch else a.base, rank=a.rank,
+                 lr=a.lr, wd=a.wd, graph=not a.no_graph, step=step, seed=a.seed) as engine:
+        if a.resume:
+            restore(path, engine)
+        before = epoch(engine, valid, range(len(valid)), False)
+        print(json.dumps(dict(step=step, trainable=engine.count, initial_valid_loss=before)), flush=True)
+        best = min((r["valid_loss"] for r in history), default=math.inf)
+        for i in range(len(history) + 1, a.epochs + 1):
+            order = np.random.default_rng([a.seed, i]).permutation(len(train))
+            loss = epoch(engine, train, order, True)
+            val = epoch(engine, valid, range(len(valid)), False)
+            if val < best:
+                engine.export(a.output / "best", cfg, a.base_id or a.base.name)
+                if not a.rank:
+                    shutil.copyfile(a.base / "tokenizer.json", a.output / "best/tokenizer.json")
+                best = val
+            row = dict(epoch=i, step=engine.step, train_loss=loss, valid_loss=val, best_loss=best)
+            history.append(row)
+            checkpoint(path, engine, signature, history)
+            tmp = a.output / "metrics.tmp"
+            tmp.write_text(json.dumps(history, indent=2), encoding="utf8")
+            tmp.replace(a.output / "metrics.json")
+            print(json.dumps(row), flush=True)
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__)
+    for name in ("base", "train", "valid", "output"):
+        p.add_argument(name, type=Path)
+    p.add_argument("--scratch", action="store_true", help="Initialize all parameters from the seed")
+    p.add_argument("--rank", type=int, default=0, help="Positive rank enables LoRA on Q and V")
+    p.add_argument("--base-id", help="Base identifier for the exported adapter metadata")
+    p.add_argument("--resume", action="store_true")
+    p.add_argument("--no-graph", action="store_true")
+    p.add_argument("--epochs", type=int, default=1)
+    p.add_argument("--length", type=int, default=64)
+    p.add_argument("--batch", type=int, default=1)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--lr", type=float, default=1e-5)
+    p.add_argument("--wd", type=float, default=0.01)
+    return p
+
+
+if __name__ == "__main__":
+    fit(parser().parse_args())

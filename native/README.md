@@ -1,10 +1,12 @@
 # Swage Native
 
-**Experimental CUDA training for dense classifiers, independent of PyTorch.**
+**Train language models and dense classifiers on CUDA without PyTorch.**
 
-The C++ engine runs forward and backward passes, computes cross entropy and updates AdamW moments and weights on the GPU. It uses cuBLAS for matrix multiplication. Swage supplies the CUDA kernels for activations, gradients, loss and the optimizer update. CUDA Graphs replay full batches. A partial batch uses its actual row count.
+[Train a language model](LLM.md) | [Fine-tune a LoRA adapter](LLM.md#run-a-first-experiment) | [Train a classifier](#train-on-csv-files) | [Benchmark results](../SWAGE-BENCH.md#language-models)
 
-The Python interface uses NumPy for host data, validation, export and checkpoints. Only the optional comparison script imports PyTorch. This source preview lives separately from the v0.3.0 wheel.
+The C++ engine runs forward and backward passes, computes cross entropy and updates AdamW moments and weights on the GPU. It uses cuBLAS for matrix multiplication. Swage supplies the CUDA kernels for activations, gradients, loss and the optimizer update. CUDA Graphs replay fixed shapes. The decoder masks unused targets, and the classifier handles a short final batch separately.
+
+The Python interface uses NumPy for host data, validation, export and checkpoints. Only the optional comparison and export verification scripts import PyTorch. This source preview lives separately from the v0.3.0 wheel.
 
 ## Build
 
@@ -65,7 +67,7 @@ with Trainer([32, 64, 2], batch=128) as trainer:
 
 ## Limits and measurements
 
-The engine supports FP32 dense classifiers, ReLU, mean cross entropy and constant-rate AdamW. Both the dataset and the model must fit on one GPU. The NumPy checkpoint format is specific to this engine. Transformer training, LoRA, automatic differentiation and Apple Silicon are outside this preview.
+The classifier supports FP32 dense layers, ReLU, mean cross entropy and constant-rate AdamW. Both the dataset and the model must fit on one GPU. The NumPy checkpoint format is specific to this engine. The [decoder](LLM.md) has a separate safetensors checkpoint format. Both engines require CUDA.
 
 [Benchmark results and limitations](../SWAGE-BENCH.md#native-cuda-preview) cover synthetic training epochs. CSV parsing, validation, checkpoint writes and export cost extra time.
 
