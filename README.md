@@ -1,17 +1,22 @@
 # Swage
 
-**A PyTorch framework for training and fine-tuning on a single device.**
+**A single-device framework for training and fine-tuning.**
 
 [Quick start](#quick-start) | [Installation](#install-in-a-project) | [Python API](#python-api) | [LoRA](#lora-and-language-models) | [Benchmarks](SWAGE-BENCH.md) | [Tiếng Việt](README.vi.md)
 
 The last epoch is not always the best one. Swage keeps both. You can resume from the last completed epoch and export the weights with the lowest validation loss.
 
-Each run has its own directory with the settings, metrics and checkpoints. Start with a JSON recipe for a [CSV classifier](#train-on-csv-data) or a [language model](#lora-and-language-models). For a custom experiment, bring your own PyTorch model, datasets and loss function to `Trainer`.
+Each run has its own directory with the settings, metrics and checkpoints. Choose the engine that fits your experiment.
+
+| Engine | Use it for |
+| --- | --- |
+| [Swage Native](native/README.md) | Train dense classifiers directly on NVIDIA GPUs with C++ and CUDA. This source preview runs without PyTorch. [View measurements](SWAGE-BENCH.md#native-cuda-preview). |
+| [Swage v0.3.0](#quick-start) | Use the PyTorch trainer for [CSV data](#train-on-csv-data), [language models and LoRA](#lora-and-language-models) or your own model and loss function. |
 
 > [!NOTE]
 > **[v0.3.0 (early alpha)](https://github.com/codepawl/swage/releases/tag/v0.3.0)**
 >
-> Swage is in early development. We are still fixing bugs and tuning performance across models and devices. [See what we tested](#platforms) or [report an issue](https://github.com/codepawl/swage/issues/new).
+> The release wheel uses PyTorch. Swage Native currently builds from source only. We are still fixing bugs and tuning performance across models and devices. [See what we tested](#platforms) or [report an issue](https://github.com/codepawl/swage/issues/new).
 
 ## Quick start
 
@@ -226,7 +231,7 @@ LoRA exports need their original base. Review adapter metadata for local paths b
 
 ### What the benchmarks measure
 
-The [benchmarks](SWAGE-BENCH.md) measure optimizer updates on synthetic workloads. They include CUDA graph setup costs and numerical checks. They do not measure data loading, validation or time to a target accuracy.
+The [benchmarks](SWAGE-BENCH.md) cover synthetic training epochs for Swage Native and optimizer updates for the PyTorch backend. They include CUDA graph setup costs and numerical checks. They do not measure data loading, validation or time to a target accuracy.
 
 ## Low-level loops
 

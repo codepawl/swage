@@ -1,6 +1,37 @@
 # Swage benchmark
 
-Measured on 2026-12-19 on one Windows desktop with an RTX 3060. These measurements characterize update loops. They do not estimate time to useful accuracy, full data loading, inference or distributed training.
+Measured on 2026-12-19 on one Windows desktop with an RTX 3060. These measurements cover the native training epoch and the PyTorch update loop. They do not estimate time to useful accuracy, full data loading, inference or distributed training.
+
+## Native CUDA preview
+
+The [standalone engine](native/README.md) trains dense classifiers without PyTorch. We compared it with PyTorch 2.11.0+cu128 on the same Windows RTX 3060. The native build uses CUDA Toolkit 13.5 and cuBLAS. Different library versions and host overhead can affect results.
+
+Both columns use CUDA Graphs, FP32, identical initial weights, the same row order and AdamW. Each experiment trains on 16,384 synthetic examples for three epochs. The first two shapes train all layers. The last shape trains only the classifier head on a randomly initialized frozen body.
+
+### Warm epoch time
+
+Median milliseconds across epochs two and three in four rotations. Lower is better. The transfer mode copies the dataset from host memory every epoch. Resident mode reuses the first copy. The last two rows show a separate run with and without cached features on both engines.
+
+| Widths | Batch | Mode | PyTorch graph (ms) | Swage Native graph (ms) |
+| --- | ---: | --- | ---: | ---: |
+| 32 / 64 / 8 | 128 | Transfer | 9.104 | 5.447 |
+| 32 / 64 / 8 | 128 | Resident | 8.200 | 4.516 |
+| 128 / 256 / 128 / 32 | 128 | Transfer | 16.458 | 13.863 |
+| 128 / 256 / 128 / 32 | 128 | Resident | 16.257 | 9.856 |
+| 256 / 512 / 256 / 64 | 256 | Transfer | 14.739 | 18.561 |
+| 256 / 512 / 256 / 64 | 256 | Resident | 8.333 | 8.860 |
+| 256 / 512 / 256 / 64 | 256 | Resident, repeat | 8.258 | 6.950 |
+| 256 / 512 / 256 / 64 | 256 | Resident, cached | 4.831 | 2.169 |
+
+Swage lost both head-only comparisons in the first run. The uncached resident result changed direction in the repeat. The shared desktop showed substantial timing variation. Caching needs extra GPU memory and assumes fixed features and row order. The first cached epoch took 23.828 ms for Swage and 46.561 ms for PyTorch, including setup.
+
+The [main results](results/swage-native.json) and [cache study](results/swage-native-cache.json) include all trials, eager controls and first-epoch times. Timers include model setup in the first epoch and one synchronized loss read per epoch. They exclude process startup, library initialization, synthetic data generation, validation, checkpoint writes and export. The Python reference iterates over batches in Python. Swage iterates in C++. These timings compare implementations of the training epoch.
+
+### Numerical checks
+
+All five-step checks passed, including the final three-row batch. Absolute tolerances were `1e-4` for weights, `1e-5` for loss and first moments, and `1e-6` for second moments. Longer training produced different weights. The middle network reached a maximum absolute weight difference of `0.025980014353990555` after 384 updates. Its predictions agreed on 254 of 256 held-out inputs.
+
+Both engines achieved the same held-out accuracy on each synthetic task. The three scores were 194/256, 149/256 and 20/256. The low head-only score reflects the limited experiment with a random frozen body. These measurements do not establish an advantage for language models or time to a target quality.
 
 ## Swage 0.2.0 and gradient accumulation
 
@@ -52,11 +83,13 @@ Median elapsed seconds over five rotations of 96 updates. The timer begins befor
 | ResNet-18 | 1.0335802999907173 | 1.0394204999902286 | 1.0261280999984592 | 1.024889299995266 | 0.984023500001058 |
 | Audio CNN | 0.18193319998681545 | 0.2445991999702528 | 0.19236809998983517 | 0.1756094999727793 | 0.16304940002737567 |
 
-These are fixed-shape, device-resident FP32 microbenchmarks. There is no dropout, scheduler, gradient clipping, metric synchronization between individual steps or data transfer pipeline. The benchmark instantiates Accelerate and Fabric once outside the timer. It excludes library imports, model construction, transfer of model and batches, and hashing. Each trial clones the same initial model and resets the optimizer and RNG. Eight synthetic batches cycle in order. We time the first five updates separately and also retain throughput after those steps. No pretrained weights were loaded.
+These are fixed-shape, device-resident FP32 microbenchmarks. There is no dropout, scheduler, gradient clipping, metric synchronization between individual steps or data transfer pipeline. The benchmark instantiates Accelerate and Fabric once outside the timer. It excludes library imports, model construction, transfer of model and batches, and hashing.
+
+Each trial clones the same initial model and resets the optimizer and RNG. Eight synthetic batches cycle in order. We time the first five updates separately and also retain throughput after those steps. No pretrained weights were loaded.
 
 ## Direct graph control
 
-Median seconds over four alternating rotations of 96 steps. The [native control](scripts/bench_swage.py) implements static input copies, three warmup updates, capture and replay with the same optimizer. All 32 runs matched the eager reference. [Raw measurements](results/swage-paired.json).
+Median seconds over four alternating rotations of 96 steps. The [direct PyTorch control](scripts/bench_swage.py) implements static input copies, three warmup updates, capture and replay with the same optimizer. All 32 runs matched the eager reference. [Raw measurements](results/swage-paired.json).
 
 | Model | PyTorch graph | Swage Replay |
 | --- | ---: | ---: |
@@ -87,7 +120,7 @@ Memory columns show median extra PyTorch allocation in bytes from immediately be
 - The strict repeat required deterministic algorithms, set CUBLAS_WORKSPACE_CONFIG to `:4096:8`, reused a stream and recorded incremental bytes. These changes were made together. The strict causal baseline was slower than the prior baseline. We cannot identify a single cause for the earlier differences.
 - The [PyTorch CUDA Graphs guidance](https://docs.pytorch.org/docs/2.11/notes/cuda.html#cuda-graphs) informed stream handling, static storage and capture restrictions. The measurements are specific to the installed stack recorded below and in each JSON file.
 
-torch 2.11.0+cu128, cuda 12.8, accelerate 1.16.0, fabric 2.6.1, transformers 5.18.0, peft 0.22.0, torchvision 0.26.0+cu128.
+The PyTorch suite used `torch 2.11.0+cu128`, `CUDA 12.8`, `accelerate 1.16.0` and `fabric 2.6.1`. Models used `transformers 5.18.0`, `peft 0.22.0` and `torchvision 0.26.0+cu128`.
 
 ## Reproduction
 

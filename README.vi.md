@@ -1,17 +1,22 @@
 # Swage
 
-**Framework huấn luyện và fine-tune mô hình PyTorch trên một thiết bị.**
+**Framework huấn luyện và fine-tune mô hình trên một thiết bị.**
 
 [Chạy thử](#chạy-thử) | [Cài đặt](#cài-trong-dự-án) | [Python API](README.md#python-api) | [LoRA](README.md#lora-and-language-models) | [Benchmark](SWAGE-BENCH.md) | [English](README.md)
 
 Epoch cuối chưa chắc là epoch tốt nhất. Swage giữ lại cả hai. Bạn có thể tiếp tục huấn luyện từ epoch vừa hoàn thành. Khi xuất mô hình, Swage chọn bộ trọng số có loss thấp nhất trên tập kiểm định.
 
-Mỗi lần chạy có một thư mục riêng chứa cấu hình, số liệu và checkpoint. Một tệp JSON là đủ để cấu hình bài toán [phân loại CSV](README.md#train-on-csv-data) hoặc [fine-tune mô hình ngôn ngữ](README.md#lora-and-language-models). Với thí nghiệm riêng, bạn có thể đưa mô hình PyTorch, dữ liệu và hàm loss của mình vào `Trainer`.
+Mỗi lần chạy có một thư mục riêng chứa cấu hình, số liệu và checkpoint. Bạn có thể chọn một trong hai cách chạy.
+
+| Phiên bản | Phạm vi |
+| --- | --- |
+| [Swage Native](native/README.md) | Huấn luyện mạng phân loại nhiều lớp bằng C++ và CUDA trên GPU NVIDIA, không cần PyTorch. [Xem kết quả đo](SWAGE-BENCH.md#native-cuda-preview). |
+| [Swage v0.3.0](#chạy-thử) | Dùng PyTorch để [phân loại CSV](README.md#train-on-csv-data), [fine-tune mô hình ngôn ngữ với LoRA](README.md#lora-and-language-models) hoặc huấn luyện mô hình riêng. |
 
 > [!NOTE]
 > **[v0.3.0 (bản alpha)](https://github.com/codepawl/swage/releases/tag/v0.3.0)**
 >
-> Swage đang trong giai đoạn thử nghiệm. Chúng tôi vẫn đang sửa lỗi và tối ưu hiệu năng cho từng mô hình và thiết bị. [Xem phạm vi kiểm thử](#thiết-bị-đã-kiểm-thử) hoặc [báo lỗi](https://github.com/codepawl/swage/issues/new).
+> Gói cài đặt bên dưới dùng PyTorch. Swage Native hiện cần biên dịch từ mã nguồn. Chúng tôi vẫn đang sửa lỗi và tối ưu hiệu năng. [Xem phạm vi kiểm thử](#thiết-bị-đã-kiểm-thử) hoặc [báo lỗi](https://github.com/codepawl/swage/issues/new).
 
 ## Chạy thử
 
@@ -133,6 +138,6 @@ Với LoRA, hãy chọn đúng lớp đích và nạp lại adapter cùng mô h�
 
 Chế độ `auto` ưu tiên CUDA, sau đó đến MPS rồi CPU. Trên Mac, dùng FP32 với MPS. Để chạy thử trên GPU, dùng `swage demo kiem-tra --device cuda` hoặc thay `cuda` bằng `mps`.
 
-`Trainer` dùng vòng lặp PyTorch thông thường. [Replay](README.md#fixed-cuda-batches) là API riêng cho CUDA khi kích thước đầu vào và lịch cập nhật cố định. [Benchmark](SWAGE-BENCH.md) đo thời gian cập nhật trọng số. Tổng thời gian huấn luyện còn phụ thuộc vào việc đọc dữ liệu và kiểm định.
+`Trainer` dùng vòng lặp PyTorch thông thường. [Replay](README.md#fixed-cuda-batches) là API riêng cho CUDA khi kích thước đầu vào và lịch cập nhật cố định. [Benchmark](SWAGE-BENCH.md) đo thời gian mỗi epoch cho bản Native và thời gian cập nhật trọng số cho bản PyTorch. Tổng thời gian huấn luyện còn phụ thuộc vào việc đọc dữ liệu và kiểm định.
 
 Bản alpha chưa hỗ trợ huấn luyện phân tán, checkpoint phân tán hoặc máy chủ suy luận.
