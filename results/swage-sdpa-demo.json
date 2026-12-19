@@ -1,0 +1,162 @@
+{
+  "model": "SmolLM2-135M",
+  "revision": "93efa2f097d58c2a74874c7e644dbc9b0cee75a2",
+  "example": "native/lm_example.py",
+  "rank": 4,
+  "batch": 1,
+  "length": 512,
+  "lr": 0.0001,
+  "checkpoint_blocks": true,
+  "runs": {
+    "cutlass": {
+      "exit_code": 0,
+      "records": [
+        {
+          "attention": {
+            "selected": "cutlass",
+            "candidates": {
+              "native": {
+                "ms": 0.32864001393318176,
+                "workspace_bytes": 0,
+                "version": null,
+                "relative_l2": 0,
+                "skipped": null
+              },
+              "cudnn": {
+                "ms": null,
+                "workspace_bytes": 0,
+                "version": null,
+                "relative_l2": null,
+                "skipped": "not requested"
+              },
+              "cutlass": {
+                "ms": 0.35225600004196167,
+                "workspace_bytes": 2360448,
+                "version": 490,
+                "relative_l2": 0.0037358517292886972,
+                "skipped": null
+              }
+            }
+          },
+          "setup_s": 0.16761800000676885
+        },
+        {
+          "step": 0,
+          "trainable": 230400,
+          "initial_valid_loss": 4.026387684620344
+        },
+        {
+          "epoch": 1,
+          "step": 12,
+          "train_loss": 4.2765844773109025,
+          "valid_loss": 3.908994743457207,
+          "best_loss": 3.908994743457207,
+          "bf16": true,
+          "flash": true,
+          "tune": false,
+          "attention": {
+            "selected": "cutlass",
+            "candidates": {
+              "native": {
+                "ms": 0.32864001393318176,
+                "workspace_bytes": 0,
+                "version": null,
+                "relative_l2": 0,
+                "skipped": null
+              },
+              "cudnn": {
+                "ms": null,
+                "workspace_bytes": 0,
+                "version": null,
+                "relative_l2": null,
+                "skipped": "not requested"
+              },
+              "cutlass": {
+                "ms": 0.35225600004196167,
+                "workspace_bytes": 2360448,
+                "version": 490,
+                "relative_l2": 0.0037358517292886972,
+                "skipped": null
+              }
+            }
+          }
+        }
+      ]
+    },
+    "cudnn": {
+      "exit_code": 0,
+      "records": [
+        {
+          "attention": {
+            "selected": "cudnn",
+            "candidates": {
+              "native": {
+                "ms": 0.3256320059299469,
+                "workspace_bytes": 0,
+                "version": null,
+                "relative_l2": 0,
+                "skipped": null
+              },
+              "cudnn": {
+                "ms": 0.21299199759960175,
+                "workspace_bytes": 3557504,
+                "version": 92900,
+                "relative_l2": 0.0026188374031335115,
+                "skipped": null
+              },
+              "cutlass": {
+                "ms": null,
+                "workspace_bytes": 0,
+                "version": null,
+                "relative_l2": null,
+                "skipped": "not requested"
+              }
+            }
+          },
+          "setup_s": 0.2988817999721505
+        },
+        {
+          "step": 0,
+          "trainable": 230400,
+          "initial_valid_loss": 4.0172884785212
+        },
+        {
+          "epoch": 1,
+          "step": 12,
+          "train_loss": 4.275453920525155,
+          "valid_loss": 3.8993858763804803,
+          "best_loss": 3.8993858763804803,
+          "bf16": true,
+          "flash": true,
+          "tune": false,
+          "attention": {
+            "selected": "cudnn",
+            "candidates": {
+              "native": {
+                "ms": 0.3256320059299469,
+                "workspace_bytes": 0,
+                "version": null,
+                "relative_l2": 0,
+                "skipped": null
+              },
+              "cudnn": {
+                "ms": 0.21299199759960175,
+                "workspace_bytes": 3557504,
+                "version": 92900,
+                "relative_l2": 0.0026188374031335115,
+                "skipped": null
+              },
+              "cutlass": {
+                "ms": null,
+                "workspace_bytes": 0,
+                "version": null,
+                "relative_l2": null,
+                "skipped": "not requested"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

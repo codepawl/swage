@@ -7,6 +7,7 @@
 #include "flash.cuh"
 #include "flash_bf16.cuh"
 #include "projection.cuh"
+#include "sdpa_select.cuh"
 
 namespace {
 constexpr int threads = 256;
@@ -94,7 +95,7 @@ __global__ void layout(float* flat, T* packed, int count, int heads, int kv,
         float g = 0;
         for (int k = 0; k < group; ++k) {
             int idx = i + k * time * d;
-            g += c * packed[idx] - s * packed[idx + shift];
+            g += c * float(packed[idx]) - s * float(packed[idx + shift]);
         }
         flat[pos] = g;
     }
@@ -242,6 +243,7 @@ struct Decoder {
     Buffer<float> carry, logit_grad;
     bool bf16, flash, checkpoint, qkv_bias;
     Tuning tuning;
+    Selector sdpa;
     Buffer<float> base, trainable, derivative, m, v, loss, scale, rope;
     Buffer<int> tokens, step;
     std::vector<Param> params;
@@ -256,6 +258,7 @@ struct Decoder {
     ~Decoder() {
         if (stream) cudaStreamSynchronize(stream);
         if (graph) cudaGraphExecDestroy(graph);
+        sdpa.plan.reset();
         if (blas) cublasDestroy(blas);
         if (stream) cudaStreamDestroy(stream);
     }
@@ -452,7 +455,8 @@ struct Decoder {
             // only in scratch storage shared by all decoder layers.
             auto& storage = checkpoint ? recomputed : values;
             y.low = reinterpret_cast<BF*>(storage.take(size_t(rows)*groups*d/2));
-            y.g = grads.take(rows*h);
+            int saved_heads=sdpa.plan && sdpa.plan->compact_kv ? groups : heads;
+            y.g = grads.take(size_t(rows)*saved_heads*d/(sdpa.plan ? 2 : 1));
         } else y = tmp(h);
         int n = rows * h;
         forward.emplace_back([=] {
@@ -462,7 +466,11 @@ struct Decoder {
             } else layout<false><<<blocks(n),threads,0,stream>>>(x.x,y.x,n,heads,groups,time,d,rotate ? rope.p : nullptr);
         });
         backward.emplace_back([=] {
-            layout<true><<<blocks(n),threads,0,stream>>>(x.g,y.g,n,heads,groups,time,d,rotate ? rope.p : nullptr);
+            if (sdpa.plan) {
+                int saved=sdpa.plan->compact_kv ? groups : heads;
+                int count=rows*saved*d;
+                layout<true><<<blocks(count),threads,0,stream>>>(x.g,(BF*)y.g,count,saved,groups,time,d,rotate ? rope.p : nullptr);
+            } else layout<true><<<blocks(n),threads,0,stream>>>(x.g,y.g,n,heads,groups,time,d,rotate ? rope.p : nullptr);
         });
         return y;
     }
@@ -471,12 +479,20 @@ struct Decoder {
         auto q = pack(project(input, h, true,true,true,qkv_bias), heads, true);
         auto k = pack(project(input, kv*d,false,true,true,qkv_bias), kv, true);
         auto val = pack(project(input, kv*d, true,true,false,qkv_bias), kv, false);
-        auto p = tmp(flash ? heads : heads*time), context = tmp(h,!flash), y = tmp(h,rank!=0);
+        auto p = tmp(flash ? heads : heads*time);
+        // Vendor kernels consume and produce BF16 directly in the layout kernels.
+        auto context = tmp(sdpa.plan ? h/2 : h,!flash), y = tmp(h,rank!=0);
         int groups = batch * heads, n = rows*h;
         float factor = 1.f / std::sqrt(float(d));
         tile::Data data{q.low,k.low,val.low,context.x,p.x,p.g,q.g,k.g,val.g,
-                        q.low ? reinterpret_cast<BF*>(grads.take(n/2)) : nullptr,time,heads/kv,groups};
+                        q.low && !sdpa.plan ? reinterpret_cast<BF*>(grads.take(n/2)) : nullptr,time,heads/kv,groups};
+        swage::IO io{q.low,k.low,val.low,context.x,p.x,context.g,q.g,k.g,val.g,p.g};
         forward.emplace_back([=] {
+            if (sdpa.plan) {
+                sdpa.plan->run(io,false,sdpa.workspace());
+                layout<true><<<blocks(n),threads,0,stream>>>(y.x,(BF*)context.x,n,heads,heads,time,d,nullptr);
+                return;
+            }
             if (q.low) {
                 if (d==64) tile::run<64>(data,stream);
                 else tile::run<128>(data,stream);
@@ -491,6 +507,11 @@ struct Decoder {
             layout<true><<<blocks(n),threads,0,stream>>>(y.x,context.x,n,heads,heads,time,d,nullptr);
         });
         backward.emplace_back([=] {
+            if(sdpa.plan) {
+                layout<false><<<blocks(n),threads,0,stream>>>(y.g,(BF*)context.g,n,heads,heads,time,d,nullptr);
+                sdpa.plan->run(io,true,sdpa.workspace());
+                return;
+            }
             layout<false><<<blocks(n),threads,0,stream>>>(y.g,context.g,n,heads,heads,time,d,nullptr);
             if (q.low) {
                 if (d==64) tile::run<64>(data,stream,context.g);
@@ -559,7 +580,7 @@ struct Decoder {
     }
 
     void init(const int* shape, size_t frozen, int train, const float* rotary,
-              float epsilon, float rate, float decay, bool capture, int start) {
+              float epsilon, float rate, float decay, bool capture, int start, void* library) {
         batch=shape[0]; time=shape[1]; h=shape[2]; heads=shape[3]; kv=shape[4];
         ff=shape[5]; vocab=shape[6]; rank=shape[7]; int depth=shape[8];
         for (int i=0; i<9; ++i)
@@ -602,6 +623,10 @@ struct Decoder {
         check(cudaMemcpyAsync(rope.p,rotary,time*d*sizeof(float),cudaMemcpyHostToDevice,stream));
         check(cudaMemcpyAsync(step.p,&start,sizeof(int),cudaMemcpyHostToDevice,stream));
         check(cudaStreamSynchronize(stream));
+        if (shape[14]) {
+            require(flash && bf16 && shape[15]>=0,"Auto SDPA requires BF16 Flash");
+            sdpa.choose({batch,heads,kv,time,d,stream},shape[14],library,size_t(shape[15])<<20,checkpoint,replay);
+        }
         auto table=param(vocab,h);
         Tensor input{values.take(rows*h),carry.p,h};
         int n=rows*h;
@@ -690,11 +715,11 @@ struct Decoder {
 };
 } // namespace
 
-API const char* lm_create_v3(void** out,const int* shape,size_t frozen,int train,const float* rotary,
-                          float eps,float lr,float wd,int graph,int start) {
+API const char* lm_create_v4(void** out,const int* shape,size_t frozen,int train,const float* rotary,
+                          float eps,float lr,float wd,int graph,int start,void* library) {
     return guarded([&] {
         auto e=std::make_unique<Decoder>();
-        e->init(shape,frozen,train,rotary,eps,lr,wd,graph,start);
+        e->init(shape,frozen,train,rotary,eps,lr,wd,graph,start,library);
         *out=e.release();
     });
 }
@@ -723,6 +748,24 @@ API const char* lm_tensor_v2(void* handle,int idx,void* data,int n,int read,int 
 }
 API const char* lm_batch(void* handle,const int* input,int train,float* loss,float* last) {
     return guarded([&] { static_cast<Decoder*>(handle)->process(input,train,loss,last); });
+}
+API int lm_has_vendor() {
+#ifdef SWAGE_VENDOR
+    return 1;
+#else
+    return 0;
+#endif
+}
+API const char* lm_sdpa(void* handle,int id,int* selected,float* ms,float* rel,size_t* bytes,size_t* version) {
+    if (id<0 || id>2) return "Invalid backend";
+    auto& s=static_cast<Decoder*>(handle)->sdpa;
+    const auto& result=s.results[id];
+    *selected=s.selected;
+    *ms=result.ms;
+    *rel=result.relative;
+    *bytes=result.bytes;
+    *version=result.version;
+    return result.reason.c_str();
 }
 API const char* lm_tune(void* handle,int* selected) {
     return guarded([&] { *selected=static_cast<Decoder*>(handle)->tune(); });

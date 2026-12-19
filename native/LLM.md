@@ -87,18 +87,46 @@ Rebuild `native/build.ps1` after updating an existing checkout. The decoder libr
 | --- | --- |
 | `--bf16` | Use BF16 inputs for large matrix products and FP32 accumulation on NVIDIA GPUs with compute capability 8.0 or higher. |
 | `--flash` | Run causal FlashAttention at head width 64. With `--bf16`, use Tensor Cores at width 64 or 128. |
+| `--backend auto` | With BF16 Flash, profile the installed training kernels for this GPU and tensor shape. This is the default. |
+| `--backend native`, `cudnn` or `cutlass` | Pin a backend for a controlled experiment. A forced vendor backend fails if unsupported. |
+| `--workspace-mib 256` | Limit additional workspace for each SDPA candidate in MiB. This does not cap total GPU memory. |
 | `--checkpoint-blocks` | Keep block boundaries and recompute internal activations during backward. This saves GPU memory at the cost of another forward pass through each block. |
 | `--tune` | Benchmark cuBLASLt projection kernels on the local GPU before BF16 LoRA training. |
 
 The default is FP32 with dense attention. You can enable BF16 and FlashAttention independently. In LoRA mode, frozen matrices stay in BF16 and normalization scales, adapters, accumulated gradients and AdamW state stay in FP32. Full training preserves the FP32 master weights. It uses conversion buffers, so BF16 can increase memory for full updates.
 
-The [BF16 kernel](flash_bf16.cuh) assigns 16 rows to each warp. It processes visible 16 by 16 tiles with Tensor Core instructions, online softmax and FP32 accumulators. Backward recomputes probabilities from the row log-normalizers. Query heads share packed keys and values.
+The [built-in BF16 kernel](flash_bf16.cuh) assigns 16 rows to each warp. It processes visible 16 by 16 tiles with Tensor Core instructions, online softmax and FP32 accumulators. Backward recomputes probabilities from the row log-normalizers. Query heads share packed keys and values.
 
 The [FP32 path](flash.cuh) remains available with `--flash` alone. Both paths use linear attention storage. Computation still grows quadratically with sequence length.
 
 For BF16 LoRA, Swage processes the frozen output layer in slices of up to 256 tokens. Each slice uses the same count of supervised targets across the batch. With FlashAttention enabled, Swage also combines the frozen gate and up projections and stores their activations in BF16. Expect some numerical drift relative to dense attention. Check validation loss on your own data.
 
 For long inputs, start with `--bf16 --flash --checkpoint-blocks`. Remove `--checkpoint-blocks` if you have enough VRAM to keep activations. The separate `last.safetensors` file handles restarts. Rebuild before using this version and start a new run when comparing kernels.
+
+### Automatic attention selection
+
+The standard build has the native CUDA kernel. On Windows x64, build with `-Vendor` to add [cuDNN SDPA](https://docs.nvidia.com/cudnn/operations/Attention/) and [CUTLASS fused attention](https://github.com/NVIDIA/cutlass/tree/v4.9.0/examples/41_fused_multi_head_attention). This requires the CUDA 13 toolkit, the Visual Studio C++ tools, uv and Python 3.13.
+
+It downloads pinned NVIDIA headers and the cuDNN 9.29 runtime into the ignored `build/vendor` directory. The packages retain their upstream licenses. We tested `sm_86` on an RTX 3060.
+
+```powershell
+pwsh -NoProfile -File native/build.ps1 -Vendor -Arch sm_86
+$uvArgs = @('run','--no-project','--python','3.13','--with-requirements','native/requirements-lm.txt','python')
+uv @uvArgs -m unittest discover -s native -v
+uv @uvArgs native/train_lm.py data/Qwen2.5-3B data/train.jsonl data/valid.jsonl data/auto-run --base-id Qwen/Qwen2.5-3B --rank 4 --length 2048 --bf16 --flash --checkpoint-blocks --backend auto --tune
+```
+
+Swage builds one plan per decoder before loading weights. It checks sampled outputs and Q, K and V gradients against the built-in BF16 kernel. It skips candidates with a nonfinite sample, a relative L2 gap above 0.04 or a workspace over the configured limit. With CUDA Graphs enabled, it also checks capture and replay.
+
+The selector times five GPU iterations per eligible backend in rotating order. Each iteration covers forward and backward plus a second forward when block checkpointing is enabled. It includes CUTLASS key and value expansion for grouped heads. It excludes projections, layout kernels outside attention, loss and AdamW.
+
+Within 2% of the fastest median it prefers a smaller workspace. This is a local kernel decision. Measure the whole training step for your workload.
+
+Read the first JSON line or `Decoder.attention` for the selected backend, candidate times in milliseconds, library versions, sampled errors, workspace bytes and skip reasons.
+
+A zero workspace cap favors the native kernel. CUTLASS requires sequence lengths divisible by 32 in this build. The cuDNN loader avoids mixing conflicting DLL versions in one process. Use a fresh interpreter for native training.
+
+The selector runs again on restart. Pin the backend for a fixed experiment. Use `--backend native` to resume a BF16 Flash checkpoint written before automatic selection. The separate `--tune` option controls cuBLASLt projections.
 
 ### Tune a larger adapter
 
@@ -162,6 +190,20 @@ uv @ref native/check_lm_export.py data/tuned data/words/valid.jsonl --base $base
 uv @ref native/compare_lm.py $base results/local-lm.json --base-revision $rev
 uv @ref native/compare_lm.py data/SmolLM2-1.7B results/local-large.json --base-revision effd688a12921b4cc83e3312b6feb579f70f9c71 --ranks 4 --steps 8 --length 32 --rounds 2
 ```
+
+### Compare training backends
+
+Build with `-Vendor` and run [compare_sdpa.py](compare_sdpa.py) with the reference environment above. Each engine gets a separate process to avoid cuDNN DLL collisions. The monitor uses Windows NVML on a single physical GPU. Pick new JSON paths. Add `--rounds 2` to reverse the order on the second pass.
+
+```powershell
+$smol = 'effd688a12921b4cc83e3312b6feb579f70f9c71'
+$qwen = '3aab1f1954e9cc14eb9509a215f9e5ca08227a9b'
+uv @ref native/compare_sdpa.py data/SmolLM2-1.7B results/auto4k.json --base-revision $smol --length 4096 --engines torch auto
+uv @ref native/compare_sdpa.py data/SmolLM2-1.7B results/auto8k.json --base-revision $smol --length 8192 --engines torch auto
+uv @ref native/compare_sdpa.py data/Qwen2.5-3B results/qwen2k.json --base-revision $qwen --length 2048 --engines torch auto
+```
+
+You can include `native`, `cudnn` and `cutlass` after `--engines` to force each training backend. The older `compare_lm.py` harness keeps its original native backend for reproducibility.
 
 ### Reproduce long-context measurements
 

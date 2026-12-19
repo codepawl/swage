@@ -12,7 +12,7 @@ from safetensors import safe_open
 from safetensors.numpy import save_file
 from tokenizers import Tokenizer
 
-from decoder import Decoder, read_config, shape, weight_files
+from decoder import BACKENDS, Decoder, read_config, shape, weight_files
 
 
 def records(path, tokenizer, eos, length):
@@ -94,6 +94,8 @@ def fit(a):
         raise ValueError("Use positive epochs, length and batch, and a nonnegative seed")
     if a.tune and not (a.bf16 and a.rank > 0):
         raise ValueError("--tune requires --bf16 and a positive --rank")
+    if a.backend in ("cudnn", "cutlass") and not (a.bf16 and a.flash):
+        raise ValueError("A vendor backend requires --bf16 --flash")
     if a.scratch and a.rank:
         raise ValueError("Training from scratch requires full updates")
     cfg = read_config(a.base)
@@ -119,6 +121,8 @@ def fit(a):
                seed=a.seed, lr=a.lr, wd=a.wd, batch=a.batch, length=a.length, graph=not a.no_graph)
     if a.bf16 or a.flash:
         sig.update(bf16=a.bf16, flash=a.flash, tune=a.tune)
+    if a.bf16 and a.flash:
+        sig.update(backend=a.backend, workspace_mib=a.workspace_mib)
     if a.checkpoint_blocks:
         sig["checkpoint_blocks"] = True
     signature = json.dumps(sig, sort_keys=True)
@@ -127,7 +131,11 @@ def fit(a):
     if a.resume:
         with safe_open(path, framework="numpy") as f:
             meta = f.metadata()
-            if meta["signature"] != signature:
+            saved = json.loads(meta["signature"])
+            # Older BF16 Flash checkpoints used only the built-in backend.
+            if saved.get("bf16") and saved.get("flash") and "backend" not in saved:
+                saved.update(backend="native", workspace_mib=a.workspace_mib)
+            if json.dumps(saved, sort_keys=True) != signature:
                 raise ValueError("Inputs or settings changed since checkpoint")
             step, history = int(meta["step"]), json.loads(meta["history"])
             if a.epochs <= len(history):
@@ -136,7 +144,10 @@ def fit(a):
         a.output.mkdir(parents=True, exist_ok=False)
     with Decoder(cfg, a.batch, a.length, base=None if a.scratch else a.base, rank=a.rank,
                  lr=a.lr, wd=a.wd, graph=not a.no_graph, step=step, seed=a.seed,
-                 bf16=a.bf16, flash=a.flash, checkpoint_blocks=a.checkpoint_blocks) as engine:
+                 bf16=a.bf16, flash=a.flash, checkpoint_blocks=a.checkpoint_blocks,
+                 backend=a.backend, workspace_mib=a.workspace_mib) as engine:
+        if engine.attention:
+            print(json.dumps(dict(attention=engine.attention, setup_s=engine.setup_s)), flush=True)
         if a.resume:
             restore(path, engine)
         if a.tune:
@@ -158,6 +169,8 @@ def fit(a):
             row = dict(epoch=i, step=engine.step, train_loss=loss, valid_loss=val, best_loss=best)
             if a.bf16 or a.flash:
                 row.update(bf16=a.bf16, flash=a.flash, tune=a.tune)
+            if engine.attention:
+                row.update(attention=engine.attention)
             history.append(row)
             checkpoint(path, engine, signature, history)
             tmp = a.output / "metrics.tmp"
@@ -177,6 +190,9 @@ def parser():
     p.add_argument("--bf16", action="store_true", help="BF16 matrix products with FP32 accumulation")
     p.add_argument("--tune", action="store_true", help="Profile cuBLASLt kernels once before BF16 LoRA")
     p.add_argument("--flash", action="store_true", help="Tiled causal attention for head dimension 64 or BF16 with dimension 128")
+    p.add_argument("--backend", choices=BACKENDS, default="auto",
+                   help="BF16 Flash training backend. Auto profiles the installed kernels")
+    p.add_argument("--workspace-mib", type=int, default=256, help="Limit extra SDPA workspace per decoder")
     p.add_argument("--checkpoint-blocks", action="store_true",
                    help="Recompute each block during backward to save activation memory")
     p.add_argument("--no-graph", action="store_true")

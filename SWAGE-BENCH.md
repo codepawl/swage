@@ -2,6 +2,58 @@
 
 Measured on 2026-12-19 on one Windows desktop with an RTX 3060. The measurements cover language model updates, native classifier epochs and low-level PyTorch training loops. They do not estimate time to useful accuracy, full data loading, inference or distributed training.
 
+## Automatic attention
+
+The [optional Windows build](native/LLM.md#automatic-attention-selection) runs the built-in CUDA kernel, [cuDNN SDPA](native/sdpa_cudnn.cpp) and [CUTLASS fused attention](native/sdpa_cutlass.cu) on the actual GPU. The [selector](native/sdpa_select.cuh) uses the decoder's batch size, head layout, sequence length, checkpointing and CUDA Graph settings. The default workspace cap is 256 MiB. Each result file records the selected plan, candidate times, workspace and relative errors.
+
+We tested BF16 LoRA on one RTX 3060 using an isolated process for each framework. Swage ran without importing PyTorch. The PyTorch control used Transformers, PEFT, SDPA, CUDA Graphs and fused AdamW. Both used batch size one, rank four on Q and V, activation checkpointing, 256-token loss slices and identical random token IDs. [Reproduction commands](native/LLM.md#compare-training-backends) include both checkpoints.
+
+### Speed and GPU memory
+
+Each run used seven updates. Warm throughput is the input length divided by the median of the final three step times. Setup, probe and graph capture are excluded from warm throughput. JSON also records setup, per-step times and wall time including model loading.
+
+The parent process polled NVML about every 10 ms from before process startup until results arrived. Peak is the largest observed increase in used GPU memory relative to the baseline before each worker. It includes library initialization, tuning and other desktop activity, and it can miss brief spikes. Live is the increase with the model and graph still allocated after the final update. These numbers use a different baseline from the in-process studies below.
+
+| Model and context | First | Auto pick | Swage tok/s | PyTorch tok/s | Peak GiB, Swage / PyTorch | Live GiB, Swage / PyTorch | Max loss gap |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| [Qwen2.5-3B 2,048](results/swage-sdpa-qwen-2048.json) | PyTorch | cuDNN | 858.03 | 177.58 | 7.717 / 7.978 | 6.955 / 7.034 | 0.011324 |
+| [Qwen2.5-3B 2,048](results/swage-sdpa-qwen-reverse-2048.json) | Swage | cuDNN | 850.75 | 744.32 | 7.536 / 8.000 | 7.524 / 7.290 | 0.011243 |
+| [SmolLM2-1.7B 4,096](results/swage-sdpa-smol-4096.json) | Swage | cuDNN | 350.60 | 388.82 | 6.173 / 4.568 | 5.410 / 4.372 | 0.017441 |
+| [SmolLM2-1.7B 4,096](results/swage-sdpa-smol-reverse-4096.json) | PyTorch | cuDNN | 1585.50 | 1209.58 | 5.787 / 4.786 | 5.661 / 4.658 | 0.014103 |
+| [SmolLM2-1.7B 8,192](results/swage-sdpa-smol-8192.json) | PyTorch | cuDNN | 1196.68 | 746.93 | 8.239 / 6.633 | 7.388 / 5.939 | 0.034937 |
+| [SmolLM2-1.7B 8,192](results/swage-sdpa-smol-reverse-8192.json) | Swage | cuDNN | 1451.19 | 873.32 | 7.676 / 6.260 | 7.476 / 6.222 | 0.036484 |
+
+The next table reports attention probe medians, the selected scratch allocation and cumulative time for the seven updates. Update totals include graph capture and warm-up. They exclude model loading and upfront tuning.
+
+| Run | Native ms | cuDNN ms | CUTLASS ms | Selected workspace MiB | Seven updates in seconds, Swage / PyTorch |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2,048, PyTorch first | 14.092 | 5.740 | 17.508 | 48.12 | 45.23 / 88.63 |
+| 2,048, Swage first | 13.635 | 5.150 | 17.120 | 48.12 | 17.09 / 25.11 |
+| 4,096, Swage first | 118.566 | 64.754 | 108.861 | 64.50 | 61.74 / 77.35 |
+| 4,096, PyTorch first | 33.323 | 16.703 | 27.101 | 64.50 | 18.10 / 22.57 |
+| 8,192, PyTorch first | 168.354 | 73.249 | 122.556 | 129.00 | 132.45 / 143.39 |
+| 8,192, Swage first | 128.419 | 61.457 | 102.418 | 129.00 | 39.61 / 58.99 |
+
+cuDNN won the attention probe in all six trials. CUTLASS beat the built-in kernel in the final 4K and 8K probes. Both external kernels passed the numerical check. The training comparison reports the selected backend. The CUTLASS column measures attention forward, recomputation and backward only.
+
+On Qwen2.5-3B at 2,048 tokens, Swage recorded a lower sampled peak in both trials. Live memory changed direction between trials. On SmolLM2 at 4,096 tokens, Swage trailed the PyTorch control under high desktop load and led in the repeat. Swage used more memory in both 4K trials.
+
+Desktop contention affected timings substantially. The unchanged PyTorch 2K control ranged from 177.58 to 744.32 tokens/s. The first 8K trial recorded 1,196.68 versus 746.93 warm tokens/s. Wall time including process startup, model loading, tuning and updates was 154.55 versus 154.68 seconds.
+
+Treat these as short observations on a shared GPU. They do not establish a consistent speed ratio or a general VRAM advantage.
+
+The 8K repeat recorded 1,451.19 versus 873.32 warm tokens/s and wall times of 52.85 versus 71.93 seconds. Swage used 1.41 GiB more sampled peak memory. The maximum absolute loss gap across the six comparisons stayed below 0.037.
+
+In a [separate CLI test](results/swage-sdpa-demo.json), we forced each vendor on SmolLM2-135M with the 12 uppercase prompts from `native/lm_example.py`. Both completed 12 updates and reduced validation loss. The small validation set only checks the training path.
+
+PyTorch 2.11.0 used its bundled CUDA 12.8 and cuDNN 9.19 runtime. The native build used CUDA 13.5, cuDNN 9.29, frontend 1.35.1 and CUTLASS 4.9.0. We requested SDPA from PyTorch and left its internal kernel choice to PyTorch.
+
+### Selection checks
+
+The selector checks 2,048 deterministic samples each from the output and the Q, K and V gradients. It compares against the native BF16 kernel and folds grouped gradients before comparison. The maximum relative L2 threshold is 0.04 per tensor. This guards against gross errors. It cannot prove equivalence or predict convergence. The training harness separately checks the maximum absolute loss gap against 0.1.
+
+The first 2K and 4K trials measured candidates consecutively. We then rotated the order of the five timed samples, checked graph replay before selection and enabled split-key CUTLASS backward for width 64. Both engine order and implementation changed on the repeats. Timing includes any key and value expansion inside the CUTLASS adapter. The selector optimizes the attention stage only. A full training step also runs the MLP, projections, loss and optimizer.
+
 ## Long-context training
 
 We fine-tuned rank-4 Q and V adapters on a 12 GB RTX 3060 with batch size one. The native runtime has no PyTorch dependency. The comparison uses Transformers, PEFT, PyTorch SDPA and fused AdamW. Both paths use BF16, CUDA Graphs, block checkpointing and a frozen output head processed in slices of 256 tokens. Both see the same randomly generated token IDs, masked targets and adapter initialization. [Run the comparison](native/LLM.md#reproduce-long-context-measurements).

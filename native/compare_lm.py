@@ -37,7 +37,7 @@ def reference(base, config, rank, bf16=False):
     return model
 
 
-def torch_trial(name, base, config, rank, batches, accel, fabric, lr, bf16):
+def torch_trial(name, base, config, rank, batches, accel, fabric, lr, bf16, snapshot=None):
     torch.cuda.reset_peak_memory_stats()
     model = reference(base, config, rank, bf16)
     graph_mode = name.endswith("_graph")
@@ -101,6 +101,8 @@ def torch_trial(name, base, config, rank, batches, accel, fabric, lr, bf16):
             result = update()
         losses.append(result.item())
         times.append(perf_counter() - start)
+    if snapshot is not None:
+        snapshot()
     return dict(losses=losses, seconds=times, free_bytes=torch.cuda.mem_get_info()[0],
                 torch_peak_allocated=torch.cuda.max_memory_allocated(),
                 trainable_dtypes=sorted({str(p.dtype) for p in model.parameters() if p.requires_grad}))
@@ -111,7 +113,7 @@ def native_trial(name, base, config, rank, batches, lr, bf16):
     tuning_s, plans = 0., 0
     with Decoder(config, *batches[0][0].shape, rank=rank, base=base, lr=lr,
                  graph=name != "native", bf16=bf16, flash="flash" in name,
-                 checkpoint_blocks="checkpoint" in name) as engine:
+                 checkpoint_blocks="checkpoint" in name, backend="native") as engine:
         if name.endswith("tuned"):
             started = perf_counter()
             plans = engine.tune()

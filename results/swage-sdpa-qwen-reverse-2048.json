@@ -1,0 +1,121 @@
+{
+  "model": "Qwen2.5-3B",
+  "base_revision": "3aab1f1954e9cc14eb9509a215f9e5ca08227a9b",
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "steps": 7,
+  "length": 2048,
+  "rank": 4,
+  "batch": 1,
+  "bf16": true,
+  "checkpoint_blocks": true,
+  "seed": 19,
+  "lr": 0.0001,
+  "warmup": 4,
+  "loss_tolerance": 0.1,
+  "poll_interval_ms": 10,
+  "workspace_mib": 256,
+  "trials": [
+    {
+      "auto": {
+        "attention": {
+          "selected": "cudnn",
+          "candidates": {
+            "native": {
+              "ms": 13.63532829284668,
+              "workspace_bytes": 0,
+              "version": null,
+              "relative_l2": 0.0,
+              "skipped": null
+            },
+            "cudnn": {
+              "ms": 5.150720119476318,
+              "workspace_bytes": 50462848,
+              "version": 92900,
+              "relative_l2": 0.0029657422564923763,
+              "skipped": null
+            },
+            "cutlass": {
+              "ms": 17.120256423950195,
+              "workspace_bytes": 67125248,
+              "version": 490,
+              "relative_l2": 0.003611747408285737,
+              "skipped": null
+            }
+          }
+        },
+        "setup_s": 0.9427964000497013,
+        "plans": 4,
+        "tuning_s": 1.0250634000403807,
+        "losses": [
+          13.386842563282698,
+          13.273858593333681,
+          13.29414909955693,
+          13.334495759418367,
+          13.33125960920006,
+          13.243466212100731,
+          13.381107792476755
+        ],
+        "seconds": [
+          2.675713900011033,
+          2.456132500024978,
+          2.378008699975908,
+          2.3806977000203915,
+          2.4072723999852315,
+          2.4430631999857724,
+          2.358434699999634
+        ],
+        "live_bytes": 9868668928,
+        "torch_imported": false,
+        "exit_code": 0,
+        "wall_s": 33.33874810003908,
+        "start_bytes": 1789538304,
+        "samples": 1983,
+        "sampled_peak_delta_bytes": 8092172288,
+        "resident_delta_bytes": 8079130624,
+        "warm_tokens_s": 850.7554026758935,
+        "updates_s": 17.099323100002948,
+        "max_abs_loss_delta": 0.011243358035940787
+      },
+      "torch": {
+        "losses": [
+          13.383312225341797,
+          13.274787902832031,
+          13.298049926757812,
+          13.340656280517578,
+          13.341485977172852,
+          13.252679824829102,
+          13.392351150512695
+        ],
+        "seconds": [
+          4.624166399997193,
+          4.216383499966469,
+          4.2124325999757275,
+          3.7109925000113435,
+          2.9090627999976277,
+          2.7514928999589756,
+          2.694724300003145
+        ],
+        "free_bytes": 3915382784,
+        "torch_peak_allocated": 7818652160,
+        "trainable_dtypes": [
+          "torch.float32"
+        ],
+        "live_bytes": 9750384640,
+        "torch": "2.11.0+cu128",
+        "cuda": "12.8",
+        "transformers": "5.18.0",
+        "peft": "0.22.0",
+        "cudnn": 91900,
+        "exit_code": 0,
+        "wall_s": 44.229516999970656,
+        "start_bytes": 1922662400,
+        "samples": 2409,
+        "sampled_peak_delta_bytes": 8590946304,
+        "resident_delta_bytes": 7827722240,
+        "warm_tokens_s": 744.3231999728349,
+        "updates_s": 25.11925499991048,
+        "max_abs_loss_delta": 0.0
+      }
+    }
+  ]
+}

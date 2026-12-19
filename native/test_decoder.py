@@ -9,7 +9,7 @@ from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
 
-from decoder import Decoder, read_config, shape, weight_files
+from decoder import Decoder, read_config, shape, weight_files, _lib
 from train_lm import batches, checkpoint, records, restore
 
 CFG = dict(model_type="llama", tie_word_embeddings=True, hidden_act="silu",
@@ -145,6 +145,46 @@ class DecoderTests(unittest.TestCase):
                     np.testing.assert_allclose(tail, logits, atol=0.04)
                     g = dense.read(-1)
                     self.assertLess(np.linalg.norm(flash.read(-1)-g)/np.linalg.norm(g), 0.05)
+
+    def test_sdpa_selection_limits(self):
+        cfg = dict(CFG, hidden_size=128, num_attention_heads=2, num_key_value_heads=1,
+                   intermediate_size=192, max_position_embeddings=256)
+        opts = dict(rank=4, bf16=True, flash=True)
+        with Decoder(cfg, 1, 127, workspace_mib=0, **opts) as model:
+            self.assertEqual(model.attention["selected"], "native")
+            self.assertTrue(model.attention["candidates"]["cutlass"]["skipped"])
+            self.assertEqual(model.step, 0)
+            self.assertFalse(model.read(-1).any())
+        for bad in [dict(backend="unknown"), dict(workspace_mib=-1), dict(backend="cudnn")]:
+            with self.assertRaises(ValueError):
+                Decoder(cfg, 1, 2, **bad)
+        with self.assertRaises(RuntimeError):
+            Decoder(cfg, 1, 127, backend="cutlass", **opts)
+
+    def test_vendor_sdpa_replay_and_grouped_gradients(self):
+        if not _lib().lm_has_vendor():
+            self.skipTest("Build with -Vendor for cuDNN and CUTLASS")
+        rng = np.random.default_rng(97)
+        for backend in ("cudnn", "cutlass"):
+            for width, kv, checkpoint in [(64, 4, False), (128, 1, True)]:
+                with self.subTest(backend=backend, width=width):
+                    cfg = dict(CFG, hidden_size=4*width, num_attention_heads=4,
+                               num_key_value_heads=kv, intermediate_size=512,
+                               max_position_embeddings=512, initializer_range=0.012)
+                    opts = dict(rank=4, bf16=True, flash=True, checkpoint_blocks=checkpoint)
+                    with Decoder(cfg, 2, 256, backend="native", **opts) as ref, \
+                         Decoder(cfg, 2, 256, backend=backend, **opts) as model:
+                        info = model.attention
+                        self.assertEqual(info["selected"], backend)
+                        self.assertLess(info["candidates"][backend]["relative_l2"], 0.04)
+                        self.assertEqual(model.step, 0)
+                        for _ in range(3):
+                            x = rng.integers(0, 37, (2, 256))
+                            y = np.roll(x, -1, axis=1)
+                            y[:, :19] = -100
+                            self.assertLess(abs(model.run(x, y)-ref.run(x, y)), 0.012)
+                            g = ref.read(-1)
+                            self.assertLess(np.linalg.norm(g-model.read(-1))/np.linalg.norm(g), 0.05)
 
     def test_chunked_head_matches_single_slice(self):
         cfg = dict(CFG, max_position_embeddings=512)

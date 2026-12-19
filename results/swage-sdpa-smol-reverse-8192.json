@@ -1,0 +1,121 @@
+{
+  "model": "SmolLM2-1.7B",
+  "base_revision": "effd688a12921b4cc83e3312b6feb579f70f9c71",
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "steps": 7,
+  "length": 8192,
+  "rank": 4,
+  "batch": 1,
+  "bf16": true,
+  "checkpoint_blocks": true,
+  "seed": 19,
+  "lr": 0.0001,
+  "warmup": 4,
+  "loss_tolerance": 0.1,
+  "poll_interval_ms": 10,
+  "workspace_mib": 256,
+  "trials": [
+    {
+      "auto": {
+        "attention": {
+          "selected": "cudnn",
+          "candidates": {
+            "native": {
+              "ms": 128.41958618164062,
+              "workspace_bytes": 0,
+              "version": null,
+              "relative_l2": 0.0,
+              "skipped": null
+            },
+            "cudnn": {
+              "ms": 61.4574089050293,
+              "workspace_bytes": 135266432,
+              "version": 92900,
+              "relative_l2": 0.0018662610091269016,
+              "skipped": null
+            },
+            "cutlass": {
+              "ms": 102.41840362548828,
+              "workspace_bytes": 67174400,
+              "version": 490,
+              "relative_l2": 0.003127312520518899,
+              "skipped": null
+            }
+          }
+        },
+        "setup_s": 2.688568200042937,
+        "plans": 3,
+        "tuning_s": 2.8574436000199057,
+        "losses": [
+          13.241274666041136,
+          13.095149584472027,
+          12.915221240086725,
+          13.557753523622681,
+          13.526543919346295,
+          12.836967342052104,
+          12.891455922749744
+        ],
+        "seconds": [
+          5.802655900013633,
+          5.660424899950158,
+          5.621854900033213,
+          5.620729799964465,
+          5.6155131999985315,
+          5.645016199967358,
+          5.64937480003573
+        ],
+        "live_bytes": 9827237888,
+        "torch_imported": false,
+        "exit_code": 0,
+        "wall_s": 52.85217649996048,
+        "start_bytes": 1798918144,
+        "samples": 3299,
+        "sampled_peak_delta_bytes": 8242360320,
+        "resident_delta_bytes": 8028319744,
+        "warm_tokens_s": 1451.1915838341383,
+        "updates_s": 39.61556969996309,
+        "max_abs_loss_delta": 0.036484416224993765
+      },
+      "torch": {
+        "losses": [
+          13.227361679077148,
+          13.086891174316406,
+          12.92762565612793,
+          13.564844131469727,
+          13.563028335571289,
+          12.838299751281738,
+          12.919504165649414
+        ],
+        "seconds": [
+          7.172954200010281,
+          6.791221100022085,
+          6.717642100004014,
+          10.15156540001044,
+          9.450677899993025,
+          9.3277350999997,
+          9.380285699968226
+        ],
+        "free_bytes": 5549064192,
+        "torch_peak_allocated": 5768208896,
+        "trainable_dtypes": [
+          "torch.float32"
+        ],
+        "live_bytes": 8395620352,
+        "torch": "2.11.0+cu128",
+        "cuda": "12.8",
+        "transformers": "5.18.0",
+        "peft": "0.22.0",
+        "cudnn": 91900,
+        "exit_code": 0,
+        "wall_s": 71.93637110001873,
+        "start_bytes": 1714704384,
+        "samples": 4322,
+        "sampled_peak_delta_bytes": 6722134016,
+        "resident_delta_bytes": 6680915968,
+        "warm_tokens_s": 873.3209479992437,
+        "updates_s": 58.99208150000777,
+        "max_abs_loss_delta": 0.0
+      }
+    }
+  ]
+}

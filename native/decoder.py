@@ -4,6 +4,9 @@ from __future__ import annotations
 import ctypes as ct
 import json
 import math
+import os
+from functools import lru_cache
+from time import perf_counter
 from pathlib import Path
 import threading
 
@@ -93,15 +96,55 @@ def weight_files(base):
     return paths, mapping
 
 
+BACKENDS = ("native", "cudnn", "cutlass", "auto")
+
+
+@lru_cache(maxsize=1)
+def _cudnn():
+    """Keep the runtime and its directory alive for lazy sublibrary loads."""
+    if os.name != "nt":
+        return None
+    root = Path(__file__).resolve().parents[1] / "build/vendor/cudnn/nvidia/cudnn/bin"
+    if not (root / "cudnn64_9.dll").is_file():
+        return None
+    # Different cuDNN 9 packages use identical DLL basenames on Windows.
+    # Decline a second runtime in a process already hosting one.
+    lookup = ct.WinDLL("kernel32").GetModuleHandleW
+    lookup.argtypes, lookup.restype = [ct.c_wchar_p], ct.c_void_p
+    if lookup("cudnn64_9.dll") or lookup("cudnn_graph64_9.dll"):
+        return None
+    handles = []
+    try:
+        handles.append(os.add_dll_directory(str(root)))
+        cuda = Path(os.environ["CUDA_PATH"]) / "bin"
+        handles.append(os.add_dll_directory(str(cuda / "x64" if (cuda / "x64").exists() else cuda)))
+        # The cuDNN dispatcher resolves sibling DLLs by basename even when
+        # Python loaded it by absolute path. Pin graph before cudnnGetVersion.
+        for component in ("graph", "heuristic", "engines_runtime_compiled", "engines_precompiled",
+                          "engines_tensor_ir", "ops", "cnn", "adv", "ext"):
+            handles.append(ct.WinDLL(str(root / f"cudnn_{component}64_9.dll")))
+        return ct.WinDLL(str(root / "cudnn64_9.dll")), handles
+    except OSError:
+        for handle in handles:
+            if hasattr(handle, "close"):
+                handle.close()
+        return None
+
+
 def _lib():
     lib = _library()
-    if not hasattr(lib, "lm_create_v3"):
+    if not hasattr(lib, "lm_create_v4"):
         raise RuntimeError("Rebuild Swage Native with native/build.ps1")
     p, i, f = ct.c_void_p, ct.c_int, ct.c_float
-    lib.lm_create_v3.argtypes = [ct.POINTER(p), p, ct.c_size_t, i, p, f, f, f, i, i]
+    lib.lm_has_vendor.argtypes = []
+    lib.lm_has_vendor.restype = i
+    lib.lm_create_v4.argtypes = [ct.POINTER(p), p, ct.c_size_t, i, p, f, f, f, i, i, p]
+    lib.lm_sdpa.argtypes = [p, i, ct.POINTER(i), ct.POINTER(f), ct.POINTER(f),
+                           ct.POINTER(ct.c_size_t), ct.POINTER(ct.c_size_t)]
+    lib.lm_sdpa.restype = ct.c_char_p
     lib.lm_tensor_v2.argtypes = [p, i, p, i, i, i]
     lib.lm_batch.argtypes = [p, p, i, p, p]
-    for fn in (lib.lm_create_v3, lib.lm_tensor_v2, lib.lm_batch):
+    for fn in (lib.lm_create_v4, lib.lm_tensor_v2, lib.lm_batch):
         fn.restype = ct.c_char_p
     lib.lm_tune.argtypes = [p, ct.POINTER(i)]
     lib.lm_tune.restype = ct.c_char_p
@@ -112,7 +155,13 @@ def _lib():
 
 class Decoder:
     def __init__(self, config, batch, length, *, rank=0, base=None, lr=1e-4, wd=0.01,
-                 graph=True, seed=42, step=0, adapter=None, bf16=False, flash=False, checkpoint_blocks=False):
+                 graph=True, seed=42, step=0, adapter=None, bf16=False, flash=False, checkpoint_blocks=False,
+                 backend="auto", workspace_mib=256):
+        if backend not in BACKENDS or type(workspace_mib) is not int or not 0 <= workspace_mib < 2**31:
+            raise ValueError("Invalid attention backend or workspace limit")
+        if backend in ("cudnn", "cutlass") and not (bf16 and flash):
+            raise ValueError("Vendor attention requires BF16 and FlashAttention")
+        mode = BACKENDS.index(backend) if bf16 and flash else 0
         self._dims = shape(config, batch, length, rank)
         if flash and self._dims[2] // self._dims[3] not in ((64, 128) if bf16 else (64,)):
             raise ValueError("Flash attention requires head dimension 64 or BF16 with dimension 128")
@@ -140,14 +189,20 @@ class Decoder:
         angles = np.outer(np.arange(length), theta ** (-np.arange(0, d, 2, dtype=np.float64) / d))
         rope = np.concatenate([np.cos(angles), np.sin(angles)], axis=1).astype(np.float32)
         layout = np.asarray((*self.dims, int(bf16), int(flash), int(config["tie_word_embeddings"]),
-                             int(checkpoint_blocks), int(qkv_bias)), dtype=np.int32)
+                             int(checkpoint_blocks), int(qkv_bias), mode, workspace_mib), dtype=np.int32)
         self._owner = threading.get_ident()
         self._ptr, self._lib = ct.c_void_p(), _lib()
         self.step = step
         self._loss = np.empty(self._rows, np.float32)
-        _check(self._lib.lm_create_v3(ct.byref(self._ptr), layout.ctypes.data, frozen, self.count,
-                                   rope.ctypes.data, config["rms_norm_eps"], lr, wd, graph, step))
+        start = perf_counter()
+        vendor = self._lib.lm_has_vendor()
+        runtime = _cudnn() if vendor and mode in (1, 3) else None
+        _check(self._lib.lm_create_v4(ct.byref(self._ptr), layout.ctypes.data, frozen, self.count,
+                                   rope.ctypes.data, config["rms_norm_eps"], lr, wd, graph, step,
+                                   runtime[0]._handle if runtime else None))
         try:
+            self.setup_s = perf_counter() - start
+            self.attention = self._selection() if bf16 and flash else None
             self._initialize(config, base, seed, adapter)
         except BaseException:
             self.close()
@@ -156,6 +211,19 @@ class Decoder:
     @property
     def dims(self):
         return self._dims
+
+    def _selection(self):
+        candidates = {}
+        chosen = ct.c_int()
+        for i, name in enumerate(BACKENDS[:3]):
+            ms, error = ct.c_float(), ct.c_float()
+            size, version = ct.c_size_t(), ct.c_size_t()
+            reason = self._lib.lm_sdpa(self._handle(), i, ct.byref(chosen), ct.byref(ms),
+                                       ct.byref(error), ct.byref(size), ct.byref(version))
+            candidates[name] = dict(ms=ms.value or None, workspace_bytes=size.value,
+                                    version=version.value or None, relative_l2=error.value if ms.value else None,
+                                    skipped=reason.decode("utf8", errors="replace") if reason else None)
+        return dict(selected=BACKENDS[chosen.value], candidates=candidates)
 
     def _initialize(self, config, base, seed, adapter):
         rng = np.random.default_rng(seed)
