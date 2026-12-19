@@ -2,7 +2,42 @@
 
 Measured on 2026-12-19 on one Windows desktop with an RTX 3060. These measurements characterize update loops. They do not estimate time to useful accuracy, full data loading, inference or distributed training.
 
-## What changed
+## Swage 0.2.0 and gradient accumulation
+
+Each optimizer update combines four equal microbatches. Each trial performs 24 optimizer updates on 96 microbatches. The synthetic workloads use FP32, deterministic algorithms and fused AdamW. All five engines saw the same data, initialization and update order. Timing includes three real warmup updates and graph setup. The first five updates are timed separately in the raw files.
+
+### Five training loops
+
+Median seconds across five rotations. All [100 trials](results/swage-accumulation.json) matched every reference loss, model and optimizer digest. Accelerate and Fabric use their own backward call in a shared accumulation loop. The references use eager execution. These comparisons include the benefit of CUDA Graphs and do not establish a general advantage over native graph implementations.
+
+| Model | PyTorch | Accelerate | Fabric | Swage Loop | Swage Replay |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Causal decoder | 1.8183921999880113 | 1.8177911000093445 | 1.724958200007677 | 1.8868238999857567 | 0.6271487000049092 |
+| BERT LoRA | 1.904383399989456 | 1.899768800009042 | 1.9524363999953493 | 1.8318336999509484 | 0.6024564999970607 |
+| ResNet-18 | 1.7623919999459758 | 1.5135013000108302 | 1.4236981000285596 | 1.5100738999899477 | 1.0337299999664538 |
+| Audio CNN | 0.4280899000004865 | 0.4193181999726221 | 0.4051315999822691 | 0.4042189000174403 | 0.2256251000217162 |
+
+Replay was faster on these fixed inputs but used more incremental memory than eager Swage on all four models. Eager Swage took longer than plain PyTorch on the causal decoder. The shared desktop had other active jobs, so compare times only within a suite.
+
+### Upgrade comparison
+
+[Four alternating rotations](results/swage-releases.json) use the actual Loop class from the [0.1.0 wheel](https://github.com/codepawl/swage/releases/tag/v0.1.0) against Replay from this checkout. All 32 runs matched the reference. Columns show median elapsed seconds and median peak allocated bytes above the resident input baseline. The optimizer and microbatches are identical. The new graph path is opt-in. Upgrading an existing Loop call alone does not activate it.
+
+| Model | 0.1.0 Loop seconds | 0.2.0 Replay seconds | Loop bytes | Replay bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Causal decoder | 1.7162162000022363 | 0.603165850014193 | 62349312.0 | 62393344.0 |
+| BERT LoRA | 2.1526876499701757 | 0.7105633500032127 | 25592832.0 | 26793984.0 |
+| ResNet-18 | 1.453445199993439 | 1.2878916000190657 | 222044160.0 | 222692352.0 |
+| Audio CNN | 0.39558964999741875 | 0.19559810002101585 | 13867008.0 | 14908416.0 |
+
+To reproduce from PowerShell with uv on a CUDA machine, use fresh output names.
+
+```powershell
+pwsh -File scripts/run_swage.ps1 -Name micro2 -Strict -Steps 24 -Rounds 5 -Accumulation 4
+pwsh -File scripts/run_swage.ps1 -Name upgrade2 -Strict -Steps 24 -Rounds 4 -Accumulation 4 -ReleasePair
+```
+
+## Single-batch baseline for 0.1.0
 
 The eager loop accepts an arbitrary scalar PyTorch loss. The replay loop captures forward, backward and fused AdamW together. The first three updates warm up on a side stream. There is no host loss read at each step. A direct PyTorch graph produced similar performance, so the measured benefit comes primarily from graph capture.
 

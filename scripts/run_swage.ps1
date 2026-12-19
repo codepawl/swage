@@ -3,8 +3,10 @@ param(
     [string]$Name='pilot',
     [int]$Steps=64,
     [int]$Rounds=5,
+    [int]$Accumulation=1,
     [switch]$Test,
     [switch]$GraphPair,
+    [switch]$ReleasePair,
     [switch]$Strict,
     [switch]$Offline
 )
@@ -24,7 +26,11 @@ if ($Test) {
 } else {
     $packages += @('--with','torchvision==0.26.0+cu128','--with','transformers==5.18.0','--with','peft==0.22.0','--with','accelerate==1.16.0')
     $packages += @('--with','lightning-fabric==2.6.1')
-    $task = @('scripts/bench_swage.py',$Name,'--steps',$Steps,'--rounds',$Rounds)
+    $task = @('scripts/bench_swage.py',$Name,'--steps',$Steps,'--rounds',$Rounds,'--accumulation',$Accumulation)
+    if ($ReleasePair) {
+        $packages += @('--with','https://github.com/codepawl/swage/releases/download/v0.1.0/swage_train-0.1.0-py3-none-any.whl')
+        $task += '--release-pair'
+    }
     if ($GraphPair) { $task += '--graph-pair' }
     if ($Strict) { $task += '--strict' }
 }

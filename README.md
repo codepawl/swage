@@ -2,21 +2,21 @@
 
 A small PyTorch training loop for one device. Bring your own model, optimizer and loss. Use the same interface to train a full model or a few unfrozen parameters. The installer includes PyTorch and NumPy. Benchmark libraries are optional.
 
-**Alpha 0.1.0**. Tested on Windows with Python 3.13, PyTorch 2.11 and an RTX 3060. CPU supports the eager loop. CUDA replay is opt-in. Multi-GPU training, data pipelines, distributed checkpoints and inference serving remain outside this package.
+**Alpha 0.2.0**. Tested on Windows with Python 3.13, PyTorch 2.11 and an RTX 3060. CPU supports the eager loop. CUDA replay is opt-in. Multi-GPU training, data pipelines, distributed checkpoints and inference serving remain outside this package.
 
 ## Install
 
 Use Python 3.10 or newer in a virtual environment. The distribution is `swage-train`. Import it as `swage`. Install the versioned wheel directly from GitHub with pip or uv. No Git checkout or compiler is required.
 
 ```sh
-pip install https://github.com/codepawl/swage/releases/download/v0.1.0/swage_train-0.1.0-py3-none-any.whl
+pip install https://github.com/codepawl/swage/releases/download/v0.2.0/swage_train-0.2.0-py3-none-any.whl
 ```
 
 ```sh
-uv pip install https://github.com/codepawl/swage/releases/download/v0.1.0/swage_train-0.1.0-py3-none-any.whl
+uv pip install https://github.com/codepawl/swage/releases/download/v0.2.0/swage_train-0.2.0-py3-none-any.whl
 ```
 
-Swage requires PyTorch 2.11 or newer. For a GPU environment, [choose the PyTorch build for your hardware](https://pytorch.org/get-started/locally/) first. The installer reuses a compatible installation. CPU training works without CUDA. For a source checkout, run `pip install .` from the repository root.
+Swage requires PyTorch 2.11 or newer. For a GPU environment, [choose the PyTorch build for your hardware](https://pytorch.org/get-started/locally/) first. The installer reuses a compatible installation. To install in a fresh CPU environment, choose the CPU build of PyTorch before installing Swage. CPU training works without CUDA. For a source checkout, run `pip install .` from the repository root.
 
 ### Check the installation
 
@@ -70,7 +70,22 @@ for _ in range(12):
 
 Use a tuple of dense CUDA tensors with constant shapes and dtypes. The first three calls are real warmup updates. The fourth captures forward, backward and AdamW and replays once. The graph retains device buffers. A shared side stream can be passed as `stream=` when repeatedly creating sequential loops.
 
-The loss must be graph-safe. Avoid CPU work, host reads, input-dependent control flow and Python hooks inside the captured computation. Keep the learning rate, model mode, parameter storage, gradients and optimizer state under the loop's control. Recreate the loop after external changes. Replay has no gradient clipping, accumulation or automatic recovery. Check numerical parity on your own workload before adopting it. Use `Loop` for dynamic shapes, schedules or per-step safeguards.
+The loss must be graph-safe. Avoid CPU work, host reads, input-dependent control flow and Python hooks inside the captured computation. Keep the learning rate, model mode, parameter storage, gradients and optimizer state under the loop's control. Recreate the loop after external changes. Replay has no gradient clipping or automatic recovery. Check numerical parity on your own workload before adopting it. Use `Loop` for dynamic shapes, schedules or per-step safeguards.
+
+### Replay gradient accumulation
+
+With Swage 0.2, one graph can run multiple forward and backward passes followed by one optimizer update. For example, use the CUDA model and tensors above with two microbatches containing five examples each.
+
+```python
+x, labels = batch
+grouped = Replay(objective, optimizer)
+for _ in range(12):
+    microbatches = [(x[:5], labels[:5]), (x[5:], labels[5:])]
+    loss = grouped.accumulate(microbatches, weights=[5, 5])
+assert grouped.steps == 12
+```
+
+Choose either `step` or `accumulate` per replay instance. Shapes can differ between positions within a window, such as batches of eight and two. Each position must keep its own shape and dtype across updates. The number of microbatches and weights must also stay constant. For varying token counts, incomplete windows or a changing schedule, use `Loop.accumulate`. Replay keeps one input buffer per microbatch on the GPU. Include graph setup and device memory in comparisons.
 
 ## Checkpoint and resume
 
@@ -79,7 +94,7 @@ from swage import restore_step, save_step
 
 state = model.state_dict(keep_vars=True)
 signature = {"model": "linear-v1", "data": "example-v1"}
-save_step("step.pt", signature, state, optimizer, fast.steps, {"epoch": 1}, cuda=True)
+save_step("step.pt", signature, state, optimizer, fast.steps + grouped.steps, {"epoch": 1}, cuda=True)
 # At restart, recreate the same model, optimizer and state mapping first.
 step, stats = restore_step("step.pt", signature, state, optimizer, cuda=True)
 fast = Replay(objective, optimizer)
@@ -96,6 +111,7 @@ For the optional GPU comparison, install `pip install ".[benchmark]"` in a separ
 ```sh
 python scripts/bench_swage.py run1 --strict --steps 96 --rounds 5
 python scripts/bench_swage.py pair1 --strict --graph-pair --steps 96 --rounds 4
+python scripts/bench_swage.py micro1 --strict --accumulation 4 --steps 24 --rounds 5
 ```
 
 See [measurements and limits](SWAGE-BENCH.md) for hardware, setup costs and failed experiments.

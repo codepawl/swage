@@ -50,11 +50,21 @@ class Loop:
 
     def accumulate(self, batches, *, weights=None):
         """Update once from microbatch means. Pass sample or valid token counts for ragged data."""
+        sizes = self._weights(batches, weights)
+        value = self._accumulate(batches, sizes)
+        self.steps += 1
+        return value
+
+    @staticmethod
+    def _weights(batches, weights):
         if not batches:
             raise ValueError("Provide a nonempty sequence of batches")
-        sizes = [1] * len(batches) if weights is None else list(weights)
+        sizes = (1,) * len(batches) if weights is None else tuple(weights)
         if len(sizes) != len(batches) or any(type(n) is not int or n <= 0 for n in sizes):
             raise ValueError("One positive integer weight per microbatch is required")
+        return sizes
+
+    def _accumulate(self, batches, sizes):
         total = sum(sizes)
         self.optimizer.zero_grad(set_to_none=True)
         value = 0
@@ -63,7 +73,6 @@ class Loop:
             part.backward()
             value = value + part.detach()
         self._update()
-        self.steps += 1
         return value
 
 
@@ -95,40 +104,52 @@ class Replay(Loop):
                      for group in self.optimizer.param_groups)
 
     def accumulate(self, batches, *, weights=None):
-        raise ValueError("Use Loop for gradient accumulation")
+        """Capture a fixed sequence of microbatches and one fused optimizer step."""
+        sizes = self._weights(batches, weights)
+        return self._run(batches, sizes)
 
     def step(self, batch):
+        return self._run((batch,), None)
+
+    def _compute_static(self):
+        if self._sizes is None:
+            return self._compute(self._static[0])
+        return self._accumulate(self._static, self._sizes)
+
+    def _run(self, batches, sizes):
         if self._failed:
             raise RuntimeError("Previous graph operation failed. Restore the last checkpoint.")
         if self._settings() != self._config:
             raise ValueError("Optimizer options changed. Use Loop for dynamic schedules.")
-        if not isinstance(batch, tuple) or not batch or any(
+        if any(not isinstance(batch, tuple) or not batch for batch in batches) or any(
             not isinstance(x, torch.Tensor) or x.device != self.device or x.requires_grad
-            or x.layout != torch.strided for x in batch
+            or x.layout != torch.strided for batch in batches for x in batch
         ):
-            raise ValueError("Expected a nonempty tuple of dense CUDA tensors without gradients")
-        signature = tuple((x.shape, x.dtype) for x in batch)
+            raise ValueError("Expected nonempty tuples of dense CUDA tensors without gradients")
+        signature = tuple(tuple((x.shape, x.dtype) for x in batch) for batch in batches)
         if self._static is None:
             self._signature = signature
-            self._static = tuple(torch.empty_like(x) for x in batch)
-        if signature != self._signature:
-            raise ValueError("Batch size, shape or dtype changed. Use Loop for dynamic batches.")
+            self._sizes = sizes
+            self._static = tuple(tuple(torch.empty_like(x) for x in batch) for batch in batches)
+        if signature != self._signature or sizes != self._sizes:
+            raise ValueError("Update type, weights, shape or dtype changed. Use Loop for dynamic batches.")
         with torch.cuda.device(self.device):
-            for dest, src in zip(self._static, batch):
-                dest.copy_(src)
+            for dest_batch, src_batch in zip(self._static, batches):
+                for dest, src in zip(dest_batch, src_batch):
+                    dest.copy_(src)
             self._failed = True
             if self.steps < 3:
                 current = torch.cuda.current_stream()
                 self._stream.wait_stream(current)
                 with torch.cuda.stream(self._stream):
-                    loss = self._compute(self._static)
+                    loss = self._compute_static()
                 current.wait_stream(self._stream)
                 loss.record_stream(current)
             else:
                 if self._graph is None:
                     self._graph = torch.cuda.CUDAGraph()
                     with torch.cuda.graph(self._graph, stream=self._stream):
-                        self._loss_buffer = self._compute(self._static)
+                        self._loss_buffer = self._compute_static()
                 self._graph.replay()
                 loss = self._loss_buffer.clone()
             self.steps += 1

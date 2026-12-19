@@ -143,7 +143,22 @@ def native_graph(obj, opt, stream):
     return step
 
 
-def trial(template, batches, engine, accelerator, fabric, stream):
+def released_loop():
+    """Use the installed v0.1.0 wheel for the old eager path, separately from this checkout."""
+    from importlib.metadata import distributions
+    from importlib.util import module_from_spec, spec_from_file_location
+
+    old = next((dist for dist in distributions(name="swage-train")
+                if dist.version == "0.1.0"), None)
+    if old is None:
+        raise ValueError("The release comparison needs swage-train 0.1.0 installed")
+    spec = spec_from_file_location("swage_v1_loop", old.locate_file("swage/loop.py"))
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.Loop
+
+
+def trial(template, batches, engine, accelerator, fabric, stream, accumulation, baseline=None):
     resident = torch.cuda.memory_allocated()
     torch.manual_seed(SEED)
     model = copy.deepcopy(template).cuda().train()
@@ -158,19 +173,29 @@ def trial(template, batches, engine, accelerator, fabric, stream):
         obj, opt = accelerator.prepare(model, opt)
     if engine == "torch_graph":
         step = native_graph(obj, opt, stream)
+    elif engine == "v0.1.0":
+        step = baseline(obj, opt).accumulate
     elif engine in ("swage", "replay"):
         loop = Replay(obj, opt, stream=stream) if engine == "replay" else Loop(obj, opt)
-        step = loop.step
+        step = loop.accumulate if accumulation > 1 else loop.step
     else:
         backward = {"torch": torch.Tensor.backward, "accelerate": accelerator.backward,
                     "fabric": fabric.backward}[engine]
 
         def step(batch):
             opt.zero_grad(set_to_none=True)
-            loss = obj(batch)
-            backward(loss)
+            if accumulation == 1:
+                loss = obj(batch)
+                backward(loss)
+                value = loss.detach()
+            else:
+                value = 0
+                for microbatch in batch:
+                    part = obj(microbatch) * (1 / accumulation)
+                    backward(part)
+                    value = value + part.detach()
             opt.step()
-            return loss.detach()
+            return value
 
     ready = now()
     losses = [step(batch) for batch in batches[:5]]
@@ -185,9 +210,10 @@ def trial(template, batches, engine, accelerator, fabric, stream):
     states = [raw_opt.state[p] for p in params]
     if any(s["step"].item() != len(batches) for s in states):
         raise RuntimeError("Unexpected AdamW step count")
+    examples = len(batches[0][0]) if accumulation == 1 else sum(len(b[0]) for b in batches[0])
     result = dict(setup_s=ready-start, first_five_s=warm-ready, steady_s=end-warm, total_s=end-start,
-                  examples_s=len(batches)*len(batches[0][0])/(end-start),
-                  steady_examples_s=(len(batches)-5)*len(batches[0][0])/(end-warm),
+                  examples_s=len(batches)*examples/(end-start),
+                  steady_examples_s=(len(batches)-5)*examples/(end-warm),
                   resident_bytes=resident, incremental_bytes=peak-resident, peak_bytes=peak, losses=trace, final=digest(model.state_dict().values()),
                   adam=digest(s[k] for s in states for k in ("step", "exp_avg", "exp_avg_sq")))
     if engine == "accelerate":
@@ -208,8 +234,19 @@ def main():
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--strict", action="store_true", help="Require deterministic kernels and reuse one side stream")
     parser.add_argument("--graph-pair", action="store_true", help="Compare Swage to direct CUDA Graphs")
+    parser.add_argument("--accumulation", type=int, choices=(1, 2, 4, 8), default=1,
+                        help="Microbatches per optimizer update")
+    parser.add_argument("--release-pair", action="store_true", help="Compare with the installed 0.1.0 wheel")
     a = parser.parse_args()
+    if a.graph_pair and a.accumulation != 1:
+        parser.error("Native graph control covers single batches only")
     engines = ("torch_graph", "replay") if a.graph_pair else ENGINES
+    baseline = None
+    if a.release_pair:
+        if not a.strict or a.accumulation == 1 or a.graph_pair:
+            parser.error("Use --release-pair with --strict and --accumulation greater than 1")
+        baseline = released_loop()
+        engines = ("v0.1.0", "replay")
     if a.graph_pair and not a.strict:
         parser.error("Use --strict for the direct graph control")
     if a.strict:
@@ -230,7 +267,7 @@ def main():
     fabric = lightning_fabric.Fabric(accelerator="cuda", devices=1)
     fabric.launch()
     stream = torch.cuda.Stream() if a.strict else None
-    report = dict(schema=1, strict=a.strict, seed=SEED, steps=a.steps, rounds=a.rounds, device=torch.cuda.get_device_name(),
+    report = dict(schema=1, accumulation=a.accumulation, strict=a.strict, seed=SEED, steps=a.steps, rounds=a.rounds, device=torch.cuda.get_device_name(),
                   cuda=torch.version.cuda, torch=str(torch.__version__), swage=__version__,
                   accelerate=accelerate.__version__, fabric=lightning_fabric.__version__,
                   transformers=transformers.__version__, peft=peft.__version__, torchvision=torchvision.__version__,
@@ -243,7 +280,9 @@ def main():
         model = Objective(task)
         samples = [sample(task) for _ in range(8)]
         batches = [tuple(t.cuda() for t in pair) for pair in samples]
-        ordered = [batches[i % len(batches)] for i in range(a.steps)]
+        ordered = [batches[i % len(batches)] for i in range(a.steps * a.accumulation)]
+        if a.accumulation > 1:
+            ordered = [ordered[i:i+a.accumulation] for i in range(0, len(ordered), a.accumulation)]
         data = dict(shape=list(samples[0][0].shape), parameters=sum(p.numel() for p in model.parameters()),
                     trainable=sum(p.numel() for p in model.parameters() if p.requires_grad),
                     initial=digest(model.state_dict().values()), inputs=digest(t for b in samples for t in b),
@@ -251,7 +290,7 @@ def main():
         report["tasks"][task] = data
         save(path, report)
         # Equal untimed device warmup and one validation of the eager baseline.
-        reference = trial(model, ordered, "torch", accelerator, fabric, stream)
+        reference = trial(model, ordered, "torch", accelerator, fabric, stream, a.accumulation)
         if reference["final"] == data["initial"]:
             raise RuntimeError("Weights unchanged")
         data["reference"] = reference
@@ -262,7 +301,7 @@ def main():
                 gc.collect()
                 row = dict(engine=engine, round=i+1)
                 try:
-                    row.update(trial(model, ordered, engine, accelerator, fabric, stream))
+                    row.update(trial(model, ordered, engine, accelerator, fabric, stream, a.accumulation, baseline))
                     row["exact"] = all(row[k] == reference[k] for k in ("final", "adam", "losses"))
                     failed |= not row["exact"]
                 except Exception as exc:

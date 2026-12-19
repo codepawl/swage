@@ -78,6 +78,28 @@ class TestLoop(unittest.TestCase):
             torch.testing.assert_close(m.state_dict(), after, rtol=0, atol=0)
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_weighted_replay(self):
+        a = torch.nn.Linear(8, 1).cuda()
+        b = copy.deepcopy(a)
+        def make(cls, m):
+            return cls(self.objective(m), torch.optim.AdamW(m.parameters(), fused=True, capturable=True))
+        eager, graph = make(Loop, a), make(Replay, b)
+        windows = [list(zip((self.x.cuda() + i).split(5), self.y.cuda().split(5))) for i in range(9)]
+        expected = torch.stack([eager.accumulate(w, weights=[5, 2]) for w in windows])
+        actual = torch.stack([graph.accumulate(w, weights=[5, 2]) for w in windows])
+        self.assertTrue(torch.equal(expected, actual))
+        for bad in ([2, 5], [1], [0, 1]):
+            with self.assertRaises(ValueError):
+                graph.accumulate(windows[-1], weights=bad)
+        with self.assertRaises(ValueError):
+            graph.step(windows[-1][0])
+        with self.assertRaises(ValueError):
+            graph.accumulate(windows[-1][::-1], weights=[5, 2])
+        self.assertEqual(graph.steps, len(windows))
+        torch.testing.assert_close(a.state_dict(), b.state_dict(), rtol=0, atol=0)
+        torch.testing.assert_close(eager.optimizer.state_dict(), graph.optimizer.state_dict(), rtol=0, atol=0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_replay(self):
         base = torch.nn.Sequential(torch.nn.Linear(8, 32), torch.nn.SiLU(), torch.nn.Linear(32, 1)).cuda()
         batches = [(self.x.cuda() + i, self.y.cuda()) for i in range(10)]
