@@ -1,4 +1,4 @@
-"""Check an installed Swage environment without downloading a model."""
+"""Train, fine-tune and inspect single-device Swage runs."""
 import argparse
 import json
 import platform
@@ -28,17 +28,54 @@ def main():
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(prog="swage", description=__doc__)
     parser.add_argument("--version", action="version", version=__version__)
-    parser.add_argument("command", choices=["doctor"])
-    parser.add_argument("--json", action="store_true")
+    commands = parser.add_subparsers(dest="command", required=True)
+    check = commands.add_parser("doctor", help="Check PyTorch and run one CPU update")
+    start = commands.add_parser("demo", help="Create example CSVs and recipes, then train a classifier")
+    start.add_argument("folder")
+    start.add_argument("--device", choices=("auto", "cpu", "cuda", "mps"), default="auto")
+    train = commands.add_parser("train", help="Run a classification or causal_lm JSON recipe")
+    train.add_argument("recipe")
+    train.add_argument("--resume", action="store_true")
+    train.add_argument("--until-epoch", type=int)
+    infer = commands.add_parser("predict", help="Classify a row with an exported tabular model")
+    infer.add_argument("model")
+    infer.add_argument("values", type=float, nargs="+")
+    for command in (check, start, train, infer):
+        command.add_argument("--json", action="store_true", help="Emit one JSON document on stdout")
     args = parser.parse_args()
-    info = doctor()
+    from .recipes import demo, predict, train_recipe
+    try:
+        if args.command == "doctor":
+            result = doctor()
+        elif args.command == "predict":
+            result = predict(args.model, args.values)
+        else:
+            def progress(row):
+                print(f"Epoch {row['epoch']}  step {row['step']}  loss {row['train_loss']:.6f}  "
+                      f"validation {row['validation']['loss']:.6f}", file=sys.stderr, flush=True)
+
+            if args.command == "demo":
+                result = train_recipe(demo(args.folder, args.device), callbacks=[progress])
+            else:
+                result = train_recipe(args.recipe, resume=args.resume, until_epoch=args.until_epoch,
+                                      callbacks=[progress])
+    except (OSError, KeyError, RuntimeError, ValueError, TypeError, FloatingPointError) as exc:
+        error = {"error": type(exc).__name__, "message": str(exc)}
+        print(json.dumps(error) if args.json else str(exc), file=sys.stdout if args.json else sys.stderr)
+        return 1
     if args.json:
-        print(json.dumps(info))
+        print(json.dumps(result, allow_nan=False))
+    elif args.command == "doctor":
+        print(f"Swage {__version__} | Python {result['python']} | PyTorch {result['torch']}")
+        print("CPU training step", "passed" if result["cpu_update"] else "failed")
+        print("CUDA available", result["cuda_available"], "| MPS available", result["mps_available"])
+    elif "artifact" in result:
+        print(f"{result['phase']} on {result['device']} | best epoch {result['best_epoch']} | "
+              f"validation loss {result['best_loss']:.6f}")
+        print(f"Output {result['output']} | best export {result['artifact']}")
     else:
-        print(f"Swage {__version__} | Python {info['python']} | PyTorch {info['torch']}")
-        print("CPU training step", "passed" if info["cpu_update"] else "failed")
-        print("CUDA available", info["cuda_available"], "| MPS available", info["mps_available"])
-    return 0 if info["cpu_update"] else 1
+        print(json.dumps(result, indent=2))
+    return 0 if result.get("cpu_update", True) else 1
 
 
 if __name__ == "__main__":
