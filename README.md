@@ -1,72 +1,124 @@
 # Swage
 
-Train and fine-tune PyTorch models on one device. Swage handles batching, gradient accumulation, validation, checkpoint recovery and export. Use JSON recipes from the command line or bring your own model and datasets to the Python API.
+**A PyTorch framework for training and fine-tuning on a single device.**
 
-[Quick start](#quick-start) · [Python API](#python-api) · [LoRA and language models](#lora-and-language-models) · [Platforms](#platforms) · [Benchmarks](SWAGE-BENCH.md) · [Tiếng Việt](README.vi.md)
+[Quick start](#quick-start) | [Installation](#install-in-a-project) | [Python API](#python-api) | [LoRA](#lora-and-language-models) | [Benchmarks](SWAGE-BENCH.md) | [Tiếng Việt](README.vi.md)
+
+The last epoch is not always the best one. Swage keeps both. You can resume from the last completed epoch and export the weights with the lowest validation loss.
+
+Each run has its own directory with the settings, metrics and checkpoints. Start with a JSON recipe for a [CSV classifier](#train-on-csv-data) or a [language model](#lora-and-language-models). For a custom experiment, bring your own PyTorch model, datasets and loss function to `Trainer`.
+
+> [!NOTE]
+> **[v0.3.0 (early alpha)](https://github.com/codepawl/swage/releases/tag/v0.3.0)**
+>
+> Swage is in early development. We are still fixing bugs and tuning performance across models and devices. [See what we tested](#platforms) or [report an issue](https://github.com/codepawl/swage/issues/new).
 
 ## Quick start
 
-Try a full run with [uv](https://docs.astral.sh/uv/). This downloads the wheel and its dependencies into an isolated environment. The example generates two small CSV files locally. It needs no account, pretrained weights or GPU.
+One command takes you from sample data to a classifier you can use for predictions. The demo runs on CPU with [uv](https://docs.astral.sh/uv/) and generates its own data. The first run downloads Swage, PyTorch and NumPy into an isolated environment.
 
 ```sh
 uvx --from https://github.com/codepawl/swage/releases/download/v0.3.0/swage_train-0.3.0-py3-none-any.whl swage demo swage-demo --device cpu
 ```
 
-Expect four epochs, 32 optimizer updates and a validation score. Open `swage-demo/run/metrics.json` to inspect the curve. Use a new directory when repeating the demo.
+The demo trains on 256 rows and validates on 64 after each epoch. Here is a sample run on Windows. Loss values can vary.
 
-### Install in a project
+```text
+Epoch 1  step 8  loss 0.594483  validation 0.399242
+Epoch 2  step 16  loss 0.317090  validation 0.244567
+Epoch 3  step 24  loss 0.196916  validation 0.175711
+Epoch 4  step 32  loss 0.160624  validation 0.160117
+complete on cpu | best epoch 4 | validation loss 0.160117
+```
 
-Use Python 3.10 or newer. The distribution is `swage-train`, the import is `swage`, and the executable is `swage`. For NVIDIA, [select a CUDA-enabled PyTorch build](https://pytorch.org/get-started/locally/) for your system. Swage requires PyTorch 2.11 or newer and NumPy. No Git checkout or compiler is required.
+After 32 optimizer updates, `swage-demo/run/model.pt` holds the classifier. The file `swage-demo/run/metrics.json` records loss and accuracy by epoch. The demo also writes `train.json` and `tune.json` so you can adapt the experiment to your own data.
 
-**uv** · Run these commands in a project with a `pyproject.toml`. Start with `uv init` in an empty folder if needed.
+## Install in a project
+
+Swage requires Python 3.10+, PyTorch 2.11+ and NumPy. The [release wheel](https://github.com/codepawl/swage/releases) installs as `swage-train` and provides both `import swage` and the `swage` command. No compiler or Git checkout is necessary.
+
+For NVIDIA GPUs, [choose a CUDA build of PyTorch](https://pytorch.org/get-started/locally/) that matches your system.
+
+### uv
+
+Run these commands in a project with a `pyproject.toml`. In an empty directory, run `uv init` first.
 
 ```sh
 uv add https://github.com/codepawl/swage/releases/download/v0.3.0/swage_train-0.3.0-py3-none-any.whl
 uv run swage doctor
-uv run swage demo my-run
 ```
 
-**pip** · Use an active virtual environment. The same wheel works with `uv pip install`.
+<details>
+<summary><strong>Install with pip or Poetry</strong></summary>
+
+**pip** works in an active virtual environment. The same URL works with `uv pip install`.
 
 ```sh
 pip install https://github.com/codepawl/swage/releases/download/v0.3.0/swage_train-0.3.0-py3-none-any.whl
 swage doctor
-swage demo my-run
 ```
 
-**Poetry** · In an existing Poetry project, install the wheel and run the same CLI.
+**Poetry** can add the wheel directly to your project.
 
 ```sh
 poetry add https://github.com/codepawl/swage/releases/download/v0.3.0/swage_train-0.3.0-py3-none-any.whl
 poetry run swage doctor
 ```
 
-The commands below assume an active environment. Prefix them with `uv run` or `poetry run` when using a project manager. The wheel is distributed through [GitHub Releases](https://github.com/codepawl/swage/releases).
+</details>
 
-### Fine-tune, resume and predict
+`swage doctor` runs one CPU update and reports CUDA and MPS availability. The examples below use an active environment. With uv or Poetry, prefix each `swage` command with `uv run` or `poetry run`.
 
-After `swage demo my-run`, the second recipe loads the trained feature extractor, freezes it and trains a new classification head. The first command stops at a completed epoch. The next restores the optimizer, schedule, model and random number generator states.
+## Fine-tune, resume and predict
 
-```sh
-swage train my-run/tune.json --until-epoch 1
-swage train my-run/tune.json --resume
-swage predict my-run/tuned/model.pt 1 0 1 0 --json
-```
+The demo includes a second experiment. It freezes the feature extractor from the first run and trains a new classification head. The original model stays in `run/` and the new model goes to `tuned/`.
 
-| Output in each run directory | Purpose |
+1. If you skipped the quick start, run `swage demo swage-demo --device cpu` once. The demo needs an empty directory.
+2. Pause fine-tuning after the first epoch.
+
+   ```sh
+   swage train swage-demo/tune.json --until-epoch 1
+   ```
+
+   The CLI prints `paused`. Swage saves the training state in `swage-demo/tuned/`.
+
+3. Resume from the same recipe.
+
+   ```sh
+   swage train swage-demo/tune.json --resume
+   ```
+
+   Training continues at epoch 2 with the saved weights, optimizer, learning rate schedule and random number generator states.
+
+4. Classify a row with the exported model.
+
+   ```sh
+   swage predict swage-demo/tuned/model.pt 1 0 1 0 --json
+   ```
+
+   The response includes the predicted label, class probabilities and feature order.
+
+### Inside a run
+
+| File in the CLI output directory | What it tells you |
 | --- | --- |
-| `config.json` | Resolved training settings, device and run identity |
-| `metrics.json` | Epoch history, validation loss, best epoch, update count and phase |
-| `last.pt` | Restart at the next epoch |
-| `best.pt` | Best trainable weights and buffers for the matching base |
-| `run.json` | CLI result and export location |
-| `model.pt`, `model/` or `adapter/` | Tabular predictor, Transformers model or PEFT adapter |
+| `config.json` | Which settings, device and run ID Swage used |
+| `metrics.json` | Loss and validation metrics by epoch, best epoch and update count |
+| `last.pt` | Training state at the last completed epoch |
+| `best.pt` | Trainable weights and buffers from the epoch with the lowest validation loss |
+| `run.json` | Whether training paused or finished and where to find the export |
+| `model.pt`, `model/` or `adapter/` | The CSV classifier, Transformers model or PEFT adapter |
 
-For agents, add `--json` to any command. The CLI sends progress to stderr and returns one JSON document on stdout. Check the exit code and `phase` before consuming a run. Only load checkpoints you trust.
+Resuming requires both `last.pt` and `best.pt`. Keep the original data and settings. Only load checkpoints you trust.
+
+**For agents and scripts**, `--json` sends a single JSON document to stdout. Progress goes to stderr. Check the exit code and the training result's `phase` field before using the export.
 
 ## Train on CSV data
 
-Make separate training and validation CSVs with identical numeric feature columns in the same order and an integer label from zero to `classes - 1`. Paths resolve relative to the JSON recipe. For example, save this as `train.json` next to the CSVs and run `swage train train.json`.
+1. Prepare separate training and validation files with identical numeric feature columns in the same order.
+2. Use integer labels from `0` to `classes - 1` in the `label` column.
+3. Save the recipe as `train.json` beside the CSV files. Swage resolves paths relative to the recipe.
+4. Run `swage train train.json`. The exported classifier goes to `runs/classifier/model.pt`.
 
 ```json
 {
@@ -86,6 +138,8 @@ For transfer learning, add `"init_from": "runs/classifier/model.pt"` and `"head_
 
 ## Python API
 
+With `Trainer`, you define the model and datasets in Python. Swage handles batching, optimizer updates, validation and checkpoints.
+
 ```python
 import torch
 from torch.utils.data import TensorDataset
@@ -102,19 +156,43 @@ result = trainer.fit(train, valid, "runs/example", run_id="demo-v1")
 print(result["best_epoch"], trainer.evaluate(valid))
 ```
 
-The default task is classification using cross entropy. For regression, vision, audio or another task, provide a map-style dataset and `loss_fn(model, batch)` returning a scalar mean. Use `weight_fn(cpu_batch)` for the number of examples or valid targets in the mean. Supply `metrics(model, batch)` for additional validation means, `collate_fn` for custom batches, `optimizer_factory` for another optimizer and `callbacks` for epoch events. Frozen parameters stay outside the default AdamW optimizer.
+The default task uses cross entropy for classification. For regression, vision or audio, use a map-style dataset and provide your own objective.
 
-The trainer handles partial accumulation windows, optional BF16 autocast, gradient clipping, early stopping and a constant or cosine learning rate. The lowest validation loss selects the weights restored at return. `fit(..., until_epoch=1)` and `fit(..., resume=True)` use the same output directory. Keep the original settings, architecture, device and input data. For the SDK, set `run_id` to identify the dataset, base and task. The CLI fingerprints input files. Custom sampler or external callback state must be managed by your application.
+| Argument | What to supply |
+| --- | --- |
+| `loss_fn(model, batch)` | A scalar tensor with the mean loss |
+| `weight_fn(cpu_batch)` | The number of examples or valid targets in that mean |
+| `metrics(model, batch)` | Additional validation means |
+| `collate_fn` | A function that assembles examples into batches |
+| `optimizer_factory` | A custom optimizer in place of AdamW |
+| `callbacks` | Functions that receive epoch events |
+
+`Trainer` handles partial accumulation windows, optional BF16 autocast, gradient clipping, early stopping and constant or cosine learning rates. The default AdamW optimizer skips frozen parameters. When `fit` returns, the model holds the weights with the lowest validation loss.
+
+### Resume a Python experiment
+
+1. Set `run_id` to identify the dataset, base model and task. The CLI fingerprints the input files automatically.
+2. Call `fit(..., until_epoch=1)` to pause after one epoch.
+3. Call `fit(..., resume=True)` with the same output directory, settings, architecture, device and data.
+
+Your application manages any custom sampler or external callback state.
 
 ## LoRA and language models
 
-Install the optional NLP dependencies in the same environment.
+The language model recipe supports full fine-tuning and LoRA through Transformers and PEFT.
+
+Install the optional NLP dependencies in your uv project.
 
 ```sh
 uv add "swage-train[nlp] @ https://github.com/codepawl/swage/releases/download/v0.3.0/swage_train-0.3.0-py3-none-any.whl"
 ```
 
-Use a Transformers causal model with safetensors weights. Each JSONL record contains either `{"text":"..."}` for language modeling or `{"prompt":"Question: ...\nAnswer:","completion":" ..."}` for completion-only training. The latter tokenizes the two fields separately, masks prompt and padding positions and weights the loss by valid next-token count. Supply your model's chat formatting if needed. The recipe truncates long examples at `max_length` and rejects examples with no usable target.
+1. Choose a Transformers causal model with safetensors weights.
+2. Prepare training and validation files in JSONL format.
+3. Adapt the recipe below to your model and save it as `lora.json`.
+4. Run `swage train lora.json`. The LoRA adapter goes to `runs/lora/adapter/`.
+
+Each JSONL record contains either `{"text":"..."}` for language modeling or `{"prompt":"Question: ...\nAnswer:","completion":" ..."}` for completion-only training. The latter tokenizes the two fields separately, masks prompt and padding positions and weights the loss by valid next-token count. Supply your model's chat formatting if needed. The recipe truncates long examples at `max_length` and rejects examples with no usable target.
 
 ```json
 {
@@ -126,12 +204,14 @@ Use a Transformers causal model with safetensors weights. Each JSONL record cont
   },
   "train": "train.jsonl",
   "valid": "valid.jsonl",
-  "output": "runs/adapter",
+  "output": "runs/lora",
   "training": {"epochs": 2, "device": "cuda", "bf16": true, "batch_size": 1, "accumulation": 4, "lr": 0.0003}
 }
 ```
 
-Change the base path and target module names to match your model. For a Hub model ID, set `revision` to the intended commit. A local base is fingerprinted for restart. Omit `lora` to train all parameters if memory permits. LoRA exports need their original base. Review adapter metadata for local paths before sharing. The `predict` CLI currently serves CSV classifiers only.
+Change the base path and target module names to match your model. For a Hub model ID, set `revision` to the intended commit. Swage fingerprints local base files for restart. Omit `lora` to train all parameters if memory permits.
+
+LoRA exports need their original base. Review adapter metadata for local paths before sharing. The `predict` CLI currently serves CSV classifiers only.
 
 ## Platforms
 
@@ -143,6 +223,10 @@ Change the base path and target module names to match your model. For a Hub mode
 | Other devices | Untested |
 
 [CPU platform checks](https://github.com/codepawl/swage/actions/runs/50483992862) use Python 3.13. The trainer selects CUDA, then MPS, then CPU in auto mode. Use FP32 on MPS. `swage doctor --json` tests one CPU update and reports device availability. To exercise a device, run `swage demo check-gpu --device cuda` or `swage demo check-mac --device mps`. Multi-device training, distributed checkpoints and inference serving are outside this alpha.
+
+### What the benchmarks measure
+
+The [benchmarks](SWAGE-BENCH.md) measure optimizer updates on synthetic workloads. They include CUDA graph setup costs and numerical checks. They do not measure data loading, validation or time to a target accuracy.
 
 ## Low-level loops
 
@@ -168,11 +252,15 @@ loss = loop.accumulate(parts, weights=[8, 2])
 assert loop.steps == 2
 ```
 
-The loss function returns a scalar tensor and leaves backward to the loop. Put the model and batches on the same device. Set train or eval mode explicitly. The returned loss is detached and stays on device. Read it on the host at logging intervals to avoid synchronizing every step. With clipping enabled, a nonfinite gradient norm raises before the optimizer update. Clipping is off by default. Pass `bf16=True` for autocast on a device that supports it.
+The loss function returns a scalar tensor and leaves backward to the loop. Put the model and batches on the same device. Set train or eval mode explicitly. The returned loss is detached and stays on device. Read it on the host at logging intervals to avoid synchronizing every step.
+
+With clipping enabled, a nonfinite gradient norm raises before the optimizer update. Clipping is off by default. Pass `bf16=True` for autocast on a device that supports it.
 
 For fine-tuning, freeze the base and pass only trainable parameters to the optimizer. This works with a PEFT model after adding its adapters. Include any trainable head. For accumulation, supply the denominator used by each microbatch mean, such as valid tokens after masking. Equal weights are the default. Batch-dependent layers such as BatchNorm still see the individual microbatches.
 
 ## Fixed CUDA batches
+
+This example continues from the `Loop` example above.
 
 ```python
 from swage import Replay
@@ -185,13 +273,15 @@ for _ in range(12):
     loss = fast.step(batch)
 ```
 
-Use a tuple of dense CUDA tensors with constant shapes and dtypes. The first three calls are real warmup updates. The fourth captures forward, backward and AdamW and replays once. The graph retains device buffers. A shared side stream can be passed as `stream=` when repeatedly creating sequential loops.
+Use a tuple of dense CUDA tensors with constant shapes and dtypes. The first three calls are real warmup updates. The fourth captures forward, backward and AdamW and replays once. The graph retains device buffers. For sequential loops, pass a shared side stream with `stream=`.
 
-The loss must be graph-safe. Avoid CPU work, host reads, input-dependent control flow and Python hooks inside the captured computation. Keep the learning rate, model mode, parameter storage, gradients and optimizer state under the loop's control. Recreate the loop after external changes. Replay has no gradient clipping or automatic recovery. Check numerical parity on your own workload before adopting it. Use `Loop` for dynamic shapes, schedules or per-step safeguards.
+The loss must be graph-safe. Avoid CPU work, host reads, input-dependent control flow and Python hooks inside the captured computation. Keep the learning rate, model mode, parameter storage, gradients and optimizer state under the loop's control. Recreate the loop after external changes.
+
+Replay has no gradient clipping or automatic recovery. Check numerical parity on your own workload before adopting it. Use `Loop` for dynamic shapes, schedules or per-step safeguards.
 
 ### Replay gradient accumulation
 
-With Swage 0.2, one graph can run multiple forward and backward passes followed by one optimizer update. For example, use the CUDA model and tensors above with two microbatches containing five examples each.
+One graph can run multiple forward and backward passes followed by one optimizer update. For example, use the CUDA model and tensors above with two microbatches containing five examples each.
 
 ```python
 x, labels = batch
@@ -202,7 +292,9 @@ for _ in range(12):
 assert grouped.steps == 12
 ```
 
-Choose either `step` or `accumulate` per replay instance. Shapes can differ between positions within a window, such as batches of eight and two. Each position must keep its own shape and dtype across updates. The number of microbatches and weights must also stay constant. For varying token counts, incomplete windows or a changing schedule, use `Loop.accumulate`. Replay keeps one input buffer per microbatch on the GPU. Include graph setup and device memory in comparisons.
+Choose either `step` or `accumulate` per replay instance. Shapes can differ between positions within a window, such as batches of eight and two. Each position must keep its own shape and dtype across updates. The number of microbatches and weights must also stay constant.
+
+For varying token counts, incomplete windows or a changing schedule, use `Loop.accumulate`. Replay keeps one input buffer per microbatch on the GPU. Include graph setup and device memory in comparisons.
 
 ## Checkpoint and resume
 
@@ -217,7 +309,9 @@ step, stats = restore_step("step.pt", signature, state, optimizer, cuda=True)
 fast = Replay(objective, optimizer)
 ```
 
-Resume before constructing the new loop. Add the returned step offset to the loop's new counter. On CUDA, select the model's device as the current device. For a small adapter checkpoint, pass a mapping of live trainable parameters plus mutable buffers and pin the frozen base revision in the signature. The file also stores optimizer state and the torch RNG on CPU and optionally current CUDA. Keep sampler position, scheduler, Python or NumPy RNG and any other state your task needs separately or in weights-only compatible stats. Use trusted checkpoints.
+Resume before constructing the new loop. Add the returned step offset to the loop's new counter. On CUDA, select the model's device as the current device. For a small adapter checkpoint, pass a mapping of live trainable parameters plus mutable buffers and pin the frozen base revision in the signature.
+
+The file also stores optimizer state and the PyTorch random number generator state for CPU and optionally the current CUDA device. Keep sampler position, scheduler, Python or NumPy RNG and any other state your task needs separately or in weights-only compatible stats. Use trusted checkpoints.
 
 ## Verify from a checkout
 
