@@ -1,0 +1,249 @@
+{
+  "model": "Qwen2.5-3B",
+  "base_revision": "3aab1f1954e9cc14eb9509a215f9e5ca08227a9b",
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "steps": 7,
+  "length": 2048,
+  "rank": 4,
+  "batch": 1,
+  "bf16": true,
+  "checkpoint_blocks": true,
+  "seed": 19,
+  "lr": 0.0001,
+  "warmup": 4,
+  "loss_tolerance": 0.1,
+  "poll_interval_ms": 10,
+  "workspace_mib": 256,
+  "trials": [
+    {
+      "torch": {
+        "losses": [
+          13.383312225341797,
+          13.274787902832031,
+          13.298049926757812,
+          13.340656280517578,
+          13.340625762939453,
+          13.252224922180176,
+          13.39208698272705
+        ],
+        "seconds": [
+          5.959858999995049,
+          3.4716509000281803,
+          5.871202799957246,
+          4.723291300004348,
+          4.653714799962472,
+          5.136482800007798,
+          2.6134065000223927
+        ],
+        "free_bytes": 3915382784,
+        "torch_peak_allocated": 7818652160,
+        "trainable_dtypes": [
+          "torch.float32"
+        ],
+        "live_bytes": 9746378752,
+        "torch": "2.11.0+cu128",
+        "cuda": "12.8",
+        "transformers": "5.18.0",
+        "peft": "0.22.0",
+        "cudnn": 91900,
+        "startup": {
+          "spawn_import_s": 0.2538634999655187,
+          "pre_model_s": 6.3509538999642245,
+          "load_s": 9.971849200024735,
+          "ready_s": 16.49429030000465,
+          "first_update_s": 22.45415409997804,
+          "capture_s": 0.302323299983982
+        },
+        "exit_code": 0,
+        "wall_s": 50.09521339996718,
+        "start_bytes": 2036350976,
+        "samples": 3125,
+        "dedicated_samples": 448,
+        "dedicated_peak_bytes": 8559484928,
+        "sampled_peak_delta_bytes": 8646254592,
+        "resident_delta_bytes": 7710027776,
+        "warm_tokens_s": 440.0785368318048,
+        "updates_s": 32.429608099977486,
+        "max_abs_loss_delta": 0.0
+      },
+      "compact": {
+        "attention": {
+          "selected": "cudnn",
+          "candidates": {
+            "native": {
+              "ms": 10.922752380371094,
+              "workspace_bytes": 0,
+              "version": null,
+              "relative_l2": 0.0,
+              "skipped": null
+            },
+            "cudnn": {
+              "ms": 4.177919864654541,
+              "workspace_bytes": 50462848,
+              "version": 92900,
+              "relative_l2": 0.0029657422564923763,
+              "skipped": null
+            },
+            "cutlass": {
+              "ms": 14.166912078857422,
+              "workspace_bytes": 67125248,
+              "version": 490,
+              "relative_l2": 0.003611747408285737,
+              "skipped": null
+            }
+          }
+        },
+        "buffer_bytes": {
+          "values": 172359680,
+          "recomputed": 58720256,
+          "scales": 4194304,
+          "grads": 123731968,
+          "dy16": 77791232,
+          "carry": 16777216,
+          "attention_scratch": 0,
+          "frozen16": 6171877376,
+          "pinned_host": 0,
+          "pair_workspace": 90177536,
+          "boundaries": 301989888
+        },
+        "activation_storage": "bf16",
+        "setup_s": 0.7486095000058413,
+        "plans": 5,
+        "tuning_s": 0.6724413000047207,
+        "losses": [
+          13.386516068596393,
+          13.271724553008049,
+          13.296639655925196,
+          13.333955145465133,
+          13.330225085373968,
+          13.243772182921171,
+          13.380381589061704
+        ],
+        "seconds": [
+          2.092504400003236,
+          1.9536711999680847,
+          1.9196999999694526,
+          1.9261552999960259,
+          1.921711899980437,
+          1.9226285999757238,
+          1.930521200003568
+        ],
+        "live_bytes": 9063641088,
+        "torch_imported": false,
+        "startup": {
+          "spawn_import_s": 0.3016572999767959,
+          "pre_model_s": 0.3474667000118643,
+          "load_s": 4.192962599976454,
+          "ready_s": 5.961481100006495,
+          "first_update_s": 8.053990599990357,
+          "selection_s": 0.3614652,
+          "capture_s": 0.0314985,
+          "cache": "miss",
+          "attention_reused": false,
+          "projections_reused": 0,
+          "weights_s": 4.102156099979766
+        },
+        "exit_code": 0,
+        "wall_s": 19.84429859998636,
+        "start_bytes": 1810268160,
+        "samples": 1267,
+        "dedicated_samples": 179,
+        "dedicated_peak_bytes": 7236177920,
+        "sampled_peak_delta_bytes": 7326904320,
+        "resident_delta_bytes": 7253372928,
+        "warm_tokens_s": 1065.20832990098,
+        "updates_s": 13.666892599896528,
+        "max_abs_loss_delta": 0.01170539366534662
+      },
+      "cached": {
+        "attention": {
+          "selected": "cudnn",
+          "candidates": {
+            "native": {
+              "ms": null,
+              "workspace_bytes": 0,
+              "version": null,
+              "relative_l2": 0.0,
+              "skipped": null
+            },
+            "cudnn": {
+              "ms": null,
+              "workspace_bytes": 50462848,
+              "version": 92900,
+              "relative_l2": 0.0029657422564923763,
+              "skipped": null
+            },
+            "cutlass": {
+              "ms": null,
+              "workspace_bytes": 0,
+              "version": null,
+              "relative_l2": null,
+              "skipped": "cached selection"
+            }
+          }
+        },
+        "buffer_bytes": {
+          "values": 172359680,
+          "recomputed": 58720256,
+          "scales": 4194304,
+          "grads": 123731968,
+          "dy16": 77791232,
+          "carry": 16777216,
+          "attention_scratch": 0,
+          "frozen16": 6171877376,
+          "pinned_host": 0,
+          "pair_workspace": 90177536,
+          "boundaries": 301989888
+        },
+        "activation_storage": "bf16",
+        "setup_s": 0.5095575000159442,
+        "plans": 5,
+        "tuning_s": 0.07435870001791045,
+        "losses": [
+          13.386516068596393,
+          13.27296439670736,
+          13.295936190604232,
+          13.332905328419505,
+          13.330317836022004,
+          13.242811105632176,
+          13.380477840949363
+        ],
+        "seconds": [
+          2.092341600044165,
+          2.016374099999666,
+          2.861218599951826,
+          1.9337764999945648,
+          4.019347099994775,
+          6.733663699997123,
+          6.881319499982055
+        ],
+        "live_bytes": 9590579200,
+        "torch_imported": false,
+        "startup": {
+          "spawn_import_s": 0.27136170002631843,
+          "pre_model_s": 0.31770010001491755,
+          "load_s": 4.167032899975311,
+          "ready_s": 5.068741900031455,
+          "first_update_s": 7.161089900007937,
+          "selection_s": 0.1674312,
+          "capture_s": 0.0486067,
+          "cache": "hit",
+          "attention_reused": true,
+          "projections_reused": 6,
+          "weights_s": 4.072801700036507
+        },
+        "exit_code": 0,
+        "wall_s": 31.91008550004335,
+        "start_bytes": 1827717120,
+        "samples": 1938,
+        "dedicated_samples": 287,
+        "dedicated_peak_bytes": 7221493760,
+        "sampled_peak_delta_bytes": 7801405440,
+        "resident_delta_bytes": 7762862080,
+        "warm_tokens_s": 304.1434932369543,
+        "updates_s": 26.538041099964175,
+        "max_abs_loss_delta": 0.011609141777688237
+      }
+    }
+  ]
+}

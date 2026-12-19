@@ -37,9 +37,13 @@ def reference(base, config, rank, bf16=False):
     return model
 
 
-def torch_trial(name, base, config, rank, batches, accel, fabric, lr, bf16, snapshot=None):
+def torch_trial(name, base, config, rank, batches, accel, fabric, lr, bf16, snapshot=None, observer=None, feedback=None):
     torch.cuda.reset_peak_memory_stats()
+    loading = perf_counter()
     model = reference(base, config, rank, bf16)
+    if observer:
+        torch.cuda.synchronize()
+        observer["load_s"] = perf_counter() - loading
     graph_mode = name.endswith("_graph")
     chunked = name in ("torch_chunk_graph", "torch_checkpoint_graph")
     if name == "torch_checkpoint_graph":
@@ -87,6 +91,10 @@ def torch_trial(name, base, config, rank, batches, accel, fabric, lr, bf16, snap
 
     torch.cuda.synchronize()
     losses, times, graph = [], [], None
+    if feedback:
+        feedback.evaluate(model, 0, torch)
+    if observer:
+        observer["ready_s"] = perf_counter() - observer["start"]
     for i, (a, b) in enumerate(batches):
         start = perf_counter()
         x.copy_(torch.from_numpy(a))
@@ -94,13 +102,20 @@ def torch_trial(name, base, config, rank, batches, accel, fabric, lr, bf16, snap
         if graph_mode and i >= 3:
             if graph is None:
                 graph = torch.cuda.CUDAGraph()
+                capture = perf_counter()
                 with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
                     result = update()
+                if observer:
+                    observer["capture_s"] = perf_counter() - capture
             graph.replay()
         else:
             result = update()
         losses.append(result.item())
         times.append(perf_counter() - start)
+        if observer and i == 0:
+            observer["first_update_s"] = perf_counter() - observer["start"]
+        if feedback:
+            feedback.evaluate(model, i+1, torch)
     if snapshot is not None:
         snapshot()
     return dict(losses=losses, seconds=times, free_bytes=torch.cuda.mem_get_info()[0],

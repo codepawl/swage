@@ -15,6 +15,7 @@ from safetensors import safe_open
 from safetensors.numpy import save_file
 
 from swage_native import _library, _check
+from kernel_cache import KernelCache
 
 
 def shape(config, batch, length, rank):
@@ -96,6 +97,37 @@ def weight_files(base):
     return paths, mapping
 
 
+def mapped_bf16(path, shard, keys):
+    """Map contiguous all-BF16 shards after safetensors has validated the file.
+
+    Safetensors stores dense tensors in offset order without gaps. Require
+    every shape and the total byte count to match before using direct views.
+    Mixed types and older readers use the regular get_tensor path.
+    """
+    if not hasattr(shard, "offset_keys"):
+        return None
+    from ml_dtypes import bfloat16
+    sizes = []
+    for key in keys:
+        view = shard.get_slice(key)
+        if not hasattr(view, "get_dtype") or view.get_dtype() != "BF16":
+            return None
+        shape = tuple(view.get_shape())
+        sizes.append((shape, math.prod(shape)))
+    count = sum(n for _, n in sizes)
+    with path.open("rb") as src:
+        offset = 8 + int.from_bytes(src.read(8), "little")
+        if not count or offset + 2*count != os.fstat(src.fileno()).st_size:
+            return None
+        data = np.memmap(src, mode="r", dtype=bfloat16, offset=offset, shape=(count,))
+    views = {}
+    pos = 0
+    for key, (shape, n) in zip(keys, sizes):
+        views[key] = data[pos:pos+n].reshape(shape)
+        pos += n
+    return views
+
+
 BACKENDS = ("native", "cudnn", "cutlass", "auto")
 ACTIVATION_STORAGE = ("gpu", "host", "bf16")
 
@@ -134,23 +166,29 @@ def _cudnn():
 
 def _lib():
     lib = _library()
-    if not hasattr(lib, "lm_create_v5"):
+    if not hasattr(lib, "lm_create_v6"):
         raise RuntimeError("Rebuild Swage Native with native/build.ps1")
     p, i, f = ct.c_void_p, ct.c_int, ct.c_float
     lib.lm_memory.argtypes = [p, ct.POINTER(ct.c_size_t)]
     lib.lm_memory.restype = None
     lib.lm_has_vendor.argtypes = []
     lib.lm_has_vendor.restype = i
-    lib.lm_create_v5.argtypes = [ct.POINTER(p), p, ct.c_size_t, i, p, f, f, f, i, i, p]
+    lib.lm_create_v6.argtypes = [ct.POINTER(p), p, ct.c_size_t, i, p, f, f, f, i, i, p]
     lib.lm_sdpa.argtypes = [p, i, ct.POINTER(i), ct.POINTER(f), ct.POINTER(f),
                            ct.POINTER(ct.c_size_t), ct.POINTER(ct.c_size_t)]
     lib.lm_sdpa.restype = ct.c_char_p
     lib.lm_tensor_v2.argtypes = [p, i, p, i, i, i]
     lib.lm_batch.argtypes = [p, p, i, p, p]
-    for fn in (lib.lm_create_v5, lib.lm_tensor_v2, lib.lm_batch):
+    for fn in (lib.lm_create_v6, lib.lm_tensor_v2, lib.lm_batch):
         fn.restype = ct.c_char_p
-    lib.lm_tune.argtypes = [p, ct.POINTER(i)]
-    lib.lm_tune.restype = ct.c_char_p
+    lib.lm_profile.argtypes = [p, ct.POINTER(ct.c_double)]
+    lib.lm_profile.restype = i
+    lib.lm_identity.argtypes = [ct.POINTER(i)]
+    lib.lm_check_base.argtypes = [p]
+    lib.lm_scores.argtypes = [p, i, i, p]
+    lib.lm_tune_v2.argtypes = [p, p, i, ct.POINTER(i), ct.POINTER(i), ct.POINTER(i)]
+    for fn in (lib.lm_identity, lib.lm_tune_v2, lib.lm_check_base, lib.lm_scores):
+        fn.restype = ct.c_char_p
     lib.lm_close.argtypes = [p]
     lib.lm_close.restype = None
     return lib
@@ -168,7 +206,7 @@ def validate_storage(storage, bf16, flash, rank, checkpoint, depth):
 class Decoder:
     def __init__(self, config, batch, length, *, rank=0, base=None, lr=1e-4, wd=0.01,
                  graph=True, seed=42, step=0, adapter=None, bf16=False, flash=False, checkpoint_blocks=False,
-                 backend="auto", workspace_mib=256, activation_storage="gpu"):
+                 backend="auto", workspace_mib=256, activation_storage="gpu", kernel_cache=None):
         if backend not in BACKENDS or type(workspace_mib) is not int or not 0 <= workspace_mib < 2**31:
             raise ValueError("Invalid attention backend or workspace limit")
         if backend in ("cudnn", "cutlass") and not (bf16 and flash):
@@ -211,7 +249,16 @@ class Decoder:
         start = perf_counter()
         vendor = self._lib.lm_has_vendor()
         runtime = _cudnn() if vendor and mode in (1, 3) else None
-        _check(self._lib.lm_create_v5(ct.byref(self._ptr), layout.ctypes.data, frozen, self.count,
+        if not (bf16 and rank):
+            kernel_cache = None
+        identity = (ct.c_int * 9)()
+        if kernel_cache is not None:
+            _check(self._lib.lm_identity(identity))
+        self._cache = KernelCache(kernel_cache, list(identity), layout.tolist(), graph,
+                                  [vendor, runtime[0].cudnnGetVersion() if runtime else 0], self._lib._name)
+        layout = np.append(layout, np.int32(self._cache.attention))
+        self.projection_hits = 0
+        _check(self._lib.lm_create_v6(ct.byref(self._ptr), layout.ctypes.data, frozen, self.count,
                                    rope.ctypes.data, config["rms_norm_eps"], lr, wd, graph, step,
                                    runtime[0]._handle if runtime else None))
         try:
@@ -222,7 +269,13 @@ class Decoder:
             sizes = (ct.c_size_t * len(fields))()
             self._lib.lm_memory(self._ptr, sizes)
             self.buffer_bytes = dict(zip(fields, sizes))
+            load = perf_counter()
             self._initialize(config, base, seed, adapter)
+            self.load_s = perf_counter() - load
+            self._winner = -1
+            if mode == 3 and self.attention["candidates"]["cudnn"]["skipped"] != "insufficient probe memory":
+                self._winner = BACKENDS.index(self.attention["selected"])
+                self._cache.save(self._winner, self._cache.projections)
         except BaseException:
             self.close()
             raise
@@ -230,6 +283,14 @@ class Decoder:
     @property
     def dims(self):
         return self._dims
+
+    @property
+    def profile(self):
+        seconds = (ct.c_double * 2)()
+        reused = self._lib.lm_profile(self._handle(), seconds)
+        return dict(selection_s=seconds[0], capture_s=seconds[1], cache=self._cache.status,
+                    attention_reused=bool(reused), projections_reused=self.projection_hits,
+                    weights_s=self.load_s)
 
     def _selection(self):
         candidates = {}
@@ -240,7 +301,7 @@ class Decoder:
             reason = self._lib.lm_sdpa(self._handle(), i, ct.byref(chosen), ct.byref(ms),
                                        ct.byref(error), ct.byref(size), ct.byref(version))
             candidates[name] = dict(ms=ms.value or None, workspace_bytes=size.value,
-                                    version=version.value or None, relative_l2=error.value if ms.value else None,
+                                    version=version.value or None, relative_l2=error.value if not reason else None,
                                     skipped=reason.decode("utf8", errors="replace") if reason else None)
         return dict(selected=BACKENDS[chosen.value], candidates=candidates)
 
@@ -259,8 +320,15 @@ class Decoder:
                 with safe_open(path, framework="numpy") as f:
                     if set(f.keys()) != keys:
                         raise ValueError("Unexpected base weights or missing tensors")
-                    for key in f.keys():
-                        self.write(key, f.get_tensor(key))
+                    # Sequential reads improve readahead on large mmap shards.
+                    ordered = f.offset_keys() if hasattr(f, "offset_keys") else f.keys()
+                    views = mapped_bf16(path, f, ordered) if self._compact else None
+                    for key in ordered:
+                        value = views[key] if views is not None else f.get_tensor(key)
+                        self._transfer(key, value, loading=True)
+                    del views
+            if self._compact:
+                _check(self._lib.lm_check_base(self._handle()))
         for key, size in self._spec.items():
             if base is None or ".lora_" in key:
                 self.write(key, initial(key, size, rng, config.get("initializer_range", 0.02)))
@@ -278,7 +346,7 @@ class Decoder:
             raise RuntimeError("Closed decoder or wrong thread")
         return self._ptr
 
-    def _transfer(self, name, value=None):
+    def _transfer(self, name, value=None, *, loading=False):
         index, size = ((name, (self.count,)) if name in (-1, -2)
                        else (self._index[name], self._spec[name]))
         dtype = np.float32
@@ -287,7 +355,8 @@ class Decoder:
             dtype = bfloat16
         buf = (np.empty(size, dtype) if value is None
                else np.require(value, dtype=dtype, requirements=["C", "A"]))
-        if (buf.shape != size or (value is not None and not np.isfinite(buf).all())
+        defer_check = loading and dtype != np.float32
+        if (buf.shape != size or (value is not None and not defer_check and not np.isfinite(buf).all())
                 or (name == -2 and value is not None and (buf < 0).any())):
             raise ValueError(f"Invalid tensor {name}")
         _check(self._lib.lm_tensor_v2(self._handle(), index, buf.ctypes.data, buf.size, value is None, buf.itemsize))
@@ -303,11 +372,18 @@ class Decoder:
 
     def tune(self):
         """Select BF16 LoRA projection kernels before the first training step."""
-        count = ct.c_int()
-        _check(self._lib.lm_tune(self._handle(), ct.byref(count)))
-        return count.value
+        hints = self._cache.projections
+        rows = np.zeros((16, 4), dtype=np.int32)
+        if hints:
+            rows[:len(hints)] = hints
+        n, selected, hits = ct.c_int(len(hints)), ct.c_int(), ct.c_int()
+        _check(self._lib.lm_tune_v2(self._handle(), rows.ctypes.data, len(rows), ct.byref(n),
+                                     ct.byref(selected), ct.byref(hits)))
+        self.projection_hits = hits.value
+        self._cache.save(self._winner, rows[:n.value].tolist())
+        return selected.value
 
-    def run(self, tokens, targets, *, train=True, last_logits=False):
+    def run(self, tokens, targets, *, train=True, last_logits=False, score_slice=None):
         x, y = np.asarray(tokens), np.asarray(targets)
         if (x.shape != self.dims[:2] or y.shape != x.shape or x.dtype.kind not in "iu"
                 or y.dtype.kind not in "iu" or x.min() < 0 or x.max() >= self._vocab
@@ -318,6 +394,11 @@ class Decoder:
             raise ValueError("Batch has no supervised tokens")
         buf = np.empty(2 * self._rows + 1, dtype=np.int32)
         buf[:self._rows], buf[self._rows:-1], buf[-1] = x.ravel(), y.ravel(), count
+        if score_slice is not None:
+            start, width = score_slice
+            if (train or last_logits or type(start) is not int or type(width) is not int
+                    or not 0 <= start < start+width <= self._vocab or self._rows > 256):
+                raise ValueError("Logit slices require evaluation of at most 256 positions")
         last = np.empty(self._vocab, np.float32) if last_logits else None
         handle = self._handle()
         try:
@@ -331,6 +412,10 @@ class Decoder:
         if not math.isfinite(loss):
             self.close()
             raise FloatingPointError("Nonfinite loss. Restore a checkpoint.")
+        if score_slice is not None:
+            scores = np.empty((self._rows, width), np.float32)
+            _check(self._lib.lm_scores(handle, start, width, scores.ctypes.data))
+            return loss, scores
         return (loss, last) if last_logits else loss
 
     def export(self, output, config, base_id):

@@ -2,6 +2,69 @@
 
 Measured on 2026-12-19 on one Windows desktop with an RTX 3060. The measurements cover language model updates, native classifier epochs and low-level PyTorch training loops. They do not estimate time to useful accuracy, full data loading, inference or distributed training.
 
+## Startup and validation
+
+We measured BF16 Q and V LoRA on Qwen2.5-3B (Base) and Qwen2.5-Coder-3B (Coder). Both checkpoints share an architecture. We used rank four, AdamW at 0.0001, block checkpointing and CUDA Graphs. Swage used BF16 residuals. PyTorch 2.11 used Transformers, PEFT, SDPA and fused AdamW. The two measurements below use different workloads.
+
+### From process launch to the first update
+
+Each fresh worker trained seven steps with batch one at 2,048 tokens. All workers saw the same seeded random tokens. Ready measures worker launch through imports, loading and selection. First update also includes one synchronized optimizer step.
+
+Wall time includes all seven steps and shutdown. Warm throughput uses the median of the last three steps. Peak is dedicated GPU memory sampled by process about every 100 ms.
+
+| Model | Engine | Ready s | First update s | Warm tok/s | Peak GiB | Wall s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| [Base before](results/swage-sdpa-start-before-2048.json) | Swage profile | 26.388 | 28.986 | 896.59 | 6.739 | 43.06 |
+| [Base before](results/swage-sdpa-start-before-2048.json) | PyTorch | 21.072 | 25.109 | 775.75 | 7.972 | 44.45 |
+| [Base](results/swage-start-final-base3-2048.json) | PyTorch | 16.494 | 22.454 | 440.08 | 7.972 | 50.10 |
+| [Base](results/swage-start-final-base3-2048.json) | Swage profile | 5.961 | 8.054 | 1065.21 | 6.739 | 19.84 |
+| [Base](results/swage-start-final-base3-2048.json) | Swage reuse | 5.069 | 7.161 | 304.14 | 6.726 | 31.91 |
+| [Base repeat](results/swage-start-repeat-base3-2048.json) | Swage reuse | 7.837 | 12.570 | 806.08 | 6.726 | 29.46 |
+| [Base repeat](results/swage-start-repeat-base3-2048.json) | PyTorch | 15.076 | 21.147 | 772.57 | 7.972 | 42.75 |
+| [Coder](results/swage-start-final-code3-2048.json) | Swage profile | 6.741 | 9.501 | 285.41 | 6.739 | 38.77 |
+| [Coder](results/swage-start-final-code3-2048.json) | Swage reuse | 5.738 | 10.367 | 504.15 | 6.726 | 38.27 |
+| [Coder](results/swage-start-final-code3-2048.json) | PyTorch | 18.053 | 26.367 | 765.57 | 7.972 | 51.07 |
+
+On Base, the time to first update dropped from 28.99 seconds before the changes to 8.05 seconds after them with fresh profiling. Weight mapping and GPU checks reduced the measured loading phase from 23.70 to 4.19 seconds. The old and new controls ran at different times on a shared desktop, so these numbers include file cache and load effects.
+
+The two profilers together took 1.03 seconds on Base and 1.20 seconds on Coder. Reusing six projection decisions and the cuDNN selection cut those times to 0.24 and 0.28 seconds respectively. Both workers were ready earlier. Coder took longer to finish the first update on reuse because that step slowed down.
+
+PyTorch led warm throughput on both Coder trials and on the first cached Base trial. A repeat using the same Base cache measured 806.08 tokens/s versus 304.14 on the previous run. The same six hints were reused. The largest absolute loss difference between fresh and reused plans was below 0.0013. Desktop activity and step times varied substantially, so the speed difference cannot be attributed to caching alone.
+
+### Native startup breakdown
+
+Load includes Python wrapper overhead and weight loading. Setup covers GPU initialization, attention selection and allocation. SDPA is part of setup. GEMM is the projection tuner. Capture runs on the second native update, outside first-update time. The original decoder at `d84a853` only had external timing for setup and loading.
+
+| Model | Mode | Load s | Setup s | SDPA s | GEMM s | Capture s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Base before | Swage profile | 23.701 | 1.244 | n/a | 0.9172 | n/a |
+| Base | Swage profile | 4.193 | 0.749 | 0.3615 | 0.6724 | 0.0315 |
+| Base | Swage reuse | 4.167 | 0.510 | 0.1674 | 0.0744 | 0.0486 |
+| Base repeat | Swage reuse | 6.443 | 0.639 | 0.1814 | 0.1286 | 0.0640 |
+| Coder | Swage profile | 4.825 | 0.806 | 0.3805 | 0.8173 | 0.0624 |
+| Coder | Swage reuse | 4.705 | 0.589 | 0.1972 | 0.0801 | 0.0397 |
+
+Each model started with its own empty tuning directory. Reuse started a new process with the same directory. A cache miss here says nothing about the state of the OS file cache. The training CLI also fingerprints the dataset and checkpoint for restart integrity. This benchmark calls the decoder directly and excludes those CLI checks. [Reproduction commands](native/LLM.md#reproduce-startup-and-validation-runs) include all flags.
+
+### Validation after 256 updates
+
+We used 1,024 unique Vietnamese feedback prompts in 256 batches of four. We padded each prompt to 48 positions and supervised one sentiment digit per example. The same 256 disjoint validation prompts were scored before training, halfway through and at the end. The [reader](native/quality.py) verifies CSV hashes and filters duplicate token sequences after truncation. All four workers recorded the same batch digest.
+
+Loss uses the full vocabulary. Accuracy and macro F1 use the highest logit among the three label digits. Examples per second counts the 1,024 examples divided by total update time, including capture and warmup. Wall time also includes all validation passes. These runs profiled without a saved kernel cache.
+
+| Model | Engine | Examples/s | Peak GiB | Wall s | Loss 0 | Loss 128 | Loss 256 | Accuracy | Macro F1 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Base](results/swage-start-quality-base3-torch.json) | PyTorch | 15.29 | 7.077 | 120.25 | 3.84133 | 0.39693 | 0.35961 | 88.28% | 0.60003 |
+| [Base](results/swage-start-quality-base3-compact.json) | Swage | 18.70 | 6.325 | 84.17 | 3.75355 | 0.40549 | 0.35977 | 88.67% | 0.60275 |
+| [Coder](results/swage-start-quality-code3-torch.json) | PyTorch | 11.40 | 7.077 | 143.72 | 4.58685 | 0.41912 | 0.37569 | 89.06% | 0.60568 |
+| [Coder](results/swage-start-quality-code3-compact.json) | Swage | 17.84 | 6.325 | 80.99 | 4.49569 | 0.42441 | 0.37635 | 88.67% | 0.60296 |
+
+Swage classified one more example correctly on Base and one fewer on Coder. PyTorch had slightly lower final validation loss on both models. All four runs missed all ten neutral examples at step 256. The JSON includes per-class F1 and confusion matrices at each checkpoint. Rows are true labels and columns are predictions in negative, neutral, positive order.
+
+This single-seed experiment measures short-prompt sentiment classification. It cannot establish generation quality, coding ability or convergence on long sequences. Swage and PyTorch ran sequentially on a shared desktop, so external load can change their relative speeds. No raw prompts or model weights are included.
+
+Dataset credit goes to Nguyen et al., [UIT-VSFC](https://doi.org/10.1109/KSE.2018.8573337), KSE 2018. We used the pinned [CSV mirror](https://huggingface.co/datasets/ura-hcmut/UIT-VSFC/tree/c572aed01a811a1dbc68e9aed9f9e684980a10a2).
+
 ## Activation memory
 
 These runs repeat the [attention study](#automatic-attention) on SmolLM2-1.7B with batch size one and rank-four Q and V adapters. Both engines used BF16 matrix products, checkpointed blocks, sliced loss and CUDA Graphs. Each engine trained for seven updates on the same seeded random tokens at each length. Warm throughput divides the input length by the median time of the last three steps. Wall time covers worker startup through shutdown, including selection, loading, tuning and graph capture.

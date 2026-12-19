@@ -79,16 +79,23 @@ class Monitor:
         return mem.used
 
 
-def worker(args, backend, pipe):
+def worker(args, backend, pipe, start_time):
+    timing = {"start": start_time, "spawn_import_s": perf_counter() - start_time}
     try:
         config = read_config(args.base)
-        rng = np.random.default_rng(19)
-        batches = []
-        for i in range(args.steps):
-            tokens = rng.integers(0, config["vocab_size"], (1, args.length+1), dtype=np.int64)
-            labels = tokens[:, 1:].copy()
-            labels[:, :i % 4] = -100
-            batches.append((tokens[:, :-1].copy(), labels))
+        feedback = None
+        if args.vsfc:
+            from quality import Feedback
+            feedback = Feedback(args)
+            batches = feedback.train
+        else:
+            rng = np.random.default_rng(19)
+            batches = []
+            for i in range(args.steps):
+                tokens = rng.integers(0, config["vocab_size"], (1, args.length+1), dtype=np.int64)
+                labels = tokens[:, 1:].copy()
+                labels[:, :i % 4] = -100
+                batches.append((tokens[:, :-1].copy(), labels))
         monitor = Monitor()
         if backend == "torch":
             import torch
@@ -98,29 +105,47 @@ def worker(args, backend, pipe):
             transformers.utils.logging.disable_progress_bar()
             torch.backends.cuda.matmul.allow_tf32 = False
             live = []
+            timing["pre_model_s"] = perf_counter() - start_time
             with torch.cuda.stream(torch.cuda.Stream()):
                 result = torch_trial("torch_checkpoint_graph", args.base, config, 4, batches,
-                                     None, None, 1.e-4, True, lambda: live.append(monitor.used()))
+                                     None, None, 1.e-4, True, lambda: live.append(monitor.used()), timing, feedback)
             result.update(live_bytes=live[0], torch=str(torch.__version__), cuda=torch.version.cuda,
                           transformers=transformers.__version__, peft=peft.__version__,
                           cudnn=torch.backends.cudnn.version())
         else:
-            storage = {"offload": "host", "compact": "bf16"}.get(backend, "gpu")
-            with Decoder(config, 1, args.length, rank=4, base=args.base, lr=1.e-4, bf16=True,
+            storage = {"offload": "host", "compact": "bf16", "cached": "bf16"}.get(backend, "gpu")
+            timing["pre_model_s"] = perf_counter() - start_time
+            with Decoder(config, args.batch, args.length, rank=4, base=args.base, lr=1.e-4, bf16=True,
                          flash=True, checkpoint_blocks=True, backend=backend if storage == "gpu" else "auto",
-                         activation_storage=storage, workspace_mib=args.workspace_mib) as model:
+                         activation_storage=storage, workspace_mib=args.workspace_mib,
+                         kernel_cache=args.kernel_cache) as model:
                 start = perf_counter()
+                timing["load_s"] = start - start_time - timing["pre_model_s"] - model.setup_s
                 plans = model.tune()
                 tune_s = perf_counter()-start
+                if backend == "cached" and (model.profile["cache"] != "hit" or not model.projection_hits):
+                    raise RuntimeError("No matching projection cache. Run compact first with the same cache directory.")
+                if feedback:
+                    feedback.evaluate(model, 0)
+                timing["ready_s"] = perf_counter() - start_time
                 losses, times = [], []
                 for x, y in batches:
                     start = perf_counter()
                     losses.append(model.run(x, y))
                     times.append(perf_counter()-start)
+                    if len(times) == 1:
+                        timing["first_update_s"] = perf_counter() - start_time
+                    if feedback:
+                        feedback.evaluate(model, len(times))
+                timing.update(model.profile)
                 result = dict(attention=model.attention, buffer_bytes=model.buffer_bytes,
                               activation_storage=storage, setup_s=model.setup_s, plans=plans,
                               tuning_s=tune_s, losses=losses, seconds=times, live_bytes=monitor.used(),
                               torch_imported="torch" in sys.modules)
+        if feedback:
+            result.update(validation=feedback.history, batches_sha256=feedback.digest.hexdigest())
+        timing.pop("start")
+        result["startup"] = timing
         pipe.send(result)
     except Exception:
         pipe.send(dict(error=traceback.format_exc()))
@@ -133,12 +158,12 @@ def run(args, backend, monitor):
     # gets a clean CUDA context and its own set of cuDNN DLLs.
     ctx = mp.get_context("spawn")
     recv, send = ctx.Pipe(duplex=False)
-    process = ctx.Process(target=worker, args=(args, backend, send))
     dedicated = DedicatedMemory()
     per_process = []
     sleep(0.5)
     before = peak = monitor.used()
     start = perf_counter()
+    process = ctx.Process(target=worker, args=(args, backend, send, start))
     process.start()
     send.close()
     samples = 0
@@ -167,7 +192,7 @@ def run(args, backend, monitor):
         print(backend, row["error"], flush=True)
     else:
         row["resident_delta_bytes"] = row["live_bytes"]-before
-        row["warm_tokens_s"] = args.length/median(row["seconds"][4:])
+        row["warm_tokens_s"] = args.batch*args.length/median(row["seconds"][4:])
         row["updates_s"] = sum(row["seconds"])
         print(backend, row.get("attention", {}).get("selected"), row["warm_tokens_s"],
               row["resident_delta_bytes"]/2**30, row["sampled_peak_delta_bytes"]/2**30, flush=True)
@@ -183,28 +208,38 @@ def main():
     p.add_argument("--steps", type=int, default=7)
     p.add_argument("--rounds", type=int, default=1)
     p.add_argument("--workspace-mib", type=int, default=256)
-    p.add_argument("--engines", nargs="+", choices=["torch", "offload", "compact", *BACKENDS], default=["torch", "auto"])
+    p.add_argument("--engines", nargs="+", choices=["torch", "offload", "compact", "cached", *BACKENDS], default=["torch", "auto"])
+    p.add_argument("--kernel-cache", type=Path, help="Use a dedicated directory for repeatable cache experiments")
+    p.add_argument("--vsfc", type=Path, help="UIT-VSFC folder. Score 256 held-out prompts at three checkpoints")
     args = p.parse_args()
+    args.batch = 4 if args.vsfc else 1
+    if "cached" in args.engines and args.kernel_cache is None:
+        p.error("Use --kernel-cache for a cached run")
     if (args.output.exists() or args.steps < 5 or args.rounds < 1 or args.length < 4
-            or len(set(args.engines)) != len(args.engines) or "torch" not in args.engines):
+            or len(set(args.engines)) != len(args.engines) or (not args.vsfc and "torch" not in args.engines)):
         p.error("Provide a new output, PyTorch control, distinct engines and at least five steps")
     monitor = Monitor()
     report = dict(model=args.base.name, base_revision=args.base_revision, gpu=monitor.name,
-                  steps=args.steps, length=args.length, rank=4, batch=1, bf16=True,
+                  steps=args.steps, length=args.length, rank=4, batch=args.batch, bf16=True,
                   checkpoint_blocks=True, seed=19, lr=1.e-4, warmup=4, loss_tolerance=0.1,
                   poll_interval_ms=10, workspace_mib=args.workspace_mib, trials=[])
+    if args.vsfc:
+        from quality import REVISION, LABELS
+        report.update(dataset="UIT-VSFC", dataset_revision=REVISION, labels=LABELS, loss_tolerance=None)
     for r in range(args.rounds):
         trial = {}
         report["trials"].append(trial)
         for name in args.engines[::1 if r%2 == 0 else -1]:
             trial[name] = run(args, name, monitor)
+            if args.vsfc and len({r["batches_sha256"] for r in trial.values() if "batches_sha256" in r}) > 1:
+                raise ValueError("Mismatched training or validation batches")
             if "losses" in trial.get("torch", {}):
                 ref = np.asarray(trial["torch"]["losses"])
                 for row in trial.values():
                     if "losses" in row:
                         row["max_abs_loss_delta"] = float(np.abs(ref-row["losses"]).max())
             args.output.write_text(json.dumps(report, indent=2, allow_nan=False)+"\n", encoding="utf8")
-    if any("error" in row or row.get("max_abs_loss_delta", 1) > report["loss_tolerance"]
+    if any("error" in row or (not args.vsfc and row.get("max_abs_loss_delta", 1) > report["loss_tolerance"])
            for trial in report["trials"] for row in trial.values()):
         raise SystemExit("Engine failure or absolute loss mismatch. Inspect saved results.")
 

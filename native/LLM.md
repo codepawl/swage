@@ -4,7 +4,7 @@
 
 Swage runs the decoder, backward pass and AdamW update in C++ and CUDA. It uses cuBLAS for matrix multiplication. Python handles tokenization, data order and checkpoints. The training dependencies are NumPy, safetensors, ml-dtypes and tokenizers.
 
-[Measurements](../SWAGE-BENCH.md#activation-memory) | [Decoder source](decoder.cu) | [Python API](decoder.py)
+[Startup and validation](../SWAGE-BENCH.md#startup-and-validation) | [Memory](../SWAGE-BENCH.md#activation-memory) | [Decoder source](decoder.cu) | [Python API](decoder.py)
 
 ## Requirements
 
@@ -92,7 +92,9 @@ Rebuild `native/build.ps1` after updating an existing checkout. The decoder libr
 | `--workspace-mib 256` | Limit additional workspace for each SDPA candidate in MiB. This does not cap total GPU memory. |
 | `--checkpoint-blocks` | Keep block boundaries and recompute internal activations during backward. This saves GPU memory at the cost of another forward pass through each block. |
 | `--activation-storage gpu`, `bf16` or `host` | Select where BF16 Flash LoRA keeps block checkpoints. The default keeps FP32 residuals on the GPU. |
-| `--tune` | Benchmark cuBLASLt projection kernels on the local GPU before BF16 LoRA training. |
+| `--tune` | Profile cuBLASLt projections for BF16 LoRA or reuse matching choices. |
+| `--kernel-cache PATH` | Set the tuning directory. The training CLI uses the local application cache by default. |
+| `--no-kernel-cache` | Skip cache reads and writes, including on resume. |
 
 The default is FP32 with dense attention. You can enable BF16 and FlashAttention independently. In LoRA mode, frozen matrices stay in BF16 and normalization scales, adapters, accumulated gradients and AdamW state stay in FP32. Full training preserves the FP32 master weights. It uses conversion buffers, so BF16 can increase memory for full updates.
 
@@ -147,7 +149,19 @@ Read the first JSON line or `Decoder.attention` for the selected backend, candid
 
 A zero workspace cap favors the native kernel. CUTLASS requires sequence lengths divisible by 32 in this build. The cuDNN loader avoids mixing conflicting DLL versions in one process. Use a fresh interpreter for native training.
 
-The selector runs again on restart. Pin the backend for a fixed experiment. Use `--backend native` to resume a BF16 Flash checkpoint written before automatic selection. The separate `--tune` option controls cuBLASLt projections.
+Pin the backend for a fixed experiment. Use `--backend native` to resume a BF16 Flash checkpoint written before automatic selection. The separate `--tune` option controls cuBLASLt projections.
+
+### Speed up repeated runs
+
+Rebuild the native library after upgrading. Keep `--bf16 --flash --backend auto --tune` for training runs that share a shape. The first run profiles the available kernels. The next run reuses the attention winner and the positions of successful GEMM candidates in the local heuristic list.
+
+The CLI stores small JSON files under `%LOCALAPPDATA%/swage/kernels` on Windows. Python callers can pass `kernel_cache=Path("cache")` to `Decoder`. The Python API defaults to no cache. Use an empty directory to refresh the choices after changing power settings or moving to a different workload.
+
+The key covers the GPU UUID, CUDA driver API and runtime versions, library versions, native build timestamp and size, shape, precision, graph and workspace settings. Cache files contain no model tensors. A hit still builds a compatible attention plan and checks the selected vendor kernel against native forward and backward samples. Swage queries [cuBLASLt](https://docs.nvidia.com/cuda/cublas/index.html) again and tries the saved slot in the new list. Missing candidates trigger profiling.
+
+Check `profile.cache`, `attention_reused`, `projections_reused`, `selection_s`, `weights_s` and `capture_s` in the training JSON or `Decoder.profile`. A hit means a matching cache file was read. The reuse fields show which parts succeeded. Attention timings are null when profiling was skipped. CUDA Graph capture time appears after the first replay.
+
+For [safetensors](https://github.com/safetensors/safetensors) shards containing only BF16 values, Swage validates the file layout and uses read-only memory mapping. It checks the frozen BF16 tensors for nonfinite values on the GPU before training. Mixed shards use the standard reader. The CLI also fingerprints input files for resume checks, which costs extra time on large checkpoints.
 
 ### Tune a larger adapter
 
@@ -168,7 +182,7 @@ $name = 'Qwen2.5-3B'
 uv @uvArgs native/train_lm.py "data/$name" data/train.jsonl data/valid.jsonl data/qwen-run --base-id "Qwen/$name" --rank 4 --batch 1 --length 2048 --bf16 --flash --checkpoint-blocks --tune
 ```
 
-Tuning uses an 8 MiB workspace plus temporary buffers. It runs once per process without updating weights. The first JSON record reports the selection time and the number of selected plans. Tuning can cost more than it saves on short runs. Keep the same flags when resuming. Tuning runs again after restart and can select different kernels.
+Tuning uses an 8 MiB workspace plus temporary buffers. It runs once per process without updating weights. The tuning record reports elapsed time and the number of selected plans. Tuning can cost more than it saves on short runs. Keep the same flags when resuming. A cache miss on restart can select different kernels.
 
 [See the BF16 benchmarks](../SWAGE-BENCH.md#long-context-training) for measured times, loss changes and GPU memory. Validate on your own data before committing to a longer run.
 
@@ -228,6 +242,27 @@ uv @ref native/compare_sdpa.py data/Qwen2.5-3B results/qwen2k.json --base-revisi
 The JSON records two memory measurements. `dedicated_peak_bytes` uses the Windows GPU Process Memory counter for the worker PID. If the counter is unavailable this field is null. `sampled_peak_delta_bytes` uses device-wide NVML samples relative to the reading before each worker started. Both methods can miss short peaks.
 
 For Swage, `auto`, `compact` and `offload` all profile attention. They select `gpu`, `bf16` and `host` activation storage respectively. You can include `native`, `cudnn` and `cutlass` after `--engines` to force each training backend. The older `compare_lm.py` harness keeps its original native backend for reproducibility.
+
+### Reproduce startup and validation runs
+
+Use the reference environment above, both local Qwen checkpoints, new result paths and empty cache directories. Each engine starts in its own process. Here `compact` populates the cache and `cached` repeats the same BF16 GPU settings. The cache directory is separate for each model to measure two independent first runs.
+
+```powershell
+$coder = '09d9bc5d376b0cfa0100a0694ea7de7232525803'
+uv @ref native/compare_sdpa.py data/Qwen2.5-3B results/start-base.json --base-revision $qwen --length 2048 --kernel-cache build/test-base --engines torch compact cached
+uv @ref native/compare_sdpa.py data/Qwen2.5-3B results/repeat-base.json --base-revision $qwen --length 2048 --kernel-cache build/test-base --engines cached torch
+uv @ref native/compare_sdpa.py data/Qwen2.5-Coder-3B results/start-coder.json --base-revision $coder --length 2048 --kernel-cache build/test-coder --engines compact cached torch
+```
+
+For the longer run, place the pinned [UIT-VSFC](https://huggingface.co/datasets/ura-hcmut/UIT-VSFC/tree/c572aed01a811a1dbc68e9aed9f9e684980a10a2) `train.csv` and `valid.csv` files under `data/vsfc`. Keep the original bytes. The reader checks the two file hashes. Each update trains on four prompts of up to 48 positions, with one supervised label each.
+
+```powershell
+$quality = @('--length','48','--steps','256','--vsfc','data/vsfc','--engines','torch','compact')
+uv @ref native/compare_sdpa.py data/Qwen2.5-3B results/quality-base.json --base-revision $qwen @quality
+uv @ref native/compare_sdpa.py data/Qwen2.5-Coder-3B results/quality-coder.json --base-revision $coder @quality
+```
+
+The [results](../SWAGE-BENCH.md#startup-and-validation) include separate workers for each control. Use `--engines torch` and `--engines compact` with distinct files to run them separately. Verify matching `batches_sha256` values before comparing. The validation task measures label prediction on Vietnamese student feedback. It does not test general conversation or code generation.
 
 ### Reproduce long-context measurements
 

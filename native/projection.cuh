@@ -13,6 +13,7 @@ struct ProjectionPlan {
     cublasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr;
     cublasLtMatmulAlgo_t algo{};
     bool selected = false;
+    int slot = -1;
     ~ProjectionPlan() {
         if (c) cublasLtMatrixLayoutDestroy(c);
         if (b) cublasLtMatrixLayoutDestroy(b);
@@ -33,6 +34,8 @@ struct ProjectionPlan {
 struct Tuning {
     using Key = std::tuple<bool,int,int>;
     std::map<Key,ProjectionPlan> plans;
+    std::map<Key,int> hints;
+    int reused=0;
     cublasLtHandle_t lt = nullptr;
     cublasLtMatmulPreference_t pref = nullptr;
     cudaEvent_t start = nullptr, end = nullptr;
@@ -77,6 +80,28 @@ struct Tuning {
         check(status);
         check(cudaMemsetAsync(x,0,size_t(k)*n*2,stream));
         check(cudaMemsetAsync(out,0,size_t(m)*n*sizeof(float),stream));
+        // Hints identify a position in a fresh, compatible heuristic list.
+        // Never accept serialized algorithm handles or unchecked launch data.
+        auto hint=hints.find(entry->first);
+        if (hint!=hints.end() && hint->second>=-1 && hint->second<count) {
+            int i=hint->second;
+            if (i<0) {
+                baseline();
+                ++reused;
+                return;
+            }
+            if (candidates[i].state==CUBLAS_STATUS_SUCCESS) {
+                auto result=launch(p,candidates[i].algo,w,x,out,!transpose,stream);
+                if (result==CUBLAS_STATUS_SUCCESS) {
+                    p.algo=candidates[i].algo;
+                    p.selected=true;
+                    p.slot=i;
+                    ++reused;
+                    return;
+                }
+                if (result!=CUBLAS_STATUS_NOT_SUPPORTED) check(result);
+            }
+        }
         float best = FLT_MAX;
         for (int i=-1; i<count; ++i) {
             if (i>=0 && candidates[i].state != CUBLAS_STATUS_SUCCESS) continue;
@@ -98,7 +123,7 @@ struct Tuning {
             std::sort(elapsed.begin(),elapsed.end());
             if (elapsed[1] < best * .99f) {
                 best = elapsed[1];
-                if (i>=0) { p.algo=candidates[i].algo; p.selected=true; }
+                if (i>=0) { p.slot=i; p.algo=candidates[i].algo; p.selected=true; }
             }
         }
     }

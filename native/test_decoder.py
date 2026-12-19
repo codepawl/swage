@@ -13,6 +13,8 @@ from tokenizers.pre_tokenizers import Whitespace
 
 from decoder import Decoder, read_config, shape, weight_files, _lib
 from train_lm import batches, checkpoint, fit, parser, records, restore
+from kernel_cache import KernelCache
+from quality import metrics
 
 CFG = dict(model_type="llama", tie_word_embeddings=True, hidden_act="silu",
            hidden_size=16, num_attention_heads=4, num_key_value_heads=2,
@@ -225,6 +227,86 @@ class DecoderTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 weight_files(base)
 
+    def test_mapped_weights_and_nonfinite_guard(self):
+        import ml_dtypes
+        from safetensors.numpy import save_file
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            (base / "config.json").write_text(json.dumps(CFG), encoding="utf8")
+            with Decoder(CFG, 2, 5) as model:
+                weights = {k: model.read(k).astype(ml_dtypes.bfloat16) for k in model.names}
+            path = base / "model.safetensors"
+            save_file(weights, path)
+            with Decoder(CFG, 2, 5, rank=2, base=base, bf16=True) as mapped:
+                for k, v in weights.items():
+                    np.testing.assert_array_equal(mapped.read(k), v.astype(np.float32))
+                loss, logits = mapped.run(self.x, self.y, train=False, last_logits=True)
+                value, selected = mapped.run(self.x, self.y, train=False, score_slice=(2, 3))
+                self.assertEqual(loss, value)
+                np.testing.assert_array_equal(selected[-1], logits[2:5])
+                with self.assertRaises(ValueError):
+                    mapped.run(self.x, self.y, score_slice=(0, 3))
+            weights["model.embed_tokens.weight"][0, 0] = np.nan
+            save_file(weights, path)
+            with self.assertRaisesRegex(RuntimeError, "Nonfinite"):
+                Decoder(CFG, 2, 5, rank=2, base=base, bf16=True)
+
+    def test_validation_metrics(self):
+        row = metrics([0, 1, 2, 2], [0, 0, 2, 2])
+        self.assertEqual(row["accuracy"], 0.75)
+        self.assertEqual(row["confusion"], [[1, 0, 0], [1, 0, 0], [0, 0, 2]])
+        self.assertEqual(row["f1"][1], 0)
+        self.assertAlmostEqual(row["macro_f1"], (2/3 + 1)/3)
+
+    def test_cache_keys_and_bad_hints(self):
+        with tempfile.TemporaryDirectory() as folder:
+            def open_cache(gpu=1, shape=128, graph=False, versions=9):
+                return KernelCache(folder, [gpu], [shape], graph, [versions], __file__)
+
+            cache = open_cache()
+            cache.save(1, [[1, 128, 128, 0]])
+            self.assertEqual(open_cache().status, "hit")
+            for other in [open_cache(gpu=2), open_cache(shape=256), open_cache(graph=True),
+                          open_cache(versions=10)]:
+                self.assertEqual(other.status, "miss")
+            for bad in [[[1, 128, 128, 12]], [[0, -1, 128, 0]], [[False, 128, 128, 0]]]:
+                cache.save(1, bad)
+                self.assertEqual(open_cache().status, "invalid")
+                self.assertEqual(open_cache().projections, [])
+
+    def test_kernel_cache(self):
+        cfg = dict(CFG, hidden_size=128, num_attention_heads=2, num_key_value_heads=1,
+                   intermediate_size=192, max_position_embeddings=512, initializer_range=0.02)
+        rng = np.random.default_rng(419)
+        with tempfile.TemporaryDirectory() as folder:
+            opts = dict(rank=4, bf16=True, flash=True, checkpoint_blocks=True, kernel_cache=folder)
+            x = rng.integers(0, 37, (1, 320))
+            y = np.roll(x, -1, axis=1)
+            with Decoder(cfg, 1, 320, **opts) as model:
+                self.assertEqual(model.profile["cache"], "miss")
+                model.tune()
+                backend = model.attention["selected"]
+                losses = [model.run(x, y) for _ in range(3)]
+                moments = model.read(-1)
+            path, = Path(folder).glob("*.json")
+            with Decoder(cfg, 1, 320, **opts) as model:
+                self.assertEqual(model.profile["cache"], "hit")
+                self.assertEqual(model.attention["selected"], backend)
+                if _lib().lm_has_vendor():
+                    self.assertTrue(model.profile["attention_reused"])
+                model.tune()
+                self.assertGreater(model.profile["projections_reused"], 0)
+                self.assertFalse(model.read(-1).any())
+                np.testing.assert_allclose([model.run(x, y) for _ in range(3)], losses, atol=1e-4)
+                np.testing.assert_allclose(model.read(-1), moments, atol=1e-5)
+            with Decoder(cfg, 1, 321, **opts) as changed:
+                self.assertEqual(changed.profile["cache"], "miss")
+            path.write_text("{broken", encoding="utf8")
+            with Decoder(cfg, 1, 320, **opts) as repaired:
+                self.assertEqual(repaired.profile["cache"], "invalid")
+                self.assertFalse(repaired.profile["attention_reused"])
+            self.assertIn("attention", json.loads(path.read_bytes()))
+
     def test_untied_head(self):
         with Decoder(dict(CFG, tie_word_embeddings=False), 2, 5) as model:
             table = model.read("model.embed_tokens.weight")
@@ -342,7 +424,7 @@ class DecoderTests(unittest.TestCase):
             data.write_text('{"text":"a b a"}\n', encoding="utf8")
             run = Path(tmp) / "adapter"
             args = [str(base), str(data), str(data), str(run), "--length", "8", "--rank", "4",
-                    "--bf16", "--flash", "--checkpoint-blocks", "--backend", "native"]
+                    "--bf16", "--flash", "--checkpoint-blocks", "--backend", "native", "--no-kernel-cache"]
             fit(parser().parse_args(args))
             args += ["--resume", "--epochs", "2", "--activation-storage"]
             with self.assertRaisesRegex(ValueError, "settings changed"):

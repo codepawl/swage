@@ -2,6 +2,8 @@
 // Fixed-shape Llama and Qwen2 decoder. Dense tensors are row-major. Attention uses [B,H,T,D].
 #include "runtime.cuh"
 #include <functional>
+#include <chrono>
+#include <cstring>
 #include <cfloat>
 #include <cuda_bf16.h>
 #include "flash.cuh"
@@ -12,6 +14,13 @@
 namespace {
 constexpr int threads = 256;
 using BF = __nv_bfloat16;
+
+using Clock = std::chrono::steady_clock;
+
+__global__ void check_finite(const BF* data, int count, int* invalid) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i<count && !isfinite(float(data[i]))) atomicExch(invalid, 1);
+}
 
 __global__ void cast_bf16(const float* x, BF* y, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -270,6 +279,7 @@ struct Decoder {
     size_t frozen_count = 0;
     bool replay;
     float lr, wd, eps;
+    double selection_s=0, capture_s=0;
     Tensor logits{}, final_hidden{}, head_weight{};
 
     ~Decoder() {
@@ -404,6 +414,7 @@ struct Decoder {
         }
         int selected=0;
         for (const auto& item : tuning.plans) selected += item.second.selected;
+        check(cudaStreamSynchronize(stream));
         return selected;
     }
 
@@ -702,7 +713,10 @@ struct Decoder {
         check(cudaStreamSynchronize(stream));
         if (shape[14]) {
             require(flash && bf16 && shape[15]>=0,"Auto SDPA requires BF16 Flash");
-            sdpa.choose({batch,heads,kv,time,d,stream},shape[14],library,size_t(shape[15])<<20,checkpoint,replay);
+            auto begin=Clock::now();
+            sdpa.choose({batch,heads,kv,time,d,stream},shape[14],library,size_t(shape[15])<<20,
+                        checkpoint,replay,shape[17]);
+            selection_s=std::chrono::duration<double>(Clock::now()-begin).count();
         }
         fused_mlp=bf16 && rank && flash && int64_t(rows)*ff*2<INT_MAX;
         bool offload=shape[16]==1;
@@ -804,7 +818,11 @@ struct Decoder {
         }
         check(cudaMemcpyAsync(tokens.p,input,(2*rows+1)*sizeof(int),cudaMemcpyHostToDevice,stream));
         if (training && replay && updates) {
-            if (!graph) capture_graph();
+            if (!graph) {
+                auto begin=Clock::now();
+                capture_graph();
+                capture_s=std::chrono::duration<double>(Clock::now()-begin).count();
+            }
             check(cudaGraphLaunch(graph,stream));
         } else run(training);
         if (training) ++updates;
@@ -816,7 +834,7 @@ struct Decoder {
 };
 } // namespace
 
-API const char* lm_create_v5(void** out,const int* shape,size_t frozen,int train,const float* rotary,
+API const char* lm_create_v6(void** out,const int* shape,size_t frozen,int train,const float* rotary,
                           float eps,float lr,float wd,int graph,int start,void* library) {
     return guarded([&] {
         auto e=std::make_unique<Decoder>();
@@ -845,6 +863,31 @@ API const char* lm_tensor_v2(void* handle,int idx,void* data,int n,int read,int 
                               read ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice,e.stream));
         check(cudaStreamSynchronize(e.stream));
         if (!read && idx>=0) e.params[idx].loaded=true;
+    });
+}
+// The loader uploads frozen BF16 tensors in file order. Validate on the
+// device once, excluding the holes occupied by separate FP32 norm scales.
+API const char* lm_check_base(void* handle) {
+    return guarded([&] {
+        auto& e=*static_cast<Decoder*>(handle);
+        check(cudaMemsetAsync(e.tokens.p,0,sizeof(int),e.stream));
+        for (auto& p:e.params) if (p.tensor.low) {
+            require(p.loaded,"Missing BF16 base parameter");
+            check_finite<<<blocks(p.count),threads,0,e.stream>>>(p.tensor.low,p.count,e.tokens.p);
+        }
+        int invalid=0;
+        check(cudaMemcpyAsync(&invalid,e.tokens.p,sizeof(int),cudaMemcpyDeviceToHost,e.stream));
+        check(cudaStreamSynchronize(e.stream));
+        require(!invalid,"Nonfinite BF16 base weights");
+    });
+}
+API const char* lm_scores(void* handle,int start,int count,float* output) {
+    return guarded([&] {
+        auto& e=*static_cast<Decoder*>(handle);
+        require(e.rows==e.chunk && start>=0 && count>0 && start<=e.vocab-count,"Invalid logits slice");
+        check(cudaMemcpy2DAsync(output,size_t(count)*sizeof(float),e.logits.x+start,
+            size_t(e.vocab)*sizeof(float),size_t(count)*sizeof(float),e.rows,cudaMemcpyDeviceToHost,e.stream));
+        check(cudaStreamSynchronize(e.stream));
     });
 }
 API const char* lm_batch(void* handle,const int* input,int train,float* loss,float* last) {
@@ -882,7 +925,47 @@ API const char* lm_sdpa(void* handle,int id,int* selected,float* ms,float* rel,s
     *version=result.version;
     return result.reason.c_str();
 }
-API const char* lm_tune(void* handle,int* selected) {
-    return guarded([&] { *selected=static_cast<Decoder*>(handle)->tune(); });
+API const char* lm_identity(int* key) {
+    return guarded([&] {
+        int device;
+        cudaDeviceProp info{};
+        check(cudaGetDevice(&device));
+        check(cudaGetDeviceProperties(&info,device));
+        std::memcpy(key,info.uuid.bytes,16);
+        check(cudaDriverGetVersion(key+4));
+        check(cudaRuntimeGetVersion(key+5));
+        key[6]=int(cublasLtGetVersion());
+        key[7]=info.major*10+info.minor;
+        key[8]=info.multiProcessorCount;
+    });
+}
+API int lm_profile(void* handle,double* seconds) {
+    auto& e=*static_cast<Decoder*>(handle);
+    seconds[0]=e.selection_s;
+    seconds[1]=e.capture_s;
+    return int(e.sdpa.reused);
+}
+// Each cache row contains transpose, output size, reduction size and
+// heuristic slot. The batch dimension is fixed for this decoder.
+API const char* lm_tune_v2(void* handle,int* rows,int capacity,int* count,int* selected,int* reused) {
+    return guarded([&] {
+        auto& e=*static_cast<Decoder*>(handle);
+        require(*count>=0 && *count<=capacity,"Invalid projection hints");
+        for (int i=0;i<*count;++i) {
+            auto p=rows+4*i;
+            e.tuning.hints[{bool(p[0]),p[1],p[2]}]=p[3];
+        }
+        *selected=e.tune();
+        *reused=e.tuning.reused;
+        *count=0;
+        for (const auto& [key,plan]:e.tuning.plans) {
+            if (*count>=capacity) break;
+            auto p=rows+4*(*count)++;
+            p[0]=std::get<0>(key);
+            p[1]=std::get<1>(key);
+            p[2]=std::get<2>(key);
+            p[3]=plan.slot;
+        }
+    });
 }
 API void lm_close(void* handle) { delete static_cast<Decoder*>(handle); }

@@ -12,6 +12,7 @@ from safetensors import safe_open
 from safetensors.numpy import save_file
 from tokenizers import Tokenizer
 
+from kernel_cache import default_directory
 from decoder import ACTIVATION_STORAGE, BACKENDS, Decoder, read_config, shape, validate_storage, weight_files
 
 
@@ -150,16 +151,16 @@ def fit(a):
                  lr=a.lr, wd=a.wd, graph=not a.no_graph, step=step, seed=a.seed,
                  bf16=a.bf16, flash=a.flash, checkpoint_blocks=a.checkpoint_blocks,
                  backend=a.backend, workspace_mib=a.workspace_mib,
-                 activation_storage=a.activation_storage) as engine:
+                 activation_storage=a.activation_storage, kernel_cache=a.kernel_cache) as engine:
         if engine.attention:
-            print(json.dumps(dict(attention=engine.attention, setup_s=engine.setup_s,
+            print(json.dumps(dict(attention=engine.attention, setup_s=engine.setup_s, profile=engine.profile,
                                   activation_storage=a.activation_storage, buffer_bytes=engine.buffer_bytes)), flush=True)
         if a.resume:
             restore(path, engine)
         if a.tune:
             started = perf_counter()
             plans = engine.tune()
-            print(json.dumps(dict(selected_plans=plans, tuning_seconds=perf_counter()-started)), flush=True)
+            print(json.dumps(dict(selected_plans=plans, tuning_seconds=perf_counter()-started, profile=engine.profile)), flush=True)
         before = epoch(engine, valid, range(len(valid)), False)
         print(json.dumps(dict(step=step, trainable=engine.count, initial_valid_loss=before)), flush=True)
         best = min((r["valid_loss"] for r in history), default=math.inf)
@@ -176,7 +177,8 @@ def fit(a):
             if a.bf16 or a.flash:
                 row.update(bf16=a.bf16, flash=a.flash, tune=a.tune)
             if engine.attention:
-                row.update(attention=engine.attention, activation_storage=a.activation_storage, buffer_bytes=engine.buffer_bytes)
+                row.update(attention=engine.attention, activation_storage=a.activation_storage,
+                           buffer_bytes=engine.buffer_bytes, profile=engine.profile)
             history.append(row)
             checkpoint(path, engine, signature, history)
             tmp = a.output / "metrics.tmp"
@@ -194,6 +196,11 @@ def parser():
     p.add_argument("--base-id", help="Base identifier for the exported adapter metadata")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--bf16", action="store_true", help="BF16 matrix products with FP32 accumulation")
+    cache = p.add_mutually_exclusive_group()
+    cache.add_argument("--kernel-cache", type=Path, default=default_directory(),
+                       help="Local attention and GEMM tuning directory for BF16 LoRA")
+    cache.add_argument("--no-kernel-cache", dest="kernel_cache", action="store_const", const=None,
+                       help="Profile from scratch without reading or writing tuning hints")
     p.add_argument("--tune", action="store_true", help="Profile cuBLASLt kernels once before BF16 LoRA")
     p.add_argument("--flash", action="store_true", help="Tiled causal attention for head dimension 64 or BF16 with dimension 128")
     p.add_argument("--backend", choices=BACKENDS, default="auto",

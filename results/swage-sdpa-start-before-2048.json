@@ -1,0 +1,154 @@
+{
+  "model": "Qwen2.5-3B",
+  "base_revision": "3aab1f1954e9cc14eb9509a215f9e5ca08227a9b",
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "steps": 7,
+  "length": 2048,
+  "rank": 4,
+  "batch": 1,
+  "bf16": true,
+  "checkpoint_blocks": true,
+  "seed": 19,
+  "lr": 0.0001,
+  "warmup": 4,
+  "loss_tolerance": 0.1,
+  "poll_interval_ms": 10,
+  "workspace_mib": 256,
+  "trials": [
+    {
+      "compact": {
+        "attention": {
+          "selected": "cudnn",
+          "candidates": {
+            "native": {
+              "ms": 11.23635196685791,
+              "workspace_bytes": 0,
+              "version": null,
+              "relative_l2": 0.0,
+              "skipped": null
+            },
+            "cudnn": {
+              "ms": 4.498432159423828,
+              "workspace_bytes": 50462848,
+              "version": 92900,
+              "relative_l2": 0.0029657422564923763,
+              "skipped": null
+            },
+            "cutlass": {
+              "ms": 14.372544288635254,
+              "workspace_bytes": 67125248,
+              "version": 490,
+              "relative_l2": 0.003611747408285737,
+              "skipped": null
+            }
+          }
+        },
+        "buffer_bytes": {
+          "values": 172359680,
+          "recomputed": 58720256,
+          "scales": 4194304,
+          "grads": 123731968,
+          "dy16": 77791232,
+          "carry": 16777216,
+          "attention_scratch": 0,
+          "frozen16": 6171877376,
+          "pinned_host": 0,
+          "pair_workspace": 90177536,
+          "boundaries": 301989888
+        },
+        "activation_storage": "bf16",
+        "setup_s": 1.2444513999507762,
+        "plans": 5,
+        "tuning_s": 0.9172133000101894,
+        "losses": [
+          13.385588162578642,
+          13.272700832014731,
+          13.296969990809526,
+          13.333272604953981,
+          13.331208978779614,
+          13.243982399855232,
+          13.380787077071263
+        ],
+        "seconds": [
+          2.5982976999948733,
+          2.319472200004384,
+          2.239137500000652,
+          2.2437038000207394,
+          2.2798584999982268,
+          2.32170239998959,
+          2.2842098000110127
+        ],
+        "live_bytes": 9353527296,
+        "torch_imported": false,
+        "startup": {
+          "spawn_import_s": 0.4605767999892123,
+          "pre_model_s": 0.5247277999878861,
+          "load_s": 23.701121300051454,
+          "ready_s": 26.38751810003305,
+          "first_update_s": 28.985827600001357
+        },
+        "exit_code": 0,
+        "wall_s": 43.056127900024876,
+        "start_bytes": 2339708928,
+        "samples": 2180,
+        "dedicated_samples": 360,
+        "dedicated_peak_bytes": 7236177920,
+        "sampled_peak_delta_bytes": 7327154176,
+        "resident_delta_bytes": 7013818368,
+        "warm_tokens_s": 896.5901468377056,
+        "updates_s": 16.286381900019478,
+        "max_abs_loss_delta": 0.011141027323901653
+      },
+      "torch": {
+        "losses": [
+          13.383312225341797,
+          13.274787902832031,
+          13.298049926757812,
+          13.340656280517578,
+          13.342350006103516,
+          13.252925872802734,
+          13.391603469848633
+        ],
+        "seconds": [
+          4.036369400040712,
+          3.432050100003835,
+          3.3880023999954574,
+          3.20074460003525,
+          2.6400277000502683,
+          2.6268894999520853,
+          2.701400099962484
+        ],
+        "free_bytes": 3915382784,
+        "torch_peak_allocated": 7818652160,
+        "trainable_dtypes": [
+          "torch.float32"
+        ],
+        "live_bytes": 9886183424,
+        "torch": "2.11.0+cu128",
+        "cuda": "12.8",
+        "transformers": "5.18.0",
+        "peft": "0.22.0",
+        "cudnn": 91900,
+        "startup": {
+          "spawn_import_s": 0.31764940003631637,
+          "pre_model_s": 8.79869070003042,
+          "load_s": 12.110202400013804,
+          "ready_s": 21.07232020003721,
+          "first_update_s": 25.108699700038414,
+          "capture_s": 0.5640205999952741
+        },
+        "exit_code": 0,
+        "wall_s": 44.45150560000911,
+        "start_bytes": 2075594752,
+        "samples": 2669,
+        "dedicated_samples": 393,
+        "dedicated_peak_bytes": 8559484928,
+        "sampled_peak_delta_bytes": 8360960000,
+        "resident_delta_bytes": 7810588672,
+        "warm_tokens_s": 775.7494362506137,
+        "updates_s": 22.025483800040092,
+        "max_abs_loss_delta": 0.0
+      }
+    }
+  ]
+}

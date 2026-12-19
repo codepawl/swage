@@ -145,9 +145,10 @@ struct Selector {
     std::unique_ptr<Buffer<unsigned char>> scratch;
     Measurement results[3];
     int selected=0;
+    bool reused=false;
     void* workspace() const { return scratch ? scratch->p : nullptr; }
 
-    void choose(swage::Shape s,int mode,void* library,size_t limit,bool checkpoint,bool replay) {
+    void choose(swage::Shape s,int mode,void* library,size_t limit,bool checkpoint,bool replay,int hint) {
         if (!mode) {
             results[0].reason.clear();
             return;
@@ -170,7 +171,16 @@ struct Selector {
         }
         std::unique_ptr<swage::Plan> options[3];
         std::unique_ptr<Buffer<unsigned char>> buffers[3];
-        for(int id=1;id<=2;++id) {
+        // Rebuild the winning plan rather than deserializing driver state.
+        // Replay and compare it against the native gradients even on a hit.
+        if (mode!=3 || hint<0 || hint>2) hint=-1;
+        if (hint==0) {
+            reused=true;
+            results[1].reason=results[2].reason="cached native selection";
+            return;
+        }
+        for(int i=1;i<=2;++i) {
+            int id=hint==2 ? 3-i : i;
             if(mode!=3 && id!=mode) continue;
             auto& r=results[id];
             try {
@@ -181,6 +191,14 @@ struct Selector {
                 auto buffer=std::make_unique<Buffer<unsigned char>>();
                 buffer->reserve(r.bytes);
                 probe.measure(candidate.get(),buffer->p,checkpoint,r,id,true);
+                if (id==hint) {
+                    plan=std::move(candidate);
+                    scratch=std::move(buffer);
+                    selected=id;
+                    reused=true;
+                    results[3-id].reason="cached selection";
+                    return;
+                }
                 options[id]=std::move(candidate);
                 buffers[id]=std::move(buffer);
             } catch(const std::exception& e) {
