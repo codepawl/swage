@@ -2,6 +2,91 @@
 
 Measured on 2026-12-19 and 2026-12-20 on one Windows desktop with an RTX 3060. These measurements cover language model updates, native classifier epochs and low-level training loops. They exclude inference and distributed training.
 
+## Repeated QLoRA trials and fused NF4 products
+
+We revisited [the original 7B runs](#native-4-bit-qlora) on the same Windows RTX 3060. [Swage 3d1b5ea](https://github.com/codepawl/swage/tree/3d1b5ea46e1f41b7d725a8f9f0c8cdf8d96a35e6) contains the final kernel, checks and commands for this series.
+
+The [rotating benchmark](native/LLM.md#repeat-the-three-engine-comparison) starts each engine in a fresh process. Each engine runs first, second and third once. It hashes the actual local checkpoint, config and tokenizer before the worker starts. This reads the shards and can warm the file cache. The raw files record hashing time separately.
+
+For each worker we sampled dedicated and shared GPU memory by process. Device-wide samples cover utilization, clocks, power and temperature. Other applications can affect those samples. A native build used the CPU during some short measurements. The runner recorded the starting load, without attempting to subtract background work.
+
+### Short feedback batches
+
+Each run processed 34 batches of four UIT-VSFC prompts. Each prompt has 48 padded positions and one supervised token. Warm speed divides 192 positions by the median step time after four warmup updates. The labelled rate counts all 136 targets over all update time. It equals examples per second for this task. Eight validation prompts only check that scoring works.
+
+| Engine | Warm tok/s R1 | R2 | R3 | Median | Median absolute deviation | Labelled tok/s | Dedicated / shared GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Swage | [460.52](results/swage-nf4-s7-48-r1-swage.json) | [459.33](results/swage-nf4-s7-48-r2-swage.json) | [439.71](results/swage-nf4-s7-48-r3-swage.json) | 459.33 | 1.19 | 9.46 | 6.974 / 0.076 |
+| PyTorch | [379.94](results/swage-nf4-s7-48-r1-torch.json) | [442.86](results/swage-nf4-s7-48-r2-torch.json) | [425.57](results/swage-nf4-s7-48-r3-torch.json) | 425.57 | 17.29 | 8.77 | 7.333 / 0.078 |
+| Unsloth | [495.78](results/swage-nf4-s7-48-r1-unsloth.json) | [462.12](results/swage-nf4-s7-48-r2-unsloth.json) | [480.62](results/swage-nf4-s7-48-r3-unsloth.json) | 480.62 | 15.16 | 7.39 | 6.864 / 0.078 |
+
+Unsloth led after warmup in all three rounds. Swage had the highest labelled rate over all 34 updates. Unsloth's first step took between 3.31 and 4.58 seconds. Swage's first step took between 0.40 and 0.45 seconds.
+
+The final two columns report medians across rounds. See [all trials and dispersion](results/swage-nf4-s7-48-summary.json) for the timing breakdown. These short runs do not supersede the [1,024-step quality and speed results](#after-1024-updates).
+
+### Rotated 2K capacity check
+
+The [nine measurements](results/swage-nf4-s7-2048-summary.json) used batch one, random next-token labels, checkpointing and 256-position output tiles. We retained seven completed files after an interruption and finished the two missing slots. Each run has only three steps after warmup. The reporter withholds a speed ranking even though the order repeated.
+
+| Engine | Warm tok/s R1 | R2 | R3 | Median | Median absolute deviation | Dedicated / shared GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Swage | [507.43](results/swage-nf4-s7-2048-r1-swage.json) | [502.76](results/swage-nf4-s7-2048-r2-swage.json) | [510.62](results/swage-nf4-s7-2048-r3-swage.json) | 507.43 | 3.19 | 6.958 / 0.078 |
+| PyTorch | [351.40](results/swage-nf4-s7-2048-r1-torch.json) | [346.11](results/swage-nf4-s7-2048-r2-torch.json) | [355.78](results/swage-nf4-s7-2048-r3-torch.json) | 351.40 | 4.37 | 8.622 / 0.078 |
+| Unsloth | [510.27](results/swage-nf4-s7-2048-r1-unsloth.json) | [505.43](results/swage-nf4-s7-2048-r2-unsloth.json) | [516.99](results/swage-nf4-s7-2048-r3-unsloth.json) | 510.27 | 4.84 | 7.263 / 0.078 |
+
+Swage selected cuDNN in all three 2K runs and its own attention in the three short runs. The median 2K speed gap between Swage and Unsloth was smaller than either engine's median absolute deviation.
+
+### Where the 7B decoder spends time
+
+We used CUDA events on the fifth eager update. Each projection records weight expansion and matrix multiplication separately. The gate and up columns combine those costs for the paired MLP projection across all 28 layers. Total expansion covers all NF4 projections. It overlaps the gate and up columns. Instrumented runs are excluded from speed rankings.
+
+| Length | Step ms | All NF4 expansion ms | Share | Gate and up forward ms | Recompute ms | Backward ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [48, batch four](results/swage-nf4-s8-trace-48.json) | 417.59 | 109.36 | 26.19% | 110.24 | 0 | 108.41 |
+| [2,048](results/swage-nf4-s8-trace-2048.json) | 4,142.03 | 168.46 | 4.07% | 707.86 | 629.36 | 621.90 |
+| [4,096](results/swage-nf4-s8-trace-4096.json) | 8,715.28 | 171.81 | 1.97% | 1,279.20 | 1,348.52 | 1,304.95 |
+
+At 4K, removing all NF4 expansion time alone could save less than 2% of the measured step. For the short run, the paired projection spent 63.11 ms on expansion. We tested [decoding inside a tensor core kernel](native/nf4_gemm.cuh) on this shape first.
+
+### Gate and up kernel experiment
+
+The [first numerical test](results/swage-nf4-s8-parity.json) compared a 64-row kernel with the existing cuBLAS path. The [expanded test](results/swage-nf4-s8-wide-parity.json) also covered 192 rows. Each small decoder ran eight updates with block checkpointing on and off. Both variants passed the forward, input gradient, adapter gradient, logits, AdamW state, adapter and loss checks. The largest absolute loss gap was below 0.000089.
+
+We then fixed the native attention backend and disabled projection tuning for the 7B trials. All used identical initial adapters and 34 batches of four feedback prompts. The 64-row kernel decodes each weight tile three times across a batch. The 192-row version shares one decode across all positions.
+
+The first pair ran before the 2K sweep. We then tested both tile sizes before repeating the cuBLAS control. Two more rounds compared only 192 rows and cuBLAS in opposite orders. These tests used eight validation prompts for execution checks only.
+
+| Kernel in run order | 34 updates, s | Warm tok/s | Labelled tok/s | Dedicated GiB |
+| --- | ---: | ---: | ---: | ---: |
+| [cuBLAS](results/swage-nf4-s8-stage.json) | 14.444 | 456.65 | 9.42 | 6.858 |
+| [64 rows](results/swage-nf4-s8-wmma.json) | 15.189 | 431.66 | 8.95 | 6.727 |
+| [192 rows](results/swage-nf4-s8-wide.json) | 13.373 | 487.07 | 10.17 | 6.727 |
+| [64 rows](results/swage-nf4-s8-wmma2.json) | 14.517 | 449.55 | 9.37 | 6.727 |
+| [cuBLAS](results/swage-nf4-s8-stage2.json) | 14.437 | 457.18 | 9.42 | 6.858 |
+| [cuBLAS](results/swage-nf4-s8-stage3.json) | 14.350 | 460.97 | 9.48 | 6.858 |
+| [192 rows](results/swage-nf4-s8-wide2.json) | 12.911 | 509.42 | 10.53 | 6.727 |
+| [192 rows](results/swage-nf4-s8-wide3.json) | 12.871 | 508.35 | 10.57 | 6.727 |
+| [cuBLAS](results/swage-nf4-s8-stage4.json) | 14.424 | 452.31 | 9.43 | 6.858 |
+
+The 64-row kernel lost both comparisons. For 192 rows we used the last three cuBLAS controls in chronological order. The 34 updates took 7.37%, 10.03% and 10.77% less time.
+
+Weight scratch fell from 271,581,184 to 135,790,592 bytes. Peak dedicated memory fell by 134 MiB. Each process used 76 MiB of shared GPU memory at peak.
+
+These savings cover whole optimizer steps, excluding startup and evaluation. Worker time including setup rose in the first comparison from 28.62 to 29.93 seconds. Startup varied substantially, with 25.11 seconds to reach training for the final control. The largest absolute training loss difference between the staged and fused 7B runs was 0.0381770133972168. The small decoder tolerance above does not establish equivalence on 7B.
+
+### Gate validation after 256 updates
+
+We trained on 1,024 distinct sentiment prompts and scored 256 disjoint validation prompts before training, halfway through and at the end. We ran the fused kernel first. We kept the 48-position prompts, batch of four, native attention and untuned projections. The [pair comparison](native/LLM.md#inspect-nf4-projection-costs) checks workload hashes and recomputes scores from the confusion matrices.
+
+| Kernel | Updates, s | Worker, s | Warm tok/s | Dedicated GiB | Macro F1 at 128 | Macro F1 at 256 | Final loss | Correct |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [192 rows](results/swage-nf4-s8-wide256.json) | 100.257 | 150.154 | 499.92 | 6.727 | 0.614071 | 0.622148 | 0.297347 | 234/256 |
+| [cuBLAS](results/swage-nf4-s8-stage256.json) | 111.719 | 163.852 | 449.70 | 6.858 | 0.616211 | 0.622148 | 0.297195 | 234/256 |
+
+The fused path saved 10.26% of update time in this pair. Both processes peaked at 76 MiB of shared memory. The largest absolute training loss gap was 0.05919524468481541. The fused run had slightly higher final validation loss. The final confusion matrices matched, including zero correct predictions for the ten neutral examples.
+
+Based on the [matched pairs](results/swage-nf4-s8-gate-decision.json), we keep cuBLAS as the default. The 192-row kernel remains an explicit experiment. This single seed and short classification task cannot establish quality on longer runs or other tasks. Repeat across seeds and verify exported adapters before considering automatic selection. Both vendor builds passed 33 tests without PyTorch, including checkpoint resume and benchmark checks.
+
 ## Native 4-bit QLoRA
 
 On one 12 GB RTX 3060, Swage trained [Qwen2.5-7B](https://huggingface.co/Qwen/Qwen2.5-7B/tree/d149729398750b98c0af14eb82c78cfe92750796) without PyTorch. It finished 1,024 updates with a sampled peak of 6.972 GiB. PyTorch used 7.333 GiB and Unsloth used 6.864 GiB. Swage had the lowest final validation loss and the slowest average update rate.
