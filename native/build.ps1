@@ -1,5 +1,6 @@
-param([ValidatePattern('^sm_[0-9]+[a-z]?$')][string]$Arch='sm_86', [switch]$BenchFlash, [switch]$Vendor)
+param([ValidatePattern('^sm_[0-9]+[a-z]?$')][string]$Arch='sm_86', [switch]$BenchFlash, [switch]$Vendor, [switch]$ExperimentalNF4)
 $ErrorActionPreference='Stop'
+$gateFlag = if ($ExperimentalNF4) { '-DSWAGE_EXPERIMENTAL_NF4' } else { '' }
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
 $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (!$vs) { throw 'Install the Visual Studio x64 C++ tools.' }
@@ -18,10 +19,10 @@ try {
         if ($LASTEXITCODE) { throw 'cuDNN frontend build failed.' }
         & cmd.exe /d /c "call `"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && nvcc -std=c++17 -O3 -arch=$Arch --expt-relaxed-constexpr -Xcompiler `"/MD /bigobj /Zc:preprocessor`" -I../vendor/cutlass-4.9.0/include -I../vendor/cutlass-4.9.0/tools/util/include -I../vendor/cutlass-4.9.0/examples/41_fused_multi_head_attention -c ../../native/sdpa_cutlass.cu"
         if ($LASTEXITCODE) { throw 'CUTLASS build failed.' }
-        & cmd.exe /d /c "call `"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && nvcc -std=c++17 -O3 -arch=$Arch -Xcompiler `"/MD`" -DSWAGE_VENDOR --shared ../../native/engine.cu ../../native/decoder.cu sdpa_cudnn.obj sdpa_cutlass.obj -lcublas -lcublasLt -o swage_native.dll"
+        & cmd.exe /d /c "call `"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && nvcc -std=c++17 -O3 -arch=$Arch -Xcompiler `"/MD`" -DSWAGE_VENDOR $gateFlag --shared ../../native/engine.cu ../../native/decoder.cu sdpa_cudnn.obj sdpa_cutlass.obj -lcublas -lcublasLt -o swage_native.dll"
         if ($LASTEXITCODE) { throw 'Vendor build failed.' }
         return
     }
-    & cmd.exe /d /c "call `"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && nvcc -std=c++17 -O3 -arch=$Arch --shared ..\..\native\engine.cu ..\..\native\decoder.cu -lcublas -lcublasLt -o swage_native.dll"
+    & cmd.exe /d /c "call `"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && nvcc -std=c++17 -O3 -arch=$Arch $gateFlag --shared ..\..\native\engine.cu ..\..\native\decoder.cu -lcublas -lcublasLt -o swage_native.dll"
     if ($LASTEXITCODE) { throw 'CUDA build failed.' }
 } finally { Pop-Location }

@@ -447,6 +447,44 @@ class DecoderTests(unittest.TestCase):
                          adapter=nf_run / "best/adapter_model.safetensors") as decoder:
                 self.assertEqual(decoder.nf4_count, 21)
 
+    def test_nf4_gate_resume(self):
+        cfg = dict(CFG, hidden_size=128, num_attention_heads=2, num_key_value_heads=1,
+                   intermediate_size=192, max_position_embeddings=256, initializer_range=0.02)
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            base, data, run = (Path(tmp) / name for name in ("base", "words.jsonl", "adapter"))
+            with Decoder(cfg, 1, 8) as engine:
+                engine.export(base, cfg, "tiny")
+            tok = Tokenizer(WordLevel({"<eos>": 0, "a": 1, "b": 2}))
+            tok.pre_tokenizer = Whitespace()
+            tok.save(str(base / "tokenizer.json"))
+            data.write_text('{"text":"a b a"}\n', encoding="utf8")
+            args = [str(base), str(data), str(data), str(run), "--length", "192", "--batch", "1",
+                    "--rank", "4", "--nf4", "--backend", "native", "--no-kernel-cache"]
+            gate = ["--experimental-gate", "192"]
+            with self.assertRaisesRegex(ValueError, "Experimental gate"):
+                fit(parser().parse_args(args + gate + ["--host-embeddings"]))
+            self.assertFalse(run.exists())
+            if not hasattr(_lib(), "lm_fused_gate"):
+                with self.assertRaisesRegex(RuntimeError, "ExperimentalNF4"):
+                    fit(parser().parse_args(args + gate))
+                self.assertFalse(run.exists())
+                return
+            fit(parser().parse_args(args + gate))
+            args += ["--resume", "--epochs", "2"]
+            with self.assertRaisesRegex(ValueError, "settings changed"):
+                fit(parser().parse_args(args))
+            fit(parser().parse_args(args + gate))
+            metrics = json.loads((run / "metrics.json").read_text(encoding="utf8"))
+            self.assertEqual([r["experimental_gate"] for r in metrics], [192, 192])
+            self.assertEqual(metrics[-1]["step"], 2)
+
+    def test_nf4_gate_guards(self):
+        cfg = dict(CFG, hidden_size=128, num_attention_heads=2, num_key_value_heads=1,
+                   intermediate_size=192, max_position_embeddings=256)
+        for tile, length in [(192, 64), (64, 48), (0.1, 192)]:
+            with self.subTest(tile=tile), self.assertRaisesRegex(ValueError, "Experimental gate"):
+                Decoder(cfg, 1, length, rank=4, nf4=True, flash=True, bf16=True, experimental_gate=tile)
+
     def test_nf4_host_embeddings(self):
         cfg = dict(CFG, hidden_size=128, num_attention_heads=2, num_key_value_heads=1,
                    intermediate_size=192, initializer_range=.02, num_hidden_layers=3)
@@ -505,6 +543,12 @@ class DecoderTests(unittest.TestCase):
                 if i == 0:
                     value, ms = packed.run(self.x, self.y, trace=True)
                     self.assertGreater(ms["nf4_expand"], 0)
+                    detail = packed.projection_ms
+                    total = sum(times["expand"] for phase in detail.values() for times in phase.values())
+                    self.assertAlmostEqual(total, ms["nf4_expand"], delta=.001)
+                    for phase in ("forward", "recompute", "backward"):
+                        for op in ("q", "k", "v", "o", "gate_up", "down"):
+                            self.assertGreater(detail[phase][op]["gemm"], 0)
                     self.assertGreater(ms["bf16_gemm"], 0)
                 else:
                     value = packed.run(self.x, self.y)

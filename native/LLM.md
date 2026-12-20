@@ -277,6 +277,53 @@ Add `--capacity --length 4096 --steps 7` to each benchmark command with new file
 
 To repeat the fixed native measurements, append `--backend native --no-tune --steps 8 --validation-size 8`. Use a new output file for each configuration. The earlier separate gradient cast is available only in historical results. Build with `-Vendor` for automatic cuDNN and CUTLASS selection.
 
+### Repeat the three-engine comparison
+
+On the single-GPU Windows test host, use PowerShell 7, the vendor build, a local model and the pinned UIT-VSFC data above. Start each sweep with a new directory. The [runner](bench_nf4.ps1) uses uv and the local GPU lock if available. Workers run sequentially at below-normal priority.
+
+```powershell
+pwsh -File native/bench_nf4.ps1 -Base $q7 -Revision $rev7 -Output results/short -Vsfc data/vsfc
+pwsh -File native/bench_nf4.ps1 -Base $q7 -Revision $rev7 -Output results/context -Length 2048 -Steps 7
+$files = (Get-ChildItem results/short -Filter '*.json').FullName
+uv run --no-project python native/report_nf4.py --rotated @files
+```
+
+The runner rotates Swage, PyTorch and Unsloth through all three slots. The default is 34 updates, including four warmup steps. Seven steps are useful for memory checks only. The reporter withholds a ranking if there are fewer than 30 post-warmup steps or the warm order changes. It rejects mixed settings, changed hashes, incomplete rounds or a repeated slot. If an engine fails, the runner stops scheduling it and keeps the completed runs.
+
+Use the same arguments with `-Resume` after an interruption. The runner skips existing files with matching round, slot, engine, revision, length and step count. The reporter checks source and batch hashes across the full set. Use a new directory to retry a recorded failure.
+
+The source hash covers the configuration, tokenizer, shard map and weights. Hashing can warm the filesystem cache. It runs before worker timing. The worker reports setup, first update, throughput including supervised tokens, wall time, device telemetry and per-process shared and dedicated memory. Explicit projection tuning time is available for Swage. The controls can compile during the first update.
+
+### Inspect NF4 projection costs
+
+Add `--trace` to a Swage benchmark to record the last update. The resulting `projection_ms` separates forward, block recomputation and input gradients. `gate_up` covers two weight matrices in a single product. Use separate runs without instrumentation for speed measurements.
+
+The paired gate experiment needs a special build and an explicit tile size. It keeps the output head, down projection and attention kernels unchanged. Use this build only for reproduction. Standard builds omit the experimental kernel.
+
+```powershell
+pwsh -File native/build.ps1 -Arch sm_86 -Vendor -ExperimentalNF4
+uv @uvArgs native/check_nf4_gemm.py results/local-gate-check.json
+$fixed = @('--base-revision',$rev7,'--engine','swage','--steps','34',
+           '--validation-size','8','--backend','native','--no-tune')
+uv @uvArgs @bench results/local-stage.json @fixed
+uv @uvArgs @bench results/local-64.json @fixed --experimental-gate 64
+uv @uvArgs @bench results/local-192.json @fixed --experimental-gate 192
+uv run --no-project python native/report_nf4.py --gate-pairs results/local-stage.json results/local-192.json
+
+$check = @('--base-revision',$rev7,'--engine','swage','--steps','256',
+           '--validation-size','256','--backend','native','--no-tune')
+uv @uvArgs @bench results/local-wide256.json @check --experimental-gate 192
+uv @uvArgs @bench results/local-stage256.json @check
+uv run --no-project python native/report_nf4.py --gate-pairs results/local-wide256.json results/local-stage256.json
+pwsh -File native/build.ps1 -Arch sm_86 -Vendor
+```
+
+Pass each pair of files together. Both orders work. The reporter checks the model, batches, initial adapter, attention backend and training settings. It keeps shorter timings separate from the 256-step validation experiment.
+
+For an experimental training run, add `--nf4 --experimental-gate 192` to the pretrained LoRA command in `train_lm.py` before restoring the standard build. Keep the same tile size on resume. The trainer records it in the checkpoint and metrics. The export checker also needs the experimental build to reproduce the native loss.
+
+Both variants need the batch times sequence length to divide evenly into tiles. The feed-forward width must be divisible by 32. They use GPU embeddings. The [numerical check](check_nf4_gemm.py) compares the forward output and input gradient with a dense reference on a small decoder. It recovers adapter gradients from consecutive Adam first moments and checks both moments, adapter weights, logits and loss over eight updates.
+
 ### Compare training backends
 
 Build with `-Vendor` and run [compare_sdpa.py](compare_sdpa.py) with the reference environment above. Each engine gets a separate process to avoid cuDNN DLL collisions. The monitor uses Windows NVML on a single physical GPU. Pick new JSON paths. Add `--rounds 2` to reverse the order on the second pass.

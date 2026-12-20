@@ -23,12 +23,12 @@ class DedicatedMemory:
     class Item(ct.Structure):
         _fields_ = [("name", ct.c_wchar_p), ("status", ct.c_uint), ("value", ct.c_longlong)]
 
-    def __init__(self):
+    def __init__(self, counter="Dedicated Usage"):
         self.pdh = ct.WinDLL("pdh.dll")
         self.query, self.counter = ct.c_void_p(), ct.c_void_p()
         self.enabled = False
         if not self.pdh.PdhOpenQueryW(None, 0, ct.byref(self.query)):
-            path = r"\GPU Process Memory(*)\Dedicated Usage"
+            path = rf"\GPU Process Memory(*)\{counter}"
             self.enabled = not self.pdh.PdhAddEnglishCounterW(self.query, path, 0, ct.byref(self.counter))
 
     def close(self):
@@ -72,6 +72,22 @@ class Monitor:
     def check(code):
         if code:
             raise RuntimeError(f"NVML error {code}")
+
+    def telemetry(self):
+        class Utilization(ct.Structure):
+            _fields_ = [("gpu", ct.c_uint), ("memory", ct.c_uint)]
+
+        def read(symbol, *args):
+            fn = getattr(self.lib, "nvmlDeviceGet"+symbol, None)
+            out = ct.c_uint()
+            if fn and not fn(self.gpu, *args, ct.byref(out)):
+                return out.value
+
+        load = Utilization()
+        ok = self.lib.nvmlDeviceGetUtilizationRates(self.gpu, ct.byref(load)) == 0
+        return dict(gpu_pct=load.gpu if ok else None, memory_pct=load.memory if ok else None,
+                    sm_mhz=read("ClockInfo", 1), memory_mhz=read("ClockInfo", 2),
+                    power_mw=read("PowerUsage"), temperature_c=read("Temperature", 0))
 
     def used(self):
         mem = Memory()
@@ -159,9 +175,11 @@ def run(args, backend, monitor, target=worker):
     ctx = mp.get_context("spawn")
     recv, send = ctx.Pipe(duplex=False)
     dedicated = DedicatedMemory()
-    per_process = []
+    shared = DedicatedMemory('Shared Usage')
+    per_process, shared_bytes, telemetry = [], [], []
     sleep(0.5)
     before = peak = monitor.used()
+    background = monitor.telemetry()
     start = perf_counter()
     process = ctx.Process(target=target, args=(args, backend, send, start))
     process.start()
@@ -175,8 +193,14 @@ def run(args, backend, monitor, target=worker):
             size = dedicated.sample(process.pid)
             if size is not None:
                 per_process.append(size)
+            usage = shared.sample(process.pid)
+            if usage is not None:
+                shared_bytes.append(usage)
+            if not telemetry or perf_counter()-start-telemetry[-1]["elapsed_s"] >= 1:
+                telemetry.append(dict(elapsed_s=perf_counter()-start, **monitor.telemetry()))
             next_sample = perf_counter() + 0.1
     dedicated.close()
+    shared.close()
     try:
         row = recv.recv()
     except EOFError:
@@ -185,6 +209,8 @@ def run(args, backend, monitor, target=worker):
     recv.close()
     row.update(exit_code=process.exitcode, wall_s=perf_counter()-start,
                start_bytes=before, samples=samples, dedicated_samples=len(per_process),
+               background=background, telemetry=telemetry, shared_samples=len(shared_bytes),
+               shared_peak_bytes=max(shared_bytes, default=None),
                dedicated_peak_bytes=max(per_process, default=None),
                sampled_peak_delta_bytes=max(peak, row.get("live_bytes", 0))-before)
     if process.exitcode or "error" in row:

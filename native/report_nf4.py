@@ -41,6 +41,15 @@ def summarize(reports):
         condition = {k: v for k, v in report.items() if k not in ("engine", "result")}
         condition.update({k: row[k] for k in ("initial_sha256", "batches_sha256", "projections",
                                               "trainable", "checkpointing")})
+        if "source_sha256" in report:
+            n = report["steps"]
+            expected = (n*report["length"] - sum(i % 4 for i in range(n))
+                        if report["dataset"] == "random" else n*report["batch"])
+            if (row["labelled_tokens"] != expected or report["checkpoint_blocks"] != row["checkpointing"]
+                    or report["warmup"] != 4 or not isclose(row["labelled_tokens_s"], expected/row["updates_s"])
+                    or not isclose(row["first_update_s"], row["seconds"][0])):
+                raise ValueError("Invalid supervision, timing or checkpoint policy")
+            condition["labelled_tokens"] = expected
         if first is not None and condition != first:
             changed = [k for k in set(first) | set(condition) if first.get(k) != condition.get(k)]
             raise ValueError(f"{engine} has different settings or data in {sorted(changed)}")
@@ -58,6 +67,12 @@ def summarize(reports):
                      warm_tokens_s=row["warm_tokens_s"], mean_tokens_s=n*batch*length/sum(times),
                      examples_s=n*batch/sum(times), peak_gib=row["dedicated_peak_bytes"]/2**30,
                      mean_last_loss=sum(row["losses"][-64:])/min(64, n))
+        if "source_sha256" in report:
+            shared = row.get("shared_peak_bytes")
+            stats.update(first_update_s=row["first_update_s"], model_load_s=row["model_load_s"],
+                         tuning_s=row["tuning_s"], labelled_tokens_s=row["labelled_tokens_s"],
+                         shared_peak_gib=shared/2**30 if shared is not None else None,
+                         selected=row.get("attention", {}).get("selected"))
         count = report["validation_size"]
         if count:
             valid = row["validation"]
@@ -70,9 +85,109 @@ def summarize(reports):
     return {"settings": first, "metrics": out}
 
 
+def rotated(reports):
+    """Validate each complete rotation, retaining the raw measurements per slot."""
+    reports = list(reports)
+    rounds = {}
+    engines = ("swage", "torch", "unsloth")
+    for report in reports:
+        row = report["result"]
+        number, slot = row.get("round"), row.get("slot")
+        if not number or slot not in (1, 2, 3) or report["engine"] not in engines:
+            raise ValueError("Every run needs a positive round, slot and known engine")
+        if slot in rounds.setdefault(number, {}):
+            raise ValueError("Duplicate slot")
+        rounds[number][slot] = report
+    if len(rounds) < 3 or sorted(rounds) != list(range(1, len(rounds)+1)):
+        raise ValueError("Supply three or more consecutive rounds starting at one")
+    positions = {k: set() for k in engines}
+    trials, settings, versions, leaders = [], None, {}, []
+    tied = False
+    for number, by_slot in sorted(rounds.items()):
+        if sorted(by_slot) != [1, 2, 3]:
+            raise ValueError("Incomplete round")
+        ordered = [by_slot[k] for k in (1, 2, 3)]
+        summary = summarize(ordered)
+        if settings is not None and summary["settings"] != settings:
+            raise ValueError("Workload changed between rounds")
+        settings = summary["settings"]
+        if not settings.get("source_sha256") or not settings.get("labelled_tokens"):
+            raise ValueError("Missing source hash or supervision")
+        for slot, report in enumerate(ordered, 1):
+            engine, row = report["engine"], report["result"]
+            positions[engine].add(slot)
+            version = {k: row.get(k) for k in ("torch", "transformers", "peft", "bitsandbytes", "unsloth")}
+            if version != versions.setdefault(engine, version):
+                raise ValueError("Engine version changed between rounds")
+            metrics = summary["metrics"][engine]
+            trials.append(dict(round=number, slot=slot, engine=engine, **metrics))
+        speeds = {e: summary["metrics"][e]["warm_tokens_s"] for e in engines}
+        tied |= len(set(speeds.values())) < len(engines)
+        leaders.append(sorted(engines, key=speeds.get, reverse=True))
+    if any(len(x) != 3 for x in positions.values()):
+        raise ValueError("Each engine must appear in all three slots")
+    spread = {}
+    for engine in engines:
+        spread[engine] = {}
+        for field in ("warm_tokens_s", "mean_tokens_s", "examples_s", "labelled_tokens_s",
+                      "median_step_ms", "p95_step_ms", "peak_gib", "shared_peak_gib", "wall_s"):
+            samples = [v[field] for v in trials if v["engine"] == engine and v[field] is not None]
+            if samples:
+                middle = median(samples)
+                spread[engine][field] = dict(n=len(samples), min=min(samples), median=middle, max=max(samples),
+                                            mad=median(abs(v-middle) for v in samples))
+    enough = settings["steps"] - settings["warmup"] >= 30
+    stable = not tied and all(order == leaders[0] for order in leaders)
+    return dict(settings=settings, versions=versions, trials=trials, spread=spread, warm_orders=leaders,
+                stable_order=stable, sufficient_steps=enough,
+                warm_ranking=leaders[0] if enough and stable else None)
+
+
+def gate_pairs(reports):
+    """Summarize matched pairs without relaxing the three-engine workload checks."""
+    runs = list(reports)
+    if not runs or len(runs) % 2:
+        raise ValueError("Supply one control and one experimental file per pair")
+    settings = tile = None
+    pairs = []
+    for i in range(0, len(runs), 2):
+        pair = {}
+        for report in runs[i:i+2]:
+            mode = report.get("experimental_gate", 0)
+            if (report["engine"] != "swage" or mode not in (0, 64, 192) or mode in pair
+                    or not report.get("source_sha256") or not report.get("no_tune")
+                    or report.get("requested_backend") not in ("native", "cudnn", "cutlass")):
+                raise ValueError("Mix only fixed, untuned Swage controls and fused gate runs")
+            checked = summarize([report])
+            common = checked["settings"]
+            common.pop("experimental_gate", None)
+            row = checked["metrics"]["swage"]
+            if (row["selected"] != common["requested_backend"] or report["result"]["plans"]
+                    or (settings is not None and settings != common)):
+                raise ValueError("Workload or selected backend changed")
+            settings = common
+            pair[mode] = (row, report["result"]["losses"])
+        size = max(pair)
+        if 0 not in pair or tile not in (None, size):
+            raise ValueError("Each pair needs one cuBLAS control and the same experimental tile")
+        tile = size
+        base, old = pair[0]
+        test, new = pair[size]
+        pairs.append(dict(control=base, fused=test,
+                          update_time_saved_pct=100 * (1 - test["updates_s"]/base["updates_s"]),
+                          dedicated_saved_gib=base["peak_gib"]-test["peak_gib"],
+                          max_training_loss_gap=max(abs(a-b) for a, b in zip(old, new, strict=True))))
+    return dict(settings=settings, tile=tile, pairs=pairs,
+                median_update_time_saved_pct=median(p["update_time_saved_pct"] for p in pairs))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--gate-pairs", action="store_true", help="Compare consecutive control and gate pairs")
+    mode.add_argument("--rotated", action="store_true", help="Check multiple complete three-engine rounds")
     parser.add_argument("results", type=Path, nargs="+")
-    paths = parser.parse_args().results
-    print(json.dumps(summarize(json.loads(p.read_text(encoding="utf8")) for p in paths),
+    args = parser.parse_args()
+    analyze = rotated if args.rotated else gate_pairs if args.gate_pairs else summarize
+    print(json.dumps(analyze(json.loads(p.read_text(encoding="utf8")) for p in args.results),
                      indent=2, allow_nan=False))

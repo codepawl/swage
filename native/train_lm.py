@@ -13,7 +13,7 @@ from safetensors.numpy import save_file
 from tokenizers import Tokenizer
 
 from kernel_cache import default_directory
-from decoder import ACTIVATION_STORAGE, BACKENDS, Decoder, read_config, shape, validate_storage, weight_files
+from decoder import ACTIVATION_STORAGE, BACKENDS, Decoder, read_config, shape, validate_gate, validate_storage, weight_files
 
 
 def records(path, tokenizer, eos, length):
@@ -107,6 +107,7 @@ def fit(a):
         raise ValueError("Training from scratch requires full updates")
     cfg = read_config(a.base)
     dims = shape(cfg, a.batch, a.length, a.rank)
+    validate_gate(a.experimental_gate, a.nf4, a.host_embeddings, a.batch * a.length, dims[5])
     validate_storage(a.activation_storage, a.bf16, a.flash, a.rank, a.checkpoint_blocks, dims[-1])
     if a.flash and dims[2] // dims[3] not in ((64, 128) if a.bf16 else (64,)):
         raise ValueError("Flash attention requires head dimension 64 or BF16 with dimension 128")
@@ -129,6 +130,8 @@ def fit(a):
                seed=a.seed, lr=a.lr, wd=a.wd, batch=a.batch, length=a.length, graph=not a.no_graph)
     if a.nf4:
         sig["nf4"] = True
+        if a.experimental_gate:
+            sig["experimental_gate"] = a.experimental_gate
     if a.bf16 or a.flash:
         sig.update(bf16=a.bf16, flash=a.flash, tune=a.tune)
     if a.bf16 and a.flash:
@@ -158,7 +161,7 @@ def fit(a):
     with Decoder(cfg, a.batch, a.length, base=None if a.scratch else a.base, rank=a.rank,
                  lr=a.lr, wd=a.wd, graph=not a.no_graph, step=step, seed=a.seed,
                  bf16=a.bf16, flash=a.flash, nf4=a.nf4, host_embeddings=a.host_embeddings,
-                 checkpoint_blocks=a.checkpoint_blocks,
+                 experimental_gate=a.experimental_gate, checkpoint_blocks=a.checkpoint_blocks,
                  backend=a.backend, workspace_mib=a.workspace_mib,
                  activation_storage=a.activation_storage, kernel_cache=a.kernel_cache) as engine:
         if engine.attention:
@@ -185,6 +188,8 @@ def fit(a):
             row = dict(epoch=i, step=engine.step, train_loss=loss, valid_loss=val, best_loss=best)
             if a.nf4:
                 row.update(nf4=True, nf4_count=engine.nf4_count, host_embeddings=a.host_embeddings)
+                if a.experimental_gate:
+                    row["experimental_gate"] = a.experimental_gate
             if a.bf16 or a.flash:
                 row.update(bf16=a.bf16, flash=a.flash, tune=a.tune)
             if engine.attention:
@@ -204,6 +209,8 @@ def parser():
         p.add_argument(name, type=Path)
     p.add_argument("--scratch", action="store_true", help="Initialize all parameters from the seed")
     p.add_argument("--host-embeddings", action="store_true", help="Keep untied NF4 input embeddings in host RAM")
+    p.add_argument("--experimental-gate", type=int, choices=(64, 192), default=0,
+                   help="Opt in to fused NF4 gate/up tiles with an experimental build")
     p.add_argument("--nf4", action="store_true", help="Quantize frozen projections to NF4-64 and enable BF16 flash LoRA")
     p.add_argument("--rank", type=int, default=0, help="Positive rank enables LoRA on Q and V")
     p.add_argument("--base-id", help="Base identifier for the exported adapter metadata")

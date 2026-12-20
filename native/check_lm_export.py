@@ -35,6 +35,7 @@ def verify(run, valid, base, length, batch, bf16=False):
         # Compare the exported artifact with both loaders in the same precision.
         rank = json.loads((export / "adapter_config.json").read_text(encoding="utf8"))["r"] if adapter else 0
         with Decoder(config, batch, length, base=source, rank=rank, bf16=bf16, nf4=nf4,
+                     experimental_gate=best.get("experimental_gate", 0),
                      host_embeddings=best.get("host_embeddings", False),
                      flash=bf16 and best.get("flash", False), checkpoint_blocks=bf16,
                      activation_storage=best.get("activation_storage", "gpu") if bf16 else "gpu",

@@ -10,6 +10,9 @@
 #include "flash_bf16.cuh"
 #include "projection.cuh"
 #include "nf4.cuh"
+#ifdef SWAGE_EXPERIMENTAL_NF4
+#include "nf4_gemm.cuh"
+#endif
 #include "sdpa_select.cuh"
 
 namespace {
@@ -223,6 +226,7 @@ struct Tensor {
     unsigned char* codes = nullptr;
     float* absmax = nullptr;
     bool host_table = false;
+    int projection = -1;
 };
 struct Param { Tensor tensor; int count; bool loaded; bool paired = false; };
 
@@ -261,30 +265,43 @@ struct Arena {
 // including attention's layout transforms and the output head's GEMMs.
 struct StepTrace {
     enum Kind { Other, Expand, Mixed, Adapter, Attention };
-    struct Stamp { cudaEvent_t event; Kind kind; };
+    // A phase owns Q/K/V/O, gate+up and down. Mark replays separately
+    // from the initial forward pass and the actual input-gradient products.
+    static constexpr int slots=3*6*2;
+    bool backward=false;
+    int projection=-1;
+    struct Stamp { cudaEvent_t event; Kind kind; int index; };
     std::vector<Stamp> stamps;
     cudaStream_t stream;
     explicit StepTrace(cudaStream_t s) : stream(s) {}
     ~StepTrace() { for (auto x:stamps) if (x.event) cudaEventDestroy(x.event); }
     void mark(Kind k) {
-        stamps.push_back({nullptr,k});
+        int index=-1;
+        if (projection>=0 && (k==Expand || k==Mixed)) {
+            index=2*projection+(k==Mixed);
+            if (k==Mixed) projection=-1;
+        }
+        stamps.push_back({nullptr,k,index});
         check(cudaEventCreate(&stamps.back().event));
         check(cudaEventRecord(stamps.back().event,stream));
     }
-    void finish(float* sums) {
+    void finish(float* sums, float* detail) {
         mark(Other);
         check(cudaEventSynchronize(stamps.back().event));
         std::fill_n(sums,5,0.f);
+        std::fill_n(detail,slots,0.f);
         for (size_t i=1;i<stamps.size();++i) {
             float ms;
             check(cudaEventElapsedTime(&ms,stamps[i-1].event,stamps[i].event));
             sums[stamps[i-1].kind]+=ms;
+            if (stamps[i-1].index>=0) detail[stamps[i-1].index]+=ms;
         }
     }
 };
 
 struct Decoder {
     StepTrace* trace=nullptr;
+    float projection_ms[StepTrace::slots]{};
     void mark(StepTrace::Kind k) { if (trace) trace->mark(k); }
     cudaStream_t stream = nullptr;
     cublasHandle_t blas = nullptr;
@@ -305,6 +322,21 @@ struct Decoder {
     Buffer<unsigned char> codes;
     Buffer<float> absmax;
     bool four_bit=false;
+#ifdef SWAGE_EXPERIMENTAL_NF4
+    int fused_gate=0;
+    template<bool DX>
+    void gate_mm(Tensor w,BF* input,void* output) {
+        const int n=DX ? h : 2*ff, k=DX ? 2*ff : h;
+        if (trace) trace->projection=w.projection+6*(DX ? 2 : int(trace->backward));
+        mark(StepTrace::Mixed);
+        const unsigned* packed=reinterpret_cast<const unsigned*>(w.codes);
+        if (fused_gate==192)
+            nf4::gate_mm<DX,192><<<dim3(n/64,rows/192),384,0,stream>>>(input,packed,w.absmax,output,n,k);
+        else
+            nf4::gate_mm<DX,64><<<dim3(n/64,rows/64),128,0,stream>>>(input,packed,w.absmax,output,n,k);
+        mark(StepTrace::Other);
+    }
+#endif
     // Untied, frozen embeddings need only the rows referenced by this batch.
     // Stage them in the same BF16 buffer consumed before the first projection.
     std::vector<uint16_t> host_table, embedding_rows;
@@ -314,8 +346,9 @@ struct Decoder {
     size_t logical_frozen=0, packed_count=0, dense_count=0;
     int nf4_count=0;
 
-    BF* materialize(Tensor w,int n) {
+    BF* materialize(Tensor w,int n,bool gradient=false) {
         if (!w.codes) return w.low;
+        if (trace) trace->projection=w.projection+6*(gradient ? 2 : int(trace->backward));
         mark(StepTrace::Expand);
         nf4::expand<<<blocks(n/8),threads,0,stream>>>(reinterpret_cast<unsigned*>(w.codes),w.absmax,
                                                      reinterpret_cast<uint4*>(weight16.p),n/8);
@@ -410,6 +443,10 @@ struct Decoder {
             w.codes=codes.p+packed_count/2;
             w.absmax=absmax.p+packed_count/64;
             packed_count+=n;
+            // Parameter construction order is Q, K, V, O, gate, up, down.
+            // Gate and up run in one paired projection.
+            constexpr int ids[]={0,1,2,3,4,4,5};
+            w.projection=ids[nf4_count%7];
             ++nf4_count;
         } else if (compact && !scale_vector) {
             require(dense_count+n<=frozen16.capacity,"Invalid BF16 base size");
@@ -519,7 +556,7 @@ struct Decoder {
             backward.emplace_back([=] {
                 auto dy = cast(y.g,dy16.p,rows*b);
                 if (w.g) mixed(false,true,a,b,rows,cast(x.x,inputs().p,rows*a),dy,w.g);
-                auto weights = w.g ? cast(w.x,weight16.p,a*b) : materialize(w,a*b);
+                auto weights = w.g ? cast(w.x,weight16.p,a*b) : materialize(w,a*b,true);
                 mixed(false,false,a,rows,b,weights,dy,x.g,accumulate);
             });
         } else {
@@ -725,21 +762,33 @@ struct Decoder {
         forward.emplace_back([=] {
             const float one=1,zero=0;
             auto x=inputs().p;
-            BF* weights=materialize(gate,2*ff*h);
-            mark(StepTrace::Mixed);
-            check(cublasGemmEx(blas,CUBLAS_OP_T,CUBLAS_OP_N,2*ff,rows,h,&one,
-                weights,CUDA_R_16BF,h,x,CUDA_R_16BF,h,&zero,pair,CUDA_R_16BF,2*ff,
-                CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
-            mark(StepTrace::Other);
+#ifdef SWAGE_EXPERIMENTAL_NF4
+            if (fused_gate) gate_mm<false>(gate,x,pair);
+            else
+#endif
+            {
+                BF* weights=materialize(gate,2*ff*h);
+                mark(StepTrace::Mixed);
+                check(cublasGemmEx(blas,CUBLAS_OP_T,CUBLAS_OP_N,2*ff,rows,h,&one,
+                    weights,CUDA_R_16BF,h,x,CUDA_R_16BF,h,&zero,pair,CUDA_R_16BF,2*ff,
+                    CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
+                mark(StepTrace::Other);
+            }
             gated_pair<false><<<blocks(n),threads,0,stream>>>(pair,product,nullptr,ff,n);
             mixed(true,false,h,rows,ff,materialize(down,h*ff),product,output.x);
         });
         backward.emplace_back([=] {
-            mixed(false,false,ff,rows,h,materialize(down,h*ff),cast(output.g,dy16.p,rows*h),grad);
+            mixed(false,false,ff,rows,h,materialize(down,h*ff,true),cast(output.g,dy16.p,rows*h),grad);
             // Each thread reads both values of its own pair before
             // replacing them with their two BF16 derivatives.
             gated_pair<true><<<blocks(n),threads,0,stream>>>(pair,pair,grad,ff,n);
-            mixed(false,false,h,rows,2*ff,materialize(gate,2*ff*h),pair,input.g);
+#ifdef SWAGE_EXPERIMENTAL_NF4
+            if (fused_gate) {
+                gate_mm<true>(gate,pair,input.g);
+                return;
+            }
+#endif
+            mixed(false,false,h,rows,2*ff,materialize(gate,2*ff*h,true),pair,input.g);
         });
         return output;
     }
@@ -797,7 +846,17 @@ struct Decoder {
                 require(total<=frozen,"NF4 projection count exceeds base");
                 codes.reserve(total/2);
                 absmax.reserve(total/64);
-                weight16.reserve(size_t(h)*std::max(h,2*ff));
+                int widest=2*ff;
+#ifdef SWAGE_EXPERIMENTAL_NF4
+                fused_gate=shape[18]==4 ? 192 : (shape[18]==3 ? 64 : 0);
+                if (fused_gate) {
+                    require(rows%fused_gate==0 && (2*ff)%64==0,"Fused gate needs aligned rows and projections");
+                    widest=ff;
+                }
+#else
+                require(shape[18]<3,"Rebuild with the experimental NF4 gate kernel");
+#endif
+                weight16.reserve(size_t(h)*std::max(h,widest));
                 if (shape[18]==2) {
                     require(!tied,"Host embedding lookup needs an untied output head");
                     host_table.resize(size_t(vocab)*h);
@@ -899,6 +958,7 @@ struct Decoder {
                 mixed(false,false,h,n,vocab,head_weight.low,dy16.p,final_hidden.g+start*h);
         }
         if (training) {
+            if (trace) trace->backward=true;
             for (auto it=backward.rbegin();it!=backward.rend();++it) (*it)();
             adamw<<<blocks(train_count),threads,0,stream>>>(trainable.p,derivative.p,m.p,v.p,
                 0,train_count,scale.p,lr,wd);
@@ -1052,8 +1112,11 @@ API const char* lm_trace_step(void* handle,const int* input,float* loss,float* s
         try { e.process(input,true,loss,nullptr); }
         catch (...) { e.trace=nullptr; throw; }
         e.trace=nullptr;
-        trace.finish(sums);
+        trace.finish(sums,e.projection_ms);
     });
+}
+API void lm_projection_ms(void* handle,float* values) {
+    std::copy_n(static_cast<Decoder*>(handle)->projection_ms,StepTrace::slots,values);
 }
 API void lm_memory(void* handle,size_t* sizes) {
     auto& e=*static_cast<Decoder*>(handle);
@@ -1072,6 +1135,32 @@ API void lm_memory(void* handle,size_t* sizes) {
     sizes[12]=e.absmax.capacity*sizeof(float);
     sizes[13]=e.weight16.capacity*sizeof(BF);
 }
+#ifdef SWAGE_EXPERIMENTAL_NF4
+// A diagnostic read of the first packed MLP, without changing optimizer state.
+API const char* lm_gate_probe(void* handle,const BF* input,void* output,int gradient,
+                              size_t in_bytes,size_t out_bytes) {
+    return guarded([&] {
+        auto& e=*static_cast<Decoder*>(handle);
+        require(e.fused_gate && (gradient==0 || gradient==1),"Invalid gate probe");
+        const int n=gradient ? e.h : 2*e.ff, k=gradient ? 2*e.ff : e.h;
+        require(in_bytes==size_t(e.rows)*k*sizeof(BF) &&
+                out_bytes==size_t(e.rows)*n*(gradient ? sizeof(float) : sizeof(BF)),
+                "Unexpected gate probe size");
+        auto p=std::find_if(e.params.begin(),e.params.end(),[](auto& x){return x.paired;});
+        require(p!=e.params.end() && p->loaded && (p+1)->loaded,"Load gate weights first");
+        Buffer<BF> src;
+        Buffer<unsigned char> dst;
+        src.reserve(in_bytes/sizeof(BF));
+        dst.reserve(out_bytes);
+        check(cudaMemcpyAsync(src.p,input,in_bytes,cudaMemcpyHostToDevice,e.stream));
+        if (gradient) e.gate_mm<true>(p->tensor,src.p,dst.p);
+        else e.gate_mm<false>(p->tensor,src.p,dst.p);
+        check(cudaMemcpyAsync(output,dst.p,out_bytes,cudaMemcpyDeviceToHost,e.stream));
+        check(cudaStreamSynchronize(e.stream));
+    });
+}
+API int lm_fused_gate(void* handle) { return static_cast<Decoder*>(handle)->fused_gate; }
+#endif
 API int lm_nf4_count(void* handle) { return static_cast<Decoder*>(handle)->nf4_count; }
 API int lm_has_vendor() {
 #ifdef SWAGE_VENDOR

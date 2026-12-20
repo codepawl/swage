@@ -182,6 +182,9 @@ def _lib():
     lib.lm_tensor_v2.argtypes = [p, i, p, i, i, i]
     lib.lm_trace_step.argtypes = [p, p, p, p]
     lib.lm_trace_step.restype = ct.c_char_p
+    if hasattr(lib, "lm_projection_ms"):
+        lib.lm_projection_ms.argtypes = [p, p]
+        lib.lm_projection_ms.restype = None
     lib.lm_batch.argtypes = [p, p, i, p, p]
     for fn in (lib.lm_create_v7, lib.lm_tensor_v2, lib.lm_batch):
         fn.restype = ct.c_char_p
@@ -207,11 +210,20 @@ def validate_storage(storage, bf16, flash, rank, checkpoint, depth):
         raise ValueError("Offload requires at least three blocks")
 
 
+def validate_gate(tile, nf4, host_embeddings, rows, width):
+    if not tile:
+        return
+    if tile not in (64, 192) or not nf4 or host_embeddings or rows % tile or width % 32:
+        raise ValueError("Experimental gate requires GPU NF4, aligned rows and FFN divisible by 32")
+    if not hasattr(_lib(), "lm_fused_gate"):
+        raise RuntimeError("Rebuild with -ExperimentalNF4 for the gate experiment")
+
+
 class Decoder:
     def __init__(self, config, batch, length, *, rank=0, base=None, lr=1e-4, wd=0.01,
                  graph=True, seed=42, step=0, adapter=None, bf16=False, flash=False, checkpoint_blocks=False,
                  backend="auto", workspace_mib=256, activation_storage="gpu", kernel_cache=None, nf4=False,
-                 host_embeddings=False):
+                 host_embeddings=False, experimental_gate=0):
         if backend not in BACKENDS or type(workspace_mib) is not int or not 0 <= workspace_mib < 2**31:
             raise ValueError("Invalid attention backend or workspace limit")
         if backend in ("cudnn", "cutlass") and not (bf16 and flash):
@@ -227,6 +239,9 @@ class Decoder:
         if host_embeddings and (not nf4 or config["tie_word_embeddings"]):
             raise ValueError("Host embeddings require NF4 and an untied head")
         quant_mode = 2 if host_embeddings else int(self.nf4)
+        validate_gate(experimental_gate, nf4, host_embeddings, batch * length, self._dims[5])
+        if experimental_gate:
+            quant_mode = 4 if experimental_gate == 192 else 3
         self._compact = bool(bf16 and rank)
         self._rows = batch * length
         self._vocab = config["vocab_size"]
@@ -273,6 +288,11 @@ class Decoder:
                                    rope.ctypes.data, config["rms_norm_eps"], lr, wd, graph, step,
                                    runtime[0]._handle if runtime else None))
         try:
+            if experimental_gate:
+                self._lib.lm_fused_gate.argtypes = [ct.c_void_p]
+                self._lib.lm_fused_gate.restype = ct.c_int
+                if self._lib.lm_fused_gate(self._ptr) != experimental_gate:
+                    raise RuntimeError("Experimental gate was not activated")
             self.setup_s = perf_counter() - start
             self.attention = self._selection() if bf16 and flash else None
             fields = ("values", "recomputed", "scales", "grads", "dy16", "carry",
@@ -435,6 +455,15 @@ class Decoder:
             self.close()
             raise FloatingPointError("Nonfinite loss. Restore a checkpoint.")
         if trace:
+            self.projection_ms = None
+            if self.nf4 and hasattr(self._lib, "lm_projection_ms"):
+                detail = np.empty((3, 6, 2), np.float32)
+                self._lib.lm_projection_ms(handle, detail.ctypes.data)
+                self.projection_ms = {
+                    phase: {name: dict(expand=expand, gemm=gemm) for name, (expand, gemm) in
+                            zip(("q", "k", "v", "o", "gate_up", "down"), values)}
+                    for phase, values in zip(("forward", "recompute", "backward"), detail.tolist())
+                }
             return loss, dict(zip(("other", "nf4_expand", "bf16_gemm", "adapter_gemm", "attention"), ms.tolist()))
         if score_slice is not None:
             scores = np.empty((self._rows, width), np.float32)

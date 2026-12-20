@@ -1,6 +1,6 @@
 """Matched NF4 Q/V fine-tuning on UIT-VSFC. Windows, single GPU, isolated workers."""
 import argparse
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from importlib import metadata, util
 import json
 import os
@@ -11,8 +11,20 @@ import traceback
 
 import numpy as np
 from compare_sdpa import Monitor, run
-from decoder import BACKENDS, Decoder, initial, read_config, shape, specs
+from decoder import BACKENDS, Decoder, initial, read_config, shape, specs, weight_files
 from quality import Feedback, LABELS, REVISION
+
+
+def source_digest(base):
+    paths, mapping = weight_files(base)
+    paths += [base/"config.json", base/"tokenizer.json"]
+    if mapping is not None:
+        paths.append(base/"model.safetensors.index.json")
+    manifest = {}
+    for path in paths:
+        with path.open("rb") as f:
+            manifest[path.name] = file_digest(f, "sha256").hexdigest()
+    return sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
 
 
 class Capacity:
@@ -57,6 +69,8 @@ def reference(args, engine, config, row):
                                             bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=False)
     opts = dict(local_files_only=True, dtype=torch.bfloat16, device_map={"": 0}, quantization_config=quant)
     adapter = dict(r=4, lora_alpha=4, lora_dropout=0.0, bias="none", target_modules=["q_proj", "v_proj"])
+    torch.cuda.synchronize()
+    begin = perf_counter()
     if engine == "unsloth":
         model, _ = FastLanguageModel.from_pretrained(
             model_name=str(args.base.resolve()), use_exact_model_name=True, load_in_4bit=True,
@@ -67,6 +81,8 @@ def reference(args, engine, config, row):
         model = transformers.AutoModelForCausalLM.from_pretrained(args.base, attn_implementation="sdpa", **opts)
         model.requires_grad_(False)
         model = peft.get_peft_model(model, peft.LoraConfig(task_type="CAUSAL_LM", **adapter))
+    torch.cuda.synchronize()
+    row.update(model_load_s=perf_counter()-begin, tuning_s=None)
     if args.capacity and engine == "torch":
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False,
                                                                           "preserve_rng_state": False})
@@ -135,13 +151,17 @@ def worker(args, engine, pipe, started):
         data = Capacity(args, config) if args.capacity else Feedback(args)
         if args.steps >= 256:
             data.steps.update(range(256, args.steps, 256))
+        row["labelled_tokens"] = sum(int(np.count_nonzero(y != -100)) for x, y in data.train)
         row.update(batches_sha256=data.digest.hexdigest(), validation=data.history, seconds=[], losses=[])
         if engine == "swage":
             torch = None
+            begin = perf_counter()
             model = Decoder(config, args.batch, args.length, rank=4, bf16=True, flash=True,
                             nf4=True, base=args.base, graph=args.graph, kernel_cache=args.kernel_cache,
                             host_embeddings=args.host_embeddings, backend=args.backend,
+                            experimental_gate=args.experimental_gate,
                             checkpoint_blocks=args.capacity, activation_storage="bf16" if args.capacity else "gpu")
+            row["model_load_s"] = perf_counter()-begin
             update = model.run
             begin = perf_counter()
             plans = 0 if args.no_tune else model.tune()
@@ -161,9 +181,12 @@ def worker(args, engine, pipe, started):
             begin = perf_counter()
             if args.trace and step == args.steps:
                 value, row["last_update_ms"] = update(x, y, trace=True)
+                row["projection_ms"] = model.projection_ms
             else:
                 value = update(x, y)
             row["seconds"].append(perf_counter()-begin)
+            if step == 1:
+                row["first_update_s"] = row["seconds"][0]
             if not np.isfinite(value):
                 raise FloatingPointError(f"Nonfinite training loss at {step}")
             row["losses"].append(value)
@@ -176,7 +199,9 @@ def worker(args, engine, pipe, started):
             model.close()
         pipe.send(row)
     except Exception:
-        row["error"] = traceback.format_exc()
+        error = traceback.format_exc()
+        row["error"] = error.replace(str(Path.home()), "~")
+        row["oom"] = any(msg in error.lower() for msg in ("out of memory", "memory allocation", "alloc_failed"))
         pipe.send(row)
     finally:
         pipe.close()
@@ -188,6 +213,8 @@ def main():
     p.add_argument("vsfc", type=Path)
     p.add_argument("output", type=Path)
     p.add_argument("--base-revision", required=True)
+    p.add_argument("--round", type=int, default=0, help="Round number for a rotated comparison")
+    p.add_argument("--slot", type=int, choices=[1, 2, 3], help="Engine position in this round")
     p.add_argument("--engine", choices=["swage", "torch", "unsloth"], required=True)
     p.add_argument("--steps", type=int, default=1024)
     p.add_argument("--length", type=int, default=48)
@@ -197,6 +224,8 @@ def main():
     p.add_argument("--no-tune", action="store_true", help="Skip Swage projection tuning for an ablation")
     p.add_argument("--backend", choices=BACKENDS, default="auto", help="Pin Swage attention for an ablation")
     p.add_argument("--host-embeddings", action="store_true", help="Run the native embedding offload ablation")
+    p.add_argument("--experimental-gate", type=int, choices=[64, 192], default=0, nargs="?", const=64,
+                   help="Tile rows for the experimental WMMA NF4 gate/up pair")
     p.add_argument("--capacity", action="store_true", help="Use batch one, checkpoints and random data. Pass - for vsfc")
     p.add_argument("--trace", action="store_true", help="Instrument the final eager Swage update with CUDA events")
     p.add_argument("--graph", action="store_true", help="Enable Swage CUDA graph replay for a separate ablation")
@@ -211,13 +240,25 @@ def main():
                                        or args.batch*args.length > 256))
             or ((args.graph or args.trace or args.host_embeddings or args.no_tune or args.backend != "auto") and args.engine != "swage") or (args.trace and args.graph)):
         p.error("Use a new path, at least five updates, full validation batches and at most 256 positions")
+    if args.experimental_gate and (args.engine != "swage" or args.host_embeddings):
+        p.error("The experimental gate requires Swage with GPU embeddings")
+    if args.round < 0 or bool(args.round) != bool(args.slot):
+        p.error("Specify both a positive round and slot for a rotated comparison")
+    begin = perf_counter()
+    weights = source_digest(args.base)
+    hash_s = perf_counter()-begin
     monitor = Monitor()
     row = run(args, args.engine, monitor, target=worker)
-    report = dict(model=args.base.name, base_revision=args.base_revision, gpu=monitor.name, engine=args.engine,
+    row.update(round=args.round, slot=args.slot, source_hash_s=hash_s)
+    report = dict(source_sha256=weights, optimizer="AdamW", betas=[0.9, 0.999], eps=1.e-8, weight_decay=0.01,
+                  adapter_dtype="float32", targets=["q_proj", "v_proj"], alpha=4, dropout=0.,
+                  checkpoint_blocks=args.capacity, warmup=4, model=args.base.name, base_revision=args.base_revision, gpu=monitor.name, engine=args.engine,
                   quantization="NF4", block_size=64, double_quant=False, bf16=True, rank=4, lr=1.e-4,
                   dataset="UIT-VSFC", dataset_revision=REVISION, labels=LABELS, seed=19, adapter_seed=42,
                   steps=args.steps, batch=args.batch, length=args.length, validation_size=args.validation_size,
                   graph=args.graph, result=row)
+    if args.experimental_gate:
+        report["experimental_gate"] = args.experimental_gate
     if args.no_tune:
         report["no_tune"] = True
     if args.backend != "auto":
@@ -228,6 +269,7 @@ def main():
         report.update(dataset="random", dataset_revision=None, labels=None, checkpoint_blocks=True, head_chunk=256)
     if "error" not in row:
         row["examples_s"] = args.batch*args.steps/row["updates_s"]
+        row["labelled_tokens_s"] = row["labelled_tokens"]/row["updates_s"]
     args.output.write_text(json.dumps(report, indent=2, allow_nan=False)+"\n", encoding="utf8")
     if "error" in row:
         raise SystemExit(1)
