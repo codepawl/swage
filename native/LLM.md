@@ -43,6 +43,23 @@ To move checkpoints to RAM, use `--host-checkpoints` with `plan` and `--checkpoi
 
 The standard build includes native FlashAttention. For cuDNN and CUTLASS, use the [vendor build](#automatic-attention-selection) and run the scripts from the checkout. We tested the Windows wheel with CPython 3.13. The Linux build path is experimental and untested.
 
+### Stream frozen weights from RAM
+
+Start with `--host-embeddings` on an untied model. If you still need room, stream a prefix of frozen NF4 blocks. This example plans a 4K run before allocating memory.
+
+```powershell
+$base = 'data/Qwen2.5-7B'
+$memory = @('--batch','1','--length','4096','--rank','4','--host-embeddings','--host-layers','6','--async-checkpoints')
+swage-cuda plan $base @memory --host-checkpoints
+swage-cuda train $base data/train.jsonl data/valid.jsonl runs/streamed @memory --nf4 --no-graph --tune --checkpoint-blocks --activation-storage bf16-host
+```
+
+The benchmark used the vendor build. For the 8K run, set the length to `8192` and the host layer count to `17`. Use a fresh output directory. Check `budget_bytes` against free VRAM, then check `pinned_host_bytes` and `host_embedding_bytes` against available system RAM. Leave room for loading, other programs and kernel selection.
+
+* `--host-layers N` keeps the first N blocks of NF4 codes in pinned RAM. Two GPU slots alternate between the current block and the next one. Scales stay on the GPU. Choose 3 through the model depth, or 0 to disable streaming. Use the standard NF4 gate with block checkpointing.
+* `--async-checkpoints` copies residuals on a separate CUDA stream. Use `bf16-host` or `host` checkpoint storage. The last two residuals stay on the GPU.
+* Python accepts `host_layers=6, async_checkpoints=True` with the same storage settings. Changing the storage location preserves the packed cache format. Transfer speed depends on the PCIe link.
+
 ### Stop and resume inside an epoch
 
 Use local JSONL files with one `{"text":"..."}` or `{"prompt":"...","completion":"..."}` per line. Prompt tokens do not contribute to loss. This example assumes enough training rows for more than ten updates.
@@ -337,6 +354,17 @@ uv @control python native/check_qwen3.py --base data/Qwen3-1.7B
 uv @control python native/check_lm_export.py data/nf4-demo data/words/valid.jsonl --base $q7 --length 512 --batch 2
 ```
 
+To measure next-token loss on real text, use `--capacity --packed-text`. The runner joins distinct Vietnamese reviews with an end-of-sequence token. It chooses test documents before shuffling training data. For 4K and 8K it scores the same 8,192 held-out targets before and after training. This measures language modeling on short documents packed together. It does not test long-range retrieval.
+
+```powershell
+$work = @('--base-revision',$rev7,'--capacity','--packed-text','--length','4096','--steps','7','--seed','19','--adapter-seed','42')
+uv @fast python @bench results/text-unsloth.json --engine unsloth @work --max-shared-mib 2048
+uv @uvArgs @bench results/text-swage.json --engine swage @work --max-shared-mib 4096 --host-checkpoints --async-checkpoints --host-embeddings --host-layers 6
+uv run --no-project python native/report_nf4.py --packed-pairs results/text-unsloth.json results/text-swage.json
+```
+
+Repeat with fresh filenames for data and adapter seeds `37,43` and `73,44`. Pass all six files for one length to `--packed-pairs`. Use 17 host layers for 8K. The shared memory guard includes pinned buffers on Windows. The reference used a 2 GiB guard and swage used 4 GiB to fit the pinned transfers.
+
 Add `--capacity --length 4096 --steps 7` to each benchmark command with new filenames for a synthetic speed and memory test. This uses one sequence, block checkpointing and 256-position output tiles. Add `--steps 32 --validation-size 8` for the short timing repeat without `--capacity`. The reporter checks identical adapter and batch hashes, settings, finite losses, timing totals and validation scores. It reports per-class recall, the median and 95th percentile of step time and the best validation steps. Keep `--host-embeddings`, `--graph` or `--trace` Swage experiments separate from matched results.
 
 To repeat the fixed native measurements, append `--backend native --no-tune --steps 8 --validation-size 8`. Use a new output file for each configuration. The earlier separate gradient cast is available only in historical results. Build with `-Vendor` for automatic cuDNN and CUTLASS selection.
@@ -379,6 +407,19 @@ The `overlap` list also flags any step with at least two readings and median act
 `update_cpu_s` measures process CPU time during each update. The Windows engine counters show the busiest engine for the worker and the highest individual reading from another process. Counters can be missing. They can cover different engines and do not add up to device utilization. A sample close to a step boundary can also include earlier activity.
 
 [Device memory activity](https://docs.nvidia.com/deploy/nvml-api/620/api/structnvmlUtilization__t.html) measures how often the GPU accesses memory. The dedicated and shared byte counters measure how much memory the process holds. Use both when checking a slowdown. These counters alone cannot identify the responsible kernel.
+
+### Compare NF4 expansion kernels
+
+Use a Visual Studio developer PowerShell with nvcc on PATH. This example targets the RTX 3060. The comparison uses the archived shared-memory decoder as a reference.
+
+```powershell
+New-Item -ItemType Directory -Force build | Out-Null
+git show eef450d:native/nf4.cuh | Set-Content -Encoding ascii build/nf4_previous.cuh
+nvcc -std=c++17 -O3 -arch=sm_86 -Ibuild native/bench_nf4_expand.cu -lcublas -o build/expand.exe
+./build/expand.exe
+```
+
+The program compares BF16 output bits and exits with an error on a mismatch. Each row contains 12 pairs of CUDA event timings in milliseconds, with the reference first in each pair. Execution order alternates. Each timing averages 20 kernel launches after five warmups per kernel. These measurements exclude transfers and matrix products.
 
 ### Inspect NF4 projection costs
 

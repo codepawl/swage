@@ -2,7 +2,7 @@
 import copy
 import unittest
 
-from report_nf4 import diagnose, gate_pairs, rotated, summarize
+from report_nf4 import diagnose, gate_pairs, packed_pairs, rotated, summarize
 
 
 def examples():
@@ -23,6 +23,42 @@ def examples():
                              validation_size=0, dataset="random", batch=1, warmup=4,
                              checkpoint_blocks=True, optimizer="AdamW"))
     return rows
+
+
+class PackedPairTests(unittest.TestCase):
+    def test_real_text_requires_identical_workloads_and_holdout(self):
+        native, _, reference = examples()[:3]
+        native.update(host_layers=6, host_checkpoints=True, async_checkpoints=True, graph=True)
+        reference.update(graph=False)
+        for report in (native, reference):
+            report.update(dataset="UIT-VSFC-text", heldout_tokens=8192, seed=13, adapter_seed=42)
+            result = report["result"]
+            tokens = report["length"] * report["steps"]
+            result.update(heldout_sha256="a"*64, labelled_tokens=tokens,
+                          labelled_tokens_s=tokens/result["updates_s"], dedicated_peak_bytes=6_000_000_000,
+                          validation=[dict(step=0, loss=2.), dict(step=report["steps"], loss=1.)])
+        summary = packed_pairs([reference, native])
+        metrics = summary["pairs"][0]["metrics"]["swage"]
+        self.assertTrue(metrics["below_6gib"])
+        self.assertFalse(metrics["below_6gb"])
+        self.assertEqual(summary["median_warm_ratio"], 4.)
+        self.assertTrue(summary["engine_settings"]["swage"]["graph"])
+        self.assertFalse(summary["engine_settings"]["unsloth"]["graph"])
+        second = copy.deepcopy([native, reference])
+        for doc in second:
+            doc["seed"] += 1
+        second[0]["graph"] = False
+        with self.assertRaisesRegex(ValueError, "graph settings"):
+            packed_pairs([native, reference, *second])
+        with self.assertRaisesRegex(ValueError, "one complete pair"):
+            packed_pairs([native])
+        reference["result"]["heldout_sha256"] = "b"*64
+        with self.assertRaisesRegex(ValueError, "heldout_sha256"):
+            packed_pairs([native, reference])
+        reference["result"]["heldout_sha256"] = "a"*64
+        reference["result"]["validation"][-1]["loss"] = float("nan")
+        with self.assertRaisesRegex(ValueError, "loss"):
+            packed_pairs([native, reference])
 
 
 class SelectionTests(unittest.TestCase):

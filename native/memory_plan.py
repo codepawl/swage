@@ -5,7 +5,8 @@ else:
     from decoder import shape
 
 
-def plan(config, batch, length, rank, *, host_embeddings=False, host_checkpoints=False, accumulate_steps=1, reserve_mib=512):
+def plan(config, batch, length, rank, *, host_embeddings=False, host_checkpoints=False, host_layers=0,
+         async_checkpoints=False, accumulate_steps=1, reserve_mib=512):
     _, _, width, heads, kv_heads, hidden, vocab, _, layers = shape(config, batch, length, rank)
     if rank <= 0 or width % 64 or width // heads not in (64, 128) or reserve_mib < 0 or accumulate_steps < 1:
         raise ValueError("Use BF16 Flash LoRA dimensions, positive rank and accumulation, and nonnegative reserve")
@@ -13,6 +14,10 @@ def plan(config, batch, length, rank, *, host_embeddings=False, host_checkpoints
         raise ValueError("Host embeddings require an untied head")
     if host_checkpoints and layers < 3:
         raise ValueError("Offload requires at least three blocks")
+    if async_checkpoints and not host_checkpoints:
+        raise ValueError("Use --host-checkpoints with --async-checkpoints")
+    if type(host_layers) is not int or (host_layers and not 3 <= host_layers <= layers):
+        raise ValueError("Use 3 to depth host layers, or zero to keep codes on the GPU")
     rows = batch * length
     kv_width = kv_heads * (width // heads)
     projections = layers * width * (2*width + 2*kv_width + 3*hidden)
@@ -30,11 +35,17 @@ def plan(config, batch, length, rank, *, host_embeddings=False, host_checkpoints
                  output=4*vocab+2*rows*width if shared else 4*tile+2*max(rows*width, tile))
     if config["model_type"] == "qwen3":
         parts["query_key_norm"] = 8*rows*(width+kv_width)
+    cache_size = parts["nf4"] + 80
+    layer_bytes = projections // (2*layers)
+    if host_layers:
+        parts["nf4"] -= (host_layers-2) * layer_bytes
+    pinned = 2*(layers-1-int(async_checkpoints))*rows*width if host_checkpoints else 0
     estimated = sum(parts.values())
     return dict(assumptions="NF4-64 Q/V LoRA, BF16 block checkpoints, default attention workspace",
                 components_bytes=parts, estimated_bytes=estimated, reserve_mib=reserve_mib,
                 budget_bytes=estimated + reserve_mib*2**20,
-                pinned_host_bytes=2*(layers-1)*rows*width if host_checkpoints else 0,
+                pinned_host_bytes=pinned + host_layers*layer_bytes,
+                pinned_checkpoint_bytes=pinned, pinned_code_bytes=host_layers*layer_bytes,
                 host_embedding_bytes=2*(vocab+rows)*width if host_embeddings else 0,
-                cache_file_bytes=parts["nf4"] + 80, trainable=trainable,
+                cache_file_bytes=cache_size, trainable=trainable,
                 excludes=["allocator rounding", "CUDA context", "kernel probes", "other applications"])

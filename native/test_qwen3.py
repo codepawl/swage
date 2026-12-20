@@ -64,6 +64,18 @@ class QwenTests(unittest.TestCase):
         self.assertEqual(offload["components_bytes"]["checkpoints"], 2*4096*3584*2)
         self.assertEqual(offload["pinned_host_bytes"], 27*4096*3584*2)
 
+        streamed = plan(config, 1, 4096, 4, host_checkpoints=True, async_checkpoints=True, host_layers=6)
+        code_bytes = 3584*(2*3584+2*512+3*18944)//2
+        self.assertEqual(streamed["pinned_checkpoint_bytes"], 26*4096*3584*2)
+        self.assertEqual(streamed["pinned_code_bytes"], 6*code_bytes)
+        self.assertEqual(streamed["pinned_host_bytes"], 26*4096*3584*2 + 6*code_bytes)
+        self.assertEqual(offload["estimated_bytes"] - streamed["estimated_bytes"], 4*code_bytes)
+        self.assertEqual(offload["cache_file_bytes"], streamed["cache_file_bytes"])
+        with self.assertRaisesRegex(ValueError, "host layers"):
+            plan(config, 1, 4096, 4, host_layers=29)
+        with self.assertRaisesRegex(ValueError, "host-checkpoints"):
+            plan(config, 1, 4096, 4, async_checkpoints=True)
+
     def test_memory_budget(self):
         config = dict(CONFIG, tie_word_embeddings=False)
         direct = plan(config, 1, 16, 4)

@@ -13,7 +13,7 @@ import numpy as np
 from compare_sdpa import Monitor, run
 from decoder import BACKENDS, Decoder, initial, read_config, shape, specs
 from weight_source import WeightSource
-from quality import Feedback, LABELS, REVISION
+from quality import Feedback, PackedText, LABELS, REVISION
 
 
 class Selection:
@@ -171,8 +171,12 @@ def worker(args, engine, pipe, started):
     try:
         config = read_config(args.base)
         monitor = Monitor()
-        data = Capacity(args, config) if args.capacity else Feedback(args)
-        if args.steps >= 256:
+        if args.packed_text:
+            data = PackedText(args, config)
+            row["heldout_sha256"] = data.test_hash
+        else:
+            data = Capacity(args, config) if args.capacity else Feedback(args)
+        if args.steps >= 256 and not args.packed_text:
             data.steps.update(range(256, args.steps, 256))
         row["labelled_tokens"] = sum(int(np.count_nonzero(y != -100)) for x, y in data.train)
         row.update(batches_sha256=data.digest.hexdigest(), validation=data.history, seconds=[], losses=[],
@@ -183,6 +187,7 @@ def worker(args, engine, pipe, started):
             model = Decoder(config, args.batch, args.length, rank=4, bf16=True, flash=True,
                             nf4=True, base=args.base, graph=args.graph, seed=args.adapter_seed, kernel_cache=args.kernel_cache,
                             nf4_cache=args.nf4_cache, _source=args.source,
+                            host_layers=args.host_layers, async_checkpoints=args.async_checkpoints,
                             host_embeddings=args.host_embeddings, backend=args.backend, workspace_mib=args.workspace_mib,
                             experimental_gate=args.experimental_gate,
                             checkpoint_blocks=args.checkpoint_blocks, activation_storage=args.storage)
@@ -272,9 +277,12 @@ def main():
     p.add_argument("--nf4-cache", type=Path)
     p.add_argument("--no-tune", action="store_true", help="Skip Swage projection tuning for an ablation")
     p.add_argument("--backend", choices=BACKENDS, default="auto", help="Pin Swage attention for an ablation")
+    p.add_argument("--host-layers", type=int, default=0, help="Prefetch NF4 codes from RAM for the first N blocks")
+    p.add_argument("--async-checkpoints", action="store_true", help="Overlap host checkpoint copies with compute")
     p.add_argument("--host-embeddings", action="store_true", help="Run the native embedding offload ablation")
     p.add_argument("--experimental-gate", type=int, choices=[64, 192], default=0, nargs="?", const=64,
                    help="Tile rows for the experimental WMMA NF4 gate/up pair")
+    p.add_argument("--packed-text", action="store_true", help="Use real language modeling batches with --capacity")
     p.add_argument("--capacity", action="store_true", help="Use batch one, checkpoints and random data. Pass - for vsfc")
     p.add_argument("--trace", action="store_true", help="Instrument the final eager Swage update with CUDA events")
     p.add_argument("--graph", action="store_true", help="Enable Swage CUDA graph replay for a separate ablation")
@@ -282,6 +290,12 @@ def main():
     p.add_argument("--max-shared-mib", type=int, default=0,
                    help="Stop a worker after 10 seconds above this WDDM shared memory limit. Zero disables it.")
     args = p.parse_args()
+    if (args.async_checkpoints or args.host_layers) and args.engine != "swage":
+        p.error("Async checkpoints and host layers require swage")
+    if args.async_checkpoints and not args.host_checkpoints:
+        p.error("--async-checkpoints requires --host-checkpoints")
+    if args.packed_text and not args.capacity:
+        p.error("--packed-text requires --capacity")
     if args.checkpoint_blocks and args.engine != "swage":
         p.error("--checkpoint-blocks is specific to native supervised runs")
     args.checkpoint_blocks = args.checkpoint_blocks or args.capacity
@@ -338,12 +352,19 @@ def main():
         report["no_tune"] = True
     if args.backend != "auto":
         report["requested_backend"] = args.backend
+    if args.host_layers:
+        report["host_layers"] = args.host_layers
+    if args.async_checkpoints:
+        report["async_checkpoints"] = True
     if args.host_embeddings:
         report["host_embeddings"] = True
     if args.host_checkpoints:
         report["host_checkpoints"] = True
     if args.capacity:
         report.update(dataset="random", dataset_revision=None, labels=None, checkpoint_blocks=True, head_chunk=256)
+    if args.packed_text:
+        report.update(dataset="UIT-VSFC-text", dataset_revision=REVISION,
+                      heldout_tokens=max(1, 8192 // args.length)*args.length)
     if "error" not in row:
         row["examples_s"] = args.batch*args.steps/row["updates_s"]
         row["labelled_tokens_s"] = row["labelled_tokens"]/row["updates_s"]

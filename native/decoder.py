@@ -169,6 +169,9 @@ def _lib():
     lib.lm_has_vendor.argtypes = []
     lib.lm_has_vendor.restype = i
     lib.lm_create_v7.argtypes = [ct.POINTER(p), p, ct.c_size_t, i, p, f, f, f, i, i, p]
+    if hasattr(lib, "lm_create_v8"):
+        lib.lm_create_v8.argtypes = lib.lm_create_v7.argtypes + [i, i]
+        lib.lm_create_v8.restype = ct.c_char_p
     lib.lm_sdpa.argtypes = [p, i, ct.POINTER(i), ct.POINTER(f), ct.POINTER(f),
                            ct.POINTER(ct.c_size_t), ct.POINTER(ct.c_size_t)]
     lib.lm_sdpa.restype = ct.c_char_p
@@ -234,7 +237,8 @@ class Decoder:
     def __init__(self, config, batch, length, *, rank=0, base=None, lr=1e-4, wd=0.01,
                  graph=True, seed=42, step=0, adapter=None, bf16=False, flash=False, checkpoint_blocks=False,
                  backend="auto", workspace_mib=None, activation_storage="gpu", kernel_cache=None, nf4=False,
-                 host_embeddings=False, experimental_gate=0, nf4_cache=None, _source=None):
+                 host_embeddings=False, experimental_gate=0, nf4_cache=None, _source=None,
+                 host_layers=0, async_checkpoints=False):
         if nf4_cache is not None and (not nf4 or base is None):
             raise ValueError("The packed cache needs NF4 and a pretrained base")
         if backend not in BACKENDS:
@@ -252,6 +256,11 @@ class Decoder:
             raise ValueError("NF4 requires BF16 flash LoRA and a hidden size divisible by 64")
         if host_embeddings and (not nf4 or config["tie_word_embeddings"]):
             raise ValueError("Host embeddings require NF4 and an untied head")
+        if type(host_layers) is not int or (host_layers and not (
+                3 <= host_layers <= self._dims[-1] and nf4 and checkpoint_blocks and not experimental_gate)):
+            raise ValueError("Use 3 to depth host layers with checkpointed NF4 and the standard gate")
+        if async_checkpoints and activation_storage not in ("host", "bf16-host"):
+            raise ValueError("Async copies require host or bf16-host checkpoints")
         quant_mode = 2 if host_embeddings else int(self.nf4)
         validate_gate(experimental_gate, nf4, host_embeddings, batch * length, self._dims[5])
         if experimental_gate:
@@ -299,13 +308,18 @@ class Decoder:
         identity = (ct.c_int * 9)()
         if kernel_cache is not None:
             _check(self._lib.lm_identity(identity))
-        self._cache = KernelCache(kernel_cache, list(identity), layout.tolist() + [quant_mode], graph,
+        self._cache = KernelCache(kernel_cache, list(identity), layout.tolist() + [quant_mode, host_layers, int(async_checkpoints)], graph,
                                   [vendor, runtime[0].cudnnGetVersion() if runtime else 0], self._lib._name)
         layout = np.append(layout, np.asarray([self._cache.attention, quant_mode], np.int32))
         self.projection_hits = 0
-        _check(self._lib.lm_create_v7(ct.byref(self._ptr), layout.ctypes.data, frozen, self.count,
+        create, extra = self._lib.lm_create_v7, ()
+        if host_layers or async_checkpoints:
+            if not hasattr(self._lib, "lm_create_v8"):
+                raise RuntimeError("Rebuild the native library for asynchronous transfers")
+            create, extra = self._lib.lm_create_v8, (host_layers, int(async_checkpoints))
+        _check(create(ct.byref(self._ptr), layout.ctypes.data, frozen, self.count,
                                    rope.ctypes.data, config["rms_norm_eps"], lr, wd, graph, step,
-                                   runtime[0]._handle if runtime else None))
+                                   runtime[0]._handle if runtime else None, *extra))
         try:
             if experimental_gate:
                 self._lib.lm_fused_gate.argtypes = [ct.c_void_p]
@@ -323,6 +337,11 @@ class Decoder:
             sizes = (ct.c_size_t * len(fields))()
             self._lib.lm_memory(self._ptr, sizes)
             self.buffer_bytes = dict(zip(fields, sizes))
+            cache_sizes = self.buffer_bytes.copy()
+            if host_layers:
+                layer_bytes = self.buffer_bytes["nf4_absmax"] * 16 // self._dims[-1]
+                self.buffer_bytes["pinned_codes"] = host_layers * layer_bytes
+                cache_sizes["nf4_codes"] = layer_bytes * self._dims[-1]
             if host_embeddings:
                 self.buffer_bytes["embedding_host"] = (self._vocab + self._rows)*self._dims[2]*2
             load = perf_counter()
@@ -333,7 +352,7 @@ class Decoder:
                     raise RuntimeError("Rebuild with native/build.ps1 to use --nf4-cache")
                 source = _source or WeightSource(base)
                 source.verify(base)
-                self._packed = PackedCache(nf4_cache, source, self.buffer_bytes)
+                self._packed = PackedCache(nf4_cache, source, cache_sizes)
             self._initialize(config, base, seed, adapter)
             if self._packed:
                 source.verify(base)

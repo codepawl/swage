@@ -451,6 +451,47 @@ class DecoderTests(unittest.TestCase):
                 for key in (*resident.names, -1, -2):
                     np.testing.assert_array_equal(resident.read(key), offload.read(key))
 
+    def test_prefetched_nf4_matches_resident(self):
+        config = dict(CFG, model_type="qwen2", hidden_size=128, num_attention_heads=2,
+                      num_key_value_heads=1, intermediate_size=512, initializer_range=.02,
+                      num_hidden_layers=5, max_position_embeddings=512, tie_word_embeddings=False)
+        options = dict(rank=4, bf16=True, flash=True, backend="native", checkpoint_blocks=True,
+                       nf4=True, host_embeddings=True)
+        for layers in (-1, 1, 2, 6):
+            with self.assertRaisesRegex(ValueError, "host layers"):
+                Decoder(config, 1, 16, host_layers=layers, **options)
+        with self.assertRaisesRegex(ValueError, "Async copies"):
+            Decoder(config, 1, 16, async_checkpoints=True, **options)
+        rng = np.random.default_rng(17)
+        for graph, layers, storage in [(False, 3, "host"), (True, 4, "bf16-host"), (True, 5, "bf16-host")]:
+            with (Decoder(config, 1, 263, graph=graph, activation_storage=storage, **options) as resident,
+                  Decoder(config, 1, 263, graph=graph, activation_storage=storage, host_layers=layers,
+                          async_checkpoints=True, **options) as streamed):
+                buffers = resident.buffer_bytes
+                block = buffers["nf4_codes"]//5
+                self.assertEqual(streamed.buffer_bytes["nf4_codes"], block*(7-layers))
+                self.assertEqual(streamed.buffer_bytes["pinned_codes"], block*layers)
+                self.assertEqual(streamed.buffer_bytes["pinned_host"], buffers["pinned_host"]//4*3)
+                payload = np.empty(buffers["nf4_codes"] + buffers["nf4_absmax"], np.uint8)
+                other = np.empty_like(payload)
+                resident._packed_transfer(payload, True)
+                streamed._packed_transfer(other, True)
+                np.testing.assert_array_equal(payload, other)
+                streamed._packed_transfer(payload, False)
+                for name in reversed(list(streamed._spec)):
+                    np.testing.assert_array_equal(resident.read(name), streamed.read(name), err_msg=name)
+                for train in (False, True, True, False, True):
+                    inputs = rng.integers(0, 37, (1, 263))
+                    labels = np.roll(inputs, -1, axis=1)
+                    expected, logits = resident.run(inputs, labels, train=train, last_logits=True)
+                    actual, tail = streamed.run(inputs, labels, train=train, last_logits=True)
+                    self.assertEqual(expected, actual)
+                    np.testing.assert_array_equal(tail, logits)
+                group = [(inputs, labels), (inputs[:, ::-1], labels[:, ::-1])]
+                self.assertEqual(resident.update(group), streamed.update(group))
+                for key in (*resident.names, -1, -2):
+                    np.testing.assert_array_equal(resident.read(key), streamed.read(key))
+
     def test_compact_residuals(self):
         cfg = dict(CFG, model_type="qwen2", hidden_size=128, num_attention_heads=2,
                    num_key_value_heads=1, intermediate_size=512, initializer_range=0.02,
@@ -515,6 +556,16 @@ class DecoderTests(unittest.TestCase):
             with Decoder(read_config(base), 1, 8, rank=4, base=base, nf4=True, bf16=True, flash=True, backend="native",
                          adapter=nf_run / "best/adapter_model.safetensors") as decoder:
                 self.assertEqual(decoder.nf4_count, 21)
+            streamed_run = Path(tmp) / "streamed"
+            streamed_args = [*nf_args[:3], str(streamed_run), *nf_args[4:], "--checkpoint-blocks",
+                             "--nf4-cache", str(Path(tmp)/"packed"), "--activation-storage"]
+            fit(parser().parse_args(streamed_args + ["bf16-host", "--async-checkpoints", "--host-layers", "3"]))
+            fit(parser().parse_args(streamed_args + ["bf16", "--resume", "--epochs", "2"]))
+            history = json.loads((streamed_run / "metrics.json").read_text(encoding="utf8"))
+            self.assertEqual([row["host_layers"] for row in history], [3, 0])
+            self.assertEqual([row["async_checkpoints"] for row in history], [True, False])
+            self.assertEqual(history[-1]["step"], 2)
+            self.assertEqual(len(list((Path(tmp)/"packed").glob("*.nf4"))), 1)
 
     def test_nf4_gate_resume(self):
         cfg = dict(CFG, hidden_size=128, num_attention_heads=2, num_key_value_heads=1,

@@ -36,26 +36,23 @@ __global__ void pack(const __nv_bfloat162* src, unsigned char* codes, B* scales,
     codes[i]=(nearest(v.x*inv)<<4)|nearest(v.y*inv);
 }
 
-// A 32-bit load feeds a 128-bit store. Replicate the table across
-// shared-memory banks, avoiding serialized constant reads for varying codes.
+// Each half warp holds the 16 FP32 levels. Keep all lanes active through
+// the last shuffle, including tails smaller than one codebook.
 __global__ void expand(const unsigned* codes,const B* scales,uint4* dst,int vectors) {
-    __shared__ float lut[16][32];
-    for (int j=threadIdx.x;j<512;j+=blockDim.x) lut[j/32][j%32]=levels[j/32];
-    __syncthreads();
-    int i=blockIdx.x*blockDim.x+threadIdx.x;
-    if (i>=vectors) return;
-    unsigned packed=codes[i];
-    float a=__bfloat162float(scales[i/8]);
+    const int index=blockIdx.x*blockDim.x+threadIdx.x;
+    const unsigned packed=index<vectors ? codes[index] : 0;
+    const float scale=index<vectors ? __bfloat162float(scales[index/8]) : 0.f;
+    const float level=levels[threadIdx.x&15];
     uint4 out;
     unsigned* bits=reinterpret_cast<unsigned*>(&out);
     #pragma unroll
-    for(int j=0;j<4;++j) {
-        unsigned byte=packed>>(8*j);
-        float x=lut[(byte>>4)&15][threadIdx.x%32];
-        float y=lut[byte&15][threadIdx.x%32];
-        bits[j]=__bfloat16_as_ushort(__float2bfloat16(x*a)) |
-                (unsigned(__bfloat16_as_ushort(__float2bfloat16(y*a)))<<16);
+    for (int pair=0;pair<4;++pair) {
+        unsigned byte=packed>>(8*pair);
+        float x=__shfl_sync(0xffffffff,level,(byte>>4)&15);
+        float y=__shfl_sync(0xffffffff,level,byte&15);
+        __nv_bfloat162_raw values=__floats2bfloat162_rn(x*scale,y*scale);
+        bits[pair]=unsigned(values.x) | (unsigned(values.y)<<16);
     }
-    dst[i]=out;
+    if (index<vectors) dst[index]=out;
 }
 } // namespace nf4

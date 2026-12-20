@@ -227,6 +227,7 @@ def fit(a):
     with Decoder(cfg, a.batch, a.length, base=None if a.scratch else a.base, rank=a.rank,
                  lr=a.lr, wd=a.wd, graph=not a.no_graph, step=step, seed=a.seed,
                  bf16=a.bf16, flash=a.flash, nf4=a.nf4, host_embeddings=a.host_embeddings,
+                 host_layers=a.host_layers, async_checkpoints=a.async_checkpoints,
                  experimental_gate=a.experimental_gate, checkpoint_blocks=a.checkpoint_blocks,
                  backend=a.backend, workspace_mib=workspace,
                  activation_storage=a.activation_storage, kernel_cache=a.kernel_cache,
@@ -263,7 +264,8 @@ def fit(a):
                 row.update(lr=rate_at(a, engine.step), grad_norm=engine.last_grad_norm,
                            accumulate_steps=a.accumulate_steps)
             if a.nf4:
-                row.update(nf4=True, nf4_count=engine.nf4_count, host_embeddings=a.host_embeddings)
+                row.update(nf4=True, nf4_count=engine.nf4_count, host_embeddings=a.host_embeddings,
+                           host_layers=a.host_layers, async_checkpoints=a.async_checkpoints)
                 if a.experimental_gate:
                     row["experimental_gate"] = a.experimental_gate
             if a.bf16 or a.flash:
@@ -286,6 +288,8 @@ def parser():
     for name in ("base", "train", "valid", "output"):
         p.add_argument(name, type=Path)
     p.add_argument("--scratch", action="store_true", help="Initialize all parameters from the seed")
+    p.add_argument("--host-layers", type=int, default=0, help="Prefetch NF4 codes from RAM for the first N blocks")
+    p.add_argument("--async-checkpoints", action="store_true", help="Overlap host checkpoint copies with compute")
     p.add_argument("--host-embeddings", action="store_true", help="Keep untied NF4 input embeddings in host RAM")
     p.add_argument("--experimental-gate", type=int, choices=(64, 192), default=0,
                    help="Opt in to fused NF4 gate/up tiles with an experimental build")

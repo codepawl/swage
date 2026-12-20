@@ -124,3 +124,80 @@ class Feedback:
         if not math.isfinite(loss):
             raise ValueError("Nonfinite validation loss")
         return dict(step=step, loss=loss, seconds=perf_counter()-start, **metrics(gold, pred))
+
+
+class PackedText:
+    """Contiguous next-token targets from distinct, EOS-delimited reviews."""
+
+    def __init__(self, args, config):
+        tokenizer = Tokenizer.from_file(str(args.base / "tokenizer.json"))
+        tokenizer.no_padding()
+        tokenizer.no_truncation()
+        eos = config["eos_token_id"]
+        seen = set()
+
+        def pack(split, seed, count):
+            rows = read(args.vsfc, split)
+            stream = []
+            for index in np.random.default_rng(seed).permutation(len(rows)):
+                text = rows[index][0]
+                if not text or text in seen:
+                    continue
+                seen.add(text)
+                stream.extend(tokenizer.encode(text, add_special_tokens=False).ids)
+                stream.append(eos)
+                if len(stream) >= count * args.length + 1:
+                    break
+            size = count * args.length
+            if len(stream) <= size:
+                raise ValueError("Not enough distinct reviews for the requested packed batches")
+            tokens = np.asarray(stream[:size+1], dtype=np.int64)
+            return [(tokens[None, start:start+args.length].copy(),
+                     tokens[None, start+1:start+args.length+1].copy())
+                    for start in range(0, size, args.length)]
+
+        # Choose held-out documents first so training seeds cannot change the test set.
+        self.test = pack("test", 0, max(1, 8192 // args.length))
+        self.train = pack("train", args.seed, args.steps)
+        self.digest = hashlib.sha256()
+        for x, y in self.test:
+            self.digest.update(x.tobytes())
+            self.digest.update(y.tobytes())
+        self.test_hash = self.digest.hexdigest()
+        for x, y in self.train:
+            self.digest.update(x.tobytes())
+            self.digest.update(y.tobytes())
+        self.steps = {0, args.steps}
+        self.history = []
+
+    def evaluate(self, model, step, torch=None):
+        if step not in self.steps:
+            return
+        start = perf_counter()
+        losses = []
+        if torch:
+            model.eval()
+        try:
+            for x, y in self.test:
+                if torch is None:
+                    losses.append(model.run(x, y, train=False))
+                    continue
+                with torch.no_grad():
+                    decoder = model.get_base_model()
+                    hidden = decoder.model(input_ids=torch.from_numpy(x).cuda(), use_cache=False).last_hidden_state
+                    labels = torch.from_numpy(y).cuda().flatten()
+                    total = torch.zeros((), device=hidden.device, dtype=torch.float32)
+                    for offset in range(0, x.size, 256):
+                        part = slice(offset, offset+256)
+                        scores = decoder.lm_head(hidden[:, part]).float().flatten(0, 1)
+                        total.add_(torch.nn.functional.cross_entropy(scores, labels[part], reduction="sum"))
+                        del scores
+                    losses.append(total.item()/x.size)
+                    del hidden
+        finally:
+            if torch:
+                model.train()
+        loss = float(np.mean(losses))
+        if not math.isfinite(loss):
+            raise ValueError("Nonfinite held-out loss")
+        self.history.append(dict(step=step, loss=loss, seconds=perf_counter()-start))

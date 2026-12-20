@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "swage-cuda"
-version = "0.4.0a2"
+version = "0.4.0a3"
 requires-python = ">=3.11"
 description = "Train and fine-tune language models with native CUDA"
 license = "MIT"

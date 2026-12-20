@@ -46,6 +46,13 @@ def summarize(reports):
             n = report["steps"]
             expected = (n*report["length"] - sum(i % 4 for i in range(n))
                         if report["dataset"] == "random" else n*report["batch"])
+            if report["dataset"] == "UIT-VSFC-text":
+                expected = n * report["length"]
+                condition["heldout_sha256"] = row["heldout_sha256"]
+                if (report["batch"] != 1 or not row["checkpointing"] or report["validation_size"]
+                        or report["heldout_tokens"] != max(1, 8192//report["length"])*report["length"]
+                        or len(row["heldout_sha256"]) != 64):
+                    raise ValueError("Invalid packed-text test workload")
             if (row["labelled_tokens"] != expected or report["checkpoint_blocks"] != row["checkpointing"]
                     or report["warmup"] != 4 or not isclose(row["labelled_tokens_s"], expected/row["updates_s"])
                     or not isclose(row["first_update_s"], row["seconds"][0])):
@@ -74,6 +81,12 @@ def summarize(reports):
                          tuning_s=row["tuning_s"], labelled_tokens_s=row["labelled_tokens_s"],
                          shared_peak_gib=shared/2**30 if shared is not None else None,
                          selected=row.get("attention", {}).get("selected"))
+        if report.get("dataset") == "UIT-VSFC-text":
+            scores = row["validation"]
+            if ([v["step"] for v in scores] != [0, n] or
+                    any(not isfinite(v["loss"]) or v["loss"] < 0 for v in scores)):
+                raise ValueError("Missing or invalid packed-text losses")
+            stats.update(initial_loss=scores[0]["loss"], final_loss=scores[1]["loss"])
         count = report["validation_size"]
         if count:
             valid = row["validation"]
@@ -94,6 +107,55 @@ def summarize(reports):
                     stats["test"][label] = dict(step=step, **validate_scores(item, report["test_size"]))
         out[engine] = stats
     return {"settings": first, "metrics": out}
+
+
+def packed_pairs(reports):
+    """Compare matched long-text runs, keeping storage policy out of data matching."""
+    groups = {}
+    options = ("host_layers", "async_checkpoints", "host_embeddings", "host_checkpoints", "graph")
+    policies = {}
+    for report in reports:
+        engine = report["engine"]
+        if report.get("dataset") != "UIT-VSFC-text" or engine not in ("swage", "unsloth"):
+            raise ValueError("Use packed text runs for swage and Unsloth")
+        key = report["seed"], report["adapter_seed"]
+        policy = {name: report[name] for name in options if name in report}
+        if engine in policies and policies[engine] != policy:
+            raise ValueError("Keep storage and graph settings fixed across seeds")
+        policies[engine] = policy
+        groups.setdefault(key, []).append({k: v for k, v in report.items() if k not in options})
+
+    common = None
+    pairs = []
+    for (seed, adapter), runs in sorted(groups.items()):
+        if len(runs) != 2 or {run["engine"] for run in runs} != {"swage", "unsloth"}:
+            raise ValueError("Provide one complete pair per seed and adapter seed")
+        summary = summarize(runs)
+        settings = summary["settings"]
+        fixed = {k: v for k, v in settings.items() if k not in
+                 ("seed", "adapter_seed", "batches_sha256", "initial_sha256")}
+        if common is not None and common != fixed:
+            raise ValueError("Compare the same workload, length and held-out tokens across seeds")
+        common = fixed
+        metrics = summary["metrics"]
+        for run in runs:
+            row = run["result"]
+            peak = row["dedicated_peak_bytes"]
+            metrics[run["engine"]].update(peak_bytes=peak, below_6gb=peak < 6_000_000_000,
+                                          below_6gib=peak < 6*2**30,
+                                          host_peak_bytes=row.get("host_peak_working_set_bytes"))
+        candidate, baseline = metrics["swage"], metrics["unsloth"]
+        pairs.append(dict(seed=seed, adapter_seed=adapter, metrics=metrics,
+                          initial_sha256=settings["initial_sha256"], batches_sha256=settings["batches_sha256"],
+                          warm_ratio=candidate["warm_tokens_s"]/baseline["warm_tokens_s"],
+                          update_ratio=baseline["updates_s"]/candidate["updates_s"],
+                          final_loss_delta=candidate["final_loss"]-baseline["final_loss"]))
+    if not pairs:
+        raise ValueError("No packed text pairs")
+    return dict(settings=common, engine_settings=policies, pairs=pairs,
+                median_warm_ratio=median(pair["warm_ratio"] for pair in pairs),
+                median_update_ratio=median(pair["update_ratio"] for pair in pairs),
+                max_abs_loss_delta=max(abs(pair["final_loss_delta"]) for pair in pairs))
 
 
 def rotated(reports):
@@ -246,10 +308,13 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--diagnose", action="store_true", help="Inspect steps above twice the warm median")
     mode.add_argument("--gate-pairs", action="store_true", help="Compare consecutive control and gate pairs")
+    mode.add_argument("--packed-pairs", action="store_true", help="Match swage and Unsloth packed text by seed")
     mode.add_argument("--rotated", action="store_true", help="Check multiple complete three-engine rounds")
     parser.add_argument("results", type=Path, nargs="+")
     args = parser.parse_args()
     analyze = rotated if args.rotated else gate_pairs if args.gate_pairs else summarize
+    if args.packed_pairs:
+        analyze = packed_pairs
     reports = [json.loads(path.read_text(encoding="utf8")) for path in args.results]
     output = [diagnose(r) for r in reports] if args.diagnose else analyze(reports)
     print(json.dumps(output, indent=2, allow_nan=False))

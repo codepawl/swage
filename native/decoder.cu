@@ -233,6 +233,7 @@ struct Tensor {
     BF* absmax = nullptr;
     bool host_table = false;
     int projection = -1;
+    unsigned char* host_codes = nullptr;
 };
 struct Param { Tensor tensor; int count; bool loaded; bool paired = false; };
 
@@ -305,7 +306,62 @@ struct StepTrace {
     }
 };
 
+// The compute stream releases a slot before copying. Its next consumer
+// waits for completion, including when both streams are captured in a graph.
+struct CopyLane {
+    cudaStream_t stream=nullptr;
+    cudaEvent_t available=nullptr, ready=nullptr;
+
+    void init() {
+        check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
+        check(cudaEventCreateWithFlags(&available,cudaEventDisableTiming));
+        check(cudaEventCreateWithFlags(&ready,cudaEventDisableTiming));
+    }
+    void enqueue(cudaStream_t compute,void* dst,const void* src,size_t bytes,cudaMemcpyKind kind) {
+        check(cudaEventRecord(available,compute));
+        check(cudaStreamWaitEvent(stream,available,0));
+        check(cudaMemcpyAsync(dst,src,bytes,kind,stream));
+        check(cudaEventRecord(ready,stream));
+    }
+    void wait(cudaStream_t compute) {
+        check(cudaStreamWaitEvent(compute,ready,0));
+    }
+    ~CopyLane() {
+        if (ready) cudaEventDestroy(ready);
+        if (available) cudaEventDestroy(available);
+        if (stream) cudaStreamDestroy(stream);
+    }
+};
+
 struct Decoder {
+    // Offload a prefix of frozen layers. The two device slots alternate in
+    // both directions. Scales remain resident. Loading and tuning individual
+    // parameters happen outside the layer schedule and restore their own slice.
+    CopyLane weights_copy, residual_copy;
+    int host_layers=0;
+    size_t layer_bytes=0;
+    unsigned char* host_codes=nullptr;
+    bool async_checkpoints=false;
+
+    unsigned char* layer_slot(int layer) {
+        return codes.p+size_t(layer%2)*layer_bytes;
+    }
+    void prefetch_layer(int layer) {
+        weights_copy.enqueue(stream,layer_slot(layer),host_codes+size_t(layer)*layer_bytes,
+                             layer_bytes,cudaMemcpyHostToDevice);
+    }
+    void enter_layer(int layer,int direction) {
+        if (layer>=host_layers) return;
+        if (layer==(direction>0 ? 0 : host_layers-1)) prefetch_layer(layer);
+        weights_copy.wait(stream);
+        int next=layer+direction;
+        if (next>=0 && next<host_layers) prefetch_layer(next);
+    }
+    void restore_codes(Tensor weight,int count) {
+        if (weight.host_codes)
+            check(cudaMemcpyAsync(weight.codes,weight.host_codes,size_t(count)/2,cudaMemcpyHostToDevice,stream));
+    }
+
     StepTrace* trace=nullptr;
     float projection_ms[StepTrace::slots]{};
     void mark(StepTrace::Kind k) { if (trace) trace->mark(k); }
@@ -385,6 +441,9 @@ struct Decoder {
         if (stream) cudaStreamSynchronize(stream);
         if (graph) cudaGraphExecDestroy(graph);
         if (micro_graph) cudaGraphExecDestroy(micro_graph);
+        if (weights_copy.stream) cudaStreamSynchronize(weights_copy.stream);
+        if (residual_copy.stream) cudaStreamSynchronize(residual_copy.stream);
+        if (host_codes) cudaFreeHost(host_codes);
         if (host) cudaFreeHost(host);
         sdpa.plan.reset();
         if (blas) cublasDestroy(blas);
@@ -420,7 +479,17 @@ struct Decoder {
             }
             // Copy only interior boundaries. The embedding and last output
             // stay on device. Copies share the graph's compute stream.
-            if (host && layer+1<depth) {
+            if (async_checkpoints) {
+                const void* source=out.low ? static_cast<const void*>(out.low) : saved;
+                forward.emplace_back([=] {
+                    if (!training_step) return;
+                    // Do not overwrite the previous slot until its copy finishes.
+                    if (layer && layer<=depth-2) residual_copy.wait(stream);
+                    // The penultimate output stays in the other slot through the head.
+                    if (layer<depth-2)
+                        residual_copy.enqueue(stream,host+layer*stride,source,stride,cudaMemcpyDeviceToHost);
+                });
+            } else if (host && layer+1<depth) {
                 // Save the rounded residual, never its temporary FP32 input.
                 const void* source = out.low ? static_cast<const void*>(out.low) : saved;
                 forward.emplace_back([=] {
@@ -431,7 +500,14 @@ struct Decoder {
             recomputed.rewind();
         }
         backward.emplace_back([=] {
-            if (host && layer) {
+            enter_layer(layer,-1);
+            if (async_checkpoints) {
+                if (layer && layer<depth-1) residual_copy.wait(stream);
+                if (layer>1) {
+                    auto dst=reinterpret_cast<unsigned char*>(boundaries.p)+size_t(layer%2)*stride;
+                    residual_copy.enqueue(stream,dst,host+(layer-2)*stride,stride,cudaMemcpyHostToDevice);
+                }
+            } else if (host && layer) {
                 auto input=reinterpret_cast<unsigned char*>(boundaries.p)+((layer-1)%2)*stride;
                 check(cudaMemcpyAsync(input,host+(layer-1)*stride,stride,cudaMemcpyHostToDevice,stream));
             }
@@ -457,7 +533,13 @@ struct Decoder {
         } else if (compact && !scale_vector && four_bit && !keep_dense) {
             require(n%64==0 && n+packed_count<=absmax.capacity*64 && n<=weight16.capacity,
                     "Invalid NF4 projection");
-            w.codes=codes.p+packed_count/2;
+            const size_t offset_bytes=packed_count/2;
+            const size_t prefix=size_t(host_layers)*layer_bytes;
+            if (offset_bytes<prefix) {
+                require(offset_bytes%layer_bytes+n/2<=layer_bytes,"Projection spans NF4 slots");
+                w.codes=layer_slot(int(offset_bytes/layer_bytes))+offset_bytes%layer_bytes;
+                w.host_codes=host_codes+offset_bytes;
+            } else w.codes=codes.p+(offset_bytes-prefix)+(host_layers ? 2*layer_bytes : 0);
             w.absmax=absmax.p+packed_count/64;
             packed_count+=n;
             // Parameter construction order is Q, K, V, O, gate, up, down.
@@ -544,6 +626,7 @@ struct Decoder {
             int a=p.count/w.width,b=w.width;
             if (a%8 || b%8) continue;
             if (tuning.plans.count({true,b,a}) && tuning.plans.count({false,a,b})) continue;
+            restore_codes(w,p.count);
             BF* matrix=materialize(w,p.count);
             const bool output_head = shared_head && w.low && w.low==head_weight.low;
             BF* input = output_head ? head_dy : src;
@@ -893,7 +976,14 @@ struct Decoder {
                         "NF4 needs BF16 Flash LoRA with aligned projections");
                 size_t total=size_t(depth)*h*(2*h+2*kv*d+3*ff);
                 require(total<=frozen,"NF4 projection count exceeds base");
-                codes.reserve(total/2);
+                layer_bytes=total/2/depth;
+                require(!host_layers || (host_layers>=3 && host_layers<=depth && checkpoint && shape[18]<=2),
+                        "Use 3 to depth host layers with checkpointed NF4");
+                if (host_layers) {
+                    weights_copy.init();
+                    check(cudaMallocHost(&host_codes,size_t(host_layers)*layer_bytes));
+                }
+                codes.reserve((depth-host_layers+(host_layers ? 2 : 0))*layer_bytes);
                 absmax.reserve(total/64);
                 int widest=2*ff;
 #ifdef SWAGE_EXPERIMENTAL_NF4
@@ -940,6 +1030,9 @@ struct Decoder {
                 "Invalid checkpoint storage for this decoder");
         require(!offload || (checkpoint && fused_mlp && depth>2),
                 "Host checkpoints require BF16 Flash LoRA and at least three blocks");
+        require(!host_layers || four_bit,"Host layers require NF4");
+        require(!async_checkpoints || offload,"Async copies need host checkpoints");
+        if (async_checkpoints) residual_copy.init();
         if (fused_mlp) {
             // Reserve a contiguous prefix for attention gradients. The
             // MLP uses this region before those gradients are produced.
@@ -951,7 +1044,7 @@ struct Decoder {
                 pair_space.reserve(std::max(size_t(rows)*ff,(scratch+3)/4));
                 boundaries.reserve(size_t(rows)*h*(offload ? 2 : depth)/(compact ? 2 : 1));
                 if (offload) {
-                    host_bytes=size_t(depth-1)*rows*h*(compact ? sizeof(BF) : sizeof(float));
+                    host_bytes=size_t(depth-(async_checkpoints ? 2 : 1))*rows*h*(compact ? sizeof(BF) : sizeof(float));
                     check(cudaMallocHost(&host,host_bytes));
                 }
             }
@@ -972,13 +1065,14 @@ struct Decoder {
         });
         auto x = input;
         for (int i=0;i<depth;++i) {
+            if (i<host_layers) forward.emplace_back([=] {enter_layer(i,1);});
             size_t begin=forward.size();
             x=plus(attention(norm(x)),x);
             x=boundary(plus(mlp(norm(x,rank!=0,fused_mlp),i),x),begin,i,depth);
         }
         final_hidden=norm(x,rank!=0);
         head_weight=tied ? table : param(vocab,h,false,false,true);
-        require(!four_bit || (packed_count==codes.capacity*2 && dense_count==frozen16.capacity),
+        require(!four_bit || (packed_count==absmax.capacity*64 && dense_count==frozen16.capacity),
                 "Incomplete NF4 layout");
         if (compact_head()) {
             const size_t tile=size_t(chunk)*vocab;
@@ -1126,13 +1220,19 @@ struct Decoder {
 };
 } // namespace
 
-API const char* lm_create_v7(void** out,const int* shape,size_t frozen,int train,const float* rotary,
-                          float eps,float lr,float wd,int graph,int start,void* library) {
+API const char* lm_create_v8(void** out,const int* shape,size_t frozen,int train,const float* rotary,
+                          float eps,float lr,float wd,int graph,int start,void* library,int host_layers,int async_copy) {
     return guarded([&] {
         auto e=std::make_unique<Decoder>();
+        e->host_layers=host_layers;
+        e->async_checkpoints=async_copy!=0;
         e->init(shape,frozen,train,rotary,eps,lr,wd,graph,start,library);
         *out=e.release();
     });
+}
+API const char* lm_create_v7(void** out,const int* shape,size_t frozen,int train,const float* rotary,
+                          float eps,float lr,float wd,int graph,int start,void* library) {
+    return lm_create_v8(out,shape,frozen,train,rotary,eps,lr,wd,graph,start,library,0,0);
 }
 API const char* lm_tensor_v2(void* handle,int idx,void* data,int n,int read,int bytes) {
     return guarded([&] {
@@ -1159,6 +1259,7 @@ API const char* lm_tensor_v2(void* handle,int idx,void* data,int n,int read,int 
             if (p.tensor.codes) {
                 require(bytes==sizeof(BF),"NF4 expects BF16 source tensors");
                 if (read) {
+                    e.restore_codes(p.tensor,n);
                     auto ptr=e.materialize(p.tensor,n);
                     check(cudaMemcpyAsync(data,ptr,size_t(n)*bytes,cudaMemcpyDeviceToHost,e.stream));
                     check(cudaStreamSynchronize(e.stream));
@@ -1168,6 +1269,8 @@ API const char* lm_tensor_v2(void* handle,int idx,void* data,int n,int read,int 
                     check(cudaMemcpyAsync(e.weight16.p,data,size_t(n)*bytes,cudaMemcpyHostToDevice,e.stream));
                     nf4::pack<<<blocks(n/2),threads,0,e.stream>>>(
                         reinterpret_cast<__nv_bfloat162*>(e.weight16.p),p.tensor.codes,p.tensor.absmax,n/2,e.tokens.p);
+                    if (p.tensor.host_codes)
+                        check(cudaMemcpyAsync(p.tensor.host_codes,p.tensor.codes,size_t(n)/2,cudaMemcpyDeviceToHost,e.stream));
                     int invalid=0;
                     check(cudaMemcpyAsync(&invalid,e.tokens.p,sizeof(int),cudaMemcpyDeviceToHost,e.stream));
                     check(cudaStreamSynchronize(e.stream));
@@ -1193,7 +1296,7 @@ API const char* lm_tensor_v2(void* handle,int idx,void* data,int n,int read,int 
 API const char* lm_packed_v2(void* handle,void* data,size_t bytes,int read) {
     return guarded([&] {
         auto& engine=*static_cast<Decoder*>(handle);
-        const size_t codes=engine.codes.capacity;
+        const size_t codes=engine.packed_count/2;
         const size_t scales=engine.absmax.capacity*sizeof(BF);
         require(engine.four_bit && data && bytes==codes+scales,"Invalid packed NF4 layout");
         for (auto& param:engine.params) if (param.tensor.codes) {
@@ -1204,7 +1307,14 @@ API const char* lm_packed_v2(void* handle,void* data,size_t bytes,int read) {
             if (read) check(cudaMemcpyAsync(host,device,count,cudaMemcpyDeviceToHost,engine.stream));
             else check(cudaMemcpyAsync(device,host,count,cudaMemcpyHostToDevice,engine.stream));
         };
-        transfer(engine.codes.p,data,codes);
+        const size_t prefix=engine.host_layers*engine.layer_bytes;
+        if (prefix) {
+            if (read) std::memcpy(data,engine.host_codes,prefix);
+            else std::memcpy(engine.host_codes,data,prefix);
+        }
+        if (codes>prefix)
+            transfer(engine.codes.p+(prefix ? 2*engine.layer_bytes : 0),
+                     static_cast<unsigned char*>(data)+prefix,codes-prefix);
         transfer(engine.absmax.p,static_cast<unsigned char*>(data)+codes,scales);
         check(cudaStreamSynchronize(engine.stream));
         if (!read) for (auto& param:engine.params) if (param.tensor.codes) param.loaded=true;
