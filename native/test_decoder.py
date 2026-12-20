@@ -426,6 +426,8 @@ class DecoderTests(unittest.TestCase):
             args = [str(base), str(data), str(data), str(run), "--length", "8", "--rank", "4",
                     "--bf16", "--flash", "--checkpoint-blocks", "--backend", "native", "--no-kernel-cache"]
             fit(parser().parse_args(args))
+            with self.assertRaisesRegex(ValueError, "settings changed"):
+                fit(parser().parse_args(args + ["--resume", "--nf4", "--epochs", "2"]))
             args += ["--resume", "--epochs", "2", "--activation-storage"]
             with self.assertRaisesRegex(ValueError, "settings changed"):
                 fit(parser().parse_args(args + ["bf16"]))
@@ -433,6 +435,87 @@ class DecoderTests(unittest.TestCase):
             rows = json.loads((run / "metrics.json").read_text(encoding="utf8"))
             self.assertEqual([row["activation_storage"] for row in rows], ["gpu", "host"])
             self.assertEqual(rows[-1]["step"], 2)
+            nf_run = Path(tmp) / "nf4"
+            nf_args = [str(base), str(data), str(data), str(nf_run), "--length", "8", "--rank", "4",
+                       "--nf4", "--backend", "native", "--no-kernel-cache"]
+            fit(parser().parse_args(nf_args))
+            fit(parser().parse_args(nf_args + ["--resume", "--epochs", "2"]))
+            metrics = json.loads((nf_run / "metrics.json").read_text(encoding="utf8"))
+            self.assertEqual([r["nf4_count"] for r in metrics], [21, 21])
+            self.assertEqual(metrics[-1]["step"], 2)
+            with Decoder(read_config(base), 1, 8, rank=4, base=base, nf4=True, bf16=True, flash=True, backend="native",
+                         adapter=nf_run / "best/adapter_model.safetensors") as decoder:
+                self.assertEqual(decoder.nf4_count, 21)
+
+    def test_nf4_host_embeddings(self):
+        cfg = dict(CFG, hidden_size=128, num_attention_heads=2, num_key_value_heads=1,
+                   intermediate_size=192, initializer_range=.02, num_hidden_layers=3)
+        opts = dict(rank=4, nf4=True, bf16=True, flash=True, backend="native", checkpoint_blocks=True)
+        with self.assertRaisesRegex(ValueError, "untied"):
+            Decoder(cfg, 2, 5, host_embeddings=True, **opts)
+        cfg["tie_word_embeddings"] = False
+        table = "model.embed_tokens.weight"
+        with (Decoder(cfg, 2, 5, host_embeddings=True, **opts) as host,
+              Decoder(cfg, 2, 5, **opts) as gpu):
+            self.assertEqual(2*host.buffer_bytes["frozen16"], gpu.buffer_bytes["frozen16"])
+            self.assertEqual(host.buffer_bytes["embedding_host"], (cfg["vocab_size"]+10)*128*2)
+            np.testing.assert_array_equal(host.read(table), gpu.read(table))
+            for i in range(3):
+                x = (self.x+i) % cfg["vocab_size"]
+                self.assertEqual(host.run(x, self.y), gpu.run(x, self.y))
+                np.testing.assert_array_equal(host.read(-1), gpu.read(-1))
+            bad = host.read(table)
+            bad[-1, -1] = np.inf
+            with self.assertRaisesRegex(RuntimeError, "Nonfinite host embedding"):
+                host._transfer(table, bad, loading=True)
+
+    def test_nf4_cuda_and_dense_parity(self):
+        from ml_dtypes import bfloat16
+        levels = np.array([-1, -.696192801, -.525073051, -.394917488, -.284441382, -.184773430,
+                           -.0910500363, 0, .0795802996, .160930201, .246112302, .337915242,
+                           .440709829, .562617004, .722956836, 1], dtype=np.float32)
+        cfg = dict(CFG, model_type="qwen2", hidden_size=128, num_attention_heads=2, num_key_value_heads=1,
+                   intermediate_size=192, tie_word_embeddings=False, initializer_range=.02)
+        opts = dict(rank=4, bf16=True, flash=True, backend="native")
+        with self.assertRaisesRegex(ValueError, "NF4"):
+            Decoder(cfg, 2, 5, nf4=True, flash=True, bf16=True)
+        with (Decoder(cfg, 2, 5, nf4=True, checkpoint_blocks=True, **opts) as packed,
+              Decoder(cfg, 2, 5, graph=False, **opts) as dense):
+            total = 0
+            for name, size in dense._spec.items():
+                w = dense.read(name)
+                if name.endswith("_proj.weight"):
+                    w.flat[:64] = 0
+                    w.flat[64:80] = levels
+                    w = w.astype(bfloat16).astype(np.float32)
+                    packed.write(name, w)
+                    groups = w.reshape(-1, 64)
+                    scales = np.max(np.abs(groups), axis=1, keepdims=True)
+                    norm = groups / np.where(scales == 0, 1, scales)
+                    codes = np.argmin(np.abs(norm[:, :, None] - levels), axis=2)
+                    w = (levels[codes] * scales).reshape(size).astype(bfloat16).astype(np.float32)
+                    dense.write(name, w)
+                    total += w.size
+                np.testing.assert_array_equal(packed.read(name), w, err_msg=name)
+            self.assertEqual(packed.nf4_count, 14)
+            self.assertEqual(packed.buffer_bytes["nf4_codes"], total // 2)
+            self.assertEqual(packed.buffer_bytes["nf4_absmax"], total // 16)
+            self.assertEqual(packed.buffer_bytes["frozen16"], 4*128*cfg["vocab_size"])
+            for i in range(3):
+                if i == 0:
+                    value, ms = packed.run(self.x, self.y, trace=True)
+                    self.assertGreater(ms["nf4_expand"], 0)
+                    self.assertGreater(ms["bf16_gemm"], 0)
+                else:
+                    value = packed.run(self.x, self.y)
+                self.assertAlmostEqual(value, dense.run(self.x, self.y), places=5)
+                for key in (*dense.names, -1, -2):
+                    np.testing.assert_allclose(packed.read(key), dense.read(key), atol=1e-6, rtol=1e-5)
+            k = "model.layers.0.self_attn.k_proj.weight"
+            bad = packed.read(k)
+            bad[0, 0] = np.nan
+            with self.assertRaisesRegex(RuntimeError, "Nonfinite NF4"):
+                packed._transfer(k, bad, loading=True)
 
     def test_bf16_storage_and_flash_guard(self):
         with self.assertRaises(ValueError):

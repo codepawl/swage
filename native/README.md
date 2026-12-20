@@ -8,6 +8,8 @@ The C++ engine runs forward and backward passes, computes cross entropy and upda
 
 The Python interface uses NumPy for host data, validation, export and checkpoints. Only the optional comparison and export verification scripts import PyTorch. This source preview lives separately from the v0.3.0 wheel.
 
+The [4-bit QLoRA guide](LLM.md#native-4-bit-qlora) covers training from a local BF16 checkpoint, resuming a run and inspecting the memory used by NF4 weights. [Compare 7B results](../SWAGE-BENCH.md#native-4-bit-qlora) for Swage, PyTorch and Unsloth.
+
 ## Build
 
 We tested Windows x64, Visual Studio 2026 C++ tools, CUDA Toolkit 13.5, Python 3.13 and an RTX 3060. Other systems are unverified. Run these commands from the repository root in PowerShell. The build targets `sm_86` by default.

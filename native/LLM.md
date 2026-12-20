@@ -12,7 +12,7 @@ The source preview targets a single NVIDIA GPU. We tested Windows x64, CUDA Tool
 
 The decoder supports bias-free Llama models and Qwen2 models with Q, K and V biases, including the two Qwen2.5 checkpoints below. It accepts tied or separate output embeddings, standard split-half RoPE, RMSNorm, SiLU, grouped key/value heads and zero dropout. Use `model.safetensors` or a local `model.safetensors.index.json` with all its shards in the same directory.
 
-Sliding-window attention, scaled RoPE, Qwen3.5, GGUF, quantized training and distributed execution are outside this preview. The loader uses 64-bit offsets for frozen weights. Each tensor and the total trainable parameter count must fit in a signed 32-bit index. Use LoRA for the 3B models.
+Sliding-window attention, scaled RoPE, Qwen3.5, GGUF, prequantized weights and distributed execution are outside this preview. The loader uses 64-bit offsets for frozen weights. Each tensor and the total trainable parameter count must fit in a signed 32-bit index. Use LoRA for the 3B models.
 
 By default, BF16 checkpoint tensors expand to FP32. Full training needs about 16 bytes per parameter for weights, gradients and optimizer moments, before activations and workspaces. Use [BF16 and FlashAttention](#bf16-and-flashattention) to reduce memory for LoRA. Start with short sequences.
 
@@ -63,6 +63,28 @@ Run the PowerShell examples from the repository root. Use new directories for da
 
    `--epochs` sets the total number of epochs. Swage checks the data, base, tokenizer and training settings before restoring weights and AdamW moments.
 
+## Native 4-bit QLoRA
+
+Use `--nf4 --rank 4` to train Q and V adapters on an ordinary local BF16 checkpoint. Swage quantizes the frozen attention and MLP matrices on the GPU during loading. The native environment needs neither PyTorch nor bitsandbytes. [See the 7B comparison](../SWAGE-BENCH.md#native-4-bit-qlora) before choosing a batch size.
+
+Start with the library build, `$uvArgs` and `$pairs` from [the first experiment](#run-a-first-experiment). Put the four original weight shards, their index, `tokenizer.json` and `config.json` from [Qwen2.5-7B](https://huggingface.co/Qwen/Qwen2.5-7B/tree/d149729398750b98c0af14eb82c78cfe92750796) in `data/Qwen2.5-7B`. Keep the original filenames. The weights take about 15.2 GB on disk. For your own data, replace `$pairs` with the two JSONL paths.
+
+```powershell
+$q7 = 'data/Qwen2.5-7B'
+$qlora = @('--base-id','Qwen/Qwen2.5-7B','--nf4','--rank','4','--lr','0.0001',
+           '--length','512','--batch','2','--checkpoint-blocks','--tune')
+uv @uvArgs native/train_lm.py $q7 @pairs data/nf4-demo @qlora
+uv @uvArgs native/train_lm.py $q7 @pairs data/nf4-demo @qlora --resume --epochs 2
+```
+
+The first command trains one epoch. The second restores adapter weights, AdamW moments and the step counter. `best/` contains a PEFT adapter. Reload it with the same base and NF4 settings. Switching between BF16 and NF4 changes the effective base weights, so Swage rejects that change at resume.
+
+* The [CUDA quantizer](nf4.cuh) stores a four-bit code per weight and one FP32 absolute maximum for each group of 64. It leaves the embeddings and output head in BF16 and uses FP32 for norms, biases, adapters and optimizer state. There is no nested quantization.
+* `--nf4` turns on BF16 and tiled causal attention. Use a positive rank and a supported pretrained decoder with a hidden size divisible by 64. Swage expands the active projection into a reusable BF16 buffer for cuBLAS. Gate and up share a single expansion. Swage recomputes these weights during backward.
+* Try `--batch 1 --activation-storage bf16 --checkpoint-blocks` for longer sequences. This changes residual precision. Record it with the results. To match the [8K capacity test](../results/swage-nf4-7b-8192-swage.json) in the training CLI, add `--length 8192 --no-graph --tune`. CUDA Graphs are on by default. Add `--no-graph` for eager execution.
+* For an untied head, `--host-embeddings` keeps the BF16 input table in system RAM. Each batch transfers only the selected rows. The output head remains on the GPU. The option trades host memory and transfer time for VRAM. Weight values and optimizer state are unchanged.
+* The Python API accepts `Decoder(..., rank=4, bf16=True, flash=True, nf4=True)`. Inspect `nf4_count` and `buffer_bytes` to check packing. Calling `loss, ms = model.run(x, y, trace=True)` applies **one real optimizer update** eagerly. CUDA events add overhead, so measure throughput separately.
+
 ## Full training
 
 The default mode updates every parameter. This command fine-tunes all 134,515,008 parameters of the downloaded checkpoint.
@@ -96,7 +118,7 @@ Rebuild `native/build.ps1` after updating an existing checkout. The decoder libr
 | `--kernel-cache PATH` | Set the tuning directory. The training CLI uses the local application cache by default. |
 | `--no-kernel-cache` | Skip cache reads and writes, including on resume. |
 
-The default is FP32 with dense attention. You can enable BF16 and FlashAttention independently. In LoRA mode, frozen matrices stay in BF16 and normalization scales, adapters, accumulated gradients and AdamW state stay in FP32. Full training preserves the FP32 master weights. It uses conversion buffers, so BF16 can increase memory for full updates.
+The default is FP32 with dense attention. You can enable BF16 and FlashAttention independently. In ordinary BF16 LoRA, frozen matrices stay in BF16 and normalization scales, adapters, accumulated gradients and AdamW state stay in FP32. Full training preserves the FP32 master weights. It uses conversion buffers, so BF16 can increase memory for full updates.
 
 The [built-in BF16 kernel](flash_bf16.cuh) assigns 16 rows to each warp. It processes visible 16 by 16 tiles with Tensor Core instructions, online softmax and FP32 accumulators. Backward recomputes probabilities from the row log-normalizers. Query heads share packed keys and values.
 
@@ -225,6 +247,35 @@ uv @ref native/check_lm_export.py data/tuned data/words/valid.jsonl --base $base
 uv @ref native/compare_lm.py $base results/local-lm.json --base-revision $rev
 uv @ref native/compare_lm.py data/SmolLM2-1.7B results/local-large.json --base-revision effd688a12921b4cc83e3312b6feb579f70f9c71 --ranks 4 --steps 8 --length 32 --rounds 2
 ```
+
+### Compare NF4 engines
+
+Use the same Qwen2.5-7B directory and pinned [UIT-VSFC files](#reproduce-startup-and-validation-runs) for all three engines. The memory sampler needs Windows GPU performance counters and NVML. Run one engine at a time with fresh output files. The reference dependencies below match the Windows experiment. Swage uses the small native environment from the first example.
+
+```powershell
+$rev7 = 'd149729398750b98c0af14eb82c78cfe92750796'
+$q7 = 'data/Qwen2.5-7B'
+$control = @('run','--no-project','--python','3.13','--with-requirements','native/requirements-lm.txt',
+    '--index','https://download.pytorch.org/whl/cu128','--index-strategy','unsafe-best-match',
+    '--with','torch==2.11.0+cu128','--with','transformers==5.18.0','--with','peft==0.22.0',
+    '--with','accelerate==1.16.0','--with','bitsandbytes==0.51.0','--with','triton-windows==3.6.*',
+    '--with','gguf==0.19.0','--with','psutil')
+$fast = $control + @('--with','torchvision==0.26.0+cu128','--with','unsloth==2026.12.11')
+$env:HF_HUB_OFFLINE = '1'
+$env:UNSLOTH_DISABLE_STATISTICS = '1'
+$env:UNSLOTH_LORA_BASE_INT8_FROM_4BIT = '0'
+$bench = @('native/compare_nf4.py',$q7,'data/vsfc')
+uv @control python @bench results/local-torch.json --engine torch --base-revision $rev7
+uv @fast python @bench results/local-unsloth.json --engine unsloth --base-revision $rev7
+uv @uvArgs @bench results/local-swage.json --engine swage --base-revision $rev7
+uv run --no-project python native/report_nf4.py results/local-torch.json results/local-unsloth.json results/local-swage.json
+uv @control python native/check_nf4.py
+uv @control python native/check_lm_export.py data/nf4-demo data/words/valid.jsonl --base $q7 --length 512 --batch 2
+```
+
+Add `--capacity --length 4096 --steps 7` to each benchmark command with new filenames for a synthetic speed and memory test. This uses one sequence, block checkpointing and 256-position output tiles. Add `--steps 32 --validation-size 8` for the short timing repeat without `--capacity`. The reporter checks identical adapter and batch hashes, settings, finite losses, timing totals and validation scores. It reports per-class recall, the median and 95th percentile of step time and the best validation steps. Keep `--host-embeddings`, `--graph` or `--trace` Swage experiments separate from matched results.
+
+To repeat the fixed native measurements, append `--backend native --no-tune --steps 8 --validation-size 8`. Use a new output file for each configuration. The earlier separate gradient cast is available only in historical results. Build with `-Vendor` for automatic cuDNN and CUTLASS selection.
 
 ### Compare training backends
 

@@ -91,6 +91,12 @@ def restore(path, engine):
 
 
 def fit(a):
+    if a.host_embeddings and not a.nf4:
+        raise ValueError("--host-embeddings requires --nf4")
+    if a.nf4:
+        if a.rank <= 0 or a.scratch:
+            raise ValueError("--nf4 requires a pretrained base and a positive --rank")
+        a.bf16 = a.flash = True
     if a.epochs <= 0 or a.length <= 0 or a.batch <= 0 or a.seed < 0:
         raise ValueError("Use positive epochs, length and batch, and a nonnegative seed")
     if a.tune and not (a.bf16 and a.rank > 0):
@@ -121,6 +127,8 @@ def fit(a):
         files.extend(weights)
     sig = dict(files=list(map(fingerprint, files)), scratch=a.scratch, rank=a.rank,
                seed=a.seed, lr=a.lr, wd=a.wd, batch=a.batch, length=a.length, graph=not a.no_graph)
+    if a.nf4:
+        sig["nf4"] = True
     if a.bf16 or a.flash:
         sig.update(bf16=a.bf16, flash=a.flash, tune=a.tune)
     if a.bf16 and a.flash:
@@ -149,7 +157,8 @@ def fit(a):
         a.output.mkdir(parents=True, exist_ok=False)
     with Decoder(cfg, a.batch, a.length, base=None if a.scratch else a.base, rank=a.rank,
                  lr=a.lr, wd=a.wd, graph=not a.no_graph, step=step, seed=a.seed,
-                 bf16=a.bf16, flash=a.flash, checkpoint_blocks=a.checkpoint_blocks,
+                 bf16=a.bf16, flash=a.flash, nf4=a.nf4, host_embeddings=a.host_embeddings,
+                 checkpoint_blocks=a.checkpoint_blocks,
                  backend=a.backend, workspace_mib=a.workspace_mib,
                  activation_storage=a.activation_storage, kernel_cache=a.kernel_cache) as engine:
         if engine.attention:
@@ -174,6 +183,8 @@ def fit(a):
                     shutil.copyfile(a.base / "tokenizer.json", a.output / "best/tokenizer.json")
                 best = val
             row = dict(epoch=i, step=engine.step, train_loss=loss, valid_loss=val, best_loss=best)
+            if a.nf4:
+                row.update(nf4=True, nf4_count=engine.nf4_count, host_embeddings=a.host_embeddings)
             if a.bf16 or a.flash:
                 row.update(bf16=a.bf16, flash=a.flash, tune=a.tune)
             if engine.attention:
@@ -192,6 +203,8 @@ def parser():
     for name in ("base", "train", "valid", "output"):
         p.add_argument(name, type=Path)
     p.add_argument("--scratch", action="store_true", help="Initialize all parameters from the seed")
+    p.add_argument("--host-embeddings", action="store_true", help="Keep untied NF4 input embeddings in host RAM")
+    p.add_argument("--nf4", action="store_true", help="Quantize frozen projections to NF4-64 and enable BF16 flash LoRA")
     p.add_argument("--rank", type=int, default=0, help="Positive rank enables LoRA on Q and V")
     p.add_argument("--base-id", help="Base identifier for the exported adapter metadata")
     p.add_argument("--resume", action="store_true")

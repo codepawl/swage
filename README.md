@@ -10,7 +10,7 @@ Each run has its own directory with the settings, metrics and checkpoints. Choos
 
 | Engine | Use it for |
 | --- | --- |
-| [Swage Native](native/README.md) | [Train a language model or fine-tune with LoRA](native/LLM.md) on NVIDIA GPUs without PyTorch. For Llama and Qwen2, the [optional BF16 build](native/LLM.md#automatic-attention-selection) selects between Swage, cuDNN and CUTLASS attention on your GPU. Dense classifiers are also supported. [Startup and validation](SWAGE-BENCH.md#startup-and-validation) · [Long-context results](SWAGE-BENCH.md#activation-memory). |
+| [Swage Native](native/README.md) | [Train a language model](native/LLM.md) or [fine-tune with LoRA and 4-bit QLoRA](native/LLM.md#native-4-bit-qlora) on NVIDIA GPUs without PyTorch. For Llama and Qwen2, the [optional BF16 build](native/LLM.md#automatic-attention-selection) selects between Swage, cuDNN and CUTLASS attention on your GPU. Dense classifiers are also supported. [7B on a 12 GB GPU](SWAGE-BENCH.md#native-4-bit-qlora) · [Startup and validation](SWAGE-BENCH.md#startup-and-validation) · [Long-context results](SWAGE-BENCH.md#activation-memory). |
 | [Swage v0.3.0](#quick-start) | Use the PyTorch trainer for [CSV data](#train-on-csv-data), [language models and LoRA](#lora-and-language-models) or your own model and loss function. |
 
 > [!NOTE]

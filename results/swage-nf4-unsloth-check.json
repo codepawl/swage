@@ -1,0 +1,156 @@
+{
+  "model": "Qwen2.5-3B",
+  "base_revision": "3aab1f1954e9cc14eb9509a215f9e5ca08227a9b",
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "engine": "unsloth",
+  "quantization": "NF4",
+  "block_size": 64,
+  "double_quant": false,
+  "bf16": true,
+  "rank": 4,
+  "lr": 0.0001,
+  "dataset": "UIT-VSFC",
+  "dataset_revision": "c572aed01a811a1dbc68e9aed9f9e684980a10a2",
+  "labels": [
+    "negative",
+    "neutral",
+    "positive"
+  ],
+  "seed": 19,
+  "adapter_seed": 42,
+  "steps": 6,
+  "batch": 4,
+  "length": 48,
+  "validation_size": 8,
+  "graph": false,
+  "result": {
+    "batches_sha256": "639abf56bd3de9c97e85ead1d29013e9effdf1617e45571f101194f7b96470b9",
+    "validation": [
+      {
+        "step": 0,
+        "loss": 6.16600227355957,
+        "seconds": 2.912583800032735,
+        "accuracy": 0.875,
+        "macro_f1": 0.5555555555555555,
+        "f1": [
+          0.6666666666666666,
+          0.0,
+          1.0
+        ],
+        "confusion": [
+          [
+            1,
+            1,
+            0
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            6
+          ]
+        ]
+      },
+      {
+        "step": 3,
+        "loss": 6.014207363128662,
+        "seconds": 0.255104299983941,
+        "accuracy": 0.875,
+        "macro_f1": 0.5299145299145299,
+        "f1": [
+          0.6666666666666666,
+          0.0,
+          0.9230769230769231
+        ],
+        "confusion": [
+          [
+            1,
+            0,
+            1
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            6
+          ]
+        ]
+      },
+      {
+        "step": 6,
+        "loss": 5.511808633804321,
+        "seconds": 0.39069049997488037,
+        "accuracy": 0.875,
+        "macro_f1": 0.5299145299145299,
+        "f1": [
+          0.6666666666666666,
+          0.0,
+          0.9230769230769231
+        ],
+        "confusion": [
+          [
+            1,
+            0,
+            1
+          ],
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            6
+          ]
+        ]
+      }
+    ],
+    "seconds": [
+      28.205827500030864,
+      0.225618599972222,
+      0.22781800001394004,
+      0.22667110001202673,
+      0.22424459998728707,
+      0.29183439997723326
+    ],
+    "losses": [
+      6.327676773071289,
+      6.541769981384277,
+      7.088105201721191,
+      7.089435577392578,
+      6.940581321716309,
+      6.369864463806152
+    ],
+    "unsloth": "2026.12.11",
+    "torch": "2.11.0+cu128",
+    "peft": "0.22.0",
+    "transformers": "5.18.0",
+    "bitsandbytes": "0.51.0",
+    "projections": 252,
+    "initial_sha256": "8cc37ab9e4eebdd3ad24967bb1e2b5aaec76df0b05b964f63966cf5a107e0dd4",
+    "trainable": 921600,
+    "checkpointing": false,
+    "ready_s": 23.463789200002793,
+    "live_bytes": 6119731200,
+    "exit_code": 0,
+    "wall_s": 58.987118599994574,
+    "start_bytes": 2598772736,
+    "samples": 3310,
+    "dedicated_samples": 506,
+    "dedicated_peak_bytes": 3620655104,
+    "sampled_peak_delta_bytes": 3537793024,
+    "resident_delta_bytes": 3520958464,
+    "warm_tokens_s": 744.0721285431096,
+    "updates_s": 29.402014199993573,
+    "examples_s": 0.8162706077465007
+  }
+}

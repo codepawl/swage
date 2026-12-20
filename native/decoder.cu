@@ -9,6 +9,7 @@
 #include "flash.cuh"
 #include "flash_bf16.cuh"
 #include "projection.cuh"
+#include "nf4.cuh"
 #include "sdpa_select.cuh"
 
 namespace {
@@ -29,7 +30,7 @@ __global__ void cast_bf16(const float* x, BF* y, int n) {
 
 __global__ void gather_bf16(const int* ids, const BF* table, float* x, int n, int h) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) x[i] = __bfloat162float(table[size_t(ids[i / h])*h + i % h]);
+    if (i < n) x[i] = __bfloat162float(table[ids ? size_t(ids[i / h])*h + i % h : i]);
 }
 
 template<bool Max = false>
@@ -215,7 +216,14 @@ __global__ void cross_entropy(const float* logits, const int* labels, const int*
 
 // Operations record a static forward and reverse program. CUDA Graphs capture
 // the entire update after a real warm-up. Activations never cross into Python.
-struct Tensor { float *x, *g; int width; BF* low = nullptr; };
+struct Tensor {
+    float *x, *g;
+    int width;
+    BF* low = nullptr;
+    unsigned char* codes = nullptr;
+    float* absmax = nullptr;
+    bool host_table = false;
+};
 struct Param { Tensor tensor; int count; bool loaded; bool paired = false; };
 
 // Chunk allocation avoids one cudaMalloc per activation. Buffers stay put
@@ -249,7 +257,35 @@ struct Arena {
 
 };
 
+// Only explicit profiling steps insert events. Categories are exclusive,
+// including attention's layout transforms and the output head's GEMMs.
+struct StepTrace {
+    enum Kind { Other, Expand, Mixed, Adapter, Attention };
+    struct Stamp { cudaEvent_t event; Kind kind; };
+    std::vector<Stamp> stamps;
+    cudaStream_t stream;
+    explicit StepTrace(cudaStream_t s) : stream(s) {}
+    ~StepTrace() { for (auto x:stamps) if (x.event) cudaEventDestroy(x.event); }
+    void mark(Kind k) {
+        stamps.push_back({nullptr,k});
+        check(cudaEventCreate(&stamps.back().event));
+        check(cudaEventRecord(stamps.back().event,stream));
+    }
+    void finish(float* sums) {
+        mark(Other);
+        check(cudaEventSynchronize(stamps.back().event));
+        std::fill_n(sums,5,0.f);
+        for (size_t i=1;i<stamps.size();++i) {
+            float ms;
+            check(cudaEventElapsedTime(&ms,stamps[i-1].event,stamps[i].event));
+            sums[stamps[i-1].kind]+=ms;
+        }
+    }
+};
+
 struct Decoder {
+    StepTrace* trace=nullptr;
+    void mark(StepTrace::Kind k) { if (trace) trace->mark(k); }
     cudaStream_t stream = nullptr;
     cublasHandle_t blas = nullptr;
     cudaGraphExec_t graph = nullptr;
@@ -266,6 +302,26 @@ struct Decoder {
         return pair_space.p ? pair_space.p : sdpa.workspace();
     }
     Buffer<BF> frozen16, input16, weight16, dy16;
+    Buffer<unsigned char> codes;
+    Buffer<float> absmax;
+    bool four_bit=false;
+    // Untied, frozen embeddings need only the rows referenced by this batch.
+    // Stage them in the same BF16 buffer consumed before the first projection.
+    std::vector<uint16_t> host_table, embedding_rows;
+    // Use the existing streamed loss kernel for single-tile LoRA heads as
+    // well. It emits BF16 dY directly instead of allocating FP32 then casting.
+    bool compact_head() const { return rank && bf16; }
+    size_t logical_frozen=0, packed_count=0, dense_count=0;
+    int nf4_count=0;
+
+    BF* materialize(Tensor w,int n) {
+        if (!w.codes) return w.low;
+        mark(StepTrace::Expand);
+        nf4::expand<<<blocks(n/8),threads,0,stream>>>(reinterpret_cast<unsigned*>(w.codes),w.absmax,
+                                                     reinterpret_cast<uint4*>(weight16.p),n/8);
+        mark(StepTrace::Other);
+        return weight16.p;
+    }
     Buffer<float> carry, logit_grad;
     bool bf16, flash, checkpoint, qkv_bias;
     Tuning tuning;
@@ -337,15 +393,29 @@ struct Decoder {
         return {out.low ? nullptr : saved,carry.p,h,out.low};
     }
 
-    Tensor param(int out, int in, bool adapter=false, bool scale_vector=false) {
+    Tensor param(int out, int in, bool adapter=false, bool scale_vector=false, bool keep_dense=false) {
         bool train = !rank || adapter;
         size_t offset = train ? train_count : frozen_count;
         size_t n = size_t(out) * in;
         bool compact = !train && bf16;
-        size_t capacity = train ? trainable.capacity : (compact ? frozen16.capacity : base.capacity);
+        size_t capacity = train ? trainable.capacity : (compact ? logical_frozen : base.capacity);
         require(n < INT_MAX && n + offset <= capacity, "Unexpected parameter layout");
         Tensor w{nullptr, train ? derivative.p + offset : nullptr, out};
-        if (compact && !scale_vector) w.low = frozen16.p + offset;
+        if (compact && keep_dense && !offset && !host_table.empty()) {
+            require(host_table.size()==n,"Unexpected host embedding size");
+            w.host_table=true;
+        } else if (compact && !scale_vector && four_bit && !keep_dense) {
+            require(n%64==0 && n+packed_count<=absmax.capacity*64 && n<=weight16.capacity,
+                    "Invalid NF4 projection");
+            w.codes=codes.p+packed_count/2;
+            w.absmax=absmax.p+packed_count/64;
+            packed_count+=n;
+            ++nf4_count;
+        } else if (compact && !scale_vector) {
+            require(dense_count+n<=frozen16.capacity,"Invalid BF16 base size");
+            w.low=frozen16.p+dense_count;
+            dense_count+=n;
+        }
         else if (compact) w.x = scales.take(n); // RMSNorm scales stay in FP32.
         else w.x = (train ? trainable.p : base.p) + offset;
         params.push_back({w, int(n), false});
@@ -361,6 +431,7 @@ struct Decoder {
     // Column-major view of contiguous row-major matrices.
     void gemm(bool ta, bool tb, int a, int b, int k, float* x, float* y,
               float* z, bool accum=false, int count=1) {
+        if (flash) mark(StepTrace::Adapter);
         const float one = 1.f, beta = accum ? 1.f : 0.f;
         auto opx = ta ? CUBLAS_OP_T : CUBLAS_OP_N, opy = tb ? CUBLAS_OP_T : CUBLAS_OP_N;
         if (count == 1)
@@ -369,9 +440,16 @@ struct Decoder {
         else
             check(cublasSgemmStridedBatched(blas, opx, opy, a, b, k, &one, x, ta ? k : a,
                   a*k, y, tb ? b : k, b*k, &beta, z, a, a*b, count));
+        if (flash) mark(StepTrace::Other);
     }
 
     void mixed(bool ta, bool tb, int a, int b, int k, BF* x, BF* y, float* out, bool add=false) {
+        mark(StepTrace::Mixed);
+        mixed_impl(ta,tb,a,b,k,x,y,out,add);
+        mark(StepTrace::Other);
+    }
+
+    void mixed_impl(bool ta, bool tb, int a, int b, int k, BF* x, BF* y, float* out, bool add=false) {
         if (tuning.lt && b==rows && !tb && (uintptr_t(x) % 256)==0) {
             auto it = tuning.plans.find({ta,a,k});
             if (it != tuning.plans.end() && it->second.selected) {
@@ -401,15 +479,17 @@ struct Decoder {
         require(src && (src==dy16.p || largest<=size_t(rows)*ff),"Insufficient tuner storage");
         for (auto& p : params) {
             auto w = p.tensor;
-            if (p.paired || !w.low || (chunk < rows && w.width == vocab) || uintptr_t(w.low)%256) continue;
+            if (p.paired || (!w.low && !w.codes) || (chunk < rows && w.width == vocab) || uintptr_t(w.low)%256) continue;
             require(p.loaded,"Load weights before tuning");
             int a=p.count/w.width,b=w.width;
             if (a%8 || b%8) continue;
-            tuning.choose(true,b,rows,a,w.low,src,dst,stream,[&] {
-                mixed(true,false,b,rows,a,w.low,src,dst);
+            if (tuning.plans.count({true,b,a}) && tuning.plans.count({false,a,b})) continue;
+            BF* matrix=materialize(w,p.count);
+            tuning.choose(true,b,rows,a,matrix,src,dst,stream,[&] {
+                mixed(true,false,b,rows,a,matrix,src,dst);
             });
-            tuning.choose(false,a,rows,b,w.low,src,dst,stream,[&] {
-                mixed(false,false,a,rows,b,w.low,src,dst,true);
+            tuning.choose(false,a,rows,b,matrix,src,dst,stream,[&] {
+                mixed(false,false,a,rows,b,matrix,src,dst,true);
             });
         }
         int selected=0;
@@ -427,19 +507,19 @@ struct Decoder {
         Tensor y = dst.x ? dst : tmp(w.width);
         // Small trainable adapters stay FP32. All full-training matrices
         // retain FP32 master weights and reuse one BF16 conversion buffer.
-        if (w.low || (bf16 && !rank)) {
+        if (w.low || w.codes || (bf16 && !rank)) {
             int a = x.width, b = w.width;
             inputs().reserve(rows*a);
             dy16.reserve(rows*b);
-            if (!w.low) weight16.reserve(size_t(a)*b);
+            if (!w.low && !w.codes) weight16.reserve(size_t(a)*b);
             forward.emplace_back([=] {
-                auto weights = w.low ? w.low : cast(w.x,weight16.p,a*b);
+                auto weights = w.g ? cast(w.x,weight16.p,a*b) : materialize(w,a*b);
                 mixed(true,false,b,rows,a,weights,cast(x.x,inputs().p,rows*a),y.x);
             });
             backward.emplace_back([=] {
                 auto dy = cast(y.g,dy16.p,rows*b);
                 if (w.g) mixed(false,true,a,b,rows,cast(x.x,inputs().p,rows*a),dy,w.g);
-                auto weights = w.low ? w.low : cast(w.x,weight16.p,a*b);
+                auto weights = w.g ? cast(w.x,weight16.p,a*b) : materialize(w,a*b);
                 mixed(false,false,a,rows,b,weights,dy,x.g,accumulate);
             });
         } else {
@@ -560,9 +640,11 @@ struct Decoder {
                         q.low && !sdpa.plan ? reinterpret_cast<BF*>(grads.take(n/2)) : nullptr,time,heads/kv,groups};
         swage::IO io{q.low,k.low,val.low,context.x,p.x,context.g,q.g,k.g,val.g,p.g};
         forward.emplace_back([=] {
+            mark(StepTrace::Attention);
             if (sdpa.plan) {
                 sdpa.plan->run(io,false,attention_workspace());
                 layout<true><<<blocks(n),threads,0,stream>>>(y.x,(BF*)context.x,n,heads,heads,time,d,nullptr);
+                mark(StepTrace::Other);
                 return;
             }
             if (q.low) {
@@ -577,17 +659,21 @@ struct Decoder {
                 gemm(false,false,d,time,time,val.x,p.x,context.x,false,groups);
             }
             layout<true><<<blocks(n),threads,0,stream>>>(y.x,context.x,n,heads,heads,time,d,nullptr);
+            mark(StepTrace::Other);
         });
         backward.emplace_back([=] {
+            mark(StepTrace::Attention);
             if(sdpa.plan) {
                 layout<false><<<blocks(n),threads,0,stream>>>(y.g,(BF*)context.g,n,heads,heads,time,d,nullptr);
                 sdpa.plan->run(io,true,attention_workspace());
+                mark(StepTrace::Other);
                 return;
             }
             layout<false><<<blocks(n),threads,0,stream>>>(y.g,context.g,n,heads,heads,time,d,nullptr);
             if (q.low) {
                 if (d==64) tile::run<64>(data,stream,context.g);
                 else tile::run<128>(data,stream,context.g);
+                mark(StepTrace::Other);
                 return;
             }
             if (flash) {
@@ -615,7 +701,8 @@ struct Decoder {
         params.back().paired=true;
         auto up=param(ff,h);
         params.back().paired=true;
-        require(up.low==gate.low+size_t(ff)*h,"Noncontiguous gate projections");
+        require(four_bit ? up.codes==gate.codes+size_t(ff)*h/2 : up.low==gate.low+size_t(ff)*h,
+                "Noncontiguous gate projections");
         auto down=param(h,ff);
         // FP32 writes directly to the checkpoint. In compact mode the
         // skip kernel packs the projection result into the BF16 checkpoint.
@@ -638,18 +725,21 @@ struct Decoder {
         forward.emplace_back([=] {
             const float one=1,zero=0;
             auto x=inputs().p;
+            BF* weights=materialize(gate,2*ff*h);
+            mark(StepTrace::Mixed);
             check(cublasGemmEx(blas,CUBLAS_OP_T,CUBLAS_OP_N,2*ff,rows,h,&one,
-                gate.low,CUDA_R_16BF,h,x,CUDA_R_16BF,h,&zero,pair,CUDA_R_16BF,2*ff,
+                weights,CUDA_R_16BF,h,x,CUDA_R_16BF,h,&zero,pair,CUDA_R_16BF,2*ff,
                 CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
+            mark(StepTrace::Other);
             gated_pair<false><<<blocks(n),threads,0,stream>>>(pair,product,nullptr,ff,n);
-            mixed(true,false,h,rows,ff,down.low,product,output.x);
+            mixed(true,false,h,rows,ff,materialize(down,h*ff),product,output.x);
         });
         backward.emplace_back([=] {
-            mixed(false,false,ff,rows,h,down.low,cast(output.g,dy16.p,rows*h),grad);
+            mixed(false,false,ff,rows,h,materialize(down,h*ff),cast(output.g,dy16.p,rows*h),grad);
             // Each thread reads both values of its own pair before
             // replacing them with their two BF16 derivatives.
             gated_pair<true><<<blocks(n),threads,0,stream>>>(pair,pair,grad,ff,n);
-            mixed(false,false,h,rows,2*ff,gate.low,pair,input.g);
+            mixed(false,false,h,rows,2*ff,materialize(gate,2*ff*h),pair,input.g);
         });
         return output;
     }
@@ -697,10 +787,27 @@ struct Decoder {
             check(cudaGetDevice(&device));
             check(cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,device));
             require(major>=8,"BF16 requires compute capability 8.0 or later");
-            frozen16.reserve(frozen);
+            logical_frozen=frozen;
+            four_bit=shape[18]!=0;
+            if (four_bit) {
+                require(rank && flash && h%64==0 && int64_t(rows)*ff*2<INT_MAX &&
+                        int64_t(ff)*h*2<INT_MAX && int64_t(h)*h<INT_MAX,
+                        "NF4 needs BF16 Flash LoRA with aligned projections");
+                size_t total=size_t(depth)*h*(2*h+2*kv*d+3*ff);
+                require(total<=frozen,"NF4 projection count exceeds base");
+                codes.reserve(total/2);
+                absmax.reserve(total/64);
+                weight16.reserve(size_t(h)*std::max(h,2*ff));
+                if (shape[18]==2) {
+                    require(!tied,"Host embedding lookup needs an untied output head");
+                    host_table.resize(size_t(vocab)*h);
+                    embedding_rows.resize(size_t(rows)*h);
+                }
+                frozen16.reserve(size_t(vocab)*h*(tied || !host_table.empty() ? 1 : 2));
+            } else frozen16.reserve(frozen);
         } else base.reserve(frozen);
         carry.reserve(rows*h);
-        if (chunk==rows) logit_grad.reserve(chunk*vocab);
+        if (!compact_head()) logit_grad.reserve(chunk*vocab);
         trainable.reserve(train);
         derivative.reserve(train);
         m.reserve(train); v.reserve(train);
@@ -741,10 +848,13 @@ struct Decoder {
                 }
             }
         }
-        auto table=param(vocab,h);
+        auto table=param(vocab,h,false,false,true);
         Tensor input{values.take(rows*h),carry.p,h};
         int n=rows*h;
-        if (table.low) forward.emplace_back([=] {
+        if (table.host_table) forward.emplace_back([=] {
+            gather_bf16<<<blocks(n),threads,0,stream>>>(nullptr,dy16.p,input.x,n,h);
+        });
+        else if (table.low) forward.emplace_back([=] {
             gather_bf16<<<blocks(n),threads,0,stream>>>(tokens.p,table.low,input.x,n,h);
         });
         else forward.emplace_back([=] { embed<false><<<blocks(n),threads,0,stream>>>(tokens.p,table.x,input.x,n,h); });
@@ -759,8 +869,10 @@ struct Decoder {
             x=boundary(plus(mlp(norm(x,rank!=0,fused_mlp),i),x),begin,i,depth);
         }
         final_hidden=norm(x,rank!=0);
-        head_weight=tied ? table : param(vocab,h);
-        if (chunk < rows) {
+        head_weight=tied ? table : param(vocab,h,false,false,true);
+        require(!four_bit || (packed_count==codes.capacity*2 && dense_count==frozen16.capacity),
+                "Incomplete NF4 layout");
+        if (compact_head()) {
             dy16.reserve(chunk*vocab);
             logits={values.take(chunk*vocab),logit_grad.p,vocab};
         } else logits=linear(final_hidden,head_weight,false,{values.take(rows*vocab),logit_grad.p,vocab});
@@ -777,13 +889,13 @@ struct Decoder {
         // logits and dY buffers. Normalize once across all supervised tokens.
         for (int start=0; start<rows; start+=chunk) {
             int n=std::min(chunk,rows-start);
-            if (chunk < rows)
+            if (compact_head())
                 mixed(true,false,vocab,n,h,head_weight.low,
                       cast(final_hidden.x+start*h,inputs().p,n*h),logits.x);
             cross_entropy<<<n,threads,0,stream>>>(logits.x,tokens.p+rows+start,tokens.p+2*rows,vocab,
-                training ? logits.g : nullptr, training && chunk<rows ? dy16.p : nullptr,
+                training ? logits.g : nullptr, training && compact_head() ? dy16.p : nullptr,
                 loss.p+start,training && !start ? step.p : nullptr,scale.p,lr);
-            if (training && chunk < rows)
+            if (training && compact_head())
                 mixed(false,false,h,n,vocab,head_weight.low,dy16.p,final_hidden.g+start*h);
         }
         if (training) {
@@ -817,7 +929,13 @@ struct Decoder {
             require(x>=0 && x<vocab && (y==-100 || (y>=0 && y<vocab)), "Invalid token id");
         }
         check(cudaMemcpyAsync(tokens.p,input,(2*rows+1)*sizeof(int),cudaMemcpyHostToDevice,stream));
-        if (training && replay && updates) {
+        if (!host_table.empty()) {
+            for (int i=0;i<rows;++i)
+                std::memcpy(embedding_rows.data()+size_t(i)*h,host_table.data()+size_t(input[i])*h,h*sizeof(BF));
+            check(cudaMemcpyAsync(dy16.p,embedding_rows.data(),embedding_rows.size()*sizeof(BF),
+                                  cudaMemcpyHostToDevice,stream));
+        }
+        if (training && replay && updates && !trace) {
             if (!graph) {
                 auto begin=Clock::now();
                 capture_graph();
@@ -834,7 +952,7 @@ struct Decoder {
 };
 } // namespace
 
-API const char* lm_create_v6(void** out,const int* shape,size_t frozen,int train,const float* rotary,
+API const char* lm_create_v7(void** out,const int* shape,size_t frozen,int train,const float* rotary,
                           float eps,float lr,float wd,int graph,int start,void* library) {
     return guarded([&] {
         auto e=std::make_unique<Decoder>();
@@ -853,6 +971,37 @@ API const char* lm_tensor_v2(void* handle,int idx,void* data,int n,int read,int 
         } else {
             auto& p=e.params.at(idx);
             require(p.count==n && (!read || p.loaded), "Unexpected parameter size or missing weights");
+            if (p.tensor.host_table) {
+                require(bytes==sizeof(BF) && size_t(n)==e.host_table.size(),"Invalid host embedding transfer");
+                if (read) std::memcpy(data,e.host_table.data(),size_t(n)*bytes);
+                else {
+                    p.loaded=false;
+                    std::memcpy(e.host_table.data(),data,size_t(n)*bytes);
+                    for (auto v:e.host_table) require((v & 0x7f80)!=0x7f80,"Nonfinite host embedding");
+                    p.loaded=true;
+                }
+                return;
+            }
+            if (p.tensor.codes) {
+                require(bytes==sizeof(BF),"NF4 expects BF16 source tensors");
+                if (read) {
+                    auto ptr=e.materialize(p.tensor,n);
+                    check(cudaMemcpyAsync(data,ptr,size_t(n)*bytes,cudaMemcpyDeviceToHost,e.stream));
+                    check(cudaStreamSynchronize(e.stream));
+                } else {
+                    p.loaded=false;
+                    check(cudaMemsetAsync(e.tokens.p,0,sizeof(int),e.stream));
+                    check(cudaMemcpyAsync(e.weight16.p,data,size_t(n)*bytes,cudaMemcpyHostToDevice,e.stream));
+                    nf4::pack<<<blocks(n/2),threads,0,e.stream>>>(
+                        reinterpret_cast<__nv_bfloat162*>(e.weight16.p),p.tensor.codes,p.tensor.absmax,n/2,e.tokens.p);
+                    int invalid=0;
+                    check(cudaMemcpyAsync(&invalid,e.tokens.p,sizeof(int),cudaMemcpyDeviceToHost,e.stream));
+                    check(cudaStreamSynchronize(e.stream));
+                    require(!invalid,"Nonfinite NF4 input");
+                    p.loaded=true;
+                }
+                return;
+            }
             if (p.tensor.low) {
                 device=p.tensor.low;
                 element=sizeof(BF);
@@ -866,7 +1015,7 @@ API const char* lm_tensor_v2(void* handle,int idx,void* data,int n,int read,int 
     });
 }
 // The loader uploads frozen BF16 tensors in file order. Validate on the
-// device once, excluding the holes occupied by separate FP32 norm scales.
+// device once. Quantization already checked all NF4 inputs.
 API const char* lm_check_base(void* handle) {
     return guarded([&] {
         auto& e=*static_cast<Decoder*>(handle);
@@ -893,6 +1042,19 @@ API const char* lm_scores(void* handle,int start,int count,float* output) {
 API const char* lm_batch(void* handle,const int* input,int train,float* loss,float* last) {
     return guarded([&] { static_cast<Decoder*>(handle)->process(input,train,loss,last); });
 }
+API const char* lm_trace_step(void* handle,const int* input,float* loss,float* sums) {
+    return guarded([&] {
+        auto& e=*static_cast<Decoder*>(handle);
+        require(e.bf16 && e.flash && e.fused_mlp,"Step tracing requires BF16 Flash LoRA");
+        StepTrace trace(e.stream);
+        trace.mark(StepTrace::Other);
+        e.trace=&trace;
+        try { e.process(input,true,loss,nullptr); }
+        catch (...) { e.trace=nullptr; throw; }
+        e.trace=nullptr;
+        trace.finish(sums);
+    });
+}
 API void lm_memory(void* handle,size_t* sizes) {
     auto& e=*static_cast<Decoder*>(handle);
     sizes[0]=e.values.bytes();
@@ -906,7 +1068,11 @@ API void lm_memory(void* handle,size_t* sizes) {
     sizes[8]=e.host_bytes;
     sizes[9]=e.pair_space.capacity*sizeof(float);
     sizes[10]=e.boundaries.capacity*sizeof(float);
+    sizes[11]=e.codes.capacity;
+    sizes[12]=e.absmax.capacity*sizeof(float);
+    sizes[13]=e.weight16.capacity*sizeof(BF);
 }
+API int lm_nf4_count(void* handle) { return static_cast<Decoder*>(handle)->nf4_count; }
 API int lm_has_vendor() {
 #ifdef SWAGE_VENDOR
     return 1;

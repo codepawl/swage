@@ -166,20 +166,24 @@ def _cudnn():
 
 def _lib():
     lib = _library()
-    if not hasattr(lib, "lm_create_v6"):
+    if not hasattr(lib, "lm_create_v7"):
         raise RuntimeError("Rebuild Swage Native with native/build.ps1")
     p, i, f = ct.c_void_p, ct.c_int, ct.c_float
+    lib.lm_nf4_count.argtypes = [p]
+    lib.lm_nf4_count.restype = i
     lib.lm_memory.argtypes = [p, ct.POINTER(ct.c_size_t)]
     lib.lm_memory.restype = None
     lib.lm_has_vendor.argtypes = []
     lib.lm_has_vendor.restype = i
-    lib.lm_create_v6.argtypes = [ct.POINTER(p), p, ct.c_size_t, i, p, f, f, f, i, i, p]
+    lib.lm_create_v7.argtypes = [ct.POINTER(p), p, ct.c_size_t, i, p, f, f, f, i, i, p]
     lib.lm_sdpa.argtypes = [p, i, ct.POINTER(i), ct.POINTER(f), ct.POINTER(f),
                            ct.POINTER(ct.c_size_t), ct.POINTER(ct.c_size_t)]
     lib.lm_sdpa.restype = ct.c_char_p
     lib.lm_tensor_v2.argtypes = [p, i, p, i, i, i]
+    lib.lm_trace_step.argtypes = [p, p, p, p]
+    lib.lm_trace_step.restype = ct.c_char_p
     lib.lm_batch.argtypes = [p, p, i, p, p]
-    for fn in (lib.lm_create_v6, lib.lm_tensor_v2, lib.lm_batch):
+    for fn in (lib.lm_create_v7, lib.lm_tensor_v2, lib.lm_batch):
         fn.restype = ct.c_char_p
     lib.lm_profile.argtypes = [p, ct.POINTER(ct.c_double)]
     lib.lm_profile.restype = i
@@ -206,7 +210,8 @@ def validate_storage(storage, bf16, flash, rank, checkpoint, depth):
 class Decoder:
     def __init__(self, config, batch, length, *, rank=0, base=None, lr=1e-4, wd=0.01,
                  graph=True, seed=42, step=0, adapter=None, bf16=False, flash=False, checkpoint_blocks=False,
-                 backend="auto", workspace_mib=256, activation_storage="gpu", kernel_cache=None):
+                 backend="auto", workspace_mib=256, activation_storage="gpu", kernel_cache=None, nf4=False,
+                 host_embeddings=False):
         if backend not in BACKENDS or type(workspace_mib) is not int or not 0 <= workspace_mib < 2**31:
             raise ValueError("Invalid attention backend or workspace limit")
         if backend in ("cudnn", "cutlass") and not (bf16 and flash):
@@ -216,6 +221,12 @@ class Decoder:
         validate_storage(activation_storage, bf16, flash, rank, checkpoint_blocks, self._dims[-1])
         if flash and self._dims[2] // self._dims[3] not in ((64, 128) if bf16 else (64,)):
             raise ValueError("Flash attention requires head dimension 64 or BF16 with dimension 128")
+        self.nf4 = bool(nf4)
+        if nf4 and not (bf16 and flash and rank > 0 and self._dims[2] % 64 == 0):
+            raise ValueError("NF4 requires BF16 flash LoRA and a hidden size divisible by 64")
+        if host_embeddings and (not nf4 or config["tie_word_embeddings"]):
+            raise ValueError("Host embeddings require NF4 and an untied head")
+        quant_mode = 2 if host_embeddings else int(self.nf4)
         self._compact = bool(bf16 and rank)
         self._rows = batch * length
         self._vocab = config["vocab_size"]
@@ -254,21 +265,25 @@ class Decoder:
         identity = (ct.c_int * 9)()
         if kernel_cache is not None:
             _check(self._lib.lm_identity(identity))
-        self._cache = KernelCache(kernel_cache, list(identity), layout.tolist(), graph,
+        self._cache = KernelCache(kernel_cache, list(identity), layout.tolist() + [quant_mode], graph,
                                   [vendor, runtime[0].cudnnGetVersion() if runtime else 0], self._lib._name)
-        layout = np.append(layout, np.int32(self._cache.attention))
+        layout = np.append(layout, np.asarray([self._cache.attention, quant_mode], np.int32))
         self.projection_hits = 0
-        _check(self._lib.lm_create_v6(ct.byref(self._ptr), layout.ctypes.data, frozen, self.count,
+        _check(self._lib.lm_create_v7(ct.byref(self._ptr), layout.ctypes.data, frozen, self.count,
                                    rope.ctypes.data, config["rms_norm_eps"], lr, wd, graph, step,
                                    runtime[0]._handle if runtime else None))
         try:
             self.setup_s = perf_counter() - start
             self.attention = self._selection() if bf16 and flash else None
             fields = ("values", "recomputed", "scales", "grads", "dy16", "carry",
-                      "attention_scratch", "frozen16", "pinned_host", "pair_workspace", "boundaries")
+                      "attention_scratch", "frozen16", "pinned_host", "pair_workspace", "boundaries",
+                      "nf4_codes", "nf4_absmax", "weight16")
+            self.nf4_count = self._lib.lm_nf4_count(self._ptr)
             sizes = (ct.c_size_t * len(fields))()
             self._lib.lm_memory(self._ptr, sizes)
             self.buffer_bytes = dict(zip(fields, sizes))
+            if host_embeddings:
+                self.buffer_bytes["embedding_host"] = (self._vocab + self._rows)*self._dims[2]*2
             load = perf_counter()
             self._initialize(config, base, seed, adapter)
             self.load_s = perf_counter() - load
@@ -383,7 +398,10 @@ class Decoder:
         self._cache.save(self._winner, rows[:n.value].tolist())
         return selected.value
 
-    def run(self, tokens, targets, *, train=True, last_logits=False, score_slice=None):
+    def run(self, tokens, targets, *, train=True, last_logits=False, score_slice=None, trace=False):
+        """A traced update runs eagerly and returns (loss, CUDA milliseconds by category)."""
+        if trace and (not train or last_logits or score_slice is not None):
+            raise ValueError("Trace one training step without logits")
         x, y = np.asarray(tokens), np.asarray(targets)
         if (x.shape != self.dims[:2] or y.shape != x.shape or x.dtype.kind not in "iu"
                 or y.dtype.kind not in "iu" or x.min() < 0 or x.max() >= self._vocab
@@ -402,8 +420,12 @@ class Decoder:
         last = np.empty(self._vocab, np.float32) if last_logits else None
         handle = self._handle()
         try:
-            _check(self._lib.lm_batch(handle, buf.ctypes.data, train, self._loss.ctypes.data,
-                                      last.ctypes.data if last_logits else None))
+            if trace:
+                ms = np.empty(5, np.float32)
+                _check(self._lib.lm_trace_step(handle, buf.ctypes.data, self._loss.ctypes.data, ms.ctypes.data))
+            else:
+                _check(self._lib.lm_batch(handle, buf.ctypes.data, train, self._loss.ctypes.data,
+                                          last.ctypes.data if last_logits else None))
         except RuntimeError:
             self.close()
             raise
@@ -412,6 +434,8 @@ class Decoder:
         if not math.isfinite(loss):
             self.close()
             raise FloatingPointError("Nonfinite loss. Restore a checkpoint.")
+        if trace:
+            return loss, dict(zip(("other", "nf4_expand", "bf16_gemm", "adapter_gemm", "attention"), ms.tolist()))
         if score_slice is not None:
             scores = np.empty((self._rows, width), np.float32)
             _check(self._lib.lm_scores(handle, start, width, scores.ctypes.data))

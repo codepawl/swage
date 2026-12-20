@@ -78,7 +78,7 @@ class Feedback:
             raise ValueError("Not enough distinct prompts")
 
         self.train = groups("train", args.steps)
-        self.valid = groups("valid", 256 // args.batch)
+        self.valid = groups("valid", getattr(args, "validation_size", 256) // args.batch)
         self.steps = {0, args.steps//2, args.steps}
         self.history = []
         self.digest = hashlib.sha256()

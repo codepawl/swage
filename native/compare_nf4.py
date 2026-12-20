@@ -1,0 +1,237 @@
+"""Matched NF4 Q/V fine-tuning on UIT-VSFC. Windows, single GPU, isolated workers."""
+import argparse
+from hashlib import sha256
+from importlib import metadata, util
+import json
+import os
+from pathlib import Path
+import sys
+from time import perf_counter
+import traceback
+
+import numpy as np
+from compare_sdpa import Monitor, run
+from decoder import BACKENDS, Decoder, initial, read_config, shape, specs
+from quality import Feedback, LABELS, REVISION
+
+
+class Capacity:
+    """Random next-token batches for memory and speed only. No quality claims."""
+
+    def __init__(self, args, config):
+        self.digest = sha256()
+        self.steps = {args.steps}
+        self.train, self.history = [], []
+        rng = np.random.default_rng(19)
+        for i in range(args.steps):
+            ids = rng.integers(0, config["vocab_size"], (1, args.length+1), dtype=np.int64)
+            x, y = ids[:, :-1].copy(), ids[:, 1:].copy()
+            y[:, :i % 4] = -100
+            self.train.append((x, y))
+            self.digest.update(x.tobytes())
+            self.digest.update(y.tobytes())
+
+    def evaluate(self, *args):
+        pass
+
+
+def reference(args, engine, config, row):
+    if engine == "unsloth":
+        triton = util.find_spec("triton")
+        if triton and triton.origin:
+            cc = Path(triton.origin).parent / "runtime/tcc/tcc.exe"
+            if cc.is_file():
+                os.environ.setdefault("CC", str(cc))
+        os.environ.setdefault("UNSLOTH_DISABLE_STATISTICS", "1")
+        os.environ.setdefault("UNSLOTH_LORA_BASE_INT8_FROM_4BIT", "0")
+        os.environ.setdefault("UNSLOTH_COMPILE_LOCATION", str(Path(__file__).resolve().parents[1]/"build/unsloth_cache"))
+        from unsloth import FastLanguageModel
+        row["unsloth"] = metadata.version("unsloth")
+    import torch
+    import bitsandbytes as bnb
+    import transformers
+    import peft
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.manual_seed(42)
+    quant = transformers.BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_compute_dtype=torch.bfloat16,
+                                            bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=False)
+    opts = dict(local_files_only=True, dtype=torch.bfloat16, device_map={"": 0}, quantization_config=quant)
+    adapter = dict(r=4, lora_alpha=4, lora_dropout=0.0, bias="none", target_modules=["q_proj", "v_proj"])
+    if engine == "unsloth":
+        model, _ = FastLanguageModel.from_pretrained(
+            model_name=str(args.base.resolve()), use_exact_model_name=True, load_in_4bit=True,
+            max_seq_length=max(512, args.length), use_gradient_checkpointing=args.capacity, **opts)
+        model = FastLanguageModel.get_peft_model(model, **adapter, use_gradient_checkpointing=args.capacity,
+                                                  random_state=42)
+    else:
+        model = transformers.AutoModelForCausalLM.from_pretrained(args.base, attn_implementation="sdpa", **opts)
+        model.requires_grad_(False)
+        model = peft.get_peft_model(model, peft.LoraConfig(task_type="CAUSAL_LM", **adapter))
+    if args.capacity and engine == "torch":
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False,
+                                                                          "preserve_rng_state": False})
+    model.config.use_cache = False
+    model.train()
+    if bool(model.is_gradient_checkpointing) != args.capacity:
+        raise ValueError("Gradient checkpointing differs from the requested workload")
+    quantized = [m.weight.quant_state for m in model.modules() if isinstance(m, bnb.nn.Linear4bit)]
+    if (len(quantized) != 7*config["num_hidden_layers"]
+            or any(q.quant_type != "nf4" or q.blocksize != 64 or q.nested for q in quantized)):
+        raise ValueError(f"Expected seven NF4-64 projections per layer without nested scales, saw {len(quantized)}")
+    params = {k: p for k, p in model.named_parameters() if p.requires_grad}
+    rng, digest = np.random.default_rng(42), sha256()
+    for key, size in specs(shape(config, args.batch, args.length, 4)):
+        if ".lora_" in key:
+            p = params["base_model.model." + key.replace(".weight", ".default.weight")]
+            values = initial(key, size, rng, 0.02)
+            p.data.copy_(torch.from_numpy(values))
+            digest.update(p.detach().cpu().numpy().tobytes())
+    if (len(params) != 4*config["num_hidden_layers"] or any(p.dtype != torch.float32 for p in params.values())
+            or any(p.device.type != "cuda" for p in model.parameters())):
+        raise ValueError("Expected FP32 adapters and all model parameters on CUDA")
+    row.update(torch=str(torch.__version__), peft=peft.__version__, transformers=transformers.__version__,
+               bitsandbytes=bnb.__version__, projections=len(quantized), initial_sha256=digest.hexdigest(),
+               trainable=sum(p.numel() for p in params.values()), checkpointing=model.is_gradient_checkpointing)
+    opt = torch.optim.AdamW(params.values(), lr=1.e-4, weight_decay=0.01, fused=True)
+    lm = model.get_base_model()
+
+    def update(a, b):
+        opt.zero_grad(set_to_none=True)
+        ids = torch.from_numpy(a).cuda()
+        labels = torch.from_numpy(b).cuda().flatten()
+        h = lm.model(input_ids=ids, use_cache=False).last_hidden_state
+        if args.capacity:
+            # Same 256-position head tiles and global supervised-token mean as Swage.
+            total = (labels != -100).sum()
+            grad = torch.empty_like(h)
+            loss = h.new_zeros((), dtype=torch.float32)
+            for start in range(0, h.size(1), 256):
+                ix = slice(start, start + 256)
+                part = h[:, ix].detach().requires_grad_(True)
+                scores = lm.lm_head(part).float().flatten(0, 1)
+                value = torch.nn.functional.cross_entropy(scores, labels[ix], reduction="sum") / total
+                value.backward()
+                grad[:, ix].copy_(part.grad)
+                loss.add_(value.detach())
+                del scores, value
+            h.backward(grad)
+            opt.step()
+            return loss.item()
+        logits = lm.lm_head(h).float().flatten(0, 1)
+        loss = torch.nn.functional.cross_entropy(logits, labels)
+        loss.backward()
+        opt.step()
+        return loss.item()
+
+    torch.cuda.synchronize()
+    return model, update, torch
+
+
+def worker(args, engine, pipe, started):
+    row = {}
+    try:
+        config = read_config(args.base)
+        monitor = Monitor()
+        data = Capacity(args, config) if args.capacity else Feedback(args)
+        if args.steps >= 256:
+            data.steps.update(range(256, args.steps, 256))
+        row.update(batches_sha256=data.digest.hexdigest(), validation=data.history, seconds=[], losses=[])
+        if engine == "swage":
+            torch = None
+            model = Decoder(config, args.batch, args.length, rank=4, bf16=True, flash=True,
+                            nf4=True, base=args.base, graph=args.graph, kernel_cache=args.kernel_cache,
+                            host_embeddings=args.host_embeddings, backend=args.backend,
+                            checkpoint_blocks=args.capacity, activation_storage="bf16" if args.capacity else "gpu")
+            update = model.run
+            begin = perf_counter()
+            plans = 0 if args.no_tune else model.tune()
+            row["tuning_s"] = perf_counter()-begin
+            digest = sha256()
+            for k in model.names:
+                digest.update(model.read(k).tobytes())
+            row.update(activation_storage="bf16" if args.capacity else "gpu", buffer_bytes=model.buffer_bytes, plans=plans,
+                       attention=model.attention, checkpointing=args.capacity,
+                       initial_sha256=digest.hexdigest(), trainable=model.count,
+                       projections=model.nf4_count, torch_imported="torch" in sys.modules)
+        else:
+            model, update, torch = reference(args, engine, config, row)
+        row["ready_s"] = perf_counter()-started
+        data.evaluate(model, 0, torch)
+        for step, (x, y) in enumerate(data.train, 1):
+            begin = perf_counter()
+            if args.trace and step == args.steps:
+                value, row["last_update_ms"] = update(x, y, trace=True)
+            else:
+                value = update(x, y)
+            row["seconds"].append(perf_counter()-begin)
+            if not np.isfinite(value):
+                raise FloatingPointError(f"Nonfinite training loss at {step}")
+            row["losses"].append(value)
+            data.evaluate(model, step, torch)
+            if step % 32 == 0 or step in data.steps:
+                print(engine, step, round(value, 5), round(data.history[-1]["macro_f1"], 5) if data.history else "", flush=True)
+        row["live_bytes"] = monitor.used()
+        if torch is None:
+            row["profile"] = model.profile
+            model.close()
+        pipe.send(row)
+    except Exception:
+        row["error"] = traceback.format_exc()
+        pipe.send(row)
+    finally:
+        pipe.close()
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("base", type=Path)
+    p.add_argument("vsfc", type=Path)
+    p.add_argument("output", type=Path)
+    p.add_argument("--base-revision", required=True)
+    p.add_argument("--engine", choices=["swage", "torch", "unsloth"], required=True)
+    p.add_argument("--steps", type=int, default=1024)
+    p.add_argument("--length", type=int, default=48)
+    p.add_argument("--batch", type=int, default=4)
+    p.add_argument("--validation-size", type=int, default=256)
+    p.add_argument("--kernel-cache", type=Path)
+    p.add_argument("--no-tune", action="store_true", help="Skip Swage projection tuning for an ablation")
+    p.add_argument("--backend", choices=BACKENDS, default="auto", help="Pin Swage attention for an ablation")
+    p.add_argument("--host-embeddings", action="store_true", help="Run the native embedding offload ablation")
+    p.add_argument("--capacity", action="store_true", help="Use batch one, checkpoints and random data. Pass - for vsfc")
+    p.add_argument("--trace", action="store_true", help="Instrument the final eager Swage update with CUDA events")
+    p.add_argument("--graph", action="store_true", help="Enable Swage CUDA graph replay for a separate ablation")
+    args = p.parse_args()
+    if args.capacity:
+        args.batch = 1
+        args.validation_size = 0
+        if args.length <= 256:
+            p.error("Capacity runs require more than 256 positions")
+    if (args.output.exists() or args.steps < 5 or min(args.length, args.batch) < 1
+            or (not args.capacity and (args.validation_size < 1 or args.validation_size % args.batch
+                                       or args.batch*args.length > 256))
+            or ((args.graph or args.trace or args.host_embeddings or args.no_tune or args.backend != "auto") and args.engine != "swage") or (args.trace and args.graph)):
+        p.error("Use a new path, at least five updates, full validation batches and at most 256 positions")
+    monitor = Monitor()
+    row = run(args, args.engine, monitor, target=worker)
+    report = dict(model=args.base.name, base_revision=args.base_revision, gpu=monitor.name, engine=args.engine,
+                  quantization="NF4", block_size=64, double_quant=False, bf16=True, rank=4, lr=1.e-4,
+                  dataset="UIT-VSFC", dataset_revision=REVISION, labels=LABELS, seed=19, adapter_seed=42,
+                  steps=args.steps, batch=args.batch, length=args.length, validation_size=args.validation_size,
+                  graph=args.graph, result=row)
+    if args.no_tune:
+        report["no_tune"] = True
+    if args.backend != "auto":
+        report["requested_backend"] = args.backend
+    if args.host_embeddings:
+        report["host_embeddings"] = True
+    if args.capacity:
+        report.update(dataset="random", dataset_revision=None, labels=None, checkpoint_blocks=True, head_chunk=256)
+    if "error" not in row:
+        row["examples_s"] = args.batch*args.steps/row["updates_s"]
+    args.output.write_text(json.dumps(report, indent=2, allow_nan=False)+"\n", encoding="utf8")
+    if "error" in row:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

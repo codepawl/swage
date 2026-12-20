@@ -1,0 +1,117 @@
+{
+  "model": "Qwen2.5-7B",
+  "base_revision": "d149729398750b98c0af14eb82c78cfe92750796",
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "engine": "swage",
+  "quantization": "NF4",
+  "block_size": 64,
+  "double_quant": false,
+  "bf16": true,
+  "rank": 4,
+  "lr": 0.0001,
+  "dataset": "random",
+  "dataset_revision": null,
+  "labels": null,
+  "seed": 19,
+  "adapter_seed": 42,
+  "steps": 7,
+  "batch": 1,
+  "length": 2048,
+  "validation_size": 0,
+  "graph": false,
+  "result": {
+    "batches_sha256": "966b65ff02214b68afb28c56d1e28a3f0a2048a0ae81f656a2f18f09dbd51c8b",
+    "validation": [],
+    "seconds": [
+      8.518869300023653,
+      8.408170100010466,
+      7.559134700044524,
+      7.746654199960176,
+      8.145097900007386,
+      7.7024627000209875,
+      7.690828500024509
+    ],
+    "losses": [
+      13.666760940803215,
+      13.60721053597283,
+      13.540578988290601,
+      13.53949581719844,
+      13.526943065226078,
+      13.478337160249309,
+      13.601670560482544
+    ],
+    "tuning_s": 14.601289299956989,
+    "activation_storage": "bf16",
+    "buffer_bytes": {
+      "values": 185073664,
+      "recomputed": 100663296,
+      "scales": 4194304,
+      "grads": 213909504,
+      "dy16": 77856768,
+      "carry": 29360128,
+      "attention_scratch": 0,
+      "frozen16": 2179989504,
+      "pinned_host": 0,
+      "pair_workspace": 155189248,
+      "boundaries": 411041792,
+      "nf4_codes": 3262644224,
+      "nf4_absmax": 407830528,
+      "weight16": 271581184
+    },
+    "plans": 5,
+    "attention": {
+      "selected": "cudnn",
+      "candidates": {
+        "native": {
+          "ms": 18.63884735107422,
+          "workspace_bytes": 0,
+          "version": null,
+          "relative_l2": 0.0,
+          "skipped": null
+        },
+        "cudnn": {
+          "ms": 7.176191806793213,
+          "workspace_bytes": 88309888,
+          "version": 92900,
+          "relative_l2": 0.0026830905117094517,
+          "skipped": null
+        },
+        "cutlass": {
+          "ms": 23.231487274169922,
+          "workspace_bytes": 117469184,
+          "version": 490,
+          "relative_l2": 0.0035209618508815765,
+          "skipped": null
+        }
+      }
+    },
+    "checkpointing": true,
+    "initial_sha256": "cd108a3480071ca8069f1e94ea7fc3d3e56be70d6b09f291fcbdb6c9ecf297e3",
+    "trainable": 1261568,
+    "projections": 196,
+    "torch_imported": false,
+    "ready_s": 57.81475950003369,
+    "live_bytes": 10666696704,
+    "profile": {
+      "selection_s": 0.6356058,
+      "capture_s": 0.0,
+      "cache": "disabled",
+      "attention_reused": false,
+      "projections_reused": 0,
+      "weights_s": 41.45545199996559
+    },
+    "exit_code": 0,
+    "wall_s": 113.97682040004293,
+    "start_bytes": 2533666816,
+    "samples": 4729,
+    "dedicated_samples": 856,
+    "dedicated_peak_bytes": 7471054848,
+    "sampled_peak_delta_bytes": 9623732224,
+    "resident_delta_bytes": 8133029888,
+    "warm_tokens_s": 265.88898638800543,
+    "updates_s": 55.7712174000917,
+    "examples_s": 0.12551277031991936
+  },
+  "checkpoint_blocks": true,
+  "head_chunk": 256
+}

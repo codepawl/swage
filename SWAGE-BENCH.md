@@ -1,6 +1,98 @@
 # Swage benchmark
 
-Measured on 2026-12-19 on one Windows desktop with an RTX 3060. The measurements cover language model updates, native classifier epochs and low-level PyTorch training loops. They do not estimate time to useful accuracy, full data loading, inference or distributed training.
+Measured on 2026-12-19 and 2026-12-20 on one Windows desktop with an RTX 3060. These measurements cover language model updates, native classifier epochs and low-level training loops. They exclude inference and distributed training.
+
+## Native 4-bit QLoRA
+
+On one 12 GB RTX 3060, Swage trained [Qwen2.5-7B](https://huggingface.co/Qwen/Qwen2.5-7B/tree/d149729398750b98c0af14eb82c78cfe92750796) without PyTorch. It finished 1,024 updates with a sampled peak of 6.972 GiB. PyTorch used 7.333 GiB and Unsloth used 6.864 GiB. Swage had the lowest final validation loss and the slowest average update rate.
+
+[Train an adapter](native/LLM.md#native-4-bit-qlora) | [Run the comparison](native/LLM.md#compare-nf4-engines) | [Validate saved results](native/report_nf4.py)
+
+### What we compared
+
+Each engine quantized the same 196 frozen projections to NF4 with one FP32 scale per 64 values and no nested quantization. Embeddings and the output head stayed on the GPU in BF16. All three trained 1,261,568 FP32 adapter parameters on Q and V. We set rank and alpha to four and disabled dropout. AdamW used a learning rate of 0.0001 and weight decay of 0.01. The [reporter](native/report_nf4.py) checks the SHA-256 digests of initial adapter weights and all input and label batches, including validation.
+
+* Swage packed the weights during loading. The [native CUDA kernels](native/nf4.cuh) expand each active projection into reusable BF16 storage for cuBLAS. Gate and up share one expansion and GEMM. A [synthetic check](results/swage-nf4-parity.json) matched bitsandbytes on all 3,014,656 reconstructed BF16 values from seven projections.
+* PyTorch 2.11.0+cu128 used Transformers 5.18.0, PEFT 0.22.0, [bitsandbytes](https://huggingface.co/docs/bitsandbytes/en/reference/nn/linear4bit) 0.51.0 and SDPA. We used fused AdamW.
+* [Unsloth](https://github.com/unslothai/unsloth) 2026.12.11 applied its QKV patches to 28 layers and compiled each Qwen2 block as a region. It used PyTorch attention because xFormers failed to load and FlashAttention 2 was unavailable. A [3B compatibility check](results/swage-nf4-unsloth-check.json) used just eight validation prompts.
+
+The [benchmark](native/compare_nf4.py) calls the decoder, output head, full-vocabulary loss, backward and optimizer directly. The Python controls share an outer update loop. No worker uses explicit CUDA Graph capture for the matched comparisons.
+
+We launched each engine in a separate process. Windows per-process counters sampled dedicated GPU memory about every 100 ms. They can miss brief peaks. The raw files also record device-wide deltas, which include other desktop applications.
+
+### After 1,024 updates
+
+The [UIT-VSFC](https://huggingface.co/datasets/ura-hcmut/UIT-VSFC/tree/c572aed01a811a1dbc68e9aed9f9e684980a10a2) workload used 4,096 distinct Vietnamese training prompts, four per batch. Of the 48 padded positions per prompt, one predicted the sentiment digit. We disabled block checkpointing. Validation covered the same 256 held-out prompts five times. Classification compares the three digit logits.
+
+Mean speed counts all 196,608 padded training positions over all updates. Warm speed uses the median step time after four updates. Ready covers launch through model preparation. Wall time includes startup, validation and shutdown. Each engine ran once on a shared desktop with fluctuating load. The ranking can change on an idle GPU.
+
+| Engine and raw data | Ready s | Updates s | Wall s | Mean tok/s | Warm tok/s | Examples/s | Peak GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Swage](results/swage-nf4-7b-swage.json) | 49.40 | 735.47 | 868.70 | 267.32 | 389.60 | 5.57 | 6.972 |
+| [PyTorch](results/swage-nf4-7b-torch.json) | 29.03 | 542.40 | 651.80 | 362.48 | 426.54 | 7.55 | 7.333 |
+| [Unsloth](results/swage-nf4-7b-unsloth.json) | 67.13 | 660.25 | 879.18 | 297.78 | 425.74 | 6.20 | 6.864 |
+
+PyTorch finished first. Swage spent 43.61 seconds loading and quantizing weights. Unsloth spent 19.62 seconds in its first training update. Including validation and startup, Swage finished 10.48 seconds before Unsloth.
+
+| Engine | Macro F1 at 0 | 256 | 512 | 768 | 1,024 | Final correct | Final accuracy | Final loss |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Swage | 0.26970 | 0.62215 | 0.68558 | 0.73292 | 0.68776 | 238 | 92.97% | 0.23913 |
+| PyTorch | 0.26920 | 0.62453 | 0.68531 | 0.79560 | 0.63105 | 237 | 92.58% | 0.24283 |
+| Unsloth | 0.25940 | 0.62723 | 0.68531 | 0.73292 | 0.68776 | 238 | 92.97% | 0.24301 |
+
+All three reached their highest sampled macro F1 at step 768. PyTorch classified four of ten neutral examples correctly there. Swage and Unsloth each classified two correctly. At step 1,024 Swage and Unsloth had identical confusion matrices with only one correct neutral prediction. PyTorch missed all ten. One neutral prediction accounts for the entire gap in final accuracy.
+
+The small validation set, single seed, differing initial logits and one-token sentiment task limit what this says about model quality. The results do not establish an advantage on chat, reasoning or long-context convergence.
+
+### Longer sequences on the same 7B model
+
+Each worker trained seven steps on random next-token inputs at batch one, using block checkpointing and a 256-position tiled output head. Swage used BF16 residual checkpoints. Warm speed uses the last three steps. These short runs measure capacity and speed. Only the sentiment runs above measure held-out quality.
+
+| Length | Engine and raw data | Mean tok/s | Warm tok/s | Peak GiB | Updates s |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 2,048 | [Swage, first session](results/swage-nf4-7b-2048-swage.json) | 257.05 | 265.89 | 6.958 | 55.77 |
+| 2,048 | [Swage, repeat](results/swage-nf4-7b-2048-swage-repeat.json) | 515.28 | 523.91 | 6.958 | 27.82 |
+| 2,048 | [PyTorch](results/swage-nf4-7b-2048-torch.json) | 343.04 | 349.90 | 8.622 | 41.79 |
+| 2,048 | [Unsloth](results/swage-nf4-7b-2048-unsloth.json) | 268.90 | 531.21 | 7.263 | 53.31 |
+| 4,096 | [Swage](results/swage-nf4-7b-4096-swage.json) | 501.20 | 502.03 | 7.831 | 57.21 |
+| 4,096 | [PyTorch](results/swage-nf4-7b-4096-torch.json) | 129.88 | 138.31 | 11.722 | 220.75 |
+| 4,096 | [Unsloth](results/swage-nf4-7b-4096-unsloth.json) | 434.37 | 512.86 | 8.071 | 66.01 |
+| 8,192 | [Swage only](results/swage-nf4-7b-8192-swage.json) | 353.19 | 354.13 | 9.772 | 162.36 |
+
+The first 2K Swage run used the busier desktop session from the 1,024-step experiments. We repeated it in the next session immediately after PyTorch. Both measurements used identical input and adapter hashes. Peak memory stayed constant while update time nearly halved. Unsloth's first 2K step took 30.20 seconds, which explains the difference between its mean and warm speeds.
+
+PyTorch completed 4K under memory pressure. A [separate Windows sample](results/swage-nf4-7b-4096-torch-memory.json) recorded 11.32 GiB of dedicated and 3.68 GiB of shared GPU memory in that worker at the same instant. Its speed here can differ substantially on a larger GPU.
+
+At 8K, Swage completed all seven steps using native attention with both the embeddings and activation checkpoints on the GPU. We ran only Swage at this length. This result establishes feasibility on the test card.
+
+### Timing repeats and memory changes
+
+We repeated the first 32 training batches on the quieter desktop with eight validation prompts. Swage selected cuDNN in this run and its built-in attention in the long run. Changes in load and kernel selection prevent us from attributing the timing difference to a single cause.
+
+| Engine | Mean tok/s | Warm tok/s | Peak GiB |
+| --- | ---: | ---: | ---: |
+| [Swage](results/swage-nf4-7b-short-swage.json) | 472.17 | 471.81 | 6.976 |
+| [PyTorch](results/swage-nf4-7b-short-torch.json) | 442.32 | 442.43 | 7.333 |
+| [Unsloth](results/swage-nf4-7b-short-unsloth.json) | 422.20 | 475.11 | 6.864 |
+
+The eight-step trials below compare Swage configurations. In automatic mode the [older build](results/swage-nf4-7b-before.json) selected native attention. The [compact output gradient](results/swage-nf4-7b-head.json), [host input embeddings](results/swage-nf4-7b-host.json) and [graph replay](results/swage-nf4-7b-graph.json) runs selected cuDNN. To isolate the changes we also ran with `--backend native --no-tune`. Each row below uses the same batches.
+
+| Change | Warm tok/s | Peak GiB | Eight updates s |
+| --- | ---: | ---: | ---: |
+| [Separate gradient cast, earlier build](results/swage-nf4-7b-fixed-before.json) | 460.72 | 6.968 | 3.336 |
+| [BF16 gradient from cross entropy](results/swage-nf4-7b-fixed-head.json) | 453.38 | 6.858 | 3.379 |
+| [BF16 gradient and host embeddings](results/swage-nf4-7b-fixed-host.json) | 466.34 | 5.843 | 3.292 |
+| [BF16 gradient and graph replay](results/swage-nf4-7b-fixed-graph.json) | 470.09 | 6.905 | 3.303 |
+
+All four fixed configurations produced the same eight training losses. The fused gradient reduced the sampled peak by 112 MiB but took slightly longer. Holding the input table in host memory reduced peak VRAM by another 1.016 GiB. It used 1,091,371,008 bytes of host storage for weights and staging. These single short runs cannot establish a consistent speed gain.
+
+We also instrumented one eager update with CUDA events. [The first trace](results/swage-nf4-7b-trace.json) took 2,154 ms under desktop load. In [the quieter repeat](results/swage-nf4-7b-trace-repeat.json), BF16 matrix products took 278.12 ms and NF4 expansion took 121.59 ms out of 439.37 ms. Attention took 6.54 ms. For this short sequence the next optimization candidate is decoding packed weights inside the matrix multiplication kernel. Both traces include profiling overhead.
+
+### Save, resume and reload
+
+We used the [CLI example](native/LLM.md#native-4-bit-qlora) on 12 uppercase prompts and four validation prompts. [The two-epoch test](results/swage-nf4-7b-export.json) restored weights, AdamW moments and the step counter. Resuming at step six reproduced validation loss 0.128151763266942 and reused six projection choices. The final training-time validation loss was 0.0496733.
+
+The exported adapter contained 5,060,984 bytes of weights and metadata in a safetensors file. Fresh native evaluation gave 0.0495137. Transformers, PEFT and bitsandbytes gave 0.0521179 on the same 12 target tokens. The absolute difference was 0.0026041. This checks interoperability on a tiny task.
 
 ## Startup and validation
 

@@ -153,7 +153,7 @@ def worker(args, backend, pipe, start_time):
         pipe.close()
 
 
-def run(args, backend, monitor):
+def run(args, backend, monitor, target=worker):
     # Keep the sampler outside the training process. Each new interpreter
     # gets a clean CUDA context and its own set of cuDNN DLLs.
     ctx = mp.get_context("spawn")
@@ -163,7 +163,7 @@ def run(args, backend, monitor):
     sleep(0.5)
     before = peak = monitor.used()
     start = perf_counter()
-    process = ctx.Process(target=worker, args=(args, backend, send, start))
+    process = ctx.Process(target=target, args=(args, backend, send, start))
     process.start()
     send.close()
     samples = 0

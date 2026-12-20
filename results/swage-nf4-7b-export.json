@@ -1,0 +1,300 @@
+{
+  "model": "Qwen2.5-7B",
+  "revision": "d149729398750b98c0af14eb82c78cfe92750796",
+  "rank": 4,
+  "batch": 2,
+  "length": 512,
+  "seed": 42,
+  "lr": 0.0001,
+  "checkpoint_blocks": true,
+  "dataset": "lm_example uppercase",
+  "train": 12,
+  "valid": 4,
+  "fit": [
+    {
+      "attention": {
+        "selected": "cudnn",
+        "candidates": {
+          "native": {
+            "ms": 2.9089601039886475,
+            "workspace_bytes": 0,
+            "version": null,
+            "relative_l2": 0.0,
+            "skipped": null
+          },
+          "cudnn": {
+            "ms": 1.334272027015686,
+            "workspace_bytes": 44155008,
+            "version": 92900,
+            "relative_l2": 0.0025071469135582447,
+            "skipped": null
+          },
+          "cutlass": {
+            "ms": 3.0208001136779785,
+            "workspace_bytes": 58734592,
+            "version": 490,
+            "relative_l2": 0.0032042802777141333,
+            "skipped": null
+          }
+        }
+      },
+      "setup_s": 0.41498729999989337,
+      "profile": {
+        "selection_s": 0.1323806,
+        "capture_s": 0.0,
+        "cache": "miss",
+        "attention_reused": false,
+        "projections_reused": 0,
+        "weights_s": 4.671398599999975
+      },
+      "activation_storage": "gpu",
+      "buffer_bytes": {
+        "values": 170393600,
+        "recomputed": 52428800,
+        "scales": 4194304,
+        "grads": 106954752,
+        "dy16": 77856768,
+        "carry": 14680064,
+        "attention_scratch": 0,
+        "frozen16": 2179989504,
+        "pinned_host": 0,
+        "pair_workspace": 77594624,
+        "boundaries": 411041792,
+        "nf4_codes": 3262644224,
+        "nf4_absmax": 407830528,
+        "weight16": 271581184
+      }
+    },
+    {
+      "selected_plans": 4,
+      "tuning_seconds": 1.3493765000000622,
+      "profile": {
+        "selection_s": 0.1323806,
+        "capture_s": 0.0,
+        "cache": "miss",
+        "attention_reused": false,
+        "projections_reused": 0,
+        "weights_s": 4.671398599999975
+      }
+    },
+    {
+      "step": 0,
+      "trainable": 1261568,
+      "initial_valid_loss": 0.22580300475480422
+    },
+    {
+      "epoch": 1,
+      "step": 6,
+      "train_loss": 0.30143902524974286,
+      "valid_loss": 0.128151763266942,
+      "best_loss": 0.128151763266942,
+      "nf4": true,
+      "nf4_count": 196,
+      "host_embeddings": false,
+      "bf16": true,
+      "flash": true,
+      "tune": true,
+      "attention": {
+        "selected": "cudnn",
+        "candidates": {
+          "native": {
+            "ms": 2.9089601039886475,
+            "workspace_bytes": 0,
+            "version": null,
+            "relative_l2": 0.0,
+            "skipped": null
+          },
+          "cudnn": {
+            "ms": 1.334272027015686,
+            "workspace_bytes": 44155008,
+            "version": 92900,
+            "relative_l2": 0.0025071469135582447,
+            "skipped": null
+          },
+          "cutlass": {
+            "ms": 3.0208001136779785,
+            "workspace_bytes": 58734592,
+            "version": 490,
+            "relative_l2": 0.0032042802777141333,
+            "skipped": null
+          }
+        }
+      },
+      "activation_storage": "gpu",
+      "buffer_bytes": {
+        "values": 170393600,
+        "recomputed": 52428800,
+        "scales": 4194304,
+        "grads": 106954752,
+        "dy16": 77856768,
+        "carry": 14680064,
+        "attention_scratch": 0,
+        "frozen16": 2179989504,
+        "pinned_host": 0,
+        "pair_workspace": 77594624,
+        "boundaries": 411041792,
+        "nf4_codes": 3262644224,
+        "nf4_absmax": 407830528,
+        "weight16": 271581184
+      },
+      "profile": {
+        "selection_s": 0.1323806,
+        "capture_s": 0.0380295,
+        "cache": "miss",
+        "attention_reused": false,
+        "projections_reused": 0,
+        "weights_s": 4.671398599999975
+      }
+    }
+  ],
+  "resume": [
+    {
+      "attention": {
+        "selected": "cudnn",
+        "candidates": {
+          "native": {
+            "ms": null,
+            "workspace_bytes": 0,
+            "version": null,
+            "relative_l2": 0.0,
+            "skipped": null
+          },
+          "cudnn": {
+            "ms": null,
+            "workspace_bytes": 44155008,
+            "version": 92900,
+            "relative_l2": 0.0025071469135582447,
+            "skipped": null
+          },
+          "cutlass": {
+            "ms": null,
+            "workspace_bytes": 0,
+            "version": null,
+            "relative_l2": null,
+            "skipped": "cached selection"
+          }
+        }
+      },
+      "setup_s": 0.5272096999999576,
+      "profile": {
+        "selection_s": 0.1636624,
+        "capture_s": 0.0,
+        "cache": "hit",
+        "attention_reused": true,
+        "projections_reused": 0,
+        "weights_s": 8.907057299999906
+      },
+      "activation_storage": "gpu",
+      "buffer_bytes": {
+        "values": 170393600,
+        "recomputed": 52428800,
+        "scales": 4194304,
+        "grads": 106954752,
+        "dy16": 77856768,
+        "carry": 14680064,
+        "attention_scratch": 0,
+        "frozen16": 2179989504,
+        "pinned_host": 0,
+        "pair_workspace": 77594624,
+        "boundaries": 411041792,
+        "nf4_codes": 3262644224,
+        "nf4_absmax": 407830528,
+        "weight16": 271581184
+      }
+    },
+    {
+      "selected_plans": 4,
+      "tuning_seconds": 0.19026589999998578,
+      "profile": {
+        "selection_s": 0.1636624,
+        "capture_s": 0.0,
+        "cache": "hit",
+        "attention_reused": true,
+        "projections_reused": 6,
+        "weights_s": 8.907057299999906
+      }
+    },
+    {
+      "step": 6,
+      "trainable": 1261568,
+      "initial_valid_loss": 0.128151763266942
+    },
+    {
+      "epoch": 2,
+      "step": 12,
+      "train_loss": 0.19741097846720854,
+      "valid_loss": 0.0496732981155219,
+      "best_loss": 0.0496732981155219,
+      "nf4": true,
+      "nf4_count": 196,
+      "host_embeddings": false,
+      "bf16": true,
+      "flash": true,
+      "tune": true,
+      "attention": {
+        "selected": "cudnn",
+        "candidates": {
+          "native": {
+            "ms": null,
+            "workspace_bytes": 0,
+            "version": null,
+            "relative_l2": 0.0,
+            "skipped": null
+          },
+          "cudnn": {
+            "ms": null,
+            "workspace_bytes": 44155008,
+            "version": 92900,
+            "relative_l2": 0.0025071469135582447,
+            "skipped": null
+          },
+          "cutlass": {
+            "ms": null,
+            "workspace_bytes": 0,
+            "version": null,
+            "relative_l2": null,
+            "skipped": "cached selection"
+          }
+        }
+      },
+      "activation_storage": "gpu",
+      "buffer_bytes": {
+        "values": 170393600,
+        "recomputed": 52428800,
+        "scales": 4194304,
+        "grads": 106954752,
+        "dy16": 77856768,
+        "carry": 14680064,
+        "attention_scratch": 0,
+        "frozen16": 2179989504,
+        "pinned_host": 0,
+        "pair_workspace": 77594624,
+        "boundaries": 411041792,
+        "nf4_codes": 3262644224,
+        "nf4_absmax": 407830528,
+        "weight16": 271581184
+      },
+      "profile": {
+        "selection_s": 0.1636624,
+        "capture_s": 0.0355767,
+        "cache": "hit",
+        "attention_reused": true,
+        "projections_reused": 6,
+        "weights_s": 8.907057299999906
+      }
+    }
+  ],
+  "verify": {
+    "run": "nf4-demo",
+    "adapter": true,
+    "targets": 12,
+    "native": 0.04951374346637749,
+    "bf16": true,
+    "nf4": true,
+    "training_precision_loss": 0.0496732981155219,
+    "reference": 0.052117851873238884,
+    "absolute_error": 0.0026041084068613926
+  },
+  "adapter_bytes": 5060984,
+  "adapter_sha256": "187dd1e26ad568482914ce1b812ed39d59ad6a9fdb0b810cff37143e00ce34cf"
+}

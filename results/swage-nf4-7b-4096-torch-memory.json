@@ -1,0 +1,10 @@
+{
+  "context": 4096,
+  "engine": "torch",
+  "source": "Windows GPU Process Memory",
+  "units": "bytes",
+  "note": "One sample during the seven training updates. These values are not peaks.",
+  "shared usage": 3946840064.0,
+  "dedicated usage": 12159508480.0,
+  "total committed": 16106348544.0
+}

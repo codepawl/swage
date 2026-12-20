@@ -29,17 +29,25 @@ def verify(run, valid, base, length, batch, bf16=False):
     history = json.loads((run / "metrics.json").read_text(encoding="utf8"))
     best = min(history, key=lambda row: row["valid_loss"])
     expected = best["valid_loss"]
+    nf4 = best.get("nf4", False)
+    bf16 = bf16 or nf4
     if bf16 or best.get("bf16") or best.get("flash"):
         # Compare the exported artifact with both loaders in the same precision.
         rank = json.loads((export / "adapter_config.json").read_text(encoding="utf8"))["r"] if adapter else 0
-        with Decoder(config, batch, length, base=source, rank=rank, bf16=bf16,
+        with Decoder(config, batch, length, base=source, rank=rank, bf16=bf16, nf4=nf4,
+                     host_embeddings=best.get("host_embeddings", False),
                      flash=bf16 and best.get("flash", False), checkpoint_blocks=bf16,
                      activation_storage=best.get("activation_storage", "gpu") if bf16 else "gpu",
                      adapter=export / "adapter_model.safetensors" if adapter else None) as decoder:
             expected = epoch(decoder, rows, range(len(rows)), False)
     dtype = torch.bfloat16 if bf16 else torch.float32
+    opts = {}
+    if nf4:
+        from transformers import BitsAndBytesConfig
+        opts["quantization_config"] = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
+                                                         bnb_4bit_compute_dtype=dtype, bnb_4bit_use_double_quant=False)
     model = AutoModelForCausalLM.from_pretrained(source, local_files_only=True, dtype=dtype,
-                                                 attn_implementation="sdpa").cuda()
+                                                 attn_implementation="sdpa", device_map={"": 0}, **opts)
     if adapter:
         model = PeftModel.from_pretrained(model, export, local_files_only=True)
     model.eval()
@@ -57,7 +65,7 @@ def verify(run, valid, base, length, batch, bf16=False):
                                                       reduction="sum", ignore_index=-100).item()
             del logits
         count += int((y != -100).sum())
-    return dict(run=run.name, adapter=adapter, targets=count, native=expected, bf16=bf16,
+    return dict(run=run.name, adapter=adapter, targets=count, native=expected, bf16=bf16, nf4=nf4,
                 training_precision_loss=best["valid_loss"],
                 reference=loss/count, absolute_error=abs(expected - loss/count))
 
@@ -73,5 +81,5 @@ if __name__ == "__main__":
     a = p.parse_args()
     result = verify(a.run, a.valid, a.base, a.length, a.batch, a.bf16)
     print(json.dumps(result, allow_nan=False))
-    if result["absolute_error"] > (0.1 if a.bf16 else 1e-4):
+    if result["absolute_error"] > (0.1 if result["bf16"] else 1e-4):
         raise SystemExit("Validation loss mismatch")
