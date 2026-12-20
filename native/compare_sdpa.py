@@ -23,19 +23,19 @@ class DedicatedMemory:
     class Item(ct.Structure):
         _fields_ = [("name", ct.c_wchar_p), ("status", ct.c_uint), ("value", ct.c_longlong)]
 
-    def __init__(self, counter="Dedicated Usage"):
+    def __init__(self, counter="Dedicated Usage", group="GPU Process Memory"):
         self.pdh = ct.WinDLL("pdh.dll")
         self.query, self.counter = ct.c_void_p(), ct.c_void_p()
         self.enabled = False
         if not self.pdh.PdhOpenQueryW(None, 0, ct.byref(self.query)):
-            path = rf"\GPU Process Memory(*)\{counter}"
+            path = rf"\{group}(*)\{counter}"
             self.enabled = not self.pdh.PdhAddEnglishCounterW(self.query, path, 0, ct.byref(self.counter))
 
     def close(self):
         if self.query:
             self.pdh.PdhCloseQuery(self.query)
 
-    def sample(self, pid):
+    def values(self):
         if not self.enabled or self.pdh.PdhCollectQueryData(self.query):
             return None
         n, count = ct.c_uint(), ct.c_uint()
@@ -49,9 +49,32 @@ class DedicatedMemory:
         if fetch(*args, data):
             return None
         items = ct.cast(data, ct.POINTER(self.Item))
+        # Copy the values before the PDH buffer goes out of scope.
+        return [(i.name, i.value) for i in items[:count.value] if i.status in (0, 1) and i.name]
+
+    def sample(self, pid):
         prefix = f"pid_{pid}_"
-        sizes = [i.value for i in items[:count.value] if i.status in (0, 1) and i.name.startswith(prefix)]
+        sizes = [value for name, value in self.values() or [] if name.startswith(prefix)]
         return sum(sizes) if sizes else None
+
+
+class EngineActivity(DedicatedMemory):
+    """Busiest WDDM engine per group, without publishing process identifiers."""
+
+    def __init__(self):
+        super().__init__("Utilization Percentage", "GPU Engine")
+
+    def sample(self, pid):
+        counters = self.values()
+        if not counters:
+            return {}
+        prefix = f"pid_{pid}_"
+        own = []
+        other = []
+        for name, pct in counters:
+            if name.startswith("pid_") and 0 <= pct <= 100:
+                (own if name.startswith(prefix) else other).append(pct)
+        return dict(worker_engine_pct=max(own, default=None), other_engine_pct=max(other, default=None))
 
 
 class Monitor:
@@ -169,6 +192,20 @@ def worker(args, backend, pipe, start_time):
         pipe.close()
 
 
+class SharedBudget:
+    """A missing or low reading resets the sustained over-budget interval."""
+    def __init__(self, mib):
+        self.limit = mib * (1 << 20)
+        self.since = None
+
+    def exceeded(self, now, usage):
+        if not self.limit or usage is None or usage <= self.limit:
+            self.since = None
+        elif self.since is None:
+            self.since = now
+        return self.since is not None and now - self.since >= 10
+
+
 def run(args, backend, monitor, target=worker):
     # Keep the sampler outside the training process. Each new interpreter
     # gets a clean CUDA context and its own set of cuDNN DLLs.
@@ -176,6 +213,7 @@ def run(args, backend, monitor, target=worker):
     recv, send = ctx.Pipe(duplex=False)
     dedicated = DedicatedMemory()
     shared = DedicatedMemory('Shared Usage')
+    activity = EngineActivity()
     per_process, shared_bytes, telemetry = [], [], []
     sleep(0.5)
     before = peak = monitor.used()
@@ -186,8 +224,22 @@ def run(args, backend, monitor, target=worker):
     send.close()
     samples = 0
     next_sample = start
-    while not recv.poll(0.01) and process.is_alive():
-        peak = max(peak, monitor.used())
+    budget = SharedBudget(getattr(args, "max_shared_mib", 0))
+    progress = []
+    while True:
+        if recv.poll(0.01) or not process.is_alive():
+            try:
+                message = recv.recv()
+            except (EOFError, OSError):
+                row = dict(error="Worker exited without returning results", partial_steps=progress)
+                break
+            if "completed_update" not in message:
+                row = message
+                break
+            progress.append(message["completed_update"])
+            continue
+        current = monitor.used()
+        peak = max(peak, current)
         samples += 1
         if perf_counter() >= next_sample:
             size = dedicated.sample(process.pid)
@@ -197,14 +249,18 @@ def run(args, backend, monitor, target=worker):
             if usage is not None:
                 shared_bytes.append(usage)
             if not telemetry or perf_counter()-start-telemetry[-1]["elapsed_s"] >= 1:
-                telemetry.append(dict(elapsed_s=perf_counter()-start, **monitor.telemetry()))
+                telemetry.append(dict(elapsed_s=perf_counter()-start, device_bytes=current,
+                                      dedicated_bytes=size, shared_bytes=usage,
+                                      **monitor.telemetry(), **activity.sample(process.pid)))
+            if budget.exceeded(perf_counter(), usage):
+                process.terminate()
+                row = dict(error="Worker exceeded the shared memory budget for 10 seconds",
+                           shared_limit_bytes=budget.limit, partial_steps=progress, oom=False)
+                break
             next_sample = perf_counter() + 0.1
     dedicated.close()
     shared.close()
-    try:
-        row = recv.recv()
-    except EOFError:
-        row = dict(error="Worker exited without returning results")
+    activity.close()
     process.join()
     recv.close()
     row.update(exit_code=process.exitcode, wall_s=perf_counter()-start,

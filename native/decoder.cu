@@ -315,6 +315,7 @@ struct Decoder {
     float* host = nullptr;
     size_t host_bytes = 0;
     bool fused_mlp = false, training_step = false, compact = false;
+    size_t replay_end = 0;
     void* attention_workspace() const {
         return pair_space.p ? pair_space.p : sdpa.workspace();
     }
@@ -370,6 +371,8 @@ struct Decoder {
     float lr, wd, eps;
     double selection_s=0, capture_s=0;
     Tensor logits{}, final_hidden{}, head_weight{};
+    BF* head_dy=nullptr;
+    float* saved_tail=nullptr;
 
     ~Decoder() {
         if (stream) cudaStreamSynchronize(stream);
@@ -392,7 +395,10 @@ struct Decoder {
     // Reverse execution consumes a block before the preceding block needs
     // its gradients. Only the gradient of the residual crosses the boundary.
     Tensor boundary(Tensor out, size_t begin, int layer, int depth) {
-        const size_t end = forward.size();
+        // A frozen MLP needs the gate/up pair for dX. Neither the product,
+        // the down projection nor the final residual feeds its backward pass.
+        const size_t end = fused_mlp ? replay_end : forward.size();
+        require(end>begin && end<=forward.size(), "Invalid block replay range");
         float* saved = out.x;
         if (checkpoint) {
             // Keep the residual, reuse the other activations. The decoder has
@@ -774,6 +780,9 @@ struct Decoder {
                     CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
                 mark(StepTrace::Other);
             }
+        });
+        replay_end=forward.size();
+        forward.emplace_back([=] {
             gated_pair<false><<<blocks(n),threads,0,stream>>>(pair,product,nullptr,ff,n);
             mixed(true,false,h,rows,ff,materialize(down,h*ff),product,output.x);
         });
@@ -932,8 +941,19 @@ struct Decoder {
         require(!four_bit || (packed_count==codes.capacity*2 && dense_count==frozen16.capacity),
                 "Incomplete NF4 layout");
         if (compact_head()) {
-            dy16.reserve(chunk*vocab);
-            logits={values.take(chunk*vocab),logit_grad.p,vocab};
+            const size_t tile=size_t(chunk)*vocab;
+            // Between the decoder forward and its first replay, no projection
+            // needs the expanded NF4 weights. Reuse that space for the FP32
+            // scores and the disjoint BF16 derivative, both on the same stream.
+            if (four_bit && checkpoint && rows>chunk && 3*tile<=weight16.capacity) {
+                logits={reinterpret_cast<float*>(weight16.p),nullptr,vocab};
+                head_dy=weight16.p+2*tile;
+                saved_tail=values.take(vocab);
+            } else {
+                dy16.reserve(tile);
+                logits={values.take(tile),nullptr,vocab};
+                head_dy=dy16.p;
+            }
         } else logits=linear(final_hidden,head_weight,false,{values.take(rows*vocab),logit_grad.p,vocab});
         require(train_count==train && frozen_count==frozen, "Unused weights");
     }
@@ -952,12 +972,16 @@ struct Decoder {
                 mixed(true,false,vocab,n,h,head_weight.low,
                       cast(final_hidden.x+start*h,inputs().p,n*h),logits.x);
             cross_entropy<<<n,threads,0,stream>>>(logits.x,tokens.p+rows+start,tokens.p+2*rows,vocab,
-                training ? logits.g : nullptr, training && compact_head() ? dy16.p : nullptr,
+                training ? logits.g : nullptr, training ? head_dy : nullptr,
                 loss.p+start,training && !start ? step.p : nullptr,scale.p,lr);
             if (training && compact_head())
-                mixed(false,false,h,n,vocab,head_weight.low,dy16.p,final_hidden.g+start*h);
+                mixed(false,false,h,n,vocab,head_weight.low,head_dy,final_hidden.g+start*h);
         }
         if (training) {
+            // Graph replay must also serve a later last_logits request.
+            if (saved_tail)
+                check(cudaMemcpyAsync(saved_tail,logits.x+((rows-1)%chunk)*vocab,
+                                      vocab*sizeof(float),cudaMemcpyDeviceToDevice,stream));
             if (trace) trace->backward=true;
             for (auto it=backward.rbegin();it!=backward.rend();++it) (*it)();
             adamw<<<blocks(train_count),threads,0,stream>>>(trainable.p,derivative.p,m.p,v.p,
@@ -1005,8 +1029,10 @@ struct Decoder {
         } else run(training);
         if (training) ++updates;
         check(cudaMemcpyAsync(losses,loss.p,rows*sizeof(float),cudaMemcpyDeviceToHost,stream));
-        if (last) check(cudaMemcpyAsync(last,logits.x+((rows-1)%chunk)*vocab,vocab*sizeof(float),
-                                        cudaMemcpyDeviceToHost,stream));
+        if (last) {
+            float* tail=training && saved_tail ? saved_tail : logits.x+((rows-1)%chunk)*vocab;
+            check(cudaMemcpyAsync(last,tail,vocab*sizeof(float),cudaMemcpyDeviceToHost,stream));
+        }
         check(cudaStreamSynchronize(stream));
     }
 };

@@ -85,6 +85,10 @@ The first command trains one epoch. The second restores adapter weights, AdamW m
 * For an untied head, `--host-embeddings` keeps the BF16 input table in system RAM. Each batch transfers only the selected rows. The output head remains on the GPU. The option trades host memory and transfer time for VRAM. Weight values and optimizer state are unchanged.
 * The Python API accepts `Decoder(..., rank=4, bf16=True, flash=True, nf4=True)`. Inspect `nf4_count` and `buffer_bytes` to check packing. Calling `loss, ms = model.run(x, y, trace=True)` applies **one real optimizer update** eagerly. CUDA events add overhead, so measure throughput separately.
 
+With block checkpointing, the frozen BF16 MLP recomputes only the gate and up outputs needed for backward. It skips the activation, down projection and residual addition during replay. The down projection still runs on the original forward pass and to compute input gradients.
+
+For more than 256 positions, the checkpointed NF4 head can reuse the projection buffer. Each tile needs room for FP32 logits and their BF16 derivatives. The decoder preserves the final logit row for callers that request it. Smaller workspaces use the original separate allocations.
+
 ## Full training
 
 The default mode updates every parameter. This command fine-tunes all 134,515,008 parameters of the downloaded checkpoint.
@@ -168,6 +172,8 @@ The selector times five GPU iterations per eligible backend in rotating order. E
 Within 2% of the fastest median it prefers a smaller workspace. This is a local kernel decision. Measure the whole training step for your workload.
 
 Read the first JSON line or `Decoder.attention` for the selected backend, candidate times in milliseconds, library versions, sampled errors, workspace bytes and skip reasons.
+
+By default, checkpointed NF4 training can use the larger of 256 MiB and the existing gate and up buffer for attention. For Qwen2.5-7B at batch one and 8,192 tokens that buffer holds 592 MiB. Attention and the MLP take turns using it. Candidate probes can still allocate temporary memory at startup. Set `--workspace-mib` to enforce an exact cap. With the flag omitted, resume keeps the checkpoint's previous budget.
 
 A zero workspace cap favors the native kernel. CUTLASS requires sequence lengths divisible by 32 in this build. The cuDNN loader avoids mixing conflicting DLL versions in one process. Use a fresh interpreter for native training.
 
@@ -293,6 +299,28 @@ The runner rotates Swage, PyTorch and Unsloth through all three slots. The defau
 Use the same arguments with `-Resume` after an interruption. The runner skips existing files with matching round, slot, engine, revision, length and step count. The reporter checks source and batch hashes across the full set. Use a new directory to retry a recorded failure.
 
 The source hash covers the configuration, tokenizer, shard map and weights. Hashing can warm the filesystem cache. It runs before worker timing. The worker reports setup, first update, throughput including supervised tokens, wall time, device telemetry and per-process shared and dedicated memory. Explicit projection tuning time is available for Swage. The controls can compile during the first update.
+
+### Investigate a slow update
+
+On a shared Windows desktop, add `-MaxSharedMiB 2048` to stop a worker after ten seconds above 2 GiB of shared GPU memory. The default is unlimited. This check requires Windows process memory counters. Missing samples reset the timer. The runner records partial capacity steps, marks the trial incomplete and continues with the remaining engines. An interrupted trial cannot enter a ranking.
+
+The 4K command runs three rounds. The 8K command uses `-Screen` to run each engine once without a speed ranking. Each worker runs at below-normal priority.
+
+For a shared GPU, pass `-GpuLock` with the path to a Bash scheduling script or set `SWAGE_GPU_LOCK`. The runner uses Git Bash to call the script with `uv` and its arguments. It requests a heavy slot for long contexts through `GPU_LOCK_WEIGHT`. Without a script the runner launches `uv` directly.
+
+```powershell
+pwsh -File native/bench_nf4.ps1 -Base $q7 -Revision $rev7 -Output results/check4k -Length 4096 -Steps 7
+pwsh -File native/bench_nf4.ps1 -Base $q7 -Revision $rev7 -Output results/check8k -Length 8192 -Steps 7 -Screen
+uv run --no-project python native/report_nf4.py --diagnose results/check4k/s7-4096-r1-swage.json
+```
+
+The [reporter](report_nf4.py) flags individual updates above twice the median after warmup. It retains every timing. It uses recorded start times to match GPU samples to optimizer updates. For older synthetic runs without validation, the timeline is approximate. The reporter refuses to guess the gaps between validation passes.
+
+The `overlap` list also flags any step with at least two readings and median activity of 25% or higher on another process's busiest GPU engine. This heuristic includes warmup. It can catch sustained load even when the whole run slows down. It never changes the reported throughput.
+
+`update_cpu_s` measures process CPU time during each update. The Windows engine counters show the busiest engine for the worker and the highest individual reading from another process. Counters can be missing. They can cover different engines and do not add up to device utilization. A sample close to a step boundary can also include earlier activity.
+
+[Device memory activity](https://docs.nvidia.com/deploy/nvml-api/620/api/structnvmlUtilization__t.html) measures how often the GPU accesses memory. The dedicated and shared byte counters measure how much memory the process holds. Use both when checking a slowdown. These counters alone cannot identify the responsible kernel.
 
 ### Inspect NF4 projection costs
 

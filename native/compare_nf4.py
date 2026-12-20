@@ -6,7 +6,7 @@ import json
 import os
 from pathlib import Path
 import sys
-from time import perf_counter
+from time import perf_counter, process_time
 import traceback
 
 import numpy as np
@@ -152,13 +152,14 @@ def worker(args, engine, pipe, started):
         if args.steps >= 256:
             data.steps.update(range(256, args.steps, 256))
         row["labelled_tokens"] = sum(int(np.count_nonzero(y != -100)) for x, y in data.train)
-        row.update(batches_sha256=data.digest.hexdigest(), validation=data.history, seconds=[], losses=[])
+        row.update(batches_sha256=data.digest.hexdigest(), validation=data.history, seconds=[], losses=[],
+                   update_start_s=[], update_cpu_s=[])
         if engine == "swage":
             torch = None
             begin = perf_counter()
             model = Decoder(config, args.batch, args.length, rank=4, bf16=True, flash=True,
                             nf4=True, base=args.base, graph=args.graph, kernel_cache=args.kernel_cache,
-                            host_embeddings=args.host_embeddings, backend=args.backend,
+                            host_embeddings=args.host_embeddings, backend=args.backend, workspace_mib=args.workspace_mib,
                             experimental_gate=args.experimental_gate,
                             checkpoint_blocks=args.capacity, activation_storage="bf16" if args.capacity else "gpu")
             row["model_load_s"] = perf_counter()-begin
@@ -178,6 +179,7 @@ def worker(args, engine, pipe, started):
         row["ready_s"] = perf_counter()-started
         data.evaluate(model, 0, torch)
         for step, (x, y) in enumerate(data.train, 1):
+            cpu = process_time()
             begin = perf_counter()
             if args.trace and step == args.steps:
                 value, row["last_update_ms"] = update(x, y, trace=True)
@@ -185,13 +187,19 @@ def worker(args, engine, pipe, started):
             else:
                 value = update(x, y)
             row["seconds"].append(perf_counter()-begin)
+            row["update_start_s"].append(begin-started)
+            row["update_cpu_s"].append(process_time()-cpu)
             if step == 1:
                 row["first_update_s"] = row["seconds"][0]
             if not np.isfinite(value):
                 raise FloatingPointError(f"Nonfinite training loss at {step}")
             row["losses"].append(value)
             data.evaluate(model, step, torch)
-            if step % 32 == 0 or step in data.steps:
+            if args.capacity:
+                pipe.send(dict(completed_update=dict(step=step, seconds=row["seconds"][-1],
+                                                    start_s=begin-started, loss=float(value))))
+                print(engine, "step", step, "seconds", round(row["seconds"][-1], 3), flush=True)
+            elif step % 32 == 0 or step in data.steps:
                 print(engine, step, round(value, 5), round(data.history[-1]["macro_f1"], 5) if data.history else "", flush=True)
         row["live_bytes"] = monitor.used()
         if torch is None:
@@ -229,7 +237,14 @@ def main():
     p.add_argument("--capacity", action="store_true", help="Use batch one, checkpoints and random data. Pass - for vsfc")
     p.add_argument("--trace", action="store_true", help="Instrument the final eager Swage update with CUDA events")
     p.add_argument("--graph", action="store_true", help="Enable Swage CUDA graph replay for a separate ablation")
+    p.add_argument("--workspace-mib", type=int, help="Pin the native SDPA workspace limit in MiB")
+    p.add_argument("--max-shared-mib", type=int, default=0,
+                   help="Stop a worker after 10 seconds above this WDDM shared memory limit. Zero disables it.")
     args = p.parse_args()
+    if args.workspace_mib is not None and (args.engine != "swage" or not 0 <= args.workspace_mib < 2**31):
+        p.error("A workspace cap requires swage and a nonnegative 32-bit limit")
+    if args.max_shared_mib < 0:
+        p.error("Shared memory limit must be nonnegative")
     if args.capacity:
         args.batch = 1
         args.validation_size = 0
@@ -259,6 +274,8 @@ def main():
                   graph=args.graph, result=row)
     if args.experimental_gate:
         report["experimental_gate"] = args.experimental_gate
+    if args.workspace_mib is not None:
+        report["requested_workspace_mib"] = args.workspace_mib
     if args.no_tune:
         report["no_tune"] = True
     if args.backend != "auto":

@@ -2,6 +2,65 @@
 
 Measured on 2026-12-19 and 2026-12-20 on one Windows desktop with an RTX 3060. These measurements cover language model updates, native classifier epochs and low-level training loops. They exclude inference and distributed training.
 
+## Long context on a 12 GB RTX 3060
+
+We tested Qwen2.5-7B on Windows with NF4 weights, rank 4 Q and V adapters, BF16 compute, checkpointing and one sequence per step. Each row links to its raw file. The [comparison](results/swage-nf4-s9-summary.json) checks hashes for the local model, initial adapter and input batches. The control used [488e328](https://github.com/codepawl/swage/tree/488e328e55c705d272296af97cc09935b142dada).
+
+Each completed run has seven updates on random tokens. Warm tokens per second use the median of steps 5 to 7. Update time includes all seven steps. Dedicated and shared memory are sampled process peaks in GiB. They can peak at different times.
+
+These short runs measure capacity and timing. They cannot establish a speed ranking or predict answer quality.
+
+| Length | Run | Warm tok/s | Update seconds | Dedicated / shared GiB |
+| --- | --- | ---: | ---: | ---: |
+| 4K | [swage control (cuDNN)](results/swage-nf4-s7-check-4096-r1-swage.json) | 485.33 | 58.20 | 7.831 / 0.078 |
+| 4K | [swage with 256 MiB cap (cuDNN)](results/swage-nf4-s9-shared-4096.json) | 528.97 | 53.52 | 7.642 / 0.078 |
+| 4K | [swage automatic budget (cuDNN)](results/swage-nf4-s9-auto-4096.json) | 504.91 | 57.54 | 7.642 / 0.078 |
+| 4K | [Unsloth](results/swage-nf4-s7-check-4096-r1-unsloth.json) | 496.05 | 68.71 | 8.071 / 0.078 |
+| 4K | [PyTorch](results/swage-nf4-s7-check-4096-r1-torch.json) | stopped | incomplete | 11.227 / 4.328 |
+| 8K | [swage control (built-in)](results/swage-nf4-s7-check-8192-r1-swage.json) | 334.83 | 172.46 | 9.772 / 0.076 |
+| 8K | [swage automatic budget (cuDNN)](results/swage-nf4-s9-shared-8192.json) | 501.56 | 115.71 | 9.405 / 0.078 |
+| 8K | [swage with host embeddings (cuDNN)](results/swage-nf4-s9-host-8192.json) | 474.23 | 129.90 | 8.390 / 0.078 |
+| 8K | [Unsloth](results/swage-nf4-s7-check-8192-r1-unsloth.json) | 458.53 | 139.48 | 9.364 / 0.078 |
+| 8K | [PyTorch](results/swage-nf4-s7-check-8192-r1-torch.json) | stopped | incomplete | 10.737 / 13.703 |
+
+At 4K, both optimized runs selected cuDNN. The automatic budget reduced update time by 1.13% against the original build. The 256 MiB run reduced it by 8.04%. Both saved 194 MiB. A single trial per setting cannot isolate the effect of the budget.
+
+At 8K, swage used 42 MiB more dedicated memory than Unsloth with the embedding table on the GPU. The optional `--host-embeddings` mode moves that table to system memory. It needs about 1 GiB of host space for this model plus staging space. At 8K, that saved 1,040 MiB on the GPU and took 12.26% longer across seven updates. Different background loads can affect the gap.
+
+We [stopped the PyTorch trials](results/swage-nf4-s7-check-stops.json) to keep the desktop responsive. At 4K, the first two updates took 119.349 and 208.214 seconds. At 8K, shared memory reached 13.70 GiB before the first update finished. Neither trial raised a confirmed CUDA allocation error. The [earlier completed 4K trial](results/swage-nf4-7b-4096-torch.json) remains separate from this comparison.
+
+### Where the time went
+
+The frozen MLP only needs the gate and up outputs to compute its gradients. At 4K, recomputing the down projection took [640.59 ms for the matrix product and 17.00 ms to expand weights](results/swage-nf4-s8-trace-4096.json). Both costs fell to [zero in the new trace](results/swage-nf4-s9-trace-4096.json). Forward and backward still run the projection. We excluded profiled runs from the table.
+
+At 8K, the selector measured 298.72 ms for the built-in attention probe, 100.80 ms for cuDNN and 379.31 ms for CUTLASS. Both vendor kernels passed the sampled numerical checks. Seven full updates took 56.75 fewer seconds with the new configuration.
+
+The output layer now reuses the NF4 expansion buffer for scores and gradients when both fit. At 8K, the old 256 MiB workspace limit excluded cuDNN, which requested 337 MiB. The automatic limit permits 592 MiB by reusing the existing MLP buffer. Probing can consume additional temporary memory. The biggest absolute loss differences against the controls were 0.000835 at 4K and 0.003433 at 8K. The 8K pair includes a change of attention backend.
+
+### Investigating the 31 second step
+
+Step 10 of [the second 2K run](results/swage-nf4-s7-long-2048-r2-swage.json) took 31.015 seconds, 7.11 times its warm median. In its [estimated time window](results/swage-nf4-s9-stalls-2048.json), all 28 samples showed 100% GPU activity, 1,905 MHz and 75 C. Median memory activity was 11%. Shared usage peaked at 80 MiB for the run. The original log did not separate processes.
+
+In a [new 2K control](results/swage-nf4-s9-release-2048.json), step 5 took 17.08 seconds. Median activity on the busiest worker engine was 24%, while another process reached a median of 69%. At step 8 those readings were 80% and 13%, and the step took 5.04 seconds. GPU sharing can explain a similar slowdown. The old samples cannot identify the original cause.
+
+The [34-step repeat](results/swage-nf4-s9-long-2048.json) used the original random batches. Step 10 took 3.78 seconds, the warm median was 3.83 seconds and the longest step took 4.03 seconds. The updates took 130.17 seconds in total. The three earlier runs took 141.98, 216.89 and 154.13 seconds. No new step crossed the overlap threshold. Desktop load varied between runs, so the difference includes more than the change to the decoder.
+
+### Isolating the 2K changes
+
+Each of these runs used 12 updates with cuDNN. The original build had concurrent GPU activity in seven steps. We repeated the control and kept both measurements. The host option moves the input embedding table to system RAM.
+
+| Length | Run | Warm tok/s | Update seconds | Dedicated / shared GiB |
+| --- | --- | ---: | ---: | ---: |
+| 2K | [Original control (cuDNN)](results/swage-nf4-s9-release-2048.json) | 231.83 | 114.66 | 6.944 / 0.076 |
+| 2K | [Repeated control (cuDNN)](results/swage-nf4-s9-repeat-2048.json) | 474.15 | 51.50 | 6.944 / 0.076 |
+| 2K | [Shorter replay (cuDNN)](results/swage-nf4-s9-replay-2048.json) | 536.57 | 45.60 | 6.944 / 0.076 |
+| 2K | [Shorter replay and shared buffers (cuDNN)](results/swage-nf4-s9-shared-2048.json) | 527.87 | 47.61 | 6.741 / 0.076 |
+| 2K | [Shared buffers and host embeddings (cuDNN)](results/swage-nf4-s9-host-2048.json) | 552.94 | 44.84 | 5.726 / 0.076 |
+
+In the repeated control, activity on the busiest other engine had a median of 1% during updates. Both decoder changes together reduced total update time by 7.56% against this control. Compared with shorter replay alone, sharing buffers reduced the peak by 208 MiB. Total update time rose from 45.60 to 47.61 seconds for that pair, a 4.4% increase. The longer run above used both changes. We need more matched trials to isolate the timing cost of reusing memory.
+
+[Reproduction and diagnostics](native/LLM.md#repeat-the-three-engine-comparison) cover one-round screens, configurable shared memory limits and the per-step activity report.
+
 ## Repeated QLoRA trials and fused NF4 products
 
 We revisited [the original 7B runs](#native-4-bit-qlora) on the same Windows RTX 3060. [Swage 3d1b5ea](https://github.com/codepawl/swage/tree/3d1b5ea46e1f41b7d725a8f9f0c8cdf8d96a35e6) contains the final kernel, checks and commands for this series.

@@ -13,7 +13,8 @@ from safetensors.numpy import save_file
 from tokenizers import Tokenizer
 
 from kernel_cache import default_directory
-from decoder import ACTIVATION_STORAGE, BACKENDS, Decoder, read_config, shape, validate_gate, validate_storage, weight_files
+from decoder import (ACTIVATION_STORAGE, BACKENDS, Decoder, attention_budget, read_config, shape,
+                     validate_gate, validate_storage, weight_files)
 
 
 def records(path, tokenizer, eos, length):
@@ -134,8 +135,9 @@ def fit(a):
             sig["experimental_gate"] = a.experimental_gate
     if a.bf16 or a.flash:
         sig.update(bf16=a.bf16, flash=a.flash, tune=a.tune)
+    workspace = attention_budget(a.workspace_mib, dims, a.nf4, a.checkpoint_blocks)
     if a.bf16 and a.flash:
-        sig.update(backend=a.backend, workspace_mib=a.workspace_mib)
+        sig.update(backend=a.backend, workspace_mib=workspace)
     if a.checkpoint_blocks:
         sig["checkpoint_blocks"] = True
     # Host and GPU keep identical precision, so either can resume the other.
@@ -150,7 +152,12 @@ def fit(a):
             saved = json.loads(meta["signature"])
             # Older BF16 Flash checkpoints used only the built-in backend.
             if saved.get("bf16") and saved.get("flash") and "backend" not in saved:
-                saved.update(backend="native", workspace_mib=a.workspace_mib)
+                saved.update(backend="native", workspace_mib=workspace)
+            if a.workspace_mib is None and "workspace_mib" in saved and "workspace_mib" in sig:
+                # Keep the original workspace on resume, including older 256 MiB runs.
+                workspace = attention_budget(saved["workspace_mib"], dims, a.nf4, a.checkpoint_blocks)
+                sig["workspace_mib"] = workspace
+                signature = json.dumps(sig, sort_keys=True)
             if json.dumps(saved, sort_keys=True) != signature:
                 raise ValueError("Inputs or settings changed since checkpoint")
             step, history = int(meta["step"]), json.loads(meta["history"])
@@ -162,7 +169,7 @@ def fit(a):
                  lr=a.lr, wd=a.wd, graph=not a.no_graph, step=step, seed=a.seed,
                  bf16=a.bf16, flash=a.flash, nf4=a.nf4, host_embeddings=a.host_embeddings,
                  experimental_gate=a.experimental_gate, checkpoint_blocks=a.checkpoint_blocks,
-                 backend=a.backend, workspace_mib=a.workspace_mib,
+                 backend=a.backend, workspace_mib=workspace,
                  activation_storage=a.activation_storage, kernel_cache=a.kernel_cache) as engine:
         if engine.attention:
             print(json.dumps(dict(attention=engine.attention, setup_s=engine.setup_s, profile=engine.profile,
@@ -225,7 +232,7 @@ def parser():
     p.add_argument("--flash", action="store_true", help="Tiled causal attention for head dimension 64 or BF16 with dimension 128")
     p.add_argument("--backend", choices=BACKENDS, default="auto",
                    help="BF16 Flash training backend. Auto profiles the installed kernels")
-    p.add_argument("--workspace-mib", type=int, default=256, help="Limit extra SDPA workspace per decoder")
+    p.add_argument("--workspace-mib", type=int, help="Set a hard limit for the SDPA workspace in MiB")
     p.add_argument("--activation-storage", choices=ACTIVATION_STORAGE, default="gpu",
                    help="Block residuals for BF16 Flash LoRA. FP32 on GPU (default), pinned host RAM or BF16 on GPU")
     p.add_argument("--checkpoint-blocks", action="store_true",

@@ -3,6 +3,7 @@ import argparse
 import json
 from pathlib import Path
 from math import ceil, isclose, isfinite
+from bisect import bisect_left
 from statistics import median
 import sys
 
@@ -181,13 +182,64 @@ def gate_pairs(reports):
                 median_update_time_saved_pct=median(p["update_time_saved_pct"] for p in pairs))
 
 
+def diagnose(report):
+    """Join slow steps to counter samples. Never trim timings or infer causation."""
+    summarize([report])
+    row = report["result"]
+    times = row["seconds"]
+    warmup = report["warmup"]
+    usual = median(times[warmup:])
+    starts = row.get("update_start_s")
+    approximate = starts is None
+    if approximate:
+        if report["validation_size"] or report["dataset"] != "random":
+            raise ValueError("Validation gaps require recorded step starts. Rerun with the current sampler.")
+        from itertools import accumulate
+        starts = list(accumulate(times[:-1], initial=row["ready_s"]))
+    cpu = row.get("update_cpu_s", [None]*len(times))
+    if (len(starts) != len(times) or len(cpu) != len(times)
+            or any(not isfinite(t) or t < 0 for t in starts)
+            or any(start+duration > following+1.e-5
+                   for start, duration, following in zip(starts, times, starts[1:]))
+            or starts[-1]+times[-1] > row["wall_s"]+.001):
+        raise ValueError("Incomplete or overlapping step timeline")
+    slow = []
+    overlap = []
+    telemetry = sorted(row.get("telemetry", ()), key=lambda t: t["elapsed_s"])
+    offsets = [t["elapsed_s"] for t in telemetry]
+    for i in range(len(times)):
+        begin = starts[i]
+        end = begin+times[i]
+        samples = telemetry[bisect_left(offsets, begin):bisect_left(offsets, end)]
+        # Relative outliers alone miss runs where the median itself is elevated.
+        other = [t["other_engine_pct"] for t in samples if t.get("other_engine_pct") is not None]
+        if len(other) >= 2 and median(other) >= 25:
+            own = [t["worker_engine_pct"] for t in samples if t.get("worker_engine_pct") is not None]
+            overlap.append(dict(step=i+1, seconds=times[i], samples=len(other), warmup=i < warmup,
+                                other_median_pct=median(other), worker_median_pct=median(own) if own else None))
+        if i < warmup or times[i] <= 2*usual:
+            continue
+        fields = {}
+        for key in ("gpu_pct", "memory_pct", "sm_mhz", "temperature_c", "power_mw",
+                    "worker_engine_pct", "other_engine_pct", "shared_bytes", "dedicated_bytes", "device_bytes"):
+            values = [t[key] for t in samples if t.get(key) is not None]
+            if values:
+                fields[key] = dict(min=min(values), median=median(values), max=max(values))
+        slow.append(dict(step=i+1, seconds=times[i], cpu_s=cpu[i], relative_to_median=times[i]/usual,
+                         start_s=begin, end_s=end, samples=len(samples), counters=fields))
+    return dict(engine=report["engine"], steps=len(times), length=report["length"], overlap=overlap,
+                approximate_timeline=approximate, median_warm_s=usual, threshold_s=2*usual, slow=slow)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--diagnose", action="store_true", help="Inspect steps above twice the warm median")
     mode.add_argument("--gate-pairs", action="store_true", help="Compare consecutive control and gate pairs")
     mode.add_argument("--rotated", action="store_true", help="Check multiple complete three-engine rounds")
     parser.add_argument("results", type=Path, nargs="+")
     args = parser.parse_args()
     analyze = rotated if args.rotated else gate_pairs if args.gate_pairs else summarize
-    print(json.dumps(analyze(json.loads(p.read_text(encoding="utf8")) for p in args.results),
-                     indent=2, allow_nan=False))
+    reports = [json.loads(path.read_text(encoding="utf8")) for path in args.results]
+    output = [diagnose(r) for r in reports] if args.diagnose else analyze(reports)
+    print(json.dumps(output, indent=2, allow_nan=False))

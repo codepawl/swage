@@ -1,0 +1,38 @@
+{
+  "4096": {
+    "file": "swage-nf4-s7-check-4096-r1-torch.json",
+    "stop": "manual",
+    "reason": "Protect the desktop after step two exceeded 200 s",
+    "error_class": "interrupted",
+    "steps_reported_in_stdout_s": [
+      119.349,
+      208.214
+    ],
+    "precision_s": 0.001,
+    "dedicated_peak_bytes": 12054839296,
+    "shared_peak_bytes": 4647288832,
+    "wall_s": 461.29742089999945,
+    "warm_tokens_s": null
+  },
+  "8192": {
+    "file": "swage-nf4-s7-check-8192-r1-torch.json",
+    "stop": "manual",
+    "reason": "Shared usage above 6 GiB for ten seconds before step one completed",
+    "error_class": "interrupted",
+    "steps_reported_in_stdout_s": [],
+    "precision_s": 0.001,
+    "dedicated_peak_bytes": 11528404992,
+    "shared_peak_bytes": 14713618432,
+    "wall_s": 42.907659700000295,
+    "warm_tokens_s": null,
+    "external_shared_bytes": [
+      14713618432,
+      14713618432,
+      14713618432,
+      14713618432,
+      14713618432,
+      14713618432
+    ],
+    "external_interval_s": 2
+  }
+}

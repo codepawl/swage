@@ -22,6 +22,22 @@ CFG = dict(model_type="llama", tie_word_embeddings=True, hidden_act="silu",
            max_position_embeddings=32, rope_theta=10000., initializer_range=0.12, eos_token_id=0)
 
 
+class SharedBudgetTests(unittest.TestCase):
+    def test_only_sustained_shared_usage_stops_a_worker(self):
+        from compare_sdpa import SharedBudget
+        mib = 1 << 20
+        for reset in (None, mib, 0):
+            budget = SharedBudget(1)
+            self.assertFalse(budget.exceeded(0, 2*mib))
+            self.assertFalse(budget.exceeded(9, reset))
+            self.assertFalse(budget.exceeded(10, 2*mib))
+            self.assertFalse(budget.exceeded(19, 2*mib))
+            self.assertTrue(budget.exceeded(20, 2*mib))
+        disabled = SharedBudget(0)
+        self.assertFalse(disabled.exceeded(0, mib))
+        self.assertFalse(disabled.exceeded(11, mib))
+
+
 class DecoderTests(unittest.TestCase):
     def setUp(self):
         self.x = np.array([[1, 2, 1, 4, 6], [0, 2, 7, 8, 9]])
@@ -149,6 +165,18 @@ class DecoderTests(unittest.TestCase):
                     np.testing.assert_allclose(tail, logits, atol=0.04)
                     g = dense.read(-1)
                     self.assertLess(np.linalg.norm(flash.read(-1)-g)/np.linalg.norm(g), 0.05)
+
+    def test_attention_budget_respects_explicit_caps(self):
+        from decoder import attention_budget
+        dims = (1, 8192, 3584, 28, 4, 18944, 152064, 4, 28)
+        self.assertEqual(attention_budget(None, dims, True, True), 592)
+        self.assertEqual(attention_budget(None, dims, True, False), 256)
+        self.assertEqual(attention_budget(None, dims, False, True), 256)
+        for cap in (0, 256, 400, 1024):
+            self.assertEqual(attention_budget(cap, dims, True, True), cap)
+        for cap in (-1, 2**31, True, 2.0):
+            with self.assertRaises(ValueError):
+                attention_budget(cap, dims, True, True)
 
     def test_sdpa_selection_limits(self):
         cfg = dict(CFG, hidden_size=128, num_attention_heads=2, num_key_value_heads=1,
@@ -438,7 +466,9 @@ class DecoderTests(unittest.TestCase):
             nf_run = Path(tmp) / "nf4"
             nf_args = [str(base), str(data), str(data), str(nf_run), "--length", "8", "--rank", "4",
                        "--nf4", "--backend", "native", "--no-kernel-cache"]
-            fit(parser().parse_args(nf_args))
+            fit(parser().parse_args(nf_args + ["--workspace-mib", "123"]))
+            with self.assertRaisesRegex(ValueError, "settings changed"):
+                fit(parser().parse_args(nf_args + ["--resume", "--epochs", "2", "--workspace-mib", "256"]))
             fit(parser().parse_args(nf_args + ["--resume", "--epochs", "2"]))
             metrics = json.loads((nf_run / "metrics.json").read_text(encoding="utf8"))
             self.assertEqual([r["nf4_count"] for r in metrics], [21, 21])
@@ -507,6 +537,29 @@ class DecoderTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Nonfinite host embedding"):
                 host._transfer(table, bad, loading=True)
 
+    def test_nf4_checkpoint_head_reuse(self):
+        config = dict(CFG, model_type="qwen2", hidden_size=128, num_attention_heads=2,
+                   num_key_value_heads=1, intermediate_size=768, vocab_size=256,
+                   tie_word_embeddings=False, initializer_range=.02, max_position_embeddings=512)
+        # 3 * 256 * vocab exactly fills the NF4 scratch. The second tile
+        # holds seven tokens. Compare against independent head allocations.
+        opts = dict(rank=4, bf16=True, nf4=True, flash=True, backend="native")
+        rng = np.random.default_rng(217)
+        for graph in (False, True):
+            with (Decoder(config, 1, 263, graph=graph, **opts) as ref,
+                  Decoder(config, 1, 263, graph=graph, checkpoint_blocks=True, **opts) as model):
+                self.assertLess(model.buffer_bytes["dy16"], ref.buffer_bytes["dy16"])
+                for train in (True, True, False, True):
+                    x = rng.integers(0, 256, (1, 263))
+                    y = np.roll(x, -1, axis=1)
+                    y[:, :13] = -100
+                    loss, tail = ref.run(x, y, train=train, last_logits=True)
+                    actual, logits = model.run(x, y, train=train, last_logits=True)
+                    self.assertEqual(actual, loss)
+                    np.testing.assert_array_equal(logits, tail)
+                    for key in (*ref.names, -1, -2):
+                        np.testing.assert_array_equal(model.read(key), ref.read(key))
+
     def test_nf4_cuda_and_dense_parity(self):
         from ml_dtypes import bfloat16
         levels = np.array([-1, -.696192801, -.525073051, -.394917488, -.284441382, -.184773430,
@@ -548,7 +601,10 @@ class DecoderTests(unittest.TestCase):
                     self.assertAlmostEqual(total, ms["nf4_expand"], delta=.001)
                     for phase in ("forward", "recompute", "backward"):
                         for op in ("q", "k", "v", "o", "gate_up", "down"):
-                            self.assertGreater(detail[phase][op]["gemm"], 0)
+                            if phase == "recompute" and op == "down":
+                                self.assertEqual(detail[phase][op], {"expand": 0, "gemm": 0})
+                            else:
+                                self.assertGreater(detail[phase][op]["gemm"], 0)
                     self.assertGreater(ms["bf16_gemm"], 0)
                 else:
                     value = packed.run(self.x, self.y)

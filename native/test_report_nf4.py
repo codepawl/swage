@@ -2,7 +2,7 @@
 import copy
 import unittest
 
-from report_nf4 import gate_pairs, rotated
+from report_nf4 import diagnose, gate_pairs, rotated
 
 
 def examples():
@@ -80,3 +80,40 @@ class RotationTests(unittest.TestCase):
             row["result"]["torch_imported"] = row["engine"] != "swage"
         with self.assertRaisesRegex(ValueError, "all three slots"):
             rotated(rows)
+
+
+class DiagnosticTests(unittest.TestCase):
+    def test_slow_steps_use_measured_windows(self):
+        sample = examples()[0]
+        row = sample["result"]
+        row["seconds"][5] = 3.
+        row["updates_s"] = sum(row["seconds"])
+        row["labelled_tokens_s"] = row["labelled_tokens"]/row["updates_s"]
+        row["wall_s"] = 30.
+        row["telemetry"] = [dict(elapsed_s=t, worker_engine_pct=v) for t, v in [(4, 9), (6, 80), (9, 10)]]
+        # Old capacity runs use ready time and cumulative update duration.
+        old = diagnose(sample)
+        self.assertTrue(old["approximate_timeline"])
+        self.assertEqual(old["slow"][0]["step"], 6)
+        self.assertEqual(old["slow"][0]["samples"], 2)
+        row["update_start_s"] = [1+sum(row["seconds"][:i])+(2.5 if i>=5 else 0) for i in range(34)]
+        result = diagnose(sample)
+        self.assertFalse(result["approximate_timeline"])
+        self.assertEqual(result["slow"][0]["counters"]["worker_engine_pct"]["median"], 80)
+        row["update_start_s"][6] = 7
+        with self.assertRaisesRegex(ValueError, "timeline"):
+            diagnose(sample)
+
+    def test_overlap_with_steady_timings_and_missing_counters(self):
+        sample = examples()[0]
+        row = sample["result"]
+        row["telemetry"] = [dict(elapsed_s=t, other_engine_pct=percent) for t, percent in
+                            [(1, 30), (1.3, 50), (1.5, 90), (3.5, 24), (3.7, None), (3.8, 26)]]
+        result = diagnose(sample)
+        self.assertEqual(result["slow"], [])
+        self.assertEqual([r["step"] for r in result["overlap"]], [1, 6])
+        self.assertTrue(result["overlap"][0]["warmup"])
+        self.assertIsNone(result["overlap"][1]["worker_median_pct"])
+
+    def test_do_not_flag_warmup_or_steady_steps(self):
+        self.assertEqual(diagnose(examples()[0])["slow"], [])

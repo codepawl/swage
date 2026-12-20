@@ -219,17 +219,30 @@ def validate_gate(tile, nf4, host_embeddings, rows, width):
         raise RuntimeError("Rebuild with -ExperimentalNF4 for the gate experiment")
 
 
+def attention_budget(mib, dims, nf4, checkpoint):
+    if mib is not None:
+        if type(mib) is not int or not 0 <= mib < 2**31:
+            raise ValueError("Invalid attention workspace limit")
+        return mib
+    if nf4 and checkpoint:
+        # During SDPA the checkpointed MLP's two BF16 outputs are dead.
+        batch, length, _, _, _, ff, *_ = dims
+        return max(256, (batch * length * ff * 4) >> 20)
+    return 256
+
+
 class Decoder:
     def __init__(self, config, batch, length, *, rank=0, base=None, lr=1e-4, wd=0.01,
                  graph=True, seed=42, step=0, adapter=None, bf16=False, flash=False, checkpoint_blocks=False,
-                 backend="auto", workspace_mib=256, activation_storage="gpu", kernel_cache=None, nf4=False,
+                 backend="auto", workspace_mib=None, activation_storage="gpu", kernel_cache=None, nf4=False,
                  host_embeddings=False, experimental_gate=0):
-        if backend not in BACKENDS or type(workspace_mib) is not int or not 0 <= workspace_mib < 2**31:
+        if backend not in BACKENDS:
             raise ValueError("Invalid attention backend or workspace limit")
         if backend in ("cudnn", "cutlass") and not (bf16 and flash):
             raise ValueError("Vendor attention requires BF16 and FlashAttention")
         mode = BACKENDS.index(backend) if bf16 and flash else 0
         self._dims = shape(config, batch, length, rank)
+        workspace_mib = attention_budget(workspace_mib, self._dims, nf4, checkpoint_blocks)
         validate_storage(activation_storage, bf16, flash, rank, checkpoint_blocks, self._dims[-1])
         if flash and self._dims[2] // self._dims[3] not in ((64, 128) if bf16 else (64,)):
             raise ValueError("Flash attention requires head dimension 64 or BF16 with dimension 128")
@@ -295,6 +308,8 @@ class Decoder:
                     raise RuntimeError("Experimental gate was not activated")
             self.setup_s = perf_counter() - start
             self.attention = self._selection() if bf16 and flash else None
+            if self.attention is not None:
+                self.attention["workspace_mib"] = workspace_mib
             fields = ("values", "recomputed", "scales", "grads", "dy16", "carry",
                       "attention_scratch", "frozen16", "pinned_host", "pair_workspace", "boundaries",
                       "nf4_codes", "nf4_absmax", "weight16")
