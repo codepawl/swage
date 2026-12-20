@@ -12,7 +12,8 @@ def reports():
     for seed in (19, 37):
         for engine in ("swage", "unsloth"):
             recipe = dict(seed=seed, adapter_seed=seed+1, length=8192, batch=1, steps=256)
-            identity = dict(engine=engine, recipe=recipe, policy={})
+            policy = dict(seed=seed+1, host_layers=12) if engine == "swage" else {}
+            identity = dict(engine=engine, recipe=recipe, policy=policy)
             signature = sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
             previous = None
             for stop in (64, 128, 192, 256):
@@ -62,3 +63,15 @@ class MatchedTests(unittest.TestCase):
             summarize(reports()[:8])
         with self.assertRaisesRegex(ValueError, "Incomplete"):
             summarize(reports()[:-1])
+        rows = reports()
+        rows[0]["policy"] = dict(seed=rows[0]["recipe"]["adapter_seed"], host_layers=14)
+        rows[0]["signature"] = sha256(json.dumps(
+            {key: rows[0][key] for key in ("recipe", "engine", "policy")}, sort_keys=True).encode()).hexdigest()
+        with self.assertRaisesRegex(ValueError, "Different policies"):
+            summarize(rows)
+        rows = reports()
+        rows[0]["policy"] = dict(seed=999, host_layers=12)
+        rows[0]["signature"] = sha256(json.dumps(
+            {key: rows[0][key] for key in ("recipe", "engine", "policy")}, sort_keys=True).encode()).hexdigest()
+        with self.assertRaisesRegex(ValueError, "Policy seed"):
+            summarize(rows)

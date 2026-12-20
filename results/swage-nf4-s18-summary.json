@@ -1,0 +1,575 @@
+{
+  "settings": {
+    "base_sha256": "e40eb761e06a373d957fb828b0415ffa8301ab38e542d5ee974de0db2aaeccfc",
+    "corpus": {
+      "dataset": "wikimedia/wikipedia",
+      "subset": "20231101.vi",
+      "revision": "b04c8d1ceb2f5cd4588862100d08de323dccfbaa",
+      "shard_sha256": "ec53cc9899be9287b10785c794745eeef94b2df52970ba2ebd1808bfa8d1599a",
+      "pages": {
+        "train": 2132,
+        "valid": 39,
+        "test": 78
+      },
+      "targets": {
+        "train": 3145728,
+        "valid": 16384,
+        "test": 32768
+      },
+      "split_sha256": {
+        "train": "05187ae9e86084808b833d77255f1c29de1c9dacca3b63328557640ca770322b",
+        "valid": "281d6005db90b576cbd14e0ba6f69d2ce41155744ac4f43eae33c2089be18c02",
+        "test": "30483841307af44cf78ebf83536fc73cdb87fd39a72e100afd6e404d1cf80501"
+      },
+      "text_encoder_file_sha256": "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539"
+    },
+    "length": 8192,
+    "steps": 256,
+    "batch": 1,
+    "rank": 4,
+    "alpha": 4,
+    "targets": [
+      "q_proj",
+      "v_proj"
+    ],
+    "quantization": "NF4-64",
+    "optimizer": "AdamW",
+    "lr": 0.0001,
+    "weight_decay": 0.01,
+    "bf16": true
+  },
+  "pairs": [
+    {
+      "seed": 19,
+      "adapter_seed": 42,
+      "metrics": {
+        "swage": {
+          "dedicated_peak_bytes": 5920698368,
+          "shared_peak_bytes": 3011510272,
+          "host_peak_working_set_bytes": 3857498112,
+          "below_6gb_vram": true,
+          "below_4gb_ram": true,
+          "updates": 256,
+          "targets": 2097152,
+          "wall_s": 4307.221771400007,
+          "wall_tokens_s": 486.89204115866727,
+          "all_steps": {
+            "tokens_s": 508.5369573920391,
+            "updates_s": 4123.893002300072,
+            "median_step_s": 16.01147960000162,
+            "mad_s": 0.11875934999989113,
+            "p95_s": 16.91449609999836,
+            "max_s": 19.046992399999
+          },
+          "warm": {
+            "tokens_s": 509.19326994223525,
+            "updates_s": 3861.166508000075,
+            "median_step_s": 16.005324150002707,
+            "mad_s": 0.11436124999818276,
+            "p95_s": 16.475997499997902,
+            "max_s": 19.046992399999
+          },
+          "segment_tokens_s": [
+            511.0047743872214,
+            502.2848223678458,
+            515.3309311531495,
+            505.722277696222
+          ],
+          "slowest_step": 71,
+          "slowest_activity": {
+            "other_engine_pct": 1.0,
+            "sm_mhz": 1890.0,
+            "gpu_pct": 100.0
+          },
+          "initial_test_loss": 1.9510729375474691,
+          "final_test_loss": 1.9168730115118897,
+          "test_loss_change": -0.03419992603557942,
+          "validation": [
+            {
+              "step": 0,
+              "valid": {
+                "loss": 1.9455319917794547,
+                "perplexity": 6.997353399516143,
+                "block_losses": [
+                  1.9098260909675706,
+                  1.9812378925913388
+                ]
+              },
+              "test": {
+                "loss": 1.9510729375474691,
+                "perplexity": 7.036232970546184,
+                "block_losses": [
+                  2.0715069520164557,
+                  1.8894260503412492,
+                  1.9722030093370635,
+                  1.871155738495108
+                ]
+              }
+            },
+            {
+              "step": 64,
+              "valid": {
+                "loss": 1.928817590712922,
+                "perplexity": 6.881368834874214,
+                "block_losses": [
+                  1.8952894627822325,
+                  1.9623457186436113
+                ]
+              }
+            },
+            {
+              "step": 128,
+              "valid": {
+                "loss": 1.919902468579612,
+                "perplexity": 6.820293243963545,
+                "block_losses": [
+                  1.883677086806113,
+                  1.956127850353111
+                ]
+              }
+            },
+            {
+              "step": 192,
+              "valid": {
+                "loss": 1.9139657322490655,
+                "perplexity": 6.779922913850266,
+                "block_losses": [
+                  1.8765964772951225,
+                  1.9513349872030088
+                ]
+              }
+            },
+            {
+              "step": 256,
+              "valid": {
+                "loss": 1.910899194763302,
+                "perplexity": 6.759163871542625,
+                "block_losses": [
+                  1.8724338455411649,
+                  1.949364543985439
+                ]
+              },
+              "test": {
+                "loss": 1.9168730115118897,
+                "perplexity": 6.799662723807467,
+                "block_losses": [
+                  2.0387128027645174,
+                  1.85304917564366,
+                  1.9358427264910554,
+                  1.839887341148326
+                ]
+              }
+            }
+          ],
+          "policy": {
+            "rank": 4,
+            "bf16": true,
+            "flash": true,
+            "nf4": true,
+            "graph": false,
+            "seed": 42,
+            "lr": 0.0001,
+            "wd": 0.01,
+            "checkpoint_blocks": true,
+            "host_layers": 12,
+            "host_embeddings": true,
+            "async_checkpoints": true,
+            "activation_storage": "bf16-host",
+            "backend": "cudnn",
+            "stream_embeddings": true
+          }
+        },
+        "unsloth": {
+          "dedicated_peak_bytes": 10321108992,
+          "shared_peak_bytes": 83886080,
+          "host_peak_working_set_bytes": 3246817280,
+          "below_6gb_vram": false,
+          "below_4gb_ram": true,
+          "updates": 256,
+          "targets": 2097152,
+          "wall_s": 4802.002082300009,
+          "wall_tokens_s": 436.72450866483797,
+          "all_steps": {
+            "tokens_s": 462.12098343194737,
+            "updates_s": 4538.101655599956,
+            "median_step_s": 17.308726549999847,
+            "mad_s": 0.3296182999984012,
+            "p95_s": 19.079780300002312,
+            "max_s": 34.93035950000194
+          },
+          "warm": {
+            "tokens_s": 468.5647653411655,
+            "updates_s": 4195.962106899955,
+            "median_step_s": 17.27948804999869,
+            "mad_s": 0.29644084999563347,
+            "p95_s": 18.784245900002134,
+            "max_s": 24.552496500000416
+          },
+          "segment_tokens_s": [
+            455.99534113744505,
+            457.9269624365212,
+            460.46970256415545,
+            474.54375804096003
+          ],
+          "slowest_step": 129,
+          "slowest_activity": {
+            "other_engine_pct": 1.0,
+            "sm_mhz": 1920.0,
+            "gpu_pct": 100.0
+          },
+          "initial_test_loss": 1.9509359300136566,
+          "final_test_loss": 1.9175525903701782,
+          "test_loss_change": -0.033383339643478394,
+          "validation": [
+            {
+              "step": 0,
+              "valid": {
+                "loss": 1.9459056854248047,
+                "perplexity": 6.999968754656174,
+                "block_losses": [
+                  1.909627079963684,
+                  1.9821842908859253
+                ]
+              },
+              "test": {
+                "loss": 1.9509359300136566,
+                "perplexity": 7.035269019655334,
+                "block_losses": [
+                  2.0710337162017822,
+                  1.8886668682098389,
+                  1.9727139472961426,
+                  1.8713291883468628
+                ]
+              }
+            },
+            {
+              "step": 64,
+              "valid": {
+                "loss": 1.9295387864112854,
+                "perplexity": 6.886333438486979,
+                "block_losses": [
+                  1.895233154296875,
+                  1.9638444185256958
+                ]
+              }
+            },
+            {
+              "step": 128,
+              "valid": {
+                "loss": 1.9206032156944275,
+                "perplexity": 6.825074219708288,
+                "block_losses": [
+                  1.8837451934814453,
+                  1.9574612379074097
+                ]
+              }
+            },
+            {
+              "step": 192,
+              "valid": {
+                "loss": 1.914638340473175,
+                "perplexity": 6.784484679729594,
+                "block_losses": [
+                  1.876765489578247,
+                  1.952511191368103
+                ]
+              }
+            },
+            {
+              "step": 256,
+              "valid": {
+                "loss": 1.9113748669624329,
+                "perplexity": 6.762379782684813,
+                "block_losses": [
+                  1.8725237846374512,
+                  1.9502259492874146
+                ]
+              },
+              "test": {
+                "loss": 1.9175525903701782,
+                "perplexity": 6.804285201329158,
+                "block_losses": [
+                  2.0392370223999023,
+                  1.8534833192825317,
+                  1.9370349645614624,
+                  1.8404550552368164
+                ]
+              }
+            }
+          ],
+          "policy": {}
+        }
+      },
+      "speed_ratio": 1.100441173684395,
+      "wall_ratio": 1.1148722627159222,
+      "test_loss_delta": -0.0006795788582885098,
+      "loss_change_delta": -0.0008165863921010263
+    },
+    {
+      "seed": 37,
+      "adapter_seed": 43,
+      "metrics": {
+        "swage": {
+          "dedicated_peak_bytes": 5920698368,
+          "shared_peak_bytes": 3011510272,
+          "host_peak_working_set_bytes": 3857461248,
+          "below_6gb_vram": true,
+          "below_4gb_ram": true,
+          "updates": 256,
+          "targets": 2097152,
+          "wall_s": 4487.4765166,
+          "wall_tokens_s": 467.33436759886087,
+          "all_steps": {
+            "tokens_s": 491.14231470636884,
+            "updates_s": 4269.947706000021,
+            "median_step_s": 16.499723500000982,
+            "mad_s": 0.37945249999756925,
+            "p95_s": 17.882938400005514,
+            "max_s": 23.152670499999658
+          },
+          "warm": {
+            "tokens_s": 490.6843562854796,
+            "updates_s": 4006.8120673000158,
+            "median_step_s": 16.51664985000025,
+            "mad_s": 0.3925984499983315,
+            "p95_s": 17.882938400005514,
+            "max_s": 23.152670499999658
+          },
+          "segment_tokens_s": [
+            478.75515673179007,
+            482.97609799361044,
+            496.0598904650339,
+            507.8340731429833
+          ],
+          "slowest_step": 42,
+          "slowest_activity": {
+            "other_engine_pct": 16.5,
+            "sm_mhz": 1897.0,
+            "gpu_pct": 100.0
+          },
+          "initial_test_loss": 1.9510729375474691,
+          "final_test_loss": 1.9148357884476344,
+          "test_loss_change": -0.036237149099834776,
+          "validation": [
+            {
+              "step": 0,
+              "valid": {
+                "loss": 1.9455319917794547,
+                "perplexity": 6.997353399516143,
+                "block_losses": [
+                  1.9098260909675706,
+                  1.9812378925913388
+                ]
+              },
+              "test": {
+                "loss": 1.9510729375474691,
+                "perplexity": 7.036232970546184,
+                "block_losses": [
+                  2.0715069520164557,
+                  1.8894260503412492,
+                  1.9722030093370635,
+                  1.871155738495108
+                ]
+              }
+            },
+            {
+              "step": 64,
+              "valid": {
+                "loss": 1.9281033740943432,
+                "perplexity": 6.8764558015876345,
+                "block_losses": [
+                  1.893710231993892,
+                  1.9624965161947943
+                ]
+              }
+            },
+            {
+              "step": 128,
+              "valid": {
+                "loss": 1.9185819034325116,
+                "perplexity": 6.81129254672412,
+                "block_losses": [
+                  1.882901652005276,
+                  1.9542621548597472
+                ]
+              }
+            },
+            {
+              "step": 192,
+              "valid": {
+                "loss": 1.9127599306384382,
+                "perplexity": 6.771752598760305,
+                "block_losses": [
+                  1.87559883567515,
+                  1.9499210256017263
+                ]
+              }
+            },
+            {
+              "step": 256,
+              "valid": {
+                "loss": 1.9069361270776004,
+                "perplexity": 6.732429856965742,
+                "block_losses": [
+                  1.8686472477356149,
+                  1.945225006419586
+                ]
+              },
+              "test": {
+                "loss": 1.9148357884476344,
+                "perplexity": 6.7858243947450125,
+                "block_losses": [
+                  2.0358852526146562,
+                  1.8519411270107973,
+                  1.9343307114920707,
+                  1.837186062673013
+                ]
+              }
+            }
+          ],
+          "policy": {
+            "rank": 4,
+            "bf16": true,
+            "flash": true,
+            "nf4": true,
+            "graph": false,
+            "seed": 43,
+            "lr": 0.0001,
+            "wd": 0.01,
+            "checkpoint_blocks": true,
+            "host_layers": 12,
+            "host_embeddings": true,
+            "async_checkpoints": true,
+            "activation_storage": "bf16-host",
+            "backend": "cudnn",
+            "stream_embeddings": true
+          }
+        },
+        "unsloth": {
+          "dedicated_peak_bytes": 10321108992,
+          "shared_peak_bytes": 83886080,
+          "host_peak_working_set_bytes": 3247071232,
+          "below_6gb_vram": false,
+          "below_4gb_ram": true,
+          "updates": 256,
+          "targets": 2097152,
+          "wall_s": 4776.462000199994,
+          "wall_tokens_s": 439.0597056801019,
+          "all_steps": {
+            "tokens_s": 464.48107776252897,
+            "updates_s": 4515.042916500017,
+            "median_step_s": 17.345251899998402,
+            "mad_s": 0.3292256999993697,
+            "p95_s": 18.286072299997613,
+            "max_s": 35.59605659999943
+          },
+          "warm": {
+            "tokens_s": 471.7143176833325,
+            "updates_s": 4167.9464165000245,
+            "median_step_s": 17.333509950000007,
+            "mad_s": 0.31733859999803826,
+            "p95_s": 18.224447200002032,
+            "max_s": 18.652187399995455
+          },
+          "segment_tokens_s": [
+            452.16208261168606,
+            470.5327670427701,
+            462.4414457702624,
+            473.37767251891086
+          ],
+          "slowest_step": 193,
+          "slowest_activity": {
+            "other_engine_pct": 0.0,
+            "sm_mhz": 1912.0,
+            "gpu_pct": 100.0
+          },
+          "initial_test_loss": 1.9509359300136566,
+          "final_test_loss": 1.9150558114051819,
+          "test_loss_change": -0.03588011860847473,
+          "validation": [
+            {
+              "step": 0,
+              "valid": {
+                "loss": 1.9459056854248047,
+                "perplexity": 6.999968754656174,
+                "block_losses": [
+                  1.909627079963684,
+                  1.9821842908859253
+                ]
+              },
+              "test": {
+                "loss": 1.9509359300136566,
+                "perplexity": 7.035269019655334,
+                "block_losses": [
+                  2.0710337162017822,
+                  1.8886668682098389,
+                  1.9727139472961426,
+                  1.8713291883468628
+                ]
+              }
+            },
+            {
+              "step": 64,
+              "valid": {
+                "loss": 1.9284297227859497,
+                "perplexity": 6.878700290164407,
+                "block_losses": [
+                  1.8938056230545044,
+                  1.963053822517395
+                ]
+              }
+            },
+            {
+              "step": 128,
+              "valid": {
+                "loss": 1.9189326763153076,
+                "perplexity": 6.81368218253152,
+                "block_losses": [
+                  1.8827425241470337,
+                  1.9551228284835815
+                ]
+              }
+            },
+            {
+              "step": 192,
+              "valid": {
+                "loss": 1.9133099913597107,
+                "perplexity": 6.775478498520668,
+                "block_losses": [
+                  1.8761626482009888,
+                  1.9504573345184326
+                ]
+              }
+            },
+            {
+              "step": 256,
+              "valid": {
+                "loss": 1.9081858396530151,
+                "perplexity": 6.74084871870408,
+                "block_losses": [
+                  1.8698387145996094,
+                  1.946532964706421
+                ]
+              },
+              "test": {
+                "loss": 1.9150558114051819,
+                "perplexity": 6.787317596161015,
+                "block_losses": [
+                  2.0366017818450928,
+                  1.8514434099197388,
+                  1.934928059577942,
+                  1.837249994277954
+                ]
+              }
+            }
+          ],
+          "policy": {}
+        }
+      },
+      "speed_ratio": 1.0574000496904434,
+      "wall_ratio": 1.0643982163541097,
+      "test_loss_delta": -0.00022002295754752765,
+      "loss_change_delta": -0.00035703049136004417
+    }
+  ]
+}

@@ -1,6 +1,42 @@
 # Swage benchmark
 
-Measured on 2026-12-19 and 2026-12-20 on one Windows desktop with an RTX 3060. These measurements cover language model updates, native classifier epochs and low-level training loops. They exclude inference and distributed training.
+Measured from 2026-12-19 to 2026-12-21 on one Windows desktop with an RTX 3060. These measurements cover language model updates, native classifier epochs and low-level training loops. They exclude inference and distributed training.
+
+## Paired 8K QLoRA across 2.10M tokens
+
+swage beat Unsloth on update speed, wall speed and final test loss on both seeds. Dedicated VRAM stayed at 5.921 GB and worker RAM stayed at 3.857 GB.
+
+We ran Qwen2.5-7B on one RTX 3060 with 12 GB. Each trajectory processed 256 batch-one updates at length 8,192 on Vietnamese Wikipedia. Every run covered 2,097,152 next-token targets across four resumed 64-step segments. Both engines used NF4 groups of 64, rank 4 alpha 4 Q/V LoRA, BF16 compute, AdamW at learning rate `0.0001` and block checkpointing. We matched model, initial adapter, batch order and held-out split hashes within each seed.
+
+| Data, LoRA seeds | Trainer | All-step tokens/s | Warm tokens/s | Wall (s) | Peak VRAM (GB) | Peak RAM (GB) | Shared GPU (GB) | Test loss (start to end) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 19, 42 | swage | 508.5 | 509.2 | 4,307.2 | 5.921 | 3.857 | 3.012 | 1.9511 to 1.9169 |
+| 19, 42 | Unsloth | 462.1 | 468.6 | 4,802.0 | 10.321 | 3.247 | 0.084 | 1.9509 to 1.9176 |
+| 37, 43 | swage | 491.1 | 490.7 | 4,487.5 | 5.921 | 3.857 | 3.012 | 1.9511 to 1.9148 |
+| 37, 43 | Unsloth | 464.5 | 471.7 | 4,776.5 | 10.321 | 3.247 | 0.084 | 1.9509 to 1.9151 |
+
+Memory columns show decimal GB peaks across all four segments. Dedicated VRAM and shared GPU memory come from WDDM process samples. RAM reports the Windows process working set. Windows counts pinned transfer buffers toward shared GPU memory, which can overlap RAM. Unsloth used 0.611 GB less RAM and 4.400 GB more VRAM on both seeds.
+
+### Step stability and segment speeds
+
+| Data, LoRA seeds | Trainer | Segment tokens/s (1 to 4) | Median step (s) | MAD (s) | P95 (s) | Slowest step (s) | Other GPU at slowest |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 19, 42 | swage | 511.0, 502.3, 515.3, 505.7 | 16.01 | 0.12 | 16.91 | 19.05 (step 71) | 1.0% |
+| 19, 42 | Unsloth | 456.0, 457.9, 460.5, 474.5 | 17.31 | 0.33 | 19.08 | 34.93 (step 129) | 1.0% |
+| 37, 43 | swage | 478.8, 483.0, 496.1, 507.8 | 16.50 | 0.38 | 17.88 | 23.15 (step 42) | 16.5% |
+| 37, 43 | Unsloth | 452.2, 470.5, 462.4, 473.4 | 17.35 | 0.33 | 18.29 | 35.60 (step 193) | 0.0% |
+
+swage ran 10.0% faster on update throughput and 11.5% faster on wall time for seed 19. For seed 37, swage ran 5.7% faster on updates and 6.4% faster on wall time. Final test loss delta favored swage by `-0.00068` on seed 19 and `-0.00022` on seed 37. Perplexity dropped from 7.036 to 6.800 (seed 19) and 6.786 (seed 37) for swage. Unsloth dropped from 7.035 to 6.804 and 6.787.
+
+The slowest Unsloth steps occurred at segment restarts (steps 129 and 193). The slowest swage step on seed 37 coincided with 16.5% concurrent GPU activity from another process. Every run verified its checkpoint, AdamW state and data cursor chain through step 256.
+
+### What changed and limits
+
+[swage 2c13b6b](https://github.com/codepawl/swage/commit/2c13b6b44e4fb690af85e1f384c7e5c4b6288c3f) streams frozen BF16 input embedding rows from the shard and reuses the MLP workspace at 8K. Both swage runs used `--host-layers 12 --stream-embeddings`, asynchronous BF16 host checkpoints, fixed cuDNN attention and no projection tuning. That cut peak 8K worker RAM from 5.155 GB to 3.857 GB compared with the [earlier 8K runs](#nf4-memory-and-speed-across-seeds).
+
+The [seven-step pilot](results/swage-nf4-s18-mapped-8192-19-1.json) and its [repeat](results/swage-nf4-s18-mappedrepeat-8192-19-1.json) showed small loss drift against the previous build. These results cover two seeds and next-token cross-entropy on Vietnamese Wikipedia only. Chat, instruction following and coding quality remain untested.
+
+See the [paired summary JSON](results/swage-nf4-s18-summary.json) for per-step records and validation blocks. Reproduce each segment with [paired_nf4.py](native/paired_nf4.py) and `--until 64`, `128`, `192` and `256`. Add `--host-layers 12 --stream-embeddings` for swage. Verify all 16 segment files with [report_paired_nf4.py](native/report_paired_nf4.py).
 
 ## NF4 memory and speed across seeds
 

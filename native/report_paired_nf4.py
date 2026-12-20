@@ -91,7 +91,11 @@ def summarize(reports):
         if settings is not None and common != settings:
             raise ValueError("Different base, data or optimizer")
         settings = common
-        if policies.setdefault(engine, row["policy"]) != row["policy"]:
+        raw_policy = row["policy"]
+        if "seed" in raw_policy and raw_policy["seed"] != recipe["adapter_seed"]:
+            raise ValueError("Policy seed does not match adapter seed")
+        policy = {k: v for k, v in raw_policy.items() if k != "seed"}
+        if policies.setdefault(engine, policy) != policy:
             raise ValueError("Different policies across seeds")
         groups[recipe["seed"], recipe["adapter_seed"]][engine].append(row)
     if len(groups) < 2 or any(len(set(values)) != len(groups) for values in zip(*groups)):
