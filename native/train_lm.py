@@ -89,6 +89,8 @@ def restore(path, engine):
 def fit(a):
     if a.host_embeddings and not a.nf4:
         raise ValueError("--host-embeddings requires --nf4")
+    if a.nf4_cache is not None and not a.nf4:
+        raise ValueError("--nf4-cache requires --nf4")
     if a.nf4:
         if a.rank <= 0 or a.scratch:
             raise ValueError("--nf4 requires a pretrained base and a positive --rank")
@@ -162,7 +164,8 @@ def fit(a):
                  bf16=a.bf16, flash=a.flash, nf4=a.nf4, host_embeddings=a.host_embeddings,
                  experimental_gate=a.experimental_gate, checkpoint_blocks=a.checkpoint_blocks,
                  backend=a.backend, workspace_mib=workspace,
-                 activation_storage=a.activation_storage, kernel_cache=a.kernel_cache) as engine:
+                 activation_storage=a.activation_storage, kernel_cache=a.kernel_cache,
+                 nf4_cache=a.nf4_cache, _source=source) as engine:
         if source:
             source.verify(a.base)
         if engine.attention:
@@ -212,6 +215,7 @@ def parser():
     p.add_argument("--host-embeddings", action="store_true", help="Keep untied NF4 input embeddings in host RAM")
     p.add_argument("--experimental-gate", type=int, choices=(64, 192), default=0,
                    help="Opt in to fused NF4 gate/up tiles with an experimental build")
+    p.add_argument("--nf4-cache", type=Path, help="Cache packed projections in a private local directory")
     p.add_argument("--nf4", action="store_true", help="Quantize frozen projections to NF4-64 and enable BF16 flash LoRA")
     p.add_argument("--rank", type=int, default=0, help="Positive rank enables LoRA on Q and V")
     p.add_argument("--base-id", help="Base identifier for the exported adapter metadata")

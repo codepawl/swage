@@ -1100,6 +1100,29 @@ API const char* lm_tensor_v2(void* handle,int idx,void* data,int n,int read,int 
         if (!read && idx>=0) e.params[idx].loaded=true;
     });
 }
+// The fixed NF4-64 layout stores all code bytes, then one float scale per group.
+// No trainable state, base pointers or serialized CUDA objects cross the ABI.
+API const char* lm_packed_v1(void* handle,void* data,size_t bytes,int read) {
+    return guarded([&] {
+        auto& engine=*static_cast<Decoder*>(handle);
+        const size_t codes=engine.codes.capacity;
+        const size_t scales=engine.absmax.capacity*sizeof(float);
+        require(engine.four_bit && data && bytes==codes+scales,"Invalid packed NF4 layout");
+        for (auto& param:engine.params) if (param.tensor.codes) {
+            if (read) require(param.loaded,"Missing NF4 projection");
+            else param.loaded=false;
+        }
+        auto transfer=[&](void* device,void* host,size_t count) {
+            if (read) check(cudaMemcpyAsync(host,device,count,cudaMemcpyDeviceToHost,engine.stream));
+            else check(cudaMemcpyAsync(device,host,count,cudaMemcpyHostToDevice,engine.stream));
+        };
+        transfer(engine.codes.p,data,codes);
+        transfer(engine.absmax.p,static_cast<unsigned char*>(data)+codes,scales);
+        check(cudaStreamSynchronize(engine.stream));
+        if (!read) for (auto& param:engine.params) if (param.tensor.codes) param.loaded=true;
+    });
+}
+
 // The loader uploads frozen BF16 tensors in file order. Validate on the
 // device once. Quantization already checked all NF4 inputs.
 API const char* lm_check_base(void* handle) {

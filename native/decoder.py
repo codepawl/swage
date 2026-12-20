@@ -16,7 +16,8 @@ from safetensors.numpy import save_file
 
 from swage_native import _library, _check
 from kernel_cache import KernelCache
-from weight_source import weight_files
+from weight_source import WeightSource, weight_files
+from packed_cache import PackedCache
 
 
 def shape(config, batch, length, rank):
@@ -163,6 +164,9 @@ def _lib():
     lib.lm_sdpa.argtypes = [p, i, ct.POINTER(i), ct.POINTER(f), ct.POINTER(f),
                            ct.POINTER(ct.c_size_t), ct.POINTER(ct.c_size_t)]
     lib.lm_sdpa.restype = ct.c_char_p
+    if hasattr(lib, "lm_packed_v1"):
+        lib.lm_packed_v1.argtypes = [p, p, ct.c_size_t, i]
+        lib.lm_packed_v1.restype = ct.c_char_p
     lib.lm_tensor_v2.argtypes = [p, i, p, i, i, i]
     lib.lm_trace_step.argtypes = [p, p, p, p]
     lib.lm_trace_step.restype = ct.c_char_p
@@ -219,7 +223,9 @@ class Decoder:
     def __init__(self, config, batch, length, *, rank=0, base=None, lr=1e-4, wd=0.01,
                  graph=True, seed=42, step=0, adapter=None, bf16=False, flash=False, checkpoint_blocks=False,
                  backend="auto", workspace_mib=None, activation_storage="gpu", kernel_cache=None, nf4=False,
-                 host_embeddings=False, experimental_gate=0):
+                 host_embeddings=False, experimental_gate=0, nf4_cache=None, _source=None):
+        if nf4_cache is not None and (not nf4 or base is None):
+            raise ValueError("The packed cache needs NF4 and a pretrained base")
         if backend not in BACKENDS:
             raise ValueError("Invalid attention backend or workspace limit")
         if backend in ("cudnn", "cutlass") and not (bf16 and flash):
@@ -304,7 +310,17 @@ class Decoder:
             if host_embeddings:
                 self.buffer_bytes["embedding_host"] = (self._vocab + self._rows)*self._dims[2]*2
             load = perf_counter()
+            self._packed = None
+            self.cache_read_s = self.cache_write_s = self.transfer_s = self.pack_transfer_s = 0.
+            if nf4_cache is not None:
+                if not hasattr(self._lib, "lm_packed_v1"):
+                    raise RuntimeError("Rebuild with native/build.ps1 to use --nf4-cache")
+                source = _source or WeightSource(base)
+                source.verify(base)
+                self._packed = PackedCache(nf4_cache, source, self.buffer_bytes)
             self._initialize(config, base, seed, adapter)
+            if self._packed:
+                source.verify(base)
             self.load_s = perf_counter() - load
             self._winner = -1
             if mode == 3 and self.attention["candidates"]["cudnn"]["skipped"] != "insufficient probe memory":
@@ -324,7 +340,9 @@ class Decoder:
         reused = self._lib.lm_profile(self._handle(), seconds)
         return dict(selection_s=seconds[0], capture_s=seconds[1], cache=self._cache.status,
                     attention_reused=bool(reused), projections_reused=self.projection_hits,
-                    weights_s=self.load_s)
+                    weights_s=self.load_s, nf4_cache=self._packed.status if self._packed else "disabled",
+                    cache_read_s=self.cache_read_s, cache_write_s=self.cache_write_s,
+                    base_transfer_s=self.transfer_s, nf4_transfer_and_pack_s=self.pack_transfer_s)
 
     def _selection(self):
         candidates = {}
@@ -339,6 +357,9 @@ class Decoder:
                                     skipped=reason.decode("utf8", errors="replace") if reason else None)
         return dict(selected=BACKENDS[chosen.value], candidates=candidates)
 
+    def _packed_transfer(self, data, read):
+        _check(self._lib.lm_packed_v1(self._handle(), data.ctypes.data, data.nbytes, read))
+
     def _initialize(self, config, base, seed, adapter):
         rng = np.random.default_rng(seed)
         if base is not None:
@@ -349,6 +370,11 @@ class Decoder:
             expected = {k for k in self._spec if ".lora_" not in k}
             if mapping is not None and set(mapping) != expected:
                 raise ValueError("Unexpected base weights or missing tensors in index")
+            hit = False
+            if self._packed:
+                started = perf_counter()
+                hit = self._packed.restore(self._packed_transfer)
+                self.cache_read_s = perf_counter() - started
             for path in paths:
                 keys = expected if mapping is None else {k for k in expected if mapping[k] == path.name}
                 with safe_open(path, framework="numpy") as f:
@@ -358,11 +384,23 @@ class Decoder:
                     ordered = f.offset_keys() if hasattr(f, "offset_keys") else f.keys()
                     views = mapped_bf16(path, f, ordered) if self._compact else None
                     for key in ordered:
+                        projection = self.nf4 and key.endswith("_proj.weight")
+                        if hit and projection:
+                            continue
                         value = views[key] if views is not None else f.get_tensor(key)
+                        started = perf_counter()
                         self._transfer(key, value, loading=True)
+                        elapsed = perf_counter() - started
+                        self.transfer_s += elapsed
+                        if projection:
+                            self.pack_transfer_s += elapsed
                     del views
             if self._compact:
                 _check(self._lib.lm_check_base(self._handle()))
+            if self._packed and not hit:
+                started = perf_counter()
+                self._packed.save(self._packed_transfer)
+                self.cache_write_s = perf_counter() - started
         for key, size in self._spec.items():
             if base is None or ".lora_" in key:
                 self.write(key, initial(key, size, rng, config.get("initializer_range", 0.02)))

@@ -148,6 +148,7 @@ def worker(args, engine, pipe, started):
             begin = perf_counter()
             model = Decoder(config, args.batch, args.length, rank=4, bf16=True, flash=True,
                             nf4=True, base=args.base, graph=args.graph, kernel_cache=args.kernel_cache,
+                            nf4_cache=args.nf4_cache, _source=args.source,
                             host_embeddings=args.host_embeddings, backend=args.backend, workspace_mib=args.workspace_mib,
                             experimental_gate=args.experimental_gate,
                             checkpoint_blocks=args.capacity, activation_storage="bf16" if args.capacity else "gpu")
@@ -219,6 +220,7 @@ def main():
     p.add_argument("--batch", type=int, default=4)
     p.add_argument("--validation-size", type=int, default=256)
     p.add_argument("--kernel-cache", type=Path)
+    p.add_argument("--nf4-cache", type=Path)
     p.add_argument("--no-tune", action="store_true", help="Skip Swage projection tuning for an ablation")
     p.add_argument("--backend", choices=BACKENDS, default="auto", help="Pin Swage attention for an ablation")
     p.add_argument("--host-embeddings", action="store_true", help="Run the native embedding offload ablation")
@@ -231,6 +233,8 @@ def main():
     p.add_argument("--max-shared-mib", type=int, default=0,
                    help="Stop a worker after 10 seconds above this WDDM shared memory limit. Zero disables it.")
     args = p.parse_args()
+    if args.nf4_cache is not None and args.engine != "swage":
+        p.error("--nf4-cache requires swage")
     if args.workspace_mib is not None and (args.engine != "swage" or not 0 <= args.workspace_mib < 2**31):
         p.error("A workspace cap requires swage and a nonnegative 32-bit limit")
     if args.max_shared_mib < 0:

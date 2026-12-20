@@ -8,3 +8,4 @@ data/
 *.pt
 *.safetensors
 *.gguf
+*.nf4
