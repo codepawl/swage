@@ -1,6 +1,6 @@
 # swage native
 
-**Train language models and classifiers on one NVIDIA GPU without PyTorch.**
+**Train language models and classifiers with native CUDA.**
 
 For [supported Llama and Qwen models](LLM.md#requirements), [install `swage-cuda`](LLM.md#install-swage-cuda) and run `swage-cuda doctor`. See [4-bit QLoRA](LLM.md#native-4-bit-qlora) for fine-tuning with limited VRAM.
 

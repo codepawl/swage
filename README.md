@@ -1,6 +1,8 @@
 # swage
 
-**Train and fine-tune language models on one GPU.**
+**Train and fine-tune AI models on everyday hardware.**
+
+swage is an open-source framework for testing ways to train faster with less memory while preserving model quality.
 
 [Benchmarks](SWAGE-BENCH.md) | [Tested platforms](#platforms) | [Tiếng Việt](README.vi.md)
 
@@ -224,7 +226,9 @@ LoRA exports need their original base. Review adapter metadata for local paths b
 | Ubuntu x64 and ARM64 | CPU training, checkpoint restart, export and prediction |
 | Other devices | Untested |
 
-[CPU platform checks](https://github.com/codepawl/swage/actions/runs/50483992862) use Python 3.13. The trainer selects CUDA, then MPS, then CPU in auto mode. Use FP32 on MPS. `swage doctor --json` tests one CPU update and reports device availability. To exercise a device, run `swage demo check-gpu --device cuda` or `swage demo check-mac --device mps`. Multi-device training, distributed checkpoints and inference serving are outside this alpha.
+[CPU platform checks](https://github.com/codepawl/swage/actions/runs/50483992862) use Python 3.13. The trainer selects CUDA, then MPS, then CPU in auto mode. Use FP32 on MPS. `swage doctor --json` tests one CPU update and reports device availability. To exercise a device, run `swage demo check-gpu --device cuda` or `swage demo check-mac --device mps`.
+
+This alpha uses one device per training run. It does not support distributed checkpoints or inference serving.
 
 ### What the benchmarks measure
 

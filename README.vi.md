@@ -1,6 +1,8 @@
 # swage
 
-**Huấn luyện và fine-tune mô hình ngôn ngữ trên một GPU.**
+**Huấn luyện và fine-tune mô hình AI trên phần cứng phổ thông.**
+
+swage là framework huấn luyện mã nguồn mở. Mục tiêu là giảm thời gian và bộ nhớ cần thiết mà vẫn giữ chất lượng mô hình.
 
 [Benchmark](SWAGE-BENCH.md) | [Thiết bị đã kiểm thử](#thiết-bị-đã-kiểm-thử) | [English](README.md)
 
@@ -135,4 +137,4 @@ Chế độ `auto` ưu tiên CUDA, sau đó đến MPS rồi CPU. Trên Mac, dù
 
 `Trainer` dùng vòng lặp PyTorch thông thường. [Replay](README.md#fixed-cuda-batches) là API riêng cho CUDA khi kích thước đầu vào và lịch cập nhật cố định. [Benchmark](SWAGE-BENCH.md) đo tốc độ train LLM, thời gian mỗi epoch cho mạng phân loại và thời gian cập nhật trọng số. Tổng thời gian huấn luyện còn phụ thuộc vào việc đọc dữ liệu và kiểm định.
 
-Bản alpha chưa hỗ trợ huấn luyện phân tán, checkpoint phân tán hoặc máy chủ suy luận.
+Bản alpha hiện dùng một thiết bị cho mỗi lượt huấn luyện. Bản này chưa hỗ trợ checkpoint phân tán hoặc máy chủ suy luận.

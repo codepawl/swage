@@ -1,10 +1,12 @@
 # Train a language model with swage
 
-Use `swage-cuda` to train from scratch, continue pretraining or fine-tune with LoRA or 4-bit QLoRA. It runs on one NVIDIA GPU without PyTorch.
+Use `swage-cuda` to train from scratch, continue pretraining or fine-tune with LoRA or 4-bit QLoRA. It runs without PyTorch.
 
 [Install](#install-swage-cuda) | [First run](#run-a-first-experiment) | [Resume training](#stop-and-resume-inside-an-epoch) | [Benchmarks](../SWAGE-BENCH.md)
 
 ## Requirements
+
+The current alpha uses one NVIDIA GPU per training run.
 
 We tested Windows x64, CUDA Toolkit 13.5, Visual Studio 2026 with C++ tools, Python 3.13 and an RTX 3060 with 12 GB.
 

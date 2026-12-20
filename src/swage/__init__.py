@@ -1,4 +1,4 @@
-"""Train and fine-tune PyTorch models on one device."""
+"""Train and fine-tune custom PyTorch models."""
 from .trainer import Trainer, Config, seed_all
 from .checkpoint import restore_step, save_step
 from .loop import Loop, Replay

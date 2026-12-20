@@ -1,4 +1,4 @@
-"""Train language models on one NVIDIA GPU without PyTorch."""
+"""Train and fine-tune language models with native CUDA."""
 import argparse
 import ctypes as ct
 import json

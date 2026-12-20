@@ -1,4 +1,4 @@
-"""Train and fine-tune PyTorch models on one device."""
+"""Train and fine-tune custom PyTorch models."""
 import argparse
 import json
 import platform
