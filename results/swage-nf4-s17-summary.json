@@ -1,0 +1,1242 @@
+{
+  "commit": "b19d2116b4d8b68dfb8321173fec86ef16a99aec",
+  "previous": "9ed6aea",
+  "hardware": "RTX 3060 12 GB, Windows, sm_86",
+  "method": "Dedicated WDDM peak sampled per process. RAM is process peak working set. Warm rate is context divided by the median of updates 5 through 7. Update rate uses all seven. No samples removed. One run per engine and seed pair.",
+  "pairs": {
+    "4096": {
+      "settings": {
+        "source_sha256": "e40eb761e06a373d957fb828b0415ffa8301ab38e542d5ee974de0db2aaeccfc",
+        "optimizer": "AdamW",
+        "betas": [
+          0.9,
+          0.999
+        ],
+        "eps": 1e-08,
+        "weight_decay": 0.01,
+        "adapter_dtype": "float32",
+        "targets": [
+          "q_proj",
+          "v_proj"
+        ],
+        "alpha": 4,
+        "dropout": 0.0,
+        "checkpoint_blocks": true,
+        "warmup": 4,
+        "model": "Qwen2.5-7B",
+        "base_revision": "d149729398750b98c0af14eb82c78cfe92750796",
+        "gpu": "NVIDIA GeForce RTX 3060",
+        "quantization": "NF4",
+        "block_size": 64,
+        "double_quant": false,
+        "bf16": true,
+        "rank": 4,
+        "lr": 0.0001,
+        "dataset": "UIT-VSFC-text",
+        "dataset_revision": "c572aed01a811a1dbc68e9aed9f9e684980a10a2",
+        "labels": null,
+        "steps": 7,
+        "batch": 1,
+        "length": 4096,
+        "validation_size": 0,
+        "head_chunk": 256,
+        "heldout_tokens": 8192,
+        "projections": 196,
+        "trainable": 1261568,
+        "checkpointing": true,
+        "heldout_sha256": "c5888b7d379436b494df266a50bb1085309bb4b14edbb13eccc97233b7524ecb",
+        "labelled_tokens": 28672
+      },
+      "engine_settings": {
+        "swage": {
+          "host_layers": 4,
+          "async_checkpoints": true,
+          "host_embeddings": true,
+          "host_checkpoints": true,
+          "graph": false,
+          "no_tune": true,
+          "requested_backend": "cudnn"
+        },
+        "unsloth": {
+          "graph": false
+        }
+      },
+      "pairs": [
+        {
+          "seed": 19,
+          "adapter_seed": 42,
+          "metrics": {
+            "swage": {
+              "ready_s": 13.34634300000107,
+              "updates_s": 54.11508949999916,
+              "wall_s": 78.829942700002,
+              "median_step_ms": 7772.48150000014,
+              "p95_step_ms": 8080.628100000467,
+              "warm_tokens_s": 526.9874235146042,
+              "mean_tokens_s": 529.833735191373,
+              "examples_s": 0.1293539392557063,
+              "peak_gib": 5.489498138427734,
+              "mean_last_loss": 2.548338835500213,
+              "first_update_s": 7.340934899999411,
+              "model_load_s": 12.572323700002016,
+              "tuning_s": 1.7999991541728377e-06,
+              "labelled_tokens_s": 529.833735191373,
+              "shared_peak_gib": 1.2265625,
+              "selected": "cudnn",
+              "initial_loss": 2.6009263993133547,
+              "final_loss": 2.512290750175249,
+              "warm_step_mad_s": 0.007560100002592662,
+              "warm_min_s": 7.764921399997547,
+              "warm_max_s": 7.813501100001304,
+              "host_end_bytes": 3227181056,
+              "peak_bytes": 5894303744,
+              "below_6gb": true,
+              "below_6gib": true,
+              "host_peak_bytes": 3227181056,
+              "median_other_engine_pct_by_step": [
+                0,
+                0.0,
+                1.0,
+                1,
+                0,
+                0,
+                0.0
+              ],
+              "file": "swage-nf4-s17-steady-4096-19-1.json",
+              "shared_bytes": 1317011456,
+              "pinned_codes_bytes": 466092032,
+              "pinned_checkpoint_bytes": 763363328,
+              "embedding_host_bytes": 1093664768,
+              "start_to_exit_with_hash_s": 81.57003410000107,
+              "overlap_steps": [],
+              "slow_steps": []
+            },
+            "unsloth": {
+              "ready_s": 25.217047699999966,
+              "updates_s": 70.85656289999315,
+              "wall_s": 109.65259359999982,
+              "median_step_ms": 8368.143899999268,
+              "p95_step_ms": 20710.570300001564,
+              "warm_tokens_s": 492.6295890337433,
+              "mean_tokens_s": 404.64847328916613,
+              "examples_s": 0.09879113117411283,
+              "peak_gib": 7.729454040527344,
+              "mean_last_loss": 2.556505101067679,
+              "first_update_s": 20.710570300001564,
+              "model_load_s": 16.386760100001993,
+              "tuning_s": null,
+              "labelled_tokens_s": 404.64847328916613,
+              "shared_peak_gib": 0.078125,
+              "selected": null,
+              "initial_loss": 2.5925540924072266,
+              "final_loss": 2.5236634016036987,
+              "warm_step_mad_s": 0.03316900000208989,
+              "warm_min_s": 8.281394499997987,
+              "warm_max_s": 8.368143899999268,
+              "host_end_bytes": 2269163520,
+              "peak_bytes": 8299438080,
+              "below_6gb": false,
+              "below_6gib": false,
+              "host_peak_bytes": 3236823040,
+              "median_other_engine_pct_by_step": [
+                0,
+                0.5,
+                0.0,
+                0,
+                0.0,
+                0.0,
+                0
+              ],
+              "file": "swage-nf4-s17-unsloth-4096-19-1.json",
+              "shared_bytes": 83886080,
+              "pinned_codes_bytes": null,
+              "pinned_checkpoint_bytes": null,
+              "embedding_host_bytes": null,
+              "start_to_exit_with_hash_s": 111.94636270000046,
+              "overlap_steps": [],
+              "slow_steps": []
+            }
+          },
+          "initial_sha256": "cd108a3480071ca8069f1e94ea7fc3d3e56be70d6b09f291fcbdb6c9ecf297e3",
+          "batches_sha256": "3b63f448fd6ddc6214df3869c202c685456c37fa3b3e921adfc41f4f410c4181",
+          "warm_ratio": 1.0697437491488306,
+          "update_ratio": 1.3093679333191208,
+          "final_loss_delta": -0.011372651428449565,
+          "warm_target_met": true
+        },
+        {
+          "seed": 37,
+          "adapter_seed": 43,
+          "metrics": {
+            "swage": {
+              "ready_s": 22.78179159999854,
+              "updates_s": 52.64654170000358,
+              "wall_s": 87.47117589999834,
+              "median_step_ms": 7525.042700002814,
+              "p95_step_ms": 7569.688600000518,
+              "warm_tokens_s": 545.3408440187478,
+              "mean_tokens_s": 544.6131706690632,
+              "examples_s": 0.13296219987037675,
+              "peak_gib": 5.489498138427734,
+              "mean_last_loss": 2.575405716371194,
+              "first_update_s": 7.467075399999885,
+              "model_load_s": 21.47793439999805,
+              "tuning_s": 1.8999999156221747e-06,
+              "labelled_tokens_s": 544.6131706690632,
+              "shared_peak_gib": 1.2265625,
+              "selected": "cudnn",
+              "initial_loss": 2.6009263993133547,
+              "final_loss": 2.5164065076418733,
+              "warm_step_mad_s": 0.014143700002023252,
+              "warm_min_s": 7.489940999999817,
+              "warm_max_s": 7.525042700002814,
+              "host_end_bytes": 3226402816,
+              "peak_bytes": 5894303744,
+              "below_6gb": true,
+              "below_6gib": true,
+              "host_peak_bytes": 3226402816,
+              "median_other_engine_pct_by_step": [
+                0,
+                1,
+                1,
+                0,
+                0,
+                0,
+                0.0
+              ],
+              "file": "swage-nf4-s17-steady-4096-37-1.json",
+              "shared_bytes": 1317011456,
+              "pinned_codes_bytes": 466092032,
+              "pinned_checkpoint_bytes": 763363328,
+              "embedding_host_bytes": 1093664768,
+              "start_to_exit_with_hash_s": 92.77355189999798,
+              "overlap_steps": [],
+              "slow_steps": []
+            },
+            "unsloth": {
+              "ready_s": 41.80323909999788,
+              "updates_s": 83.78257420000227,
+              "wall_s": 139.8472726,
+              "median_step_ms": 8175.361699999485,
+              "p95_step_ms": 22210.817099999986,
+              "warm_tokens_s": 501.2869894817422,
+              "mean_tokens_s": 342.2191341549783,
+              "examples_s": 0.08354959329955525,
+              "peak_gib": 7.729454040527344,
+              "mean_last_loss": 2.5825785228184293,
+              "first_update_s": 22.210817099999986,
+              "model_load_s": 24.849283899999136,
+              "tuning_s": null,
+              "labelled_tokens_s": 342.2191341549783,
+              "shared_peak_gib": 0.078125,
+              "selected": null,
+              "initial_loss": 2.5925540924072266,
+              "final_loss": 2.528173327445984,
+              "warm_step_mad_s": 0.004393600000184961,
+              "warm_min_s": 8.013963299999887,
+              "warm_max_s": 8.175361699999485,
+              "host_end_bytes": 2265489408,
+              "peak_bytes": 8299438080,
+              "below_6gb": false,
+              "below_6gib": false,
+              "host_peak_bytes": 3236605952,
+              "median_other_engine_pct_by_step": [
+                1,
+                0.0,
+                0.0,
+                65,
+                1.0,
+                0.5,
+                0
+              ],
+              "file": "swage-nf4-s17-unsloth-4096-37-1.json",
+              "shared_bytes": 83886080,
+              "pinned_codes_bytes": null,
+              "pinned_checkpoint_bytes": null,
+              "embedding_host_bytes": null,
+              "start_to_exit_with_hash_s": 144.98224699999992,
+              "overlap_steps": [
+                4
+              ],
+              "slow_steps": []
+            }
+          },
+          "initial_sha256": "4bc69d32e1ee0bf029923272a4015796c332e369a47511a7ee36dd82d6744b05",
+          "batches_sha256": "d354bc1117e7fedae4d30869e7b3f150353f8392dd9a82ce468ee269fe72bf06",
+          "warm_ratio": 1.0878815039316119,
+          "update_ratio": 1.5914164823479102,
+          "final_loss_delta": -0.01176681980411054,
+          "warm_target_met": true
+        },
+        {
+          "seed": 73,
+          "adapter_seed": 44,
+          "metrics": {
+            "swage": {
+              "ready_s": 9.67324490000101,
+              "updates_s": 55.528089100000216,
+              "wall_s": 77.8058404000003,
+              "median_step_ms": 7830.956100002368,
+              "p95_step_ms": 8492.440800000622,
+              "warm_tokens_s": 515.4057042551892,
+              "mean_tokens_s": 516.3512821117391,
+              "examples_s": 0.1260623247343113,
+              "peak_gib": 5.489498138427734,
+              "mean_last_loss": 2.536510391024547,
+              "first_update_s": 8.492440800000622,
+              "model_load_s": 9.162930499998765,
+              "tuning_s": 1.6000012692529708e-06,
+              "labelled_tokens_s": 516.3512821117391,
+              "shared_peak_gib": 1.2265625,
+              "selected": "cudnn",
+              "initial_loss": 2.6009263993133547,
+              "final_loss": 2.5114238219353644,
+              "warm_step_mad_s": 0.1313148999979603,
+              "warm_min_s": 7.815822600001411,
+              "warm_max_s": 8.120364999998856,
+              "host_end_bytes": 3226873856,
+              "peak_bytes": 5894303744,
+              "below_6gb": true,
+              "below_6gib": true,
+              "host_peak_bytes": 3226873856,
+              "median_other_engine_pct_by_step": [
+                2,
+                0.0,
+                0,
+                0,
+                0,
+                0,
+                0.0
+              ],
+              "file": "swage-nf4-s17-steady-4096-73-1.json",
+              "shared_bytes": 1317011456,
+              "pinned_codes_bytes": 466092032,
+              "pinned_checkpoint_bytes": 763363328,
+              "embedding_host_bytes": 1093664768,
+              "start_to_exit_with_hash_s": 80.83535900000061,
+              "overlap_steps": [],
+              "slow_steps": []
+            },
+            "unsloth": {
+              "ready_s": 26.5754780999996,
+              "updates_s": 71.48912779999955,
+              "wall_s": 111.79062460000205,
+              "median_step_ms": 8267.391899997165,
+              "p95_step_ms": 18972.263199997542,
+              "warm_tokens_s": 499.5199925071361,
+              "mean_tokens_s": 401.0679788990261,
+              "examples_s": 0.09791698703589505,
+              "peak_gib": 7.729454040527344,
+              "mean_last_loss": 2.5453330789293562,
+              "first_update_s": 18.972263199997542,
+              "model_load_s": 17.156057100000908,
+              "tuning_s": null,
+              "labelled_tokens_s": 401.0679788990261,
+              "shared_peak_gib": 0.078125,
+              "selected": null,
+              "initial_loss": 2.5925540924072266,
+              "final_loss": 2.5234427452087402,
+              "warm_step_mad_s": 0.011830999999801861,
+              "warm_min_s": 8.188041000001249,
+              "warm_max_s": 8.212448900001618,
+              "host_end_bytes": 2267578368,
+              "peak_bytes": 8299438080,
+              "below_6gb": false,
+              "below_6gib": false,
+              "host_peak_bytes": 3238256640,
+              "median_other_engine_pct_by_step": [
+                0.0,
+                0,
+                0,
+                4,
+                0.0,
+                0,
+                0.0
+              ],
+              "file": "swage-nf4-s17-unsloth-4096-73-1.json",
+              "shared_bytes": 83886080,
+              "pinned_codes_bytes": null,
+              "pinned_checkpoint_bytes": null,
+              "embedding_host_bytes": null,
+              "start_to_exit_with_hash_s": 114.64679660000184,
+              "overlap_steps": [],
+              "slow_steps": []
+            }
+          },
+          "initial_sha256": "d1d94d822e25c6901c2e8b626299f2f9ff992f47e52d0f0079d730b9e238dca3",
+          "batches_sha256": "b81eea887d7542760c9d96d50184d3a7592bbc6404af3a7f1af3d89e5c3de518",
+          "warm_ratio": 1.031801953848376,
+          "update_ratio": 1.2874408062423182,
+          "final_loss_delta": -0.012018923273375837,
+          "warm_target_met": true
+        }
+      ],
+      "median_warm_ratio": 1.0697437491488306,
+      "median_update_ratio": 1.3093679333191208,
+      "max_abs_loss_delta": 0.012018923273375837,
+      "ranges": {
+        "swage": {
+          "peak_bytes": {
+            "low": 5894303744,
+            "median": 5894303744,
+            "high": 5894303744
+          },
+          "shared_bytes": {
+            "low": 1317011456,
+            "median": 1317011456,
+            "high": 1317011456
+          },
+          "host_peak_bytes": {
+            "low": 3226402816,
+            "median": 3226873856,
+            "high": 3227181056
+          },
+          "host_end_bytes": {
+            "low": 3226402816,
+            "median": 3226873856,
+            "high": 3227181056
+          },
+          "warm_step_mad_s": {
+            "low": 0.007560100002592662,
+            "median": 0.014143700002023252,
+            "high": 0.1313148999979603
+          },
+          "updates_s": {
+            "low": 52.64654170000358,
+            "median": 54.11508949999916,
+            "high": 55.528089100000216
+          },
+          "warm_tokens_s": {
+            "low": 515.4057042551892,
+            "median": 526.9874235146042,
+            "high": 545.3408440187478
+          },
+          "initial_loss": {
+            "low": 2.6009263993133547,
+            "median": 2.6009263993133547,
+            "high": 2.6009263993133547
+          },
+          "final_loss": {
+            "low": 2.5114238219353644,
+            "median": 2.512290750175249,
+            "high": 2.5164065076418733
+          },
+          "mean_tokens_s": {
+            "low": 516.3512821117391,
+            "median": 529.833735191373,
+            "high": 544.6131706690632
+          },
+          "start_to_exit_with_hash_s": {
+            "low": 80.83535900000061,
+            "median": 81.57003410000107,
+            "high": 92.77355189999798
+          }
+        },
+        "unsloth": {
+          "peak_bytes": {
+            "low": 8299438080,
+            "median": 8299438080,
+            "high": 8299438080
+          },
+          "shared_bytes": {
+            "low": 83886080,
+            "median": 83886080,
+            "high": 83886080
+          },
+          "host_peak_bytes": {
+            "low": 3236605952,
+            "median": 3236823040,
+            "high": 3238256640
+          },
+          "host_end_bytes": {
+            "low": 2265489408,
+            "median": 2267578368,
+            "high": 2269163520
+          },
+          "warm_step_mad_s": {
+            "low": 0.004393600000184961,
+            "median": 0.011830999999801861,
+            "high": 0.03316900000208989
+          },
+          "updates_s": {
+            "low": 70.85656289999315,
+            "median": 71.48912779999955,
+            "high": 83.78257420000227
+          },
+          "warm_tokens_s": {
+            "low": 492.6295890337433,
+            "median": 499.5199925071361,
+            "high": 501.2869894817422
+          },
+          "initial_loss": {
+            "low": 2.5925540924072266,
+            "median": 2.5925540924072266,
+            "high": 2.5925540924072266
+          },
+          "final_loss": {
+            "low": 2.5234427452087402,
+            "median": 2.5236634016036987,
+            "high": 2.528173327445984
+          },
+          "mean_tokens_s": {
+            "low": 342.2191341549783,
+            "median": 401.0679788990261,
+            "high": 404.64847328916613
+          },
+          "start_to_exit_with_hash_s": {
+            "low": 111.94636270000046,
+            "median": 114.64679660000184,
+            "high": 144.98224699999992
+          }
+        }
+      },
+      "previous_ram_max": 6982168576,
+      "previous_warm_range": 83.61507567863174,
+      "current_warm_range": 29.935139763558595,
+      "warm_wins": 3,
+      "updates_wins": 3
+    },
+    "8192": {
+      "settings": {
+        "source_sha256": "e40eb761e06a373d957fb828b0415ffa8301ab38e542d5ee974de0db2aaeccfc",
+        "optimizer": "AdamW",
+        "betas": [
+          0.9,
+          0.999
+        ],
+        "eps": 1e-08,
+        "weight_decay": 0.01,
+        "adapter_dtype": "float32",
+        "targets": [
+          "q_proj",
+          "v_proj"
+        ],
+        "alpha": 4,
+        "dropout": 0.0,
+        "checkpoint_blocks": true,
+        "warmup": 4,
+        "model": "Qwen2.5-7B",
+        "base_revision": "d149729398750b98c0af14eb82c78cfe92750796",
+        "gpu": "NVIDIA GeForce RTX 3060",
+        "quantization": "NF4",
+        "block_size": 64,
+        "double_quant": false,
+        "bf16": true,
+        "rank": 4,
+        "lr": 0.0001,
+        "dataset": "UIT-VSFC-text",
+        "dataset_revision": "c572aed01a811a1dbc68e9aed9f9e684980a10a2",
+        "labels": null,
+        "steps": 7,
+        "batch": 1,
+        "length": 8192,
+        "validation_size": 0,
+        "head_chunk": 256,
+        "heldout_tokens": 8192,
+        "projections": 196,
+        "trainable": 1261568,
+        "checkpointing": true,
+        "heldout_sha256": "f1db406bebd86b6ddc0543de1e55cb152f69925cc2836cb5cf4724603b8d0953",
+        "labelled_tokens": 57344
+      },
+      "engine_settings": {
+        "swage": {
+          "host_layers": 14,
+          "async_checkpoints": true,
+          "host_embeddings": true,
+          "host_checkpoints": true,
+          "graph": false,
+          "no_tune": true,
+          "requested_backend": "cudnn"
+        },
+        "unsloth": {
+          "graph": false
+        }
+      },
+      "pairs": [
+        {
+          "seed": 19,
+          "adapter_seed": 42,
+          "metrics": {
+            "swage": {
+              "ready_s": 16.77700890000051,
+              "updates_s": 116.8083491000034,
+              "wall_s": 145.89478660000168,
+              "median_step_ms": 16705.878600001597,
+              "p95_step_ms": 17024.57239999785,
+              "warm_tokens_s": 490.3663073428067,
+              "mean_tokens_s": 490.9238118835662,
+              "examples_s": 0.05992722313031814,
+              "peak_gib": 5.459815979003906,
+              "mean_last_loss": 2.483515924625716,
+              "first_update_s": 16.339025699999183,
+              "model_load_s": 15.813409399997909,
+              "tuning_s": 2.5000008463393897e-06,
+              "labelled_tokens_s": 490.9238118835662,
+              "shared_peak_gib": 3.021484375,
+              "selected": "cudnn",
+              "initial_loss": 2.5354542934545137,
+              "final_loss": 2.4580792238550053,
+              "warm_step_mad_s": 0.05131980000078329,
+              "warm_min_s": 16.584977500002424,
+              "warm_max_s": 16.75719840000238,
+              "host_end_bytes": 5154811904,
+              "peak_bytes": 5862432768,
+              "below_6gb": true,
+              "below_6gib": true,
+              "host_peak_bytes": 5154811904,
+              "median_other_engine_pct_by_step": [
+                0,
+                0,
+                0.0,
+                0.0,
+                0,
+                0,
+                0.0
+              ],
+              "file": "swage-nf4-s17-steady-8192-19-1.json",
+              "shared_bytes": 3244294144,
+              "pinned_codes_bytes": 1631322112,
+              "pinned_checkpoint_bytes": 1526726656,
+              "embedding_host_bytes": 1093664768,
+              "start_to_exit_with_hash_s": 148.83822980000332,
+              "overlap_steps": [],
+              "slow_steps": []
+            },
+            "unsloth": {
+              "ready_s": 28.531494500002736,
+              "updates_s": 135.7217223000116,
+              "wall_s": 178.48476520000258,
+              "median_step_ms": 17279.21620000052,
+              "p95_step_ms": 32366.420900001685,
+              "warm_tokens_s": 483.015752245012,
+              "mean_tokens_s": 422.5115849417356,
+              "examples_s": 0.051576121208707956,
+              "peak_gib": 9.612281799316406,
+              "mean_last_loss": 2.4903910160064697,
+              "first_update_s": 32.366420900001685,
+              "model_load_s": 18.228903499999433,
+              "tuning_s": null,
+              "labelled_tokens_s": 422.5115849417356,
+              "shared_peak_gib": 0.078125,
+              "selected": null,
+              "initial_loss": 2.528527021408081,
+              "final_loss": 2.468569040298462,
+              "warm_step_mad_s": 0.10040070000104606,
+              "warm_min_s": 16.859708700001647,
+              "warm_max_s": 17.0667097000005,
+              "host_end_bytes": 2277916672,
+              "peak_bytes": 10321108992,
+              "below_6gb": false,
+              "below_6gib": false,
+              "host_peak_bytes": 3238309888,
+              "median_other_engine_pct_by_step": [
+                0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0
+              ],
+              "file": "swage-nf4-s17-unsloth-8192-19-1.json",
+              "shared_bytes": 83886080,
+              "pinned_codes_bytes": null,
+              "pinned_checkpoint_bytes": null,
+              "embedding_host_bytes": null,
+              "start_to_exit_with_hash_s": 181.19866970000294,
+              "overlap_steps": [],
+              "slow_steps": []
+            }
+          },
+          "initial_sha256": "cd108a3480071ca8069f1e94ea7fc3d3e56be70d6b09f291fcbdb6c9ecf297e3",
+          "batches_sha256": "0045897c66b552e8a7864fe904a6be4c4f812e96e7a837c1a14b4cb4fc3be6e6",
+          "warm_ratio": 1.015218044263836,
+          "update_ratio": 1.16191799084341,
+          "final_loss_delta": -0.01048981644345659,
+          "warm_target_met": true
+        },
+        {
+          "seed": 37,
+          "adapter_seed": 43,
+          "metrics": {
+            "swage": {
+              "ready_s": 15.012931400000525,
+              "updates_s": 117.32170129999213,
+              "wall_s": 144.7153072000001,
+              "median_step_ms": 16750.93719999859,
+              "p95_step_ms": 16892.162299998745,
+              "warm_tokens_s": 492.01192631629806,
+              "mean_tokens_s": 488.77572831450107,
+              "examples_s": 0.05966500589776624,
+              "peak_gib": 5.459815979003906,
+              "mean_last_loss": 2.4987716996462375,
+              "first_update_s": 16.707575899999938,
+              "model_load_s": 13.95969519999926,
+              "tuning_s": 3.6999990697950125e-06,
+              "labelled_tokens_s": 488.77572831450107,
+              "shared_peak_gib": 3.021484375,
+              "selected": "cudnn",
+              "initial_loss": 2.5354542934545137,
+              "final_loss": 2.4619779570110447,
+              "warm_step_mad_s": 0.10643029999846476,
+              "warm_min_s": 16.543572599999607,
+              "warm_max_s": 16.88686339999913,
+              "host_end_bytes": 5154623488,
+              "peak_bytes": 5862432768,
+              "below_6gb": true,
+              "below_6gib": true,
+              "host_peak_bytes": 5154623488,
+              "median_other_engine_pct_by_step": [
+                0,
+                0,
+                0.0,
+                0,
+                0.0,
+                0,
+                0
+              ],
+              "file": "swage-nf4-s17-steady-8192-37-1.json",
+              "shared_bytes": 3244294144,
+              "pinned_codes_bytes": 1631322112,
+              "pinned_checkpoint_bytes": 1526726656,
+              "embedding_host_bytes": 1093664768,
+              "start_to_exit_with_hash_s": 147.41547250000076,
+              "overlap_steps": [],
+              "slow_steps": []
+            },
+            "unsloth": {
+              "ready_s": 22.51227199999994,
+              "updates_s": 133.9274295000032,
+              "wall_s": 171.43960429999788,
+              "median_step_ms": 17508.360400002857,
+              "p95_step_ms": 28554.569100000663,
+              "warm_tokens_s": 462.7147614002186,
+              "mean_tokens_s": 428.1721841006336,
+              "examples_s": 0.05226711231697188,
+              "peak_gib": 9.612281799316406,
+              "mean_last_loss": 2.503867898668562,
+              "first_update_s": 28.554569100000663,
+              "model_load_s": 14.653911099998368,
+              "tuning_s": null,
+              "labelled_tokens_s": 428.1721841006336,
+              "shared_peak_gib": 0.078125,
+              "selected": null,
+              "initial_loss": 2.528527021408081,
+              "final_loss": 2.4726943969726562,
+              "warm_step_mad_s": 0.18355070000325213,
+              "warm_min_s": 17.508360400002857,
+              "warm_max_s": 17.887762199999997,
+              "host_end_bytes": 2273366016,
+              "peak_bytes": 10321108992,
+              "below_6gb": false,
+              "below_6gib": false,
+              "host_peak_bytes": 3236929536,
+              "median_other_engine_pct_by_step": [
+                0.5,
+                0,
+                0,
+                0.0,
+                0,
+                0.0,
+                4.0
+              ],
+              "file": "swage-nf4-s17-unsloth-8192-37-1.json",
+              "shared_bytes": 83886080,
+              "pinned_codes_bytes": null,
+              "pinned_checkpoint_bytes": null,
+              "embedding_host_bytes": null,
+              "start_to_exit_with_hash_s": 173.6472935999991,
+              "overlap_steps": [],
+              "slow_steps": []
+            }
+          },
+          "initial_sha256": "4bc69d32e1ee0bf029923272a4015796c332e369a47511a7ee36dd82d6744b05",
+          "batches_sha256": "10f0de14fc188798e1ed874c680cf50b321c730e5b5e610db18d4f8dbb631d66",
+          "warm_ratio": 1.0633158208037787,
+          "update_ratio": 1.1415401244271948,
+          "final_loss_delta": -0.010716439961611535,
+          "warm_target_met": true
+        },
+        {
+          "seed": 73,
+          "adapter_seed": 44,
+          "metrics": {
+            "swage": {
+              "ready_s": 15.82275060000029,
+              "updates_s": 126.7639182999992,
+              "wall_s": 155.3672359000011,
+              "median_step_ms": 17921.536300000298,
+              "p95_step_ms": 19873.22480000148,
+              "warm_tokens_s": 463.12877327764136,
+              "mean_tokens_s": 452.368471794078,
+              "examples_s": 0.05522076071705054,
+              "peak_gib": 5.459815979003906,
+              "mean_last_loss": 2.4751483442818816,
+              "first_update_s": 19.87322480000148,
+              "model_load_s": 15.006376799999998,
+              "tuning_s": 2.0000006770715117e-06,
+              "labelled_tokens_s": 452.368471794078,
+              "shared_peak_gib": 3.021484375,
+              "selected": "cudnn",
+              "initial_loss": 2.5354542934545137,
+              "final_loss": 2.4578609569133687,
+              "warm_step_mad_s": 0.15892020000319462,
+              "warm_min_s": 17.529464699997334,
+              "warm_max_s": 18.23512120000305,
+              "host_end_bytes": 5154521088,
+              "peak_bytes": 5862432768,
+              "below_6gb": true,
+              "below_6gib": true,
+              "host_peak_bytes": 5154521088,
+              "median_other_engine_pct_by_step": [
+                2.0,
+                1.0,
+                1.0,
+                1,
+                1.0,
+                2,
+                1.0
+              ],
+              "file": "swage-nf4-s17-steady-8192-73-1.json",
+              "shared_bytes": 3244294144,
+              "pinned_codes_bytes": 1631322112,
+              "pinned_checkpoint_bytes": 1526726656,
+              "embedding_host_bytes": 1093664768,
+              "start_to_exit_with_hash_s": 158.01101500000004,
+              "overlap_steps": [],
+              "slow_steps": []
+            },
+            "unsloth": {
+              "ready_s": 38.580891800000245,
+              "updates_s": 158.42513970000437,
+              "wall_s": 213.91638700000112,
+              "median_step_ms": 19253.616200003307,
+              "p95_step_ms": 39534.68769999745,
+              "warm_tokens_s": 433.47385428257,
+              "mean_tokens_s": 361.96275482910886,
+              "examples_s": 0.0441849065953502,
+              "peak_gib": 9.612281799316406,
+              "mean_last_loss": 2.482424429484776,
+              "first_update_s": 39.53468769999745,
+              "model_load_s": 22.979521000001114,
+              "tuning_s": null,
+              "labelled_tokens_s": 361.96275482910886,
+              "shared_peak_gib": 0.078125,
+              "selected": null,
+              "initial_loss": 2.528527021408081,
+              "final_loss": 2.4684653282165527,
+              "warm_step_mad_s": 0.05217149999953108,
+              "warm_min_s": 18.846315500002675,
+              "warm_max_s": 19.253616200003307,
+              "host_end_bytes": 2275770368,
+              "peak_bytes": 10321108992,
+              "below_6gb": false,
+              "below_6gib": false,
+              "host_peak_bytes": 3237580800,
+              "median_other_engine_pct_by_step": [
+                15.0,
+                14.0,
+                1.0,
+                1,
+                1.0,
+                1,
+                1
+              ],
+              "file": "swage-nf4-s17-unsloth-8192-73-1.json",
+              "shared_bytes": 83886080,
+              "pinned_codes_bytes": null,
+              "pinned_checkpoint_bytes": null,
+              "embedding_host_bytes": null,
+              "start_to_exit_with_hash_s": 217.79062970000086,
+              "overlap_steps": [],
+              "slow_steps": []
+            }
+          },
+          "initial_sha256": "d1d94d822e25c6901c2e8b626299f2f9ff992f47e52d0f0079d730b9e238dca3",
+          "batches_sha256": "015c20e4d7b49b29455b581e7da2c96970f0d31aa3850a4777e82d06d2129bce",
+          "warm_ratio": 1.068412243788388,
+          "update_ratio": 1.249765247277035,
+          "final_loss_delta": -0.010604371303184035,
+          "warm_target_met": true
+        }
+      ],
+      "median_warm_ratio": 1.0633158208037787,
+      "median_update_ratio": 1.16191799084341,
+      "max_abs_loss_delta": 0.010716439961611535,
+      "ranges": {
+        "swage": {
+          "peak_bytes": {
+            "low": 5862432768,
+            "median": 5862432768,
+            "high": 5862432768
+          },
+          "shared_bytes": {
+            "low": 3244294144,
+            "median": 3244294144,
+            "high": 3244294144
+          },
+          "host_peak_bytes": {
+            "low": 5154521088,
+            "median": 5154623488,
+            "high": 5154811904
+          },
+          "host_end_bytes": {
+            "low": 5154521088,
+            "median": 5154623488,
+            "high": 5154811904
+          },
+          "warm_step_mad_s": {
+            "low": 0.05131980000078329,
+            "median": 0.10643029999846476,
+            "high": 0.15892020000319462
+          },
+          "updates_s": {
+            "low": 116.8083491000034,
+            "median": 117.32170129999213,
+            "high": 126.7639182999992
+          },
+          "warm_tokens_s": {
+            "low": 463.12877327764136,
+            "median": 490.3663073428067,
+            "high": 492.01192631629806
+          },
+          "initial_loss": {
+            "low": 2.5354542934545137,
+            "median": 2.5354542934545137,
+            "high": 2.5354542934545137
+          },
+          "final_loss": {
+            "low": 2.4578609569133687,
+            "median": 2.4580792238550053,
+            "high": 2.4619779570110447
+          },
+          "mean_tokens_s": {
+            "low": 452.368471794078,
+            "median": 488.77572831450107,
+            "high": 490.9238118835662
+          },
+          "start_to_exit_with_hash_s": {
+            "low": 147.41547250000076,
+            "median": 148.83822980000332,
+            "high": 158.01101500000004
+          }
+        },
+        "unsloth": {
+          "peak_bytes": {
+            "low": 10321108992,
+            "median": 10321108992,
+            "high": 10321108992
+          },
+          "shared_bytes": {
+            "low": 83886080,
+            "median": 83886080,
+            "high": 83886080
+          },
+          "host_peak_bytes": {
+            "low": 3236929536,
+            "median": 3237580800,
+            "high": 3238309888
+          },
+          "host_end_bytes": {
+            "low": 2273366016,
+            "median": 2275770368,
+            "high": 2277916672
+          },
+          "warm_step_mad_s": {
+            "low": 0.05217149999953108,
+            "median": 0.10040070000104606,
+            "high": 0.18355070000325213
+          },
+          "updates_s": {
+            "low": 133.9274295000032,
+            "median": 135.7217223000116,
+            "high": 158.42513970000437
+          },
+          "warm_tokens_s": {
+            "low": 433.47385428257,
+            "median": 462.7147614002186,
+            "high": 483.015752245012
+          },
+          "initial_loss": {
+            "low": 2.528527021408081,
+            "median": 2.528527021408081,
+            "high": 2.528527021408081
+          },
+          "final_loss": {
+            "low": 2.4684653282165527,
+            "median": 2.468569040298462,
+            "high": 2.4726943969726562
+          },
+          "mean_tokens_s": {
+            "low": 361.96275482910886,
+            "median": 422.5115849417356,
+            "high": 428.1721841006336
+          },
+          "start_to_exit_with_hash_s": {
+            "low": 173.6472935999991,
+            "median": 181.19866970000294,
+            "high": 217.79062970000086
+          }
+        }
+      },
+      "previous_ram_max": 9061003264,
+      "previous_warm_range": 34.66159413761409,
+      "current_warm_range": 28.8831530386567,
+      "warm_wins": 3,
+      "updates_wins": 3
+    }
+  },
+  "previous_runs": {
+    "4096": [
+      {
+        "file": "swage-nf4-s16-prefetch-4096-19-1.json",
+        "seed": 19,
+        "host_peak_bytes": 6981996544,
+        "host_end_bytes": 3489259520,
+        "warm_tokens_s": 557.1970301343026
+      },
+      {
+        "file": "swage-nf4-s16-prefetch-4096-37-1.json",
+        "seed": 37,
+        "host_peak_bytes": 6982168576,
+        "host_end_bytes": 3488751616,
+        "warm_tokens_s": 520.7367586056764
+      },
+      {
+        "file": "swage-nf4-s16-prefetch-4096-73-1.json",
+        "seed": 73,
+        "host_peak_bytes": 6981890048,
+        "host_end_bytes": 3489124352,
+        "warm_tokens_s": 473.5819544556709
+      }
+    ],
+    "8192": [
+      {
+        "file": "swage-nf4-s16-prefetch-8192-19-1.json",
+        "seed": 19,
+        "host_peak_bytes": 9060868096,
+        "host_end_bytes": 5563363328,
+        "warm_tokens_s": 459.23078630268355
+      },
+      {
+        "file": "swage-nf4-s16-prefetch-8192-37-1.json",
+        "seed": 37,
+        "host_peak_bytes": 9061003264,
+        "host_end_bytes": 5563117568,
+        "warm_tokens_s": 493.89238044029764
+      },
+      {
+        "file": "swage-nf4-s16-prefetch-8192-73-1.json",
+        "seed": 73,
+        "host_peak_bytes": 9060913152,
+        "host_end_bytes": 5563420672,
+        "warm_tokens_s": 492.7956814543351
+      }
+    ]
+  },
+  "long_run": {
+    "recipe": {
+      "base_sha256": "e40eb761e06a373d957fb828b0415ffa8301ab38e542d5ee974de0db2aaeccfc",
+      "config": {
+        "rank": 4,
+        "bf16": true,
+        "flash": true,
+        "nf4": true,
+        "graph": false,
+        "seed": 42,
+        "lr": 0.0001,
+        "wd": 0.01,
+        "checkpoint_blocks": true,
+        "host_layers": 4,
+        "host_embeddings": true,
+        "async_checkpoints": true,
+        "activation_storage": "bf16-host",
+        "backend": "cudnn"
+      },
+      "length": 4096,
+      "corpus": {
+        "dataset": "wikimedia/wikipedia",
+        "subset": "20231101.vi",
+        "revision": "b04c8d1ceb2f5cd4588862100d08de323dccfbaa",
+        "shard_sha256": "ec53cc9899be9287b10785c794745eeef94b2df52970ba2ebd1808bfa8d1599a",
+        "text_encoder_file_sha256": "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539",
+        "pages": {
+          "train": 2132,
+          "valid": 39,
+          "test": 78
+        },
+        "targets": {
+          "train": 3145728,
+          "valid": 16384,
+          "test": 32768
+        },
+        "split_sha256": {
+          "train": "05187ae9e86084808b833d77255f1c29de1c9dacca3b63328557640ca770322b",
+          "valid": "281d6005db90b576cbd14e0ba6f69d2ce41155744ac4f43eae33c2089be18c02",
+          "test": "30483841307af44cf78ebf83536fc73cdb87fd39a72e100afd6e404d1cf80501"
+        }
+      }
+    },
+    "signature": "cc6c6a91333fc9fdc62a4650c18796b7b16742c85f93b0740ceb06310f90090d",
+    "gpu": "NVIDIA GeForce RTX 3060",
+    "steps": 768,
+    "labelled_tokens": 3145728,
+    "segments": 6,
+    "dedicated_peak_bytes": 5894303744,
+    "shared_peak_bytes": 1317011456,
+    "host_peak_working_set_bytes": 3252326400,
+    "updates_s": 6103.523878600066,
+    "update_tokens_s": 515.3953785663765,
+    "wall_s": 6323.311728100001,
+    "median_step_s": 7.737801199999012,
+    "step_mad_s": 0.28034554999794636,
+    "max_step_s": 18.22521610000331,
+    "p95_step_s": 8.957912300000316,
+    "validation": [
+      {
+        "step": 0,
+        "valid": {
+          "loss": 1.9609721623720135,
+          "perplexity": 7.106232119669252,
+          "block_losses": [
+            2.029807599443661,
+            1.8184749115669137,
+            1.9641573816651374,
+            2.0314487568123427
+          ]
+        },
+        "test": {
+          "loss": 1.964193002390094,
+          "perplexity": 7.129157055415041,
+          "block_losses": [
+            2.109094574606053,
+            2.064277015739516,
+            1.874197773393928,
+            1.9265422937308165,
+            1.9650899477935584,
+            2.0076185046009964,
+            1.8995153836135206,
+            1.8672085256423632
+          ]
+        }
+      },
+      {
+        "step": 128,
+        "valid": {
+          "loss": 1.9345808206994977,
+          "perplexity": 6.921142247665849,
+          "block_losses": [
+            2.008540744352876,
+            1.7857079050816584,
+            1.9359691465334796,
+            2.008105486829976
+          ]
+        }
+      },
+      {
+        "step": 256,
+        "valid": {
+          "loss": 1.9222237583831598,
+          "perplexity": 6.83614351054178,
+          "block_losses": [
+            2.0013371904456525,
+            1.7643519764436548,
+            1.9246088709893647,
+            1.9985969956539673
+          ]
+        }
+      },
+      {
+        "step": 384,
+        "valid": {
+          "loss": 1.916995441987994,
+          "perplexity": 6.800495260714996,
+          "block_losses": [
+            1.9963845901420583,
+            1.755122218195135,
+            1.9221409039351487,
+            1.9943340556796338
+          ]
+        }
+      },
+      {
+        "step": 512,
+        "valid": {
+          "loss": 1.9130781890964461,
+          "perplexity": 6.773908109286931,
+          "block_losses": [
+            1.9924202623968021,
+            1.7514899426041217,
+            1.9192572750718693,
+            1.9891452763129913
+          ]
+        }
+      },
+      {
+        "step": 640,
+        "valid": {
+          "loss": 1.910611493342572,
+          "perplexity": 6.757219530202129,
+          "block_losses": [
+            1.9905028710988255,
+            1.747182092643869,
+            1.9182813343140919,
+            1.9864796753135012
+          ]
+        }
+      },
+      {
+        "step": 768,
+        "valid": {
+          "loss": 1.9090627876472313,
+          "perplexity": 6.746762685208789,
+          "block_losses": [
+            1.9879314709483205,
+            1.746546498453739,
+            1.9172855173234273,
+            1.9844876638634383
+          ]
+        },
+        "test": {
+          "loss": 1.9165201903579496,
+          "perplexity": 6.7972640821294945,
+          "block_losses": [
+            2.0531840223812448,
+            2.01786084105075,
+            1.8278538577837786,
+            1.8811632674060343,
+            1.906222301713703,
+            1.9633332021653158,
+            1.8503221088532396,
+            1.8322219215095303
+          ]
+        }
+      }
+    ],
+    "test_block_loss_delta": [
+      -0.05591055222480845,
+      -0.04641617468876591,
+      -0.04634391561014928,
+      -0.04537902632478219,
+      -0.058867646079855396,
+      -0.04428530243568063,
+      -0.049193274760281014,
+      -0.03498660413283283
+    ],
+    "improved_test_blocks": 8,
+    "files": [
+      "swage-nf4-s17-long-128.json",
+      "swage-nf4-s17-long-256.json",
+      "swage-nf4-s17-long-384.json",
+      "swage-nf4-s17-long-512.json",
+      "swage-nf4-s17-long-640.json",
+      "swage-nf4-s17-long-768.json"
+    ],
+    "datasets": [
+      "swage-nf4-s17-wiki-streams.json",
+      "swage-nf4-s17-wiki-split.json"
+    ]
+  },
+  "export_check": "swage-nf4-s17-transfer.json"
+}

@@ -11,7 +11,7 @@ from safetensors.numpy import save_file
 
 from long_nf4 import LENGTH, batch, resume
 from prepare_wiki import streams
-from report_long_nf4 import summarize
+from report_long_nf4 import original_recipe, summarize
 
 
 class LongTests(unittest.TestCase):
@@ -55,6 +55,13 @@ class LongTests(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(ValueError, "history"):
                         resume(path, "abc")
+
+    def test_published_digest_has_one_unambiguous_source(self):
+        corpus = dict(text_encoder_file_sha256="digest")
+        self.assertEqual(original_recipe(dict(corpus=corpus)), dict(corpus=dict(tokenizer_sha256="digest")))
+        corpus["tokenizer_sha256"] = "other"
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            original_recipe(dict(corpus=corpus))
 
     def test_summary_requires_complete_trajectory_and_blind_test(self):
         targets = dict(train=4, valid=2, test=2)

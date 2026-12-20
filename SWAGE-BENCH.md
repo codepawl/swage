@@ -2,6 +2,85 @@
 
 Measured on 2026-12-19 and 2026-12-20 on one Windows desktop with an RTX 3060. These measurements cover language model updates, native classifier epochs and low-level training loops. They exclude inference and distributed training.
 
+## NF4 memory and speed across seeds
+
+swage finished all seven updates faster than Unsloth in each of six paired runs. It also processed more tokens per second on the last three updates in each pair. Peak dedicated VRAM stayed below 6 GB.
+
+We ran Qwen2.5-7B on an RTX 3060 with 12 GB. Each trainer used NF4, rank 4 Q/V LoRA, BF16 compute, batch size one and block checkpointing. We matched the base, starting adapters, training batches and 8,192 held-out UIT-VSFC targets by hash. The engines quantize the base separately and start at different losses.
+
+| Context | Trainer | Warm tokens/s | Seven updates (s) | Peak VRAM (GB) | Peak RAM (GB) | End RAM (GB) | Final loss |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4K | swage | 527.0 | 54.12 | 5.894 | 3.227 | 3.227 | 2.5123 |
+| 4K | Unsloth | 499.5 | 71.49 | 8.299 | 3.238 | 2.269 | 2.5237 |
+| 8K | swage | 490.4 | 117.32 | 5.862 | 5.155 | 5.155 | 2.4581 |
+| 8K | Unsloth | 462.7 | 135.72 | 10.321 | 3.238 | 2.278 | 2.4686 |
+
+Times, rates and losses are medians across three seeds. We report the largest memory reading across seeds in decimal GB. RAM means the worker's Windows working set. Dedicated VRAM comes from WDDM process samples about 100 ms apart. Brief spikes can escape sampling.
+
+The GPU also used up to 1.317 GB and 3.244 GB of shared memory for swage at 4K and 8K. These counters can overlap RAM. We have yet to test a 6 GB card.
+
+### Per-seed measurements
+
+| Context | Data, LoRA seeds | swage tokens/s | Unsloth tokens/s | Change | swage loss | Unsloth loss |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 4K | 19, 42 | [527.0](results/swage-nf4-s17-steady-4096-19-1.json) | [492.6](results/swage-nf4-s17-unsloth-4096-19-1.json) | +7.0% | 2.5123 | 2.5237 |
+| 4K | 37, 43 | [545.3](results/swage-nf4-s17-steady-4096-37-1.json) | [501.3](results/swage-nf4-s17-unsloth-4096-37-1.json) | +8.8% | 2.5164 | 2.5282 |
+| 4K | 73, 44 | [515.4](results/swage-nf4-s17-steady-4096-73-1.json) | [499.5](results/swage-nf4-s17-unsloth-4096-73-1.json) | +3.2% | 2.5114 | 2.5234 |
+| 8K | 19, 42 | [490.4](results/swage-nf4-s17-steady-8192-19-1.json) | [483.0](results/swage-nf4-s17-unsloth-8192-19-1.json) | +1.5% | 2.4581 | 2.4686 |
+| 8K | 37, 43 | [492.0](results/swage-nf4-s17-steady-8192-37-1.json) | [462.7](results/swage-nf4-s17-unsloth-8192-37-1.json) | +6.3% | 2.4620 | 2.4727 |
+| 8K | 73, 44 | [463.1](results/swage-nf4-s17-steady-8192-73-1.json) | [433.5](results/swage-nf4-s17-unsloth-8192-73-1.json) | +6.8% | 2.4579 | 2.4685 |
+
+Warm rate divides sequence length by the median duration of steps 5 to 7. Seven-step time includes the first update and excludes initialization and evaluation. Each seed ran once per engine. Desktop activity varied, especially in the 8K Unsloth run with seed 73. The smallest lead was 1.5%. Repeated tests under controlled load can show how often that advantage holds.
+
+### What changed
+
+[swage b19d211](https://github.com/codepawl/swage/commit/b19d2116b4d8b68dfb8321173fec86ef16a99aec) maps each BF16 tensor on demand. It transfers untied embedding and output tables in 16 MiB slices and gathers input rows in two pinned buffers. The 4K and 8K runs streamed 4 and 14 frozen layers from RAM, respectively. Both used asynchronous checkpoints, cuDNN attention, no graphs and no projection tuning.
+
+Peak RAM fell from 6.982 to 3.227 GB at 4K compared with the [previous eager runs](#streaming-nf4-at-4k-and-8k). At 8K it fell from 9.061 to 5.155 GB. The warm speed range across seeds narrowed from 83.6 to 29.9 tokens/s at 4K and from 34.7 to 28.9 at 8K. The 8K median slipped from 492.8 to 490.4 tokens/s. Both loading and execution settings changed. The measurements cannot isolate their individual effects.
+
+See the [machine-readable results](results/swage-nf4-s17-summary.json) for links to the timing, memory and setup data. Run [compare_nf4.py](native/compare_nf4.py) with `--base-revision d149729398750b98c0af14eb82c78cfe92750796 --capacity --packed-text --steps 7 --length 4096 --seed 19 --adapter-seed 42`. For swage add `--engine swage --backend cudnn --no-tune --host-embeddings --host-checkpoints --async-checkpoints --host-layers 4`. Use `--engine unsloth` in the reference environment. Match runs by length with [report_nf4.py](native/report_nf4.py) and `--packed-pairs`.
+
+### Quality after 3,145,728 tokens
+
+After 3,145,728 training targets, Wikipedia test loss fell from 1.9642 to 1.9165. Perplexity fell from 7.129 to 6.797. Loss decreased on all eight held-out blocks. This was one swage trajectory at 4K with seed 42. The six paired runs above measure short training. We have no matched long Unsloth run.
+
+We sampled every eleventh page of the first [Vietnamese Wikipedia shard](https://huggingface.co/datasets/wikimedia/wikipedia/tree/b04c8d1ceb2f5cd4588862100d08de323dccfbaa/20231101.vi). We rejected a [pilot split](results/swage-nf4-s17-wiki-streams.json) with five test articles. The [final split](results/swage-nf4-s17-wiki-split.json) removes duplicate IDs and normalized text, assigns pages by ID hash and caps each article before packing. It contains 2,132 training, 39 validation and 78 test articles. Each update used 4,096 next-token targets without padding. The validation and test streams contain 16,384 and 32,768 targets.
+
+| Updates | Training targets | Validation loss | Test loss | Tokens/s over segment |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 0 | 1.9610 | 1.9642 | |
+| [128](results/swage-nf4-s17-long-128.json) | 524,288 | 1.9346 |  | 547.4 |
+| [256](results/swage-nf4-s17-long-256.json) | 1,048,576 | 1.9222 |  | 548.0 |
+| [384](results/swage-nf4-s17-long-384.json) | 1,572,864 | 1.9170 |  | 470.9 |
+| [512](results/swage-nf4-s17-long-512.json) | 2,097,152 | 1.9131 |  | 491.2 |
+| [640](results/swage-nf4-s17-long-640.json) | 2,621,440 | 1.9106 |  | 509.6 |
+| [768](results/swage-nf4-s17-long-768.json) | 3,145,728 | 1.9091 | 1.9165 | 535.3 |
+
+The 768 updates averaged 515.4 tokens/s. Median step time was 7.74 s, the 95th percentile was 8.96 s and the slowest step took 18.23 s. Peak dedicated VRAM was 5.894 GB and peak process RAM was 3.252 GB. Updates took 101.7 minutes. Loading, evaluation, checkpointing and training together took 105.4 minutes, excluding time in the GPU queue.
+
+The [export check](results/swage-nf4-s17-transfer.json) matched every adapter tensor against the checkpoint and reproduced the final Wikipedia test loss. We tested the exported Wikipedia adapter on 8,192 UIT-VSFC targets. Loss fell from 2.6009 to 2.4641 at 4K and from 2.5355 to 2.4408 at 8K. We used the same review tokens at both lengths and disabled the adapter for the baseline. These tests measure next-token prediction on Vietnamese text. Chat quality and reasoning remain untested.
+
+### Reproduce the longer run
+
+Use the vendor build on Windows with Qwen2.5-7B at revision `d149729398750b98c0af14eb82c78cfe92750796`. Save the first shard above as `data/train-00000-of-00004.parquet`. The [preparation script](native/prepare_wiki.py) checks its SHA-256. Keep a separate state directory per experiment. Each [training segment](native/long_nf4.py) restores the adapter, AdamW moments, optimizer step and stream position. Test scores are recorded before training and at the fixed endpoint.
+
+```powershell
+$base = 'data/Qwen2.5-7B'
+$envArgs = @('run','--no-project','--python','3.13','--with-requirements','native/requirements-lm.txt')
+uv @envArgs --with pyarrow python native/prepare_wiki.py $base data/train-00000-of-00004.parquet data/streams
+$reports = @()
+foreach ($stop in 128,256,384,512,640,768) {
+    $file = "long-$stop.json"
+    uv @envArgs --with psutil python native/long_nf4.py $base data/streams runs/wiki $file --until $stop
+    if ($LASTEXITCODE) { throw "Failed at $stop" }
+    $reports += $file
+}
+uv @envArgs python native/report_long_nf4.py @reports
+uv @envArgs python native/check_nf4_export.py $base data/streams runs/wiki long-768.json data/vsfc transfer.json
+```
+
+The [summary script](native/report_long_nf4.py) checks complete coverage and the [export script](native/check_nf4_export.py) needs the UIT-VSFC CSV files. Keep the data and adapters local.
+
 ## Streaming NF4 at 4K and 8K
 
 swage stayed below 6 GB of dedicated VRAM in all six eager runs. It beat Unsloth on warm throughput in four pairs. Median speed at 4K was 520.7 versus 498.6 tokens/s. At 8K it was 492.8 versus 463.5 tokens/s. Median peak process RAM at 8K was 9.06 GB for swage and 3.24 GB for Unsloth.

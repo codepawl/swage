@@ -49,16 +49,18 @@ Start with `--host-embeddings` on an untied model. If you still need room, strea
 
 ```powershell
 $base = 'data/Qwen2.5-7B'
-$memory = @('--batch','1','--length','4096','--rank','4','--host-embeddings','--host-layers','6','--async-checkpoints')
+$memory = @('--batch','1','--length','4096','--rank','4','--host-embeddings','--host-layers','4','--async-checkpoints')
 swage-cuda plan $base @memory --host-checkpoints
-swage-cuda train $base data/train.jsonl data/valid.jsonl runs/streamed @memory --nf4 --no-graph --tune --checkpoint-blocks --activation-storage bf16-host
+swage-cuda train $base data/train.jsonl data/valid.jsonl runs/streamed @memory --nf4 --no-graph --checkpoint-blocks --activation-storage bf16-host
 ```
 
-The benchmark used the vendor build. For the 8K run, set the length to `8192` and the host layer count to `17`. Use a fresh output directory. Check `budget_bytes` against free VRAM, then check `pinned_host_bytes` and `host_embedding_bytes` against available system RAM. Leave room for loading, other programs and kernel selection.
+For 8K, set the length to `8192` and the host layer count to `14`. Use a fresh output directory. The [RTX 3060 measurements](../SWAGE-BENCH.md#nf4-memory-and-speed-across-seeds) used the vendor build with `--backend cudnn` and no projection tuning. The standard wheel selects a built-in kernel. Check `budget_bytes` against free VRAM and leave room for other programs.
+
+For the CPU data buffers, add `pinned_host_bytes` and `host_embedding_bytes`, then subtract `pinned_embedding_bytes` once. Both totals include the same transfer window of up to 512 rows. Allow extra RAM for loading and the runtime.
 
 * `--host-layers N` keeps the first N blocks of NF4 codes in pinned RAM. Two GPU slots alternate between the current block and the next one. Scales stay on the GPU. Choose 3 through the model depth, or 0 to disable streaming. Use the standard NF4 gate with block checkpointing.
 * `--async-checkpoints` copies residuals on a separate CUDA stream. Use `bf16-host` or `host` checkpoint storage. The last two residuals stay on the GPU.
-* Python accepts `host_layers=6, async_checkpoints=True` with the same storage settings. Changing the storage location preserves the packed cache format. Transfer speed depends on the PCIe link.
+* Python accepts `host_layers=4, async_checkpoints=True` with the same storage settings. Changing the storage location preserves the packed cache format. Transfer speed depends on the PCIe link.
 
 ### Stop and resume inside an epoch
 

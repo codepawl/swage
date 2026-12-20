@@ -19,12 +19,24 @@ def check_score(score, blocks):
         raise ValueError("Incomplete held-out score")
 
 
+def original_recipe(recipe):
+    # Published metrics label the tokenizer file digest explicitly. Recover
+    # the original manifest field for comparison with checkpoint metadata.
+    corpus = dict(recipe["corpus"])
+    if "text_encoder_file_sha256" in corpus:
+        if "tokenizer_sha256" in corpus:
+            raise ValueError("Ambiguous text encoder digest")
+        corpus["tokenizer_sha256"] = corpus.pop("text_encoder_file_sha256")
+    return dict(recipe, corpus=corpus)
+
+
 def summarize(segments):
     segments = sorted(segments, key=lambda row: row["start_step"])
     if not segments:
         raise ValueError("Provide at least one measured segment")
     recipe = segments[0]["recipe"]
-    signature = sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
+    original = original_recipe(recipe)
+    signature = sha256(json.dumps(original, sort_keys=True).encode()).hexdigest()
     targets = recipe["corpus"]["targets"]
     length = recipe["length"]
     if length <= 0 or any(count <= 0 or count % length for count in targets.values()):

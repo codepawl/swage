@@ -1,0 +1,22 @@
+{
+  "dataset": "wikimedia/wikipedia",
+  "subset": "20231101.vi",
+  "revision": "b04c8d1ceb2f5cd4588862100d08de323dccfbaa",
+  "shard_sha256": "ec53cc9899be9287b10785c794745eeef94b2df52970ba2ebd1808bfa8d1599a",
+  "text_encoder_file_sha256": "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539",
+  "pages": {
+    "train": 635,
+    "valid": 2,
+    "test": 5
+  },
+  "targets": {
+    "train": 3145728,
+    "valid": 16384,
+    "test": 32768
+  },
+  "split_sha256": {
+    "train": "439d31644ebfd5b492b0f3637bdf9ae4b1f6df59b8bdd390a78006316afbcd6e",
+    "valid": "b8c4e37568299f681ee74dc1f8a2e8d17659dec0b91a50e83e80bf608a17937a",
+    "test": "c9386cbd55b5a8cf87f3bf9a26396163ec2bc699fce3e3856a6470d621075cf3"
+  }
+}
