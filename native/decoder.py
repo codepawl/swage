@@ -112,13 +112,35 @@ def mapped_bf16(path, shard, keys):
         offset = 8 + int.from_bytes(src.read(8), "little")
         if not count or offset + 2*count != os.fstat(src.fileno()).st_size:
             return None
-        data = np.memmap(src, mode="r", dtype=bfloat16, offset=offset, shape=(count,))
-    views = {}
-    pos = 0
-    for key, (shape, n) in zip(keys, sizes):
-        views[key] = data[pos:pos+n].reshape(shape)
-        pos += n
-    return views
+    return MappedShard(path, offset, keys, sizes, bfloat16)
+
+
+class MappedShard:
+    """Keep offsets, not live mappings of every page touched during loading."""
+
+    def __init__(self, path, offset, keys, sizes, dtype):
+        self.path = path
+        self.dtype = dtype
+        self.entries = {}
+        for key, (shape, count) in zip(keys, sizes, strict=True):
+            self.entries[key] = offset, shape
+            offset += 2*count
+
+    def __getitem__(self, key):
+        offset, shape = self.entries[key]
+        return np.memmap(self.path, mode="r", offset=offset, dtype=self.dtype, shape=shape)
+
+    def transfer_table(self, key, shape, send, window=8*1024*1024):
+        offset, actual = self.entries[key]
+        if actual != tuple(shape):
+            raise ValueError(f"Invalid tensor {key}")
+        count = math.prod(shape)
+        with self.path.open("rb") as stream:
+            for start in range(0, count, window):
+                size = min(count-start, window)
+                view = np.memmap(stream, mode="r", offset=offset+2*start, dtype=self.dtype, shape=(size,))
+                send(start, view)
+                del view
 
 
 BACKENDS = ("native", "cudnn", "cutlass", "auto")
@@ -162,6 +184,9 @@ def _lib():
     if not hasattr(lib, "lm_create_v7"):
         raise RuntimeError("Rebuild Swage Native with native/build.ps1")
     p, i, f = ct.c_void_p, ct.c_int, ct.c_float
+    if hasattr(lib, "lm_table_slice"):
+        lib.lm_table_slice.argtypes = [p, i, p, i, i]
+        lib.lm_table_slice.restype = ct.c_char_p
     lib.lm_nf4_count.argtypes = [p]
     lib.lm_nf4_count.restype = i
     lib.lm_memory.argtypes = [p, ct.POINTER(ct.c_size_t)]
@@ -343,7 +368,11 @@ class Decoder:
                 self.buffer_bytes["pinned_codes"] = host_layers * layer_bytes
                 cache_sizes["nf4_codes"] = layer_bytes * self._dims[-1]
             if host_embeddings:
-                self.buffer_bytes["embedding_host"] = (self._vocab + self._rows)*self._dims[2]*2
+                window = self._rows
+                if hasattr(self._lib, "lm_embedding_window_rows"):
+                    window = min(window, self._lib.lm_embedding_window_rows())
+                    self.buffer_bytes["pinned_embedding_rows"] = window*self._dims[2]*2
+                self.buffer_bytes["embedding_host"] = (self._vocab + window)*self._dims[2]*2
             load = perf_counter()
             self._packed = None
             self.cache_read_s = self.cache_write_s = self.transfer_s = self.pack_transfer_s = 0.
@@ -435,6 +464,14 @@ class Decoder:
                         projection = self.nf4 and key.endswith("_proj.weight")
                         if hit and projection:
                             continue
+                        if (self.nf4 and views is not None and not config["tie_word_embeddings"]
+                                and key in (head, embedding) and hasattr(self._lib, "lm_table_slice")):
+                            started = perf_counter()
+                            views.transfer_table(key, self._spec[key], lambda offset, block: _check(
+                                self._lib.lm_table_slice(self._handle(), self._index[key], block.ctypes.data,
+                                                         offset, block.size)))
+                            self.transfer_s += perf_counter() - started
+                            continue
                         value = views[key] if views is not None else f.get_tensor(key)
                         if head not in self._spec and head in expected and key in (head, embedding):
                             tied_views[key] = value
@@ -442,6 +479,7 @@ class Decoder:
                                 continue
                         started = perf_counter()
                         self._transfer(key, value, loading=True)
+                        del value
                         elapsed = perf_counter() - started
                         self.transfer_s += elapsed
                         if projection:

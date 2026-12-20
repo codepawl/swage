@@ -627,6 +627,39 @@ class DecoderTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Nonfinite host embedding"):
                 host._transfer(table, bad, loading=True)
 
+    def test_nf4_table_slices_and_reused_embedding_slots(self):
+        from ml_dtypes import bfloat16
+        config = dict(CFG, hidden_size=128, num_attention_heads=2, num_key_value_heads=1,
+                   intermediate_size=192, initializer_range=.02, max_position_embeddings=2048,
+                   tie_word_embeddings=False)
+        opts = dict(rank=4, nf4=True, bf16=True, flash=True, backend="native", checkpoint_blocks=True)
+        with (Decoder(config, 1, 769, host_embeddings=True, **opts) as host,
+              Decoder(config, 1, 769, **opts) as gpu):
+            self.assertEqual(host.buffer_bytes["pinned_embedding_rows"], 512*128*2)
+            for name in ("model.embed_tokens.weight", "lm_head.weight"):
+                table = gpu.read(name).astype(bfloat16).reshape(-1)
+                index = host._index[name]
+
+                def send(offset, values):
+                    return host._lib.lm_table_slice(host._handle(), index, values.ctypes.data, offset, values.size)
+
+                self.assertIn(b"Invalid", send(1, table))
+                self.assertIsNone(send(0, table[:7]))
+                self.assertIn(b"Out of order", send(8, table[8:]))
+                with self.assertRaisesRegex(RuntimeError, "missing weights"):
+                    host.read(name)
+                self.assertIsNone(send(7, table[7:]))
+                np.testing.assert_array_equal(host.read(name), gpu.read(name))
+            for i in range(3):
+                x = (np.arange(769).reshape(1, -1)+i) % config["vocab_size"]
+                y = (x+1) % config["vocab_size"]
+                self.assertEqual(host.run(x, y), gpu.run(x, y))
+                np.testing.assert_array_equal(host.read(-1), gpu.read(-1))
+                np.testing.assert_array_equal(host.read(-2), gpu.read(-2))
+            invalid = np.array([np.nan], dtype=bfloat16)
+            self.assertIn(b"Nonfinite", host._lib.lm_table_slice(
+                host._handle(), host._index["model.embed_tokens.weight"], invalid.ctypes.data, 0, 1))
+
     def test_nf4_short_head_matches_independent_dense_buffers(self):
         # 48 x 512 logits and BF16 gradients exactly fill 2*128*288 BF16 entries.
         for tied in (False, True):

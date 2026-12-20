@@ -29,7 +29,8 @@ class PackedPairTests(unittest.TestCase):
     def test_real_text_requires_identical_workloads_and_holdout(self):
         native, _, reference = examples()[:3]
         native.update(host_layers=6, host_checkpoints=True, async_checkpoints=True, graph=True)
-        reference.update(graph=False)
+        native.update(no_tune=True, requested_backend="cudnn")
+        reference.update(graph=False, no_tune=False, requested_backend="auto")
         for report in (native, reference):
             report.update(dataset="UIT-VSFC-text", heldout_tokens=8192, seed=13, adapter_seed=42)
             result = report["result"]
@@ -47,6 +48,11 @@ class PackedPairTests(unittest.TestCase):
         second = copy.deepcopy([native, reference])
         for doc in second:
             doc["seed"] += 1
+        self.assertEqual(metrics["warm_step_mad_s"], 0)
+        second[0]["no_tune"] = False
+        with self.assertRaisesRegex(ValueError, "attention"):
+            packed_pairs([native, reference, *second])
+        second[0]["no_tune"] = True
         second[0]["graph"] = False
         with self.assertRaisesRegex(ValueError, "graph settings"):
             packed_pairs([native, reference, *second])

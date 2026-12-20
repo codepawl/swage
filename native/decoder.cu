@@ -235,7 +235,7 @@ struct Tensor {
     int projection = -1;
     unsigned char* host_codes = nullptr;
 };
-struct Param { Tensor tensor; int count; bool loaded; bool paired = false; };
+struct Param { Tensor tensor; int count; bool loaded; bool paired = false; int received = 0; };
 
 // Chunk allocation avoids one cudaMalloc per activation. Buffers stay put
 // across graph launches, including the final partial (masked) minibatch.
@@ -403,7 +403,12 @@ struct Decoder {
 #endif
     // Untied, frozen embeddings need only the rows referenced by this batch.
     // Stage them in the same BF16 buffer consumed before the first projection.
-    std::vector<uint16_t> host_table, embedding_rows;
+    std::vector<uint16_t> host_table;
+    // Keep the transfer window small. Each slot is released by the copy
+    // stream before the CPU refills it. The full input table stays pageable.
+    static constexpr int gather_rows=256;
+    uint16_t* embedding_rows=nullptr;
+    cudaEvent_t gathered[2]={};
     // Use the existing streamed loss kernel for single-tile LoRA heads as
     // well. It emits BF16 dY directly instead of allocating FP32 then casting.
     bool compact_head() const { return rank && bf16; }
@@ -443,6 +448,8 @@ struct Decoder {
         if (micro_graph) cudaGraphExecDestroy(micro_graph);
         if (weights_copy.stream) cudaStreamSynchronize(weights_copy.stream);
         if (residual_copy.stream) cudaStreamSynchronize(residual_copy.stream);
+        for (auto event:gathered) if (event) cudaEventDestroy(event);
+        if (embedding_rows) cudaFreeHost(embedding_rows);
         if (host_codes) cudaFreeHost(host_codes);
         if (host) cudaFreeHost(host);
         sdpa.plan.reset();
@@ -999,7 +1006,9 @@ struct Decoder {
                 if (shape[18]==2) {
                     require(!tied,"Host embedding lookup needs an untied output head");
                     host_table.resize(size_t(vocab)*h);
-                    embedding_rows.resize(size_t(rows)*h);
+                    size_t window=std::min(rows,2*gather_rows);
+                    check(cudaMallocHost(&embedding_rows,window*h*sizeof(BF)));
+                    for (auto& event:gathered) check(cudaEventCreateWithFlags(&event,cudaEventDisableTiming));
                 }
                 frozen16.reserve(size_t(vocab)*h*(tied || !host_table.empty() ? 1 : 2));
             } else frozen16.reserve(frozen);
@@ -1152,10 +1161,19 @@ struct Decoder {
         }
         check(cudaMemcpyAsync(tokens.p,input,(2*rows+1)*sizeof(int),cudaMemcpyHostToDevice,stream));
         if (!host_table.empty()) {
-            for (int i=0;i<rows;++i)
-                std::memcpy(embedding_rows.data()+size_t(i)*h,host_table.data()+size_t(input[i])*h,h*sizeof(BF));
-            check(cudaMemcpyAsync(dy16.p,embedding_rows.data(),embedding_rows.size()*sizeof(BF),
-                                  cudaMemcpyHostToDevice,stream));
+            // process() synchronizes at return. Only copies within this batch
+            // can still own a slot. Embeddings are staged outside graph capture.
+            for (int start=0;start<rows;start+=gather_rows) {
+                int slot=(start/gather_rows)%2;
+                if (start>=2*gather_rows) check(cudaEventSynchronize(gathered[slot]));
+                auto dst=embedding_rows+size_t(slot)*gather_rows*h;
+                int count=std::min(rows-start,gather_rows);
+                for (int i=0;i<count;++i)
+                    std::memcpy(dst+size_t(i)*h,host_table.data()+size_t(input[start+i])*h,h*sizeof(BF));
+                check(cudaMemcpyAsync(dy16.p+size_t(start)*h,dst,size_t(count)*h*sizeof(BF),
+                                      cudaMemcpyHostToDevice,stream));
+                if (start+2*gather_rows<rows) check(cudaEventRecord(gathered[slot],stream));
+            }
         }
         if (training && replay && updates && !trace) {
             auto& target=micro ? micro_graph : graph;
@@ -1220,6 +1238,7 @@ struct Decoder {
 };
 } // namespace
 
+API int lm_embedding_window_rows() { return 2*Decoder::gather_rows; }
 API const char* lm_create_v8(void** out,const int* shape,size_t frozen,int train,const float* rotary,
                           float eps,float lr,float wd,int graph,int start,void* library,int host_layers,int async_copy) {
     return guarded([&] {
@@ -1233,6 +1252,33 @@ API const char* lm_create_v8(void** out,const int* shape,size_t frozen,int train
 API const char* lm_create_v7(void** out,const int* shape,size_t frozen,int train,const float* rotary,
                           float eps,float lr,float wd,int graph,int start,void* library) {
     return lm_create_v8(out,shape,frozen,train,rotary,eps,lr,wd,graph,start,library,0,0);
+}
+// Large frozen tables arrive in bounded, contiguous BF16 slices. A partial
+// write never exposes an initialized tensor, and a new transfer starts at zero.
+API const char* lm_table_slice(void* handle,int index,const void* data,int offset,int count) {
+    return guarded([&] {
+        auto& decoder=*static_cast<Decoder*>(handle);
+        auto& parameter=decoder.params.at(index);
+        auto& tensor=parameter.tensor;
+        require(decoder.four_bit && (tensor.host_table || tensor.low) && data &&
+                count>0 && offset>=0 && offset<=parameter.count-count,"Invalid table slice");
+        if (!offset) {
+            parameter.loaded=false;
+            parameter.received=0;
+        }
+        require(!parameter.loaded && offset==parameter.received,"Out of order table slice");
+        if (tensor.host_table) {
+            auto dst=decoder.host_table.data()+offset;
+            std::memcpy(dst,data,size_t(count)*sizeof(BF));
+            for (int i=0;i<count;++i) require((dst[i]&0x7f80)!=0x7f80,"Nonfinite host embedding");
+        } else {
+            check(cudaMemcpyAsync(tensor.low+offset,data,size_t(count)*sizeof(BF),
+                                  cudaMemcpyHostToDevice,decoder.stream));
+            check(cudaStreamSynchronize(decoder.stream));
+        }
+        parameter.received+=count;
+        parameter.loaded=parameter.received==parameter.count;
+    });
 }
 API const char* lm_tensor_v2(void* handle,int idx,void* data,int n,int read,int bytes) {
     return guarded([&] {

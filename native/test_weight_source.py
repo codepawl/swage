@@ -7,12 +7,25 @@ import unittest
 
 import numpy as np
 
-from decoder import Decoder, read_config
+from decoder import Decoder, MappedShard, read_config
 from packed_cache import checksum, MAGIC
 from weight_source import WeightSource, fingerprint
 
 
 class SourceTests(unittest.TestCase):
+    def test_unaligned_table_windows(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/"shard"
+            values = np.arange(21, dtype=np.uint16)
+            values.tofile(path)
+            shard = MappedShard(path, 2, ("first", "last"), [((3,), 3), ((1, 17), 17)], values.dtype)
+            np.testing.assert_array_equal(shard["first"], values[1:4])
+            pieces = []
+            shard.transfer_table("last", (1, 17), lambda i, v: pieces.append((i, v.tolist())), window=7)
+            self.assertEqual(pieces, [(0, list(range(4, 11))), (7, list(range(11, 18))), (14, [18, 19, 20])])
+            with self.assertRaisesRegex(ValueError, "Invalid tensor"):
+                shard.transfer_table("last", (17,), None)
+
     def test_sharded_signature_order_and_mutation(self):
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)

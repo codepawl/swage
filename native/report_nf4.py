@@ -112,7 +112,8 @@ def summarize(reports):
 def packed_pairs(reports):
     """Compare matched long-text runs, keeping storage policy out of data matching."""
     groups = {}
-    options = ("host_layers", "async_checkpoints", "host_embeddings", "host_checkpoints", "graph")
+    options = ("host_layers", "async_checkpoints", "host_embeddings", "host_checkpoints", "graph",
+               "no_tune", "requested_backend")
     policies = {}
     for report in reports:
         engine = report["engine"]
@@ -121,7 +122,7 @@ def packed_pairs(reports):
         key = report["seed"], report["adapter_seed"]
         policy = {name: report[name] for name in options if name in report}
         if engine in policies and policies[engine] != policy:
-            raise ValueError("Keep storage and graph settings fixed across seeds")
+            raise ValueError("Keep storage, attention and graph settings fixed across seeds")
         policies[engine] = policy
         groups.setdefault(key, []).append({k: v for k, v in report.items() if k not in options})
 
@@ -141,7 +142,12 @@ def packed_pairs(reports):
         for run in runs:
             row = run["result"]
             peak = row["dedicated_peak_bytes"]
-            metrics[run["engine"]].update(peak_bytes=peak, below_6gb=peak < 6_000_000_000,
+            warm = row["seconds"][4:]
+            center = median(warm)
+            metrics[run["engine"]].update(warm_step_mad_s=median(abs(t-center) for t in warm),
+                                          warm_min_s=min(warm), warm_max_s=max(warm),
+                                          host_end_bytes=row.get("host_working_set_bytes"),
+                                          peak_bytes=peak, below_6gb=peak < 6_000_000_000,
                                           below_6gib=peak < 6*2**30,
                                           host_peak_bytes=row.get("host_peak_working_set_bytes"))
         candidate, baseline = metrics["swage"], metrics["unsloth"]

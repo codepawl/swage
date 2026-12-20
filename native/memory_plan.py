@@ -40,12 +40,13 @@ def plan(config, batch, length, rank, *, host_embeddings=False, host_checkpoints
     if host_layers:
         parts["nf4"] -= (host_layers-2) * layer_bytes
     pinned = 2*(layers-1-int(async_checkpoints))*rows*width if host_checkpoints else 0
+    staging = 2*min(512, rows)*width if host_embeddings else 0
     estimated = sum(parts.values())
     return dict(assumptions="NF4-64 Q/V LoRA, BF16 block checkpoints, default attention workspace",
                 components_bytes=parts, estimated_bytes=estimated, reserve_mib=reserve_mib,
                 budget_bytes=estimated + reserve_mib*2**20,
-                pinned_host_bytes=pinned + host_layers*layer_bytes,
+                pinned_host_bytes=pinned + host_layers*layer_bytes + staging, pinned_embedding_bytes=staging,
                 pinned_checkpoint_bytes=pinned, pinned_code_bytes=host_layers*layer_bytes,
-                host_embedding_bytes=2*(vocab+rows)*width if host_embeddings else 0,
+                host_embedding_bytes=2*vocab*width + staging if host_embeddings else 0,
                 cache_file_bytes=cache_size, trainable=trainable,
                 excludes=["allocator rounding", "CUDA context", "kernel probes", "other applications"])
