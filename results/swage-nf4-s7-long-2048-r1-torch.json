@@ -1,0 +1,2164 @@
+{
+  "source_sha256": "e40eb761e06a373d957fb828b0415ffa8301ab38e542d5ee974de0db2aaeccfc",
+  "optimizer": "AdamW",
+  "betas": [
+    0.9,
+    0.999
+  ],
+  "eps": 1e-08,
+  "weight_decay": 0.01,
+  "adapter_dtype": "float32",
+  "targets": [
+    "q_proj",
+    "v_proj"
+  ],
+  "alpha": 4,
+  "dropout": 0.0,
+  "checkpoint_blocks": true,
+  "warmup": 4,
+  "model": "Qwen2.5-7B",
+  "base_revision": "d149729398750b98c0af14eb82c78cfe92750796",
+  "gpu": "NVIDIA GeForce RTX 3060",
+  "engine": "torch",
+  "quantization": "NF4",
+  "block_size": 64,
+  "double_quant": false,
+  "bf16": true,
+  "rank": 4,
+  "lr": 0.0001,
+  "dataset": "random",
+  "dataset_revision": null,
+  "labels": null,
+  "seed": 19,
+  "adapter_seed": 42,
+  "steps": 34,
+  "batch": 1,
+  "length": 2048,
+  "validation_size": 0,
+  "graph": false,
+  "result": {
+    "labelled_tokens": 69583,
+    "batches_sha256": "4d478dbadd3930152d01e3a2d69dcc91ed37900e6fa299fb63dad39a157e537c",
+    "validation": [],
+    "seconds": [
+      6.518708600000082,
+      6.164031399999885,
+      6.271527300000116,
+      6.255582800000184,
+      6.038072800000009,
+      6.081826599999886,
+      5.960044199999857,
+      6.1006942999999865,
+      5.9597041999998055,
+      5.920262200000025,
+      5.968241300000045,
+      6.240276600000016,
+      6.168561800000134,
+      6.107828599999948,
+      6.250063700000055,
+      6.255396499999961,
+      6.174056199999995,
+      6.020524199999954,
+      6.22273139999993,
+      6.458702399999993,
+      6.16467560000001,
+      6.044123099999979,
+      6.200310199999876,
+      6.057068300000083,
+      5.902893899999981,
+      6.333907700000054,
+      6.0108156999999665,
+      6.297453299999688,
+      6.4042490000001635,
+      6.8769970999996985,
+      6.483362299999953,
+      5.900598600000194,
+      6.2597437999997965,
+      6.059291600000051
+    ],
+    "losses": [
+      13.663081169128418,
+      13.60997200012207,
+      13.545683860778809,
+      13.550317764282227,
+      13.539222717285156,
+      13.49316120147705,
+      13.618158340454102,
+      13.575525283813477,
+      13.59375,
+      13.533048629760742,
+      13.514084815979004,
+      13.536261558532715,
+      13.473363876342773,
+      13.38517951965332,
+      13.408708572387695,
+      13.412683486938477,
+      13.335509300231934,
+      13.307050704956055,
+      13.299756050109863,
+      13.296523094177246,
+      13.26243782043457,
+      13.19505500793457,
+      13.195556640625,
+      13.164386749267578,
+      13.134947776794434,
+      13.229249000549316,
+      13.108187675476074,
+      13.022846221923828,
+      13.048406600952148,
+      13.064242362976074,
+      12.964811325073242,
+      12.979228973388672,
+      12.907694816589355,
+      12.882518768310547
+    ],
+    "model_load_s": 20.09338209999987,
+    "tuning_s": null,
+    "torch": "2.11.0+cu128",
+    "peft": "0.22.0",
+    "transformers": "5.18.0",
+    "bitsandbytes": "0.51.0",
+    "projections": 196,
+    "initial_sha256": "cd108a3480071ca8069f1e94ea7fc3d3e56be70d6b09f291fcbdb6c9ecf297e3",
+    "trainable": 1261568,
+    "checkpointing": true,
+    "ready_s": 29.291386099999954,
+    "first_update_s": 6.518708600000082,
+    "live_bytes": 10613485568,
+    "exit_code": 0,
+    "wall_s": 240.40267820000008,
+    "start_bytes": 1434226688,
+    "samples": 13776,
+    "dedicated_samples": 2151,
+    "background": {
+      "gpu_pct": 41,
+      "memory_pct": 33,
+      "sm_mhz": 390,
+      "memory_mhz": 405,
+      "power_mw": 26355,
+      "temperature_c": 58
+    },
+    "telemetry": [
+      {
+        "elapsed_s": 0.03169229999980416,
+        "gpu_pct": 41,
+        "memory_pct": 33,
+        "sm_mhz": 390,
+        "memory_mhz": 405,
+        "power_mw": 26355,
+        "temperature_c": 58
+      },
+      {
+        "elapsed_s": 1.1210684999998648,
+        "gpu_pct": 13,
+        "memory_pct": 2,
+        "sm_mhz": 1777,
+        "memory_mhz": 7501,
+        "power_mw": 38065,
+        "temperature_c": 59
+      },
+      {
+        "elapsed_s": 2.2147086999998464,
+        "gpu_pct": 7,
+        "memory_pct": 1,
+        "sm_mhz": 1777,
+        "memory_mhz": 7501,
+        "power_mw": 52006,
+        "temperature_c": 59
+      },
+      {
+        "elapsed_s": 3.3237930999998753,
+        "gpu_pct": 13,
+        "memory_pct": 2,
+        "sm_mhz": 570,
+        "memory_mhz": 5001,
+        "power_mw": 42024,
+        "temperature_c": 58
+      },
+      {
+        "elapsed_s": 4.414668499999834,
+        "gpu_pct": 38,
+        "memory_pct": 22,
+        "sm_mhz": 427,
+        "memory_mhz": 810,
+        "power_mw": 33100,
+        "temperature_c": 58
+      },
+      {
+        "elapsed_s": 5.506223499999805,
+        "gpu_pct": 29,
+        "memory_pct": 17,
+        "sm_mhz": 367,
+        "memory_mhz": 810,
+        "power_mw": 27331,
+        "temperature_c": 57
+      },
+      {
+        "elapsed_s": 6.600357099999883,
+        "gpu_pct": 100,
+        "memory_pct": 41,
+        "sm_mhz": 1777,
+        "memory_mhz": 7501,
+        "power_mw": 27037,
+        "temperature_c": 57
+      },
+      {
+        "elapsed_s": 7.698700499999859,
+        "gpu_pct": 27,
+        "memory_pct": 2,
+        "sm_mhz": 1777,
+        "memory_mhz": 7501,
+        "power_mw": 54241,
+        "temperature_c": 59
+      },
+      {
+        "elapsed_s": 8.791513199999827,
+        "gpu_pct": 9,
+        "memory_pct": 2,
+        "sm_mhz": 1777,
+        "memory_mhz": 7501,
+        "power_mw": 53530,
+        "temperature_c": 58
+      },
+      {
+        "elapsed_s": 9.883602799999835,
+        "gpu_pct": 11,
+        "memory_pct": 3,
+        "sm_mhz": 1935,
+        "memory_mhz": 7301,
+        "power_mw": 54638,
+        "temperature_c": 59
+      },
+      {
+        "elapsed_s": 10.972760899999912,
+        "gpu_pct": 10,
+        "memory_pct": 3,
+        "sm_mhz": 1935,
+        "memory_mhz": 7301,
+        "power_mw": 59901,
+        "temperature_c": 59
+      },
+      {
+        "elapsed_s": 12.065645399999994,
+        "gpu_pct": 38,
+        "memory_pct": 4,
+        "sm_mhz": 1777,
+        "memory_mhz": 7301,
+        "power_mw": 55934,
+        "temperature_c": 58
+      },
+      {
+        "elapsed_s": 13.156152699999893,
+        "gpu_pct": 22,
+        "memory_pct": 3,
+        "sm_mhz": 1882,
+        "memory_mhz": 7301,
+        "power_mw": 55773,
+        "temperature_c": 58
+      },
+      {
+        "elapsed_s": 14.252741999999898,
+        "gpu_pct": 17,
+        "memory_pct": 2,
+        "sm_mhz": 1777,
+        "memory_mhz": 7301,
+        "power_mw": 53886,
+        "temperature_c": 58
+      },
+      {
+        "elapsed_s": 15.34253109999986,
+        "gpu_pct": 15,
+        "memory_pct": 2,
+        "sm_mhz": 1777,
+        "memory_mhz": 7301,
+        "power_mw": 51019,
+        "temperature_c": 58
+      },
+      {
+        "elapsed_s": 16.43040589999987,
+        "gpu_pct": 25,
+        "memory_pct": 13,
+        "sm_mhz": 735,
+        "memory_mhz": 810,
+        "power_mw": 39450,
+        "temperature_c": 57
+      },
+      {
+        "elapsed_s": 17.52420979999988,
+        "gpu_pct": 38,
+        "memory_pct": 19,
+        "sm_mhz": 637,
+        "memory_mhz": 810,
+        "power_mw": 27641,
+        "temperature_c": 56
+      },
+      {
+        "elapsed_s": 18.613191400000005,
+        "gpu_pct": 19,
+        "memory_pct": 10,
+        "sm_mhz": 532,
+        "memory_mhz": 810,
+        "power_mw": 27194,
+        "temperature_c": 56
+      },
+      {
+        "elapsed_s": 19.703810599999997,
+        "gpu_pct": 49,
+        "memory_pct": 21,
+        "sm_mhz": 457,
+        "memory_mhz": 810,
+        "power_mw": 27071,
+        "temperature_c": 56
+      },
+      {
+        "elapsed_s": 20.793160299999954,
+        "gpu_pct": 7,
+        "memory_pct": 8,
+        "sm_mhz": 592,
+        "memory_mhz": 810,
+        "power_mw": 26766,
+        "temperature_c": 56
+      },
+      {
+        "elapsed_s": 21.881722399999944,
+        "gpu_pct": 6,
+        "memory_pct": 8,
+        "sm_mhz": 592,
+        "memory_mhz": 810,
+        "power_mw": 26980,
+        "temperature_c": 55
+      },
+      {
+        "elapsed_s": 22.96513099999993,
+        "gpu_pct": 22,
+        "memory_pct": 13,
+        "sm_mhz": 427,
+        "memory_mhz": 810,
+        "power_mw": 26885,
+        "temperature_c": 55
+      },
+      {
+        "elapsed_s": 24.058539899999914,
+        "gpu_pct": 11,
+        "memory_pct": 10,
+        "sm_mhz": 465,
+        "memory_mhz": 810,
+        "power_mw": 26600,
+        "temperature_c": 55
+      },
+      {
+        "elapsed_s": 25.15265639999984,
+        "gpu_pct": 51,
+        "memory_pct": 26,
+        "sm_mhz": 405,
+        "memory_mhz": 405,
+        "power_mw": 26577,
+        "temperature_c": 55
+      },
+      {
+        "elapsed_s": 26.245692199999894,
+        "gpu_pct": 41,
+        "memory_pct": 18,
+        "sm_mhz": 435,
+        "memory_mhz": 810,
+        "power_mw": 25993,
+        "temperature_c": 55
+      },
+      {
+        "elapsed_s": 27.33706970000003,
+        "gpu_pct": 19,
+        "memory_pct": 13,
+        "sm_mhz": 345,
+        "memory_mhz": 405,
+        "power_mw": 26705,
+        "temperature_c": 54
+      },
+      {
+        "elapsed_s": 28.432796199999984,
+        "gpu_pct": 82,
+        "memory_pct": 47,
+        "sm_mhz": 585,
+        "memory_mhz": 810,
+        "power_mw": 26010,
+        "temperature_c": 54
+      },
+      {
+        "elapsed_s": 29.532436399999824,
+        "gpu_pct": 23,
+        "memory_pct": 10,
+        "sm_mhz": 630,
+        "memory_mhz": 810,
+        "power_mw": 27285,
+        "temperature_c": 54
+      },
+      {
+        "elapsed_s": 30.622831499999847,
+        "gpu_pct": 100,
+        "memory_pct": 70,
+        "sm_mhz": 1935,
+        "memory_mhz": 7301,
+        "power_mw": 102563,
+        "temperature_c": 62
+      },
+      {
+        "elapsed_s": 31.71280589999992,
+        "gpu_pct": 100,
+        "memory_pct": 65,
+        "sm_mhz": 1920,
+        "memory_mhz": 7301,
+        "power_mw": 154042,
+        "temperature_c": 64
+      },
+      {
+        "elapsed_s": 32.808332500000006,
+        "gpu_pct": 100,
+        "memory_pct": 65,
+        "sm_mhz": 1920,
+        "memory_mhz": 7301,
+        "power_mw": 154158,
+        "temperature_c": 65
+      },
+      {
+        "elapsed_s": 33.898407099999986,
+        "gpu_pct": 100,
+        "memory_pct": 61,
+        "sm_mhz": 1920,
+        "memory_mhz": 7301,
+        "power_mw": 156625,
+        "temperature_c": 65
+      },
+      {
+        "elapsed_s": 34.98888039999997,
+        "gpu_pct": 100,
+        "memory_pct": 69,
+        "sm_mhz": 1920,
+        "memory_mhz": 7301,
+        "power_mw": 156014,
+        "temperature_c": 66
+      },
+      {
+        "elapsed_s": 36.079410299999836,
+        "gpu_pct": 100,
+        "memory_pct": 62,
+        "sm_mhz": 1920,
+        "memory_mhz": 7301,
+        "power_mw": 155961,
+        "temperature_c": 67
+      },
+      {
+        "elapsed_s": 37.16634239999985,
+        "gpu_pct": 100,
+        "memory_pct": 60,
+        "sm_mhz": 1920,
+        "memory_mhz": 7301,
+        "power_mw": 156051,
+        "temperature_c": 67
+      },
+      {
+        "elapsed_s": 38.25566589999994,
+        "gpu_pct": 100,
+        "memory_pct": 62,
+        "sm_mhz": 1920,
+        "memory_mhz": 7301,
+        "power_mw": 151221,
+        "temperature_c": 67
+      },
+      {
+        "elapsed_s": 39.343314599999985,
+        "gpu_pct": 100,
+        "memory_pct": 70,
+        "sm_mhz": 1912,
+        "memory_mhz": 7301,
+        "power_mw": 153103,
+        "temperature_c": 68
+      },
+      {
+        "elapsed_s": 40.43911849999995,
+        "gpu_pct": 100,
+        "memory_pct": 67,
+        "sm_mhz": 1912,
+        "memory_mhz": 7301,
+        "power_mw": 156557,
+        "temperature_c": 69
+      },
+      {
+        "elapsed_s": 41.53297879999991,
+        "gpu_pct": 100,
+        "memory_pct": 61,
+        "sm_mhz": 1912,
+        "memory_mhz": 7301,
+        "power_mw": 152493,
+        "temperature_c": 69
+      },
+      {
+        "elapsed_s": 42.638067299999875,
+        "gpu_pct": 100,
+        "memory_pct": 60,
+        "sm_mhz": 1912,
+        "memory_mhz": 7301,
+        "power_mw": 155012,
+        "temperature_c": 69
+      },
+      {
+        "elapsed_s": 43.73108419999994,
+        "gpu_pct": 100,
+        "memory_pct": 61,
+        "sm_mhz": 1912,
+        "memory_mhz": 7301,
+        "power_mw": 152579,
+        "temperature_c": 70
+      },
+      {
+        "elapsed_s": 44.826160800000025,
+        "gpu_pct": 100,
+        "memory_pct": 63,
+        "sm_mhz": 1912,
+        "memory_mhz": 7301,
+        "power_mw": 151714,
+        "temperature_c": 70
+      },
+      {
+        "elapsed_s": 45.910973499999955,
+        "gpu_pct": 100,
+        "memory_pct": 58,
+        "sm_mhz": 1912,
+        "memory_mhz": 7301,
+        "power_mw": 153638,
+        "temperature_c": 70
+      },
+      {
+        "elapsed_s": 46.9980622999999,
+        "gpu_pct": 100,
+        "memory_pct": 70,
+        "sm_mhz": 1912,
+        "memory_mhz": 7301,
+        "power_mw": 157220,
+        "temperature_c": 71
+      },
+      {
+        "elapsed_s": 48.10318499999994,
+        "gpu_pct": 100,
+        "memory_pct": 62,
+        "sm_mhz": 1912,
+        "memory_mhz": 7301,
+        "power_mw": 155465,
+        "temperature_c": 71
+      },
+      {
+        "elapsed_s": 49.19188280000003,
+        "gpu_pct": 100,
+        "memory_pct": 62,
+        "sm_mhz": 1912,
+        "memory_mhz": 7301,
+        "power_mw": 154751,
+        "temperature_c": 71
+      },
+      {
+        "elapsed_s": 50.27667769999994,
+        "gpu_pct": 100,
+        "memory_pct": 60,
+        "sm_mhz": 1912,
+        "memory_mhz": 7301,
+        "power_mw": 157122,
+        "temperature_c": 72
+      },
+      {
+        "elapsed_s": 51.36691419999988,
+        "gpu_pct": 100,
+        "memory_pct": 69,
+        "sm_mhz": 1912,
+        "memory_mhz": 7301,
+        "power_mw": 156344,
+        "temperature_c": 73
+      },
+      {
+        "elapsed_s": 52.45860199999993,
+        "gpu_pct": 100,
+        "memory_pct": 61,
+        "sm_mhz": 1912,
+        "memory_mhz": 7301,
+        "power_mw": 157885,
+        "temperature_c": 72
+      },
+      {
+        "elapsed_s": 53.546668099999806,
+        "gpu_pct": 100,
+        "memory_pct": 53,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 156602,
+        "temperature_c": 73
+      },
+      {
+        "elapsed_s": 54.63590649999992,
+        "gpu_pct": 94,
+        "memory_pct": 69,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 157343,
+        "temperature_c": 73
+      },
+      {
+        "elapsed_s": 55.72862179999993,
+        "gpu_pct": 100,
+        "memory_pct": 61,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 158467,
+        "temperature_c": 73
+      },
+      {
+        "elapsed_s": 56.818838199999846,
+        "gpu_pct": 100,
+        "memory_pct": 61,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 159490,
+        "temperature_c": 74
+      },
+      {
+        "elapsed_s": 57.92186879999986,
+        "gpu_pct": 100,
+        "memory_pct": 63,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 160612,
+        "temperature_c": 74
+      },
+      {
+        "elapsed_s": 59.01408089999995,
+        "gpu_pct": 100,
+        "memory_pct": 67,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 160736,
+        "temperature_c": 74
+      },
+      {
+        "elapsed_s": 60.106000900000026,
+        "gpu_pct": 100,
+        "memory_pct": 58,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 155617,
+        "temperature_c": 74
+      },
+      {
+        "elapsed_s": 61.195452899999964,
+        "gpu_pct": 100,
+        "memory_pct": 60,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 156002,
+        "temperature_c": 74
+      },
+      {
+        "elapsed_s": 62.28856380000002,
+        "gpu_pct": 100,
+        "memory_pct": 62,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 158568,
+        "temperature_c": 74
+      },
+      {
+        "elapsed_s": 63.387355299999854,
+        "gpu_pct": 100,
+        "memory_pct": 70,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 158223,
+        "temperature_c": 75
+      },
+      {
+        "elapsed_s": 64.47947409999983,
+        "gpu_pct": 100,
+        "memory_pct": 60,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 159490,
+        "temperature_c": 75
+      },
+      {
+        "elapsed_s": 65.56876809999994,
+        "gpu_pct": 100,
+        "memory_pct": 61,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 159973,
+        "temperature_c": 75
+      },
+      {
+        "elapsed_s": 66.66458160000002,
+        "gpu_pct": 100,
+        "memory_pct": 63,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 159230,
+        "temperature_c": 75
+      },
+      {
+        "elapsed_s": 67.75559439999984,
+        "gpu_pct": 100,
+        "memory_pct": 62,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 158639,
+        "temperature_c": 75
+      },
+      {
+        "elapsed_s": 68.8440599999999,
+        "gpu_pct": 100,
+        "memory_pct": 64,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 160855,
+        "temperature_c": 76
+      },
+      {
+        "elapsed_s": 69.93608989999984,
+        "gpu_pct": 100,
+        "memory_pct": 61,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 161611,
+        "temperature_c": 76
+      },
+      {
+        "elapsed_s": 71.03112479999982,
+        "gpu_pct": 100,
+        "memory_pct": 71,
+        "sm_mhz": 1875,
+        "memory_mhz": 7301,
+        "power_mw": 160280,
+        "temperature_c": 76
+      },
+      {
+        "elapsed_s": 72.12410449999993,
+        "gpu_pct": 100,
+        "memory_pct": 58,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 159869,
+        "temperature_c": 76
+      },
+      {
+        "elapsed_s": 73.21300049999991,
+        "gpu_pct": 100,
+        "memory_pct": 61,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 161529,
+        "temperature_c": 76
+      },
+      {
+        "elapsed_s": 74.30599689999985,
+        "gpu_pct": 100,
+        "memory_pct": 72,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 162115,
+        "temperature_c": 76
+      },
+      {
+        "elapsed_s": 75.40062599999987,
+        "gpu_pct": 100,
+        "memory_pct": 62,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 161247,
+        "temperature_c": 76
+      },
+      {
+        "elapsed_s": 76.49324059999981,
+        "gpu_pct": 100,
+        "memory_pct": 70,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 162134,
+        "temperature_c": 76
+      },
+      {
+        "elapsed_s": 77.57958759999997,
+        "gpu_pct": 100,
+        "memory_pct": 64,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 158409,
+        "temperature_c": 76
+      },
+      {
+        "elapsed_s": 78.68693089999988,
+        "gpu_pct": 100,
+        "memory_pct": 57,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 159557,
+        "temperature_c": 76
+      },
+      {
+        "elapsed_s": 79.77462389999982,
+        "gpu_pct": 100,
+        "memory_pct": 74,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 160965,
+        "temperature_c": 76
+      },
+      {
+        "elapsed_s": 80.8613828,
+        "gpu_pct": 100,
+        "memory_pct": 66,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 162757,
+        "temperature_c": 76
+      },
+      {
+        "elapsed_s": 81.9553183999999,
+        "gpu_pct": 100,
+        "memory_pct": 63,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 160951,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 83.04869680000002,
+        "gpu_pct": 100,
+        "memory_pct": 70,
+        "sm_mhz": 1890,
+        "memory_mhz": 7301,
+        "power_mw": 161793,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 84.15383829999996,
+        "gpu_pct": 100,
+        "memory_pct": 61,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 158321,
+        "temperature_c": 76
+      },
+      {
+        "elapsed_s": 85.24369769999998,
+        "gpu_pct": 100,
+        "memory_pct": 61,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 161277,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 86.34959959999992,
+        "gpu_pct": 100,
+        "memory_pct": 72,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 163364,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 87.44273219999991,
+        "gpu_pct": 100,
+        "memory_pct": 68,
+        "sm_mhz": 1890,
+        "memory_mhz": 7301,
+        "power_mw": 161486,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 88.53338859999985,
+        "gpu_pct": 100,
+        "memory_pct": 68,
+        "sm_mhz": 1890,
+        "memory_mhz": 7301,
+        "power_mw": 158852,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 89.6250321,
+        "gpu_pct": 100,
+        "memory_pct": 69,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 161881,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 90.71235089999982,
+        "gpu_pct": 100,
+        "memory_pct": 65,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 162932,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 91.80196189999992,
+        "gpu_pct": 100,
+        "memory_pct": 62,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 161909,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 92.8905906,
+        "gpu_pct": 100,
+        "memory_pct": 65,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 160628,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 93.97833309999987,
+        "gpu_pct": 100,
+        "memory_pct": 69,
+        "sm_mhz": 1890,
+        "memory_mhz": 7301,
+        "power_mw": 161536,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 95.07339400000001,
+        "gpu_pct": 100,
+        "memory_pct": 69,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 162007,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 96.16978719999997,
+        "gpu_pct": 100,
+        "memory_pct": 68,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 161307,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 97.2587180999999,
+        "gpu_pct": 100,
+        "memory_pct": 73,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 161663,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 98.34607069999993,
+        "gpu_pct": 99,
+        "memory_pct": 59,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 162726,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 99.4386179999999,
+        "gpu_pct": 100,
+        "memory_pct": 59,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 159392,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 100.47098819999997,
+        "gpu_pct": 100,
+        "memory_pct": 66,
+        "sm_mhz": 1890,
+        "memory_mhz": 7301,
+        "power_mw": 155368,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 101.5726416,
+        "gpu_pct": 100,
+        "memory_pct": 63,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 156145,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 102.6844709999998,
+        "gpu_pct": 100,
+        "memory_pct": 59,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 159902,
+        "temperature_c": 76
+      },
+      {
+        "elapsed_s": 103.75307029999999,
+        "gpu_pct": 100,
+        "memory_pct": 64,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 155953,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 104.84496949999993,
+        "gpu_pct": 100,
+        "memory_pct": 61,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 161134,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 105.92913490000001,
+        "gpu_pct": 100,
+        "memory_pct": 61,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 160539,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 106.93106019999982,
+        "gpu_pct": 100,
+        "memory_pct": 59,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 161777,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 108.01727629999982,
+        "gpu_pct": 100,
+        "memory_pct": 66,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 157002,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 109.10895669999991,
+        "gpu_pct": 100,
+        "memory_pct": 74,
+        "sm_mhz": 1890,
+        "memory_mhz": 7301,
+        "power_mw": 160105,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 110.11297799999988,
+        "gpu_pct": 100,
+        "memory_pct": 61,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 162911,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 111.20367319999991,
+        "gpu_pct": 100,
+        "memory_pct": 62,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 159173,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 112.30013129999998,
+        "gpu_pct": 100,
+        "memory_pct": 57,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 158309,
+        "temperature_c": 76
+      },
+      {
+        "elapsed_s": 113.31682649999993,
+        "gpu_pct": 100,
+        "memory_pct": 68,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 159535,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 114.40841729999988,
+        "gpu_pct": 100,
+        "memory_pct": 71,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 161191,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 115.49634779999997,
+        "gpu_pct": 100,
+        "memory_pct": 61,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 160030,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 116.58043109999994,
+        "gpu_pct": 100,
+        "memory_pct": 61,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 161285,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 117.67058479999992,
+        "gpu_pct": 100,
+        "memory_pct": 68,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 161349,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 118.78253819999986,
+        "gpu_pct": 100,
+        "memory_pct": 69,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 161132,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 119.78746739999997,
+        "gpu_pct": 100,
+        "memory_pct": 59,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 159789,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 120.89956399999983,
+        "gpu_pct": 100,
+        "memory_pct": 63,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 159382,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 121.99670489999994,
+        "gpu_pct": 99,
+        "memory_pct": 60,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 156928,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 123.13951139999995,
+        "gpu_pct": 100,
+        "memory_pct": 62,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 161267,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 124.22701329999995,
+        "gpu_pct": 100,
+        "memory_pct": 58,
+        "sm_mhz": 1890,
+        "memory_mhz": 7301,
+        "power_mw": 154556,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 125.25947039999983,
+        "gpu_pct": 100,
+        "memory_pct": 69,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 160322,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 126.36427379999986,
+        "gpu_pct": 100,
+        "memory_pct": 67,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 159885,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 127.37773979999997,
+        "gpu_pct": 100,
+        "memory_pct": 68,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 160385,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 128.48644969999987,
+        "gpu_pct": 100,
+        "memory_pct": 62,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 160918,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 129.4872117,
+        "gpu_pct": 100,
+        "memory_pct": 62,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 161053,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 130.57316819999983,
+        "gpu_pct": 100,
+        "memory_pct": 60,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 158700,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 131.67832249999992,
+        "gpu_pct": 100,
+        "memory_pct": 61,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 162480,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 132.7110287999999,
+        "gpu_pct": 100,
+        "memory_pct": 67,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 158398,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 133.7197913,
+        "gpu_pct": 100,
+        "memory_pct": 69,
+        "sm_mhz": 1852,
+        "memory_mhz": 7301,
+        "power_mw": 161354,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 134.8107109,
+        "gpu_pct": 100,
+        "memory_pct": 63,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 163318,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 135.81503639999983,
+        "gpu_pct": 100,
+        "memory_pct": 63,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 162396,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 136.9029533999999,
+        "gpu_pct": 100,
+        "memory_pct": 67,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 162437,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 137.9181732999998,
+        "gpu_pct": 100,
+        "memory_pct": 66,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 161100,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 138.9268892,
+        "gpu_pct": 100,
+        "memory_pct": 68,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 160667,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 139.95800989999998,
+        "gpu_pct": 95,
+        "memory_pct": 71,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 161089,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 140.96464349999997,
+        "gpu_pct": 100,
+        "memory_pct": 60,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 158849,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 142.06675599999994,
+        "gpu_pct": 100,
+        "memory_pct": 64,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 157384,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 143.08069909999995,
+        "gpu_pct": 100,
+        "memory_pct": 68,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 159234,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 144.09315930000002,
+        "gpu_pct": 100,
+        "memory_pct": 62,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 161900,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 145.20080299999995,
+        "gpu_pct": 100,
+        "memory_pct": 69,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 160393,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 146.22294149999993,
+        "gpu_pct": 81,
+        "memory_pct": 56,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 158935,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 147.33541089999994,
+        "gpu_pct": 100,
+        "memory_pct": 59,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 155981,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 148.41083479999998,
+        "gpu_pct": 100,
+        "memory_pct": 58,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 155366,
+        "temperature_c": 76
+      },
+      {
+        "elapsed_s": 149.5054811,
+        "gpu_pct": 100,
+        "memory_pct": 68,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 157259,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 150.54542589999983,
+        "gpu_pct": 100,
+        "memory_pct": 69,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 158065,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 151.5706498999998,
+        "gpu_pct": 100,
+        "memory_pct": 66,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 158408,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 152.57970179999984,
+        "gpu_pct": 100,
+        "memory_pct": 65,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 158648,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 153.59766089999994,
+        "gpu_pct": 100,
+        "memory_pct": 60,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 160194,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 154.70537379999996,
+        "gpu_pct": 100,
+        "memory_pct": 60,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 161294,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 155.71424449999995,
+        "gpu_pct": 100,
+        "memory_pct": 67,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 158379,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 156.7629953999999,
+        "gpu_pct": 100,
+        "memory_pct": 69,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 160469,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 157.8598559999998,
+        "gpu_pct": 100,
+        "memory_pct": 60,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 160555,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 158.87238549999984,
+        "gpu_pct": 100,
+        "memory_pct": 59,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 160132,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 159.96792499999992,
+        "gpu_pct": 100,
+        "memory_pct": 70,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 160824,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 161.09804929999973,
+        "gpu_pct": 100,
+        "memory_pct": 66,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 160583,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 162.20997979999993,
+        "gpu_pct": 100,
+        "memory_pct": 62,
+        "sm_mhz": 1890,
+        "memory_mhz": 7301,
+        "power_mw": 164758,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 163.2133377,
+        "gpu_pct": 100,
+        "memory_pct": 61,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 162301,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 164.2427275,
+        "gpu_pct": 100,
+        "memory_pct": 62,
+        "sm_mhz": 1890,
+        "memory_mhz": 7301,
+        "power_mw": 161928,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 165.28836999999976,
+        "gpu_pct": 100,
+        "memory_pct": 71,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 161039,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 166.41326660000004,
+        "gpu_pct": 100,
+        "memory_pct": 68,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 159911,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 167.4517566999998,
+        "gpu_pct": 100,
+        "memory_pct": 68,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 159108,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 168.48754499999995,
+        "gpu_pct": 100,
+        "memory_pct": 59,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 158115,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 169.53415059999998,
+        "gpu_pct": 100,
+        "memory_pct": 66,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 159503,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 170.59538169999996,
+        "gpu_pct": 100,
+        "memory_pct": 66,
+        "sm_mhz": 1882,
+        "memory_mhz": 7301,
+        "power_mw": 161845,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 171.6573728999997,
+        "gpu_pct": 100,
+        "memory_pct": 64,
+        "sm_mhz": 1882,
+        "memory_mhz": 7301,
+        "power_mw": 162595,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 172.6936953999998,
+        "gpu_pct": 100,
+        "memory_pct": 64,
+        "sm_mhz": 1905,
+        "memory_mhz": 7301,
+        "power_mw": 162037,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 173.71192799999972,
+        "gpu_pct": 100,
+        "memory_pct": 69,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 163460,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 174.73421449999978,
+        "gpu_pct": 100,
+        "memory_pct": 68,
+        "sm_mhz": 1860,
+        "memory_mhz": 7301,
+        "power_mw": 162425,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 175.81511939999973,
+        "gpu_pct": 100,
+        "memory_pct": 61,
+        "sm_mhz": 1890,
+        "memory_mhz": 7301,
+        "power_mw": 160762,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 176.85304029999998,
+        "gpu_pct": 100,
+        "memory_pct": 63,
+        "sm_mhz": 1867,
+        "memory_mhz": 7301,
+        "power_mw": 159561,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 177.8612390999997,
+        "gpu_pct": 100,
+        "memory_pct": 68,
+        "sm_mhz": 1890,
+        "memory_mhz": 7301,
+        "power_mw": 159648,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 178.86745399999973,
+        "gpu_pct": 100,
+        "memory_pct": 67,
+        "sm_mhz": 1882,
+        "memory_mhz": 7301,
+        "power_mw": 163338,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 179.90367689999994,
+        "gpu_pct": 100,
+        "memory_pct": 69,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 162469,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 181.02013869999973,
+        "gpu_pct": 100,
+        "memory_pct": 67,
+        "sm_mhz": 1860,
+        "memory_mhz": 7301,
+        "power_mw": 163413,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 182.04148529999975,
+        "gpu_pct": 100,
+        "memory_pct": 62,
+        "sm_mhz": 1860,
+        "memory_mhz": 7301,
+        "power_mw": 165369,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 183.13175469999987,
+        "gpu_pct": 100,
+        "memory_pct": 63,
+        "sm_mhz": 1890,
+        "memory_mhz": 7301,
+        "power_mw": 162193,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 184.2485661999999,
+        "gpu_pct": 100,
+        "memory_pct": 60,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 161566,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 185.2586124999998,
+        "gpu_pct": 99,
+        "memory_pct": 61,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 161544,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 186.37593609999976,
+        "gpu_pct": 100,
+        "memory_pct": 71,
+        "sm_mhz": 1890,
+        "memory_mhz": 7301,
+        "power_mw": 162616,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 187.3872164999998,
+        "gpu_pct": 100,
+        "memory_pct": 51,
+        "sm_mhz": 1867,
+        "memory_mhz": 7301,
+        "power_mw": 159473,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 188.3923907999997,
+        "gpu_pct": 100,
+        "memory_pct": 68,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 157192,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 189.45228689999976,
+        "gpu_pct": 100,
+        "memory_pct": 71,
+        "sm_mhz": 1890,
+        "memory_mhz": 7301,
+        "power_mw": 158364,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 190.56004600000006,
+        "gpu_pct": 100,
+        "memory_pct": 67,
+        "sm_mhz": 1890,
+        "memory_mhz": 7301,
+        "power_mw": 163029,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 191.64043270000002,
+        "gpu_pct": 100,
+        "memory_pct": 69,
+        "sm_mhz": 1860,
+        "memory_mhz": 7301,
+        "power_mw": 161933,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 192.73208509999995,
+        "gpu_pct": 99,
+        "memory_pct": 65,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 162310,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 193.76716869999973,
+        "gpu_pct": 100,
+        "memory_pct": 70,
+        "sm_mhz": 1875,
+        "memory_mhz": 7301,
+        "power_mw": 162860,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 194.7905738999998,
+        "gpu_pct": 100,
+        "memory_pct": 61,
+        "sm_mhz": 1882,
+        "memory_mhz": 7301,
+        "power_mw": 161075,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 195.9006006999998,
+        "gpu_pct": 100,
+        "memory_pct": 60,
+        "sm_mhz": 1890,
+        "memory_mhz": 7301,
+        "power_mw": 159682,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 196.93117979999988,
+        "gpu_pct": 100,
+        "memory_pct": 62,
+        "sm_mhz": 1882,
+        "memory_mhz": 7301,
+        "power_mw": 160566,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 197.97592510000004,
+        "gpu_pct": 100,
+        "memory_pct": 70,
+        "sm_mhz": 1890,
+        "memory_mhz": 7301,
+        "power_mw": 161134,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 199.07734269999992,
+        "gpu_pct": 100,
+        "memory_pct": 65,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 161154,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 200.0821391999998,
+        "gpu_pct": 100,
+        "memory_pct": 68,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 159331,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 201.1824145999999,
+        "gpu_pct": 100,
+        "memory_pct": 61,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 160151,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 202.2513116,
+        "gpu_pct": 100,
+        "memory_pct": 62,
+        "sm_mhz": 1890,
+        "memory_mhz": 7301,
+        "power_mw": 162707,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 203.2644167999997,
+        "gpu_pct": 100,
+        "memory_pct": 61,
+        "sm_mhz": 1890,
+        "memory_mhz": 7301,
+        "power_mw": 163851,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 204.35367039999983,
+        "gpu_pct": 99,
+        "memory_pct": 58,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 155853,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 205.40122280000014,
+        "gpu_pct": 100,
+        "memory_pct": 61,
+        "sm_mhz": 1890,
+        "memory_mhz": 7301,
+        "power_mw": 156188,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 206.41685439999992,
+        "gpu_pct": 100,
+        "memory_pct": 60,
+        "sm_mhz": 1875,
+        "memory_mhz": 7301,
+        "power_mw": 157507,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 207.51932099999976,
+        "gpu_pct": 100,
+        "memory_pct": 61,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 156338,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 208.53583500000013,
+        "gpu_pct": 100,
+        "memory_pct": 58,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 155197,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 209.56570079999983,
+        "gpu_pct": 100,
+        "memory_pct": 67,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 155711,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 210.6031711999999,
+        "gpu_pct": 100,
+        "memory_pct": 58,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 154641,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 211.6132250999999,
+        "gpu_pct": 100,
+        "memory_pct": 55,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 154666,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 212.66090769999983,
+        "gpu_pct": 100,
+        "memory_pct": 55,
+        "sm_mhz": 1890,
+        "memory_mhz": 7301,
+        "power_mw": 154180,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 213.68507240000008,
+        "gpu_pct": 100,
+        "memory_pct": 58,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 157341,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 214.88548749999973,
+        "gpu_pct": 91,
+        "memory_pct": 58,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 155272,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 215.89447440000004,
+        "gpu_pct": 100,
+        "memory_pct": 59,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 153555,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 217.00599079999984,
+        "gpu_pct": 100,
+        "memory_pct": 64,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 154605,
+        "temperature_c": 76
+      },
+      {
+        "elapsed_s": 218.0739807,
+        "gpu_pct": 100,
+        "memory_pct": 62,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 157334,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 219.0802103000001,
+        "gpu_pct": 100,
+        "memory_pct": 60,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 158524,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 220.17810310000004,
+        "gpu_pct": 100,
+        "memory_pct": 66,
+        "sm_mhz": 1890,
+        "memory_mhz": 7301,
+        "power_mw": 159334,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 221.26254130000007,
+        "gpu_pct": 100,
+        "memory_pct": 70,
+        "sm_mhz": 1875,
+        "memory_mhz": 7301,
+        "power_mw": 162989,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 222.35197010000002,
+        "gpu_pct": 100,
+        "memory_pct": 67,
+        "sm_mhz": 1882,
+        "memory_mhz": 7301,
+        "power_mw": 163999,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 223.4567331999997,
+        "gpu_pct": 100,
+        "memory_pct": 65,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 162882,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 224.5647380999999,
+        "gpu_pct": 100,
+        "memory_pct": 68,
+        "sm_mhz": 1882,
+        "memory_mhz": 7301,
+        "power_mw": 161413,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 225.66728779999994,
+        "gpu_pct": 100,
+        "memory_pct": 61,
+        "sm_mhz": 1890,
+        "memory_mhz": 7301,
+        "power_mw": 163401,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 226.6757862999998,
+        "gpu_pct": 100,
+        "memory_pct": 66,
+        "sm_mhz": 1890,
+        "memory_mhz": 7301,
+        "power_mw": 163607,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 227.77837670000008,
+        "gpu_pct": 100,
+        "memory_pct": 58,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 161683,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 228.8744243000001,
+        "gpu_pct": 100,
+        "memory_pct": 70,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 159950,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 229.96188249999977,
+        "gpu_pct": 100,
+        "memory_pct": 66,
+        "sm_mhz": 1890,
+        "memory_mhz": 7301,
+        "power_mw": 160208,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 231.03753920000008,
+        "gpu_pct": 100,
+        "memory_pct": 59,
+        "sm_mhz": 1890,
+        "memory_mhz": 7301,
+        "power_mw": 160315,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 232.14108119999992,
+        "gpu_pct": 100,
+        "memory_pct": 69,
+        "sm_mhz": 1867,
+        "memory_mhz": 7301,
+        "power_mw": 162982,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 233.23520329999974,
+        "gpu_pct": 100,
+        "memory_pct": 58,
+        "sm_mhz": 1890,
+        "memory_mhz": 7301,
+        "power_mw": 160648,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 234.32146160000002,
+        "gpu_pct": 100,
+        "memory_pct": 61,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 160584,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 235.41409010000007,
+        "gpu_pct": 100,
+        "memory_pct": 60,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 162115,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 236.50261229999978,
+        "gpu_pct": 100,
+        "memory_pct": 66,
+        "sm_mhz": 1897,
+        "memory_mhz": 7301,
+        "power_mw": 159768,
+        "temperature_c": 77
+      },
+      {
+        "elapsed_s": 237.59316420000005,
+        "gpu_pct": 100,
+        "memory_pct": 60,
+        "sm_mhz": 1890,
+        "memory_mhz": 7301,
+        "power_mw": 161128,
+        "temperature_c": 78
+      },
+      {
+        "elapsed_s": 238.6893629000001,
+        "gpu_pct": 100,
+        "memory_pct": 63,
+        "sm_mhz": 1875,
+        "memory_mhz": 7301,
+        "power_mw": 163372,
+        "temperature_c": 78
+      }
+    ],
+    "shared_samples": 2151,
+    "shared_peak_bytes": 83886080,
+    "dedicated_peak_bytes": 9257844736,
+    "sampled_peak_delta_bytes": 9569034240,
+    "resident_delta_bytes": 9179258880,
+    "warm_tokens_s": 333.75421456364336,
+    "updates_s": 210.13232729999936,
+    "round": 1,
+    "slot": 2,
+    "source_hash_s": 12.967153400000143,
+    "examples_s": 0.16180280510318273,
+    "labelled_tokens_s": 331.13895845572836
+  },
+  "head_chunk": 256
+}

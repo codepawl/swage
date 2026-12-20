@@ -1,34 +1,34 @@
-# Swage
+# swage
 
 **Huấn luyện và fine-tune mô hình trên một thiết bị.**
 
 [Chạy thử](#chạy-thử) | [Cài đặt](#cài-trong-dự-án) | [Python API](README.md#python-api) | [Huấn luyện LLM](native/LLM.md) | [Benchmark](SWAGE-BENCH.md) | [English](README.md)
 
-Swage Native dùng C++ và CUDA để huấn luyện mà không cần PyTorch. Trên RTX 3060 12 GB, chúng tôi đã fine-tune [Qwen2.5-7B bằng QLoRA 4-bit](SWAGE-BENCH.md#native-4-bit-qlora) trong 1.024 bước. Với các câu ngắn để phân loại cảm xúc, mức VRAM đỉnh của tiến trình là 6,972 GiB.
+swage native dùng C++ và CUDA để huấn luyện mà không cần PyTorch. Trên RTX 3060 12 GB, chúng tôi đã fine-tune [Qwen2.5-7B bằng QLoRA 4-bit](SWAGE-BENCH.md#native-4-bit-qlora) trong 1.024 bước. Với các câu ngắn để phân loại cảm xúc, mức VRAM đỉnh của tiến trình là 6,972 GiB.
 
 | Phiên bản | Cách bắt đầu | Mô hình hỗ trợ |
 | --- | --- | --- |
-| [Swage Native](native/README.md) | [Biên dịch từ mã nguồn](native/LLM.md#requirements) trên Windows với GPU NVIDIA | Llama và Qwen2, cập nhật toàn bộ trọng số hoặc dùng [LoRA và QLoRA 4-bit](native/LLM.md#native-4-bit-qlora). Hỗ trợ cả mạng phân loại. |
-| Swage với PyTorch | [Cài gói wheel](#cài-trong-dự-án) hoặc [chạy thử trên CPU](#chạy-thử) | [Phân loại dữ liệu CSV](README.md#train-on-csv-data), [fine-tune mô hình ngôn ngữ với LoRA](README.md#lora-and-language-models) và [huấn luyện mô hình riêng](README.md#python-api). |
+| [swage native](native/README.md) | [Biên dịch từ mã nguồn](native/LLM.md#requirements) trên Windows với GPU NVIDIA | Llama và Qwen2, cập nhật toàn bộ trọng số hoặc dùng [LoRA và QLoRA 4-bit](native/LLM.md#native-4-bit-qlora). Hỗ trợ cả mạng phân loại. |
+| swage với PyTorch | [Cài gói wheel](#cài-trong-dự-án) hoặc [chạy thử trên CPU](#chạy-thử) | [Phân loại dữ liệu CSV](README.md#train-on-csv-data), [fine-tune mô hình ngôn ngữ với LoRA](README.md#lora-and-language-models) và [huấn luyện mô hình riêng](README.md#python-api). |
 
-Swage lưu số liệu và checkpoint riêng cho từng lần chạy. Bạn có thể tiếp tục từ epoch vừa hoàn thành hoặc xuất bộ trọng số có loss thấp nhất trên tập kiểm định.
+swage lưu số liệu và checkpoint riêng cho từng lần chạy. Bạn có thể tiếp tục từ epoch vừa hoàn thành hoặc xuất bộ trọng số có loss thấp nhất trên tập kiểm định.
 
-[So sánh Swage, PyTorch và Unsloth](SWAGE-BENCH.md#repeated-qlora-trials-and-fused-nf4-products) · [Chọn backend attention](native/LLM.md#automatic-attention-selection) · [Bộ nhớ khi dùng ngữ cảnh dài](SWAGE-BENCH.md#activation-memory)
+[So sánh swage, PyTorch và Unsloth](SWAGE-BENCH.md#repeated-qlora-trials-and-fused-nf4-products) | [Chọn backend attention](native/LLM.md#automatic-attention-selection) | [Bộ nhớ khi dùng ngữ cảnh dài](SWAGE-BENCH.md#activation-memory)
 
 > [!NOTE]
-> [v0.3.0](https://github.com/codepawl/swage/releases/tag/v0.3.0) đang ở giai đoạn alpha. Gói wheel chỉ có bản dùng PyTorch. Chúng tôi vẫn đang cải thiện cách cài đặt và hiệu năng của bản native. [Thiết bị đã kiểm thử](#thiết-bị-đã-kiểm-thử) · [Báo lỗi](https://github.com/codepawl/swage/issues/new/choose)
+> [v0.3.0](https://github.com/codepawl/swage/releases/tag/v0.3.0) đang ở giai đoạn alpha. Gói wheel chỉ có bản dùng PyTorch. Chúng tôi vẫn đang cải thiện cách cài đặt và hiệu năng của bản native. [Thiết bị đã kiểm thử](#thiết-bị-đã-kiểm-thử). [Báo lỗi](https://github.com/codepawl/swage/issues/new/choose).
 
 ## Chạy thử
 
-Để train LLM bằng C++ và CUDA, xem [hướng dẫn Swage Native](native/LLM.md). Ví dụ chạy trên CPU bên dưới dùng gói PyTorch.
+Để train LLM bằng C++ và CUDA, xem [hướng dẫn swage native](native/LLM.md). Ví dụ chạy trên CPU bên dưới dùng gói PyTorch.
 
-Lệnh sau dùng [uv](https://docs.astral.sh/uv/) để huấn luyện mô hình phân loại trên CPU. Bạn có thể dùng ngay mô hình này để dự đoán. Lần chạy đầu, uv tải Swage, PyTorch và NumPy vào môi trường riêng.
+Lệnh sau dùng [uv](https://docs.astral.sh/uv/) để huấn luyện mô hình phân loại trên CPU. Bạn có thể dùng ngay mô hình này để dự đoán. Lần chạy đầu, uv tải swage, PyTorch và NumPy vào môi trường riêng.
 
 ```sh
 uvx --from https://github.com/codepawl/swage/releases/download/v0.3.0/swage_train-0.3.0-py3-none-any.whl swage demo swage-demo --device cpu
 ```
 
-Swage tạo 256 mẫu để huấn luyện và 64 mẫu để kiểm định sau mỗi epoch. Đây là kết quả một lần chạy trên Windows. Giá trị loss trên máy bạn có thể khác.
+swage tạo 256 mẫu để huấn luyện và 64 mẫu để kiểm định sau mỗi epoch. Đây là kết quả một lần chạy trên Windows. Giá trị loss trên máy bạn có thể khác.
 
 ```text
 Epoch 1  step 8  loss 0.594483  validation 0.399242
@@ -42,7 +42,7 @@ Sau 32 bước cập nhật, mô hình nằm ở `swage-demo/run/model.pt`. Bạ
 
 ## Cài trong dự án
 
-Swage cần Python từ 3.10, PyTorch từ 2.11 và NumPy. Tên gói là `swage-train`. Bạn dùng `import swage` trong Python hoặc lệnh `swage` trong terminal. Với GPU NVIDIA, hãy chọn [bản PyTorch có CUDA phù hợp với máy](https://pytorch.org/get-started/locally/).
+swage cần Python từ 3.10, PyTorch từ 2.11 và NumPy. Tên gói là `swage-train`. Bạn dùng `import swage` trong Python hoặc lệnh `swage` trong terminal. Với GPU NVIDIA, hãy chọn [bản PyTorch có CUDA phù hợp với máy](https://pytorch.org/get-started/locally/).
 
 ### uv
 
@@ -76,7 +76,7 @@ poetry run swage doctor
 
 ## Fine-tune, tạm dừng và dự đoán
 
-Thí nghiệm thứ hai dùng lại mô hình vừa huấn luyện. Swage đóng băng phần trích xuất đặc trưng và chỉ huấn luyện lớp phân loại mới. Mô hình gốc vẫn nằm trong `run/`. Mô hình mới nằm trong `tuned/`.
+Thí nghiệm thứ hai dùng lại mô hình vừa huấn luyện. swage đóng băng phần trích xuất đặc trưng và chỉ huấn luyện lớp phân loại mới. Mô hình gốc vẫn nằm trong `run/`. Mô hình mới nằm trong `tuned/`.
 
 1. Nếu đã bỏ qua phần chạy thử, chạy `swage demo swage-demo --device cpu` một lần trong thư mục mới.
 2. Tạm dừng sau epoch đầu tiên.
@@ -85,7 +85,7 @@ Thí nghiệm thứ hai dùng lại mô hình vừa huấn luyện. Swage đóng
    swage train swage-demo/tune.json --until-epoch 1
    ```
 
-   Khi thấy `paused`, bạn có thể đóng terminal. Swage đã lưu trạng thái huấn luyện vào `swage-demo/tuned/`.
+   Khi thấy `paused`, bạn có thể đóng terminal. swage đã lưu trạng thái huấn luyện vào `swage-demo/tuned/`.
 
 3. Tiếp tục với cùng tệp cấu hình.
 
@@ -93,7 +93,7 @@ Thí nghiệm thứ hai dùng lại mô hình vừa huấn luyện. Swage đóng
    swage train swage-demo/tune.json --resume
    ```
 
-   Swage khôi phục trọng số, optimizer, lịch điều chỉnh tốc độ học và trạng thái bộ sinh số ngẫu nhiên. Quá trình huấn luyện tiếp tục từ epoch 2.
+   swage khôi phục trọng số, optimizer, lịch điều chỉnh tốc độ học và trạng thái bộ sinh số ngẫu nhiên. Quá trình huấn luyện tiếp tục từ epoch 2.
 
 4. Dự đoán nhãn cho một dòng dữ liệu mới.
 

@@ -1,28 +1,28 @@
-# Swage
+# swage
 
 **Train and fine-tune models on a single device.**
 
 [Quick start](#quick-start) | [Installation](#install-in-a-project) | [Python API](#python-api) | [Native LLM training](native/LLM.md) | [Benchmarks](SWAGE-BENCH.md) | [Tiếng Việt](README.vi.md)
 
-Swage Native runs training in C++ and CUDA without PyTorch. On a 12 GB RTX 3060, we fine-tuned [Qwen2.5-7B with 4-bit QLoRA](SWAGE-BENCH.md#native-4-bit-qlora) for 1,024 updates. Peak dedicated GPU memory was 6.972 GiB on short sentiment prompts.
+swage native runs training in C++ and CUDA without PyTorch. On a 12 GB RTX 3060, we fine-tuned [Qwen2.5-7B with 4-bit QLoRA](SWAGE-BENCH.md#native-4-bit-qlora) for 1,024 updates. Peak dedicated GPU memory was 6.972 GiB on short sentiment prompts.
 
 | Choose | How to start | What you can train |
 | --- | --- | --- |
-| [Swage Native](native/README.md) | [Build from source](native/LLM.md#requirements) on Windows with an NVIDIA GPU | Llama and Qwen2 with full training, [LoRA and 4-bit QLoRA](native/LLM.md#native-4-bit-qlora). Also supports dense classifiers. |
-| Swage with PyTorch | [Install the wheel](#install-in-a-project) or [run the CPU demo](#quick-start) | [CSV classifiers](#train-on-csv-data), [language models with LoRA](#lora-and-language-models) and [custom models](#python-api). |
+| [swage native](native/README.md) | [Build from source](native/LLM.md#requirements) on Windows with an NVIDIA GPU | Llama and Qwen2 with full training, [LoRA and 4-bit QLoRA](native/LLM.md#native-4-bit-qlora). Also supports dense classifiers. |
+| swage with PyTorch | [Install the wheel](#install-in-a-project) or [run the CPU demo](#quick-start) | [CSV classifiers](#train-on-csv-data), [language models with LoRA](#lora-and-language-models) and [custom models](#python-api). |
 
-Swage saves metrics and checkpoints for each run. Resume from the last completed epoch or export the weights with the lowest validation loss.
+swage saves metrics and checkpoints for each run. Resume from the last completed epoch or export the weights with the lowest validation loss.
 
-[Compare Swage, PyTorch and Unsloth](SWAGE-BENCH.md#repeated-qlora-trials-and-fused-nf4-products) · [Choose an attention backend](native/LLM.md#automatic-attention-selection) · [Long-context memory](SWAGE-BENCH.md#activation-memory)
+[Compare swage, PyTorch and Unsloth](SWAGE-BENCH.md#repeated-qlora-trials-and-fused-nf4-products) | [Choose an attention backend](native/LLM.md#automatic-attention-selection) | [Long-context memory](SWAGE-BENCH.md#activation-memory)
 
 > [!NOTE]
-> [v0.3.0](https://github.com/codepawl/swage/releases/tag/v0.3.0) is an early alpha. The wheel includes only the PyTorch trainer. Native builds and performance are still evolving. [Tested platforms](#platforms) · [Report an issue](https://github.com/codepawl/swage/issues/new/choose)
+> [v0.3.0](https://github.com/codepawl/swage/releases/tag/v0.3.0) is an early alpha. The wheel includes only the PyTorch trainer. Native builds and performance are still evolving. [Tested platforms](#platforms). [Report an issue](https://github.com/codepawl/swage/issues/new/choose).
 
 ## Quick start
 
 For a CUDA language model, start with the [native training guide](native/LLM.md). The CPU example below uses the PyTorch wheel.
 
-One command takes you from sample data to a classifier you can use for predictions. The demo runs on CPU with [uv](https://docs.astral.sh/uv/) and generates its own data. The first run downloads Swage, PyTorch and NumPy into an isolated environment.
+One command takes you from sample data to a classifier you can use for predictions. The demo runs on CPU with [uv](https://docs.astral.sh/uv/) and generates its own data. The first run downloads swage, PyTorch and NumPy into an isolated environment.
 
 ```sh
 uvx --from https://github.com/codepawl/swage/releases/download/v0.3.0/swage_train-0.3.0-py3-none-any.whl swage demo swage-demo --device cpu
@@ -42,7 +42,7 @@ After 32 optimizer updates, `swage-demo/run/model.pt` holds the classifier. The 
 
 ## Install in a project
 
-Swage requires Python 3.10+, PyTorch 2.11+ and NumPy. The [release wheel](https://github.com/codepawl/swage/releases) installs as `swage-train` and provides both `import swage` and the `swage` command. No compiler or Git checkout is necessary.
+swage requires Python 3.10+, PyTorch 2.11+ and NumPy. The [release wheel](https://github.com/codepawl/swage/releases) installs as `swage-train` and provides both `import swage` and the `swage` command. No compiler or Git checkout is necessary.
 
 For NVIDIA GPUs, [choose a CUDA build of PyTorch](https://pytorch.org/get-started/locally/) that matches your system.
 
@@ -87,7 +87,7 @@ The demo includes a second experiment. It freezes the feature extractor from the
    swage train swage-demo/tune.json --until-epoch 1
    ```
 
-   The CLI prints `paused`. Swage saves the training state in `swage-demo/tuned/`.
+   The CLI prints `paused`. swage saves the training state in `swage-demo/tuned/`.
 
 3. Resume from the same recipe.
 
@@ -109,7 +109,7 @@ The demo includes a second experiment. It freezes the feature extractor from the
 
 | File in the CLI output directory | What it tells you |
 | --- | --- |
-| `config.json` | Which settings, device and run ID Swage used |
+| `config.json` | Which settings, device and run ID swage used |
 | `metrics.json` | Loss and validation metrics by epoch, best epoch and update count |
 | `last.pt` | Training state at the last completed epoch |
 | `best.pt` | Trainable weights and buffers from the epoch with the lowest validation loss |
@@ -124,7 +124,7 @@ Resuming requires both `last.pt` and `best.pt`. Keep the original data and setti
 
 1. Prepare separate training and validation files with identical numeric feature columns in the same order.
 2. Use integer labels from `0` to `classes - 1` in the `label` column.
-3. Save the recipe as `train.json` beside the CSV files. Swage resolves paths relative to the recipe.
+3. Save the recipe as `train.json` beside the CSV files. swage resolves paths relative to the recipe.
 4. Run `swage train train.json`. The exported classifier goes to `runs/classifier/model.pt`.
 
 ```json
@@ -145,7 +145,7 @@ For transfer learning, add `"init_from": "runs/classifier/model.pt"` and `"head_
 
 ## Python API
 
-With `Trainer`, you define the model and datasets in Python. Swage handles batching, optimizer updates, validation and checkpoints.
+With `Trainer`, you define the model and datasets in Python. swage handles batching, optimizer updates, validation and checkpoints.
 
 ```python
 import torch
@@ -186,7 +186,7 @@ Your application manages any custom sampler or external callback state.
 
 ## LoRA and language models
 
-The following recipe uses the PyTorch wheel. For independent C++ and CUDA training, see [Swage Native](native/LLM.md).
+The following recipe uses the PyTorch wheel. For independent C++ and CUDA training, see [swage native](native/LLM.md).
 
 The language model recipe supports full fine-tuning and LoRA through Transformers and PEFT.
 
@@ -218,7 +218,7 @@ Each JSONL record contains either `{"text":"..."}` for language modeling or `{"p
 }
 ```
 
-Change the base path and target module names to match your model. For a Hub model ID, set `revision` to the intended commit. Swage fingerprints local base files for restart. Omit `lora` to train all parameters if memory permits.
+Change the base path and target module names to match your model. For a Hub model ID, set `revision` to the intended commit. swage fingerprints local base files for restart. Omit `lora` to train all parameters if memory permits.
 
 LoRA exports need their original base. Review adapter metadata for local paths before sharing. The `predict` CLI currently serves CSV classifiers only.
 

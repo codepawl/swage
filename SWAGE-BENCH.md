@@ -24,6 +24,34 @@ Unsloth led after warmup in all three rounds. Swage had the highest labelled rat
 
 The final two columns report medians across rounds. See [all trials and dispersion](results/swage-nf4-s7-48-summary.json) for the timing breakdown. These short runs do not supersede the [1,024-step quality and speed results](#after-1024-updates).
 
+### 2K throughput over 34 updates
+
+We repeated the 2K comparison on Qwen2.5-7B with 30 timed updates after four warmup steps. Each engine ran in every slot across three rounds. Each run used the same 69,583 random next-token targets, batch size one, block checkpointing and 256-position output tiles. These runs measure performance and memory. They cannot measure model quality.
+
+The [nine-run report](results/swage-nf4-s7-long-2048-summary.json) checks the local model, adapter and batch hashes. Warm throughput divides 2,048 positions by the median step time after warmup. The last column gives median peak memory for the worker process.
+
+| Engine | Warm tok/s R1 | R2 | R3 | Median | Median absolute deviation | Dedicated / shared GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| swage | [496.65](results/swage-nf4-s7-long-2048-r1-swage.json) | [469.77](results/swage-nf4-s7-long-2048-r2-swage.json) | [459.82](results/swage-nf4-s7-long-2048-r3-swage.json) | 469.77 | 9.95 | 6.958 / 0.078 |
+| PyTorch | [333.75](results/swage-nf4-s7-long-2048-r1-torch.json) | [329.69](results/swage-nf4-s7-long-2048-r2-torch.json) | [344.26](results/swage-nf4-s7-long-2048-r3-torch.json) | 333.75 | 4.06 | 8.622 / 0.078 |
+| Unsloth | [497.66](results/swage-nf4-s7-long-2048-r1-unsloth.json) | [505.92](results/swage-nf4-s7-long-2048-r2-unsloth.json) | [490.53](results/swage-nf4-s7-long-2048-r3-unsloth.json) | 497.66 | 7.13 | 7.263 / 0.078 |
+
+The second table includes all 34 optimizer updates. First step, labelled rate and worker time are medians across rounds. The pooled rate divides all 208,749 targets by the combined update time across three runs. Worker time includes initialization and excludes hashing the model files.
+
+| Engine | Update time R1, s | R2, s | R3, s | First step, s | Labelled tok/s | Worker time, s | Pooled labelled tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| swage | 141.98 | 216.89 | 154.13 | 4.54 | 451.46 | 170.54 | 406.92 |
+| PyTorch | 210.13 | 217.16 | 203.85 | 6.46 | 331.14 | 240.40 | 330.75 |
+| Unsloth | 162.05 | 162.38 | 153.84 | 18.73 | 429.39 | 199.00 | 436.47 |
+
+Unsloth led swage after warmup in all three rounds. The default swage build used cuDNN and kept the embeddings on the GPU. Its dedicated peak was 312 MiB lower than Unsloth's. Unsloth patched QKV in all 28 layers. Its Windows build used PyTorch attention because xFormers could not load.
+
+In the second swage run, step 10 took 31.02 seconds. The median after warmup was 4.36 seconds per step. The process peaked at 80 MiB of shared GPU memory in each round. The logs do not isolate the cause of the slowdown. We retained every step.
+
+This matters when reading the rates. The median swage run processed more labelled tokens per second than the median Unsloth run. Across all 102 updates per engine, Unsloth processed 436.47 labelled tokens per second and swage processed 406.92.
+
+To reproduce this comparison, use the [rotating benchmark](native/LLM.md#repeat-the-three-engine-comparison) with `-Length 2048 -Steps 34` and a new output directory. The [benchmark source](https://github.com/codepawl/swage/tree/a27e8e2fa20e90028e811168b70afc4d132ebb7f/native) stayed fixed throughout the sweep.
+
 ### Rotated 2K capacity check
 
 The [nine measurements](results/swage-nf4-s7-2048-summary.json) used batch one, random next-token labels, checkpointing and 256-position output tiles. We retained seven completed files after an interruption and finished the two missing slots. Each run has only three steps after warmup. The reporter withholds a speed ranking even though the order repeated.
