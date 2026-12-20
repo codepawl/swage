@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "swage-cuda"
+version = "0.4.0a1"
+requires-python = ">=3.11"
+description = "Single-GPU CUDA training and QLoRA for Llama, Qwen2 and Qwen3 without PyTorch"
+license = "MIT"
+authors = [{name = "CodePawl"}]
+dynamic = ["dependencies"]
+
+[project.urls]
+Repository = "https://github.com/codepawl/swage"
+
+[project.scripts]
+swage-cuda = "swage_cuda.cli:main"
+
+[tool.setuptools]
+packages = ["swage_cuda"]
+package-dir = {swage_cuda = "."}
+include-package-data = false
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["requirements-lm.txt"]}

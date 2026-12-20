@@ -364,7 +364,7 @@ struct Decoder {
         return weight16.p;
     }
     Buffer<float> carry, logit_grad;
-    bool bf16, flash, checkpoint, qkv_bias;
+    bool bf16, flash, checkpoint, qkv_bias, qk_norm;
     Tuning tuning;
     Selector sdpa;
     Buffer<float> base, trainable, derivative, m, v, loss, scale, rope;
@@ -674,12 +674,30 @@ struct Decoder {
         return y;
     }
 
+    Tensor query_key(Tensor input, int groups, bool adapt, float* flat) {
+        if (!qk_norm) return project(input,groups*d,adapt,true,qkv_bias,flat);
+        // Qwen3 normalizes each head before RoPE, sharing a scale across heads.
+        // Keep the unnormalized projection until its backward pass or replay.
+        auto raw=project(input,groups*d,adapt,true);
+        auto weight=param(1,d,false,true);
+        const int count=rows*groups;
+        forward.emplace_back([=] {
+            rms<false><<<count,threads,0,stream>>>(raw.x,weight.x,flat,nullptr,nullptr,nullptr,d,eps);
+        });
+        backward.emplace_back([=] {
+            if (weight.g) check(cudaMemsetAsync(weight.g,0,d*sizeof(float),stream));
+            check(cudaMemsetAsync(raw.g,0,size_t(count)*d*sizeof(float),stream));
+            rms<true,float><<<count,threads,0,stream>>>(raw.x,weight.x,nullptr,raw.g,weight.g,flat,d,eps);
+        });
+        return {flat,flat,groups*d};
+    }
+
     Tensor attention(Tensor input) {
         // Each projection is packed before the next starts. In reverse,
         // unpacking immediately precedes the corresponding projection VJP.
         auto flat = grads.take(rows*h);
-        auto q = pack(project(input,h,true,true,qkv_bias,flat), heads, true);
-        auto k = pack(project(input,kv*d,false,true,qkv_bias,flat), kv, true);
+        auto q = pack(query_key(input,heads,true,flat),heads,true);
+        auto k = pack(query_key(input,kv,false,flat),kv,true);
         auto val = pack(project(input,kv*d,true,false,qkv_bias,flat), kv, false);
         auto p = tmp(flash ? heads : heads*time);
         // Vendor kernels consume and produce BF16 directly in the layout kernels.
@@ -836,7 +854,9 @@ struct Decoder {
         bf16=shape[9]!=0; flash=shape[10]!=0;
         const bool tied = shape[11]!=0;
         checkpoint = shape[12]!=0;
-        qkv_bias = shape[13]!=0;
+        require(shape[13]>=0 && shape[13]<=2,"Invalid attention projection layout");
+        qkv_bias = shape[13]==1;
+        qk_norm = shape[13]==2;
         rows=batch*time; d=h/heads; lr=rate; wd=decay; eps=epsilon; replay=capture; updates=start;
         chunk = rank && bf16 ? std::min(rows,256) : rows;
         require(int64_t(chunk)*vocab < INT_MAX && (flash || int64_t(rows)*time*heads < INT_MAX),
@@ -1268,6 +1288,7 @@ API const char* lm_gate_probe(void* handle,const BF* input,void* output,int grad
 }
 API int lm_fused_gate(void* handle) { return static_cast<Decoder*>(handle)->fused_gate; }
 #endif
+API int lm_supports_qk_norm() { return 1; }
 API int lm_nf4_count(void* handle) { return static_cast<Decoder*>(handle)->nf4_count; }
 API int lm_has_vendor() {
 #ifdef SWAGE_VENDOR

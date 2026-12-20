@@ -82,6 +82,16 @@ def summarize(reports):
             stats["validation"] = {v["step"]: validate_scores(v, count) for v in valid}
             stats["best_macro_f1_step"] = max(valid, key=lambda v: v["macro_f1"])["step"]
             stats["best_loss_step"] = min(valid, key=lambda v: v["loss"])["step"]
+            if report.get("test_size"):
+                key = report["select_by"]
+                choose = max if key == "macro_f1" else min
+                best = choose(valid[1:], key=lambda item: item[key])
+                stats["test"] = {}
+                for label, step in (("final", n), ("selected", best["step"])):
+                    item = row["test"][label]
+                    if item["step"] != step:
+                        raise ValueError("Test checkpoint does not match validation selection")
+                    stats["test"][label] = dict(step=step, **validate_scores(item, report["test_size"]))
         out[engine] = stats
     return {"settings": first, "metrics": out}
 

@@ -16,6 +16,40 @@ from weight_source import WeightSource
 from quality import Feedback, LABELS, REVISION
 
 
+class Selection:
+    """Keep the best trained adapter on CPU. Test scores never influence selection."""
+
+    def __init__(self, metric, model, torch):
+        self.metric, self.model, self.torch = metric, model, torch
+        self.best = None
+        if torch:
+            self.params = [param for param in model.parameters() if param.requires_grad]
+
+    def consider(self, scores):
+        value = scores[self.metric] * (-1 if self.metric == "macro_f1" else 1)
+        if self.best is not None and value >= self.best:
+            return
+        self.best, self.step = value, scores["step"]
+        if self.torch:
+            self.weights = [param.detach().cpu().clone() for param in self.params]
+        else:
+            self.weights = [self.model.read(name) for name in self.model.names]
+
+    def finish(self, data, last):
+        final = data.score(self.model, last, data.test, self.torch)
+        selected = final
+        if self.step != last:
+            if self.torch:
+                with self.torch.no_grad():
+                    for param, weight in zip(self.params, self.weights, strict=True):
+                        param.copy_(weight)
+            else:
+                for name, weight in zip(self.model.names, self.weights, strict=True):
+                    self.model.write(name, weight)
+            selected = data.score(self.model, self.step, data.test, self.torch)
+        return dict(final=final, selected=selected)
+
+
 class Capacity:
     """Random next-token batches for memory and speed only. No quality claims."""
 
@@ -23,7 +57,7 @@ class Capacity:
         self.digest = sha256()
         self.steps = {args.steps}
         self.train, self.history = [], []
-        rng = np.random.default_rng(19)
+        rng = np.random.default_rng(args.seed)
         for i in range(args.steps):
             ids = rng.integers(0, config["vocab_size"], (1, args.length+1), dtype=np.int64)
             x, y = ids[:, :-1].copy(), ids[:, 1:].copy()
@@ -53,7 +87,7 @@ def reference(args, engine, config, row):
     import transformers
     import peft
     torch.backends.cuda.matmul.allow_tf32 = False
-    torch.manual_seed(42)
+    torch.manual_seed(args.adapter_seed)
     quant = transformers.BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_compute_dtype=torch.bfloat16,
                                             bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=False)
     opts = dict(local_files_only=True, dtype=torch.bfloat16, device_map={"": 0}, quantization_config=quant)
@@ -65,7 +99,7 @@ def reference(args, engine, config, row):
             model_name=str(args.base.resolve()), use_exact_model_name=True, load_in_4bit=True,
             max_seq_length=max(512, args.length), use_gradient_checkpointing=args.capacity, **opts)
         model = FastLanguageModel.get_peft_model(model, **adapter, use_gradient_checkpointing=args.capacity,
-                                                  random_state=42)
+                                                  random_state=args.adapter_seed)
     else:
         model = transformers.AutoModelForCausalLM.from_pretrained(args.base, attn_implementation="sdpa", **opts)
         model.requires_grad_(False)
@@ -84,7 +118,7 @@ def reference(args, engine, config, row):
             or any(q.quant_type != "nf4" or q.blocksize != 64 or q.nested for q in quantized)):
         raise ValueError(f"Expected seven NF4-64 projections per layer without nested scales, saw {len(quantized)}")
     params = {k: p for k, p in model.named_parameters() if p.requires_grad}
-    rng, digest = np.random.default_rng(42), sha256()
+    rng, digest = np.random.default_rng(args.adapter_seed), sha256()
     for key, size in specs(shape(config, args.batch, args.length, 4)):
         if ".lora_" in key:
             p = params["base_model.model." + key.replace(".weight", ".default.weight")]
@@ -147,11 +181,11 @@ def worker(args, engine, pipe, started):
             torch = None
             begin = perf_counter()
             model = Decoder(config, args.batch, args.length, rank=4, bf16=True, flash=True,
-                            nf4=True, base=args.base, graph=args.graph, kernel_cache=args.kernel_cache,
+                            nf4=True, base=args.base, graph=args.graph, seed=args.adapter_seed, kernel_cache=args.kernel_cache,
                             nf4_cache=args.nf4_cache, _source=args.source,
                             host_embeddings=args.host_embeddings, backend=args.backend, workspace_mib=args.workspace_mib,
                             experimental_gate=args.experimental_gate,
-                            checkpoint_blocks=args.capacity, activation_storage="bf16" if args.capacity else "gpu")
+                            checkpoint_blocks=args.checkpoint_blocks, activation_storage="bf16" if args.checkpoint_blocks else "gpu")
             row["model_load_s"] = perf_counter()-begin
             update = model.run
             begin = perf_counter()
@@ -160,8 +194,8 @@ def worker(args, engine, pipe, started):
             digest = sha256()
             for k in model.names:
                 digest.update(model.read(k).tobytes())
-            row.update(activation_storage="bf16" if args.capacity else "gpu", buffer_bytes=model.buffer_bytes, plans=plans,
-                       attention=model.attention, checkpointing=args.capacity,
+            row.update(activation_storage="bf16" if args.checkpoint_blocks else "gpu", buffer_bytes=model.buffer_bytes, plans=plans,
+                       attention=model.attention, checkpointing=args.checkpoint_blocks,
                        initial_sha256=digest.hexdigest(), trainable=model.count,
                        projections=model.nf4_count, torch_imported="torch" in sys.modules)
         else:
@@ -169,6 +203,7 @@ def worker(args, engine, pipe, started):
         args.source.verify(args.base)
         row["ready_s"] = perf_counter()-started
         data.evaluate(model, 0, torch)
+        selection = Selection(args.select_by, model, torch) if args.test_size else None
         for step, (x, y) in enumerate(data.train, 1):
             cpu = process_time()
             begin = perf_counter()
@@ -186,13 +221,21 @@ def worker(args, engine, pipe, started):
                 raise FloatingPointError(f"Nonfinite training loss at {step}")
             row["losses"].append(value)
             data.evaluate(model, step, torch)
+            if selection and step in data.steps:
+                selection.consider(data.history[-1])
             if args.capacity:
                 pipe.send(dict(completed_update=dict(step=step, seconds=row["seconds"][-1],
                                                     start_s=begin-started, loss=float(value))))
                 print(engine, "step", step, "seconds", round(row["seconds"][-1], 3), flush=True)
             elif step % 32 == 0 or step in data.steps:
                 print(engine, step, round(value, 5), round(data.history[-1]["macro_f1"], 5) if data.history else "", flush=True)
+        if selection:
+            row["test"] = selection.finish(data, args.steps)
         row["live_bytes"] = monitor.used()
+        if sys.platform == "win32" and util.find_spec("psutil") is not None:
+            import psutil
+            memory = psutil.Process().memory_info()
+            row.update(host_working_set_bytes=memory.rss, host_peak_working_set_bytes=memory.peak_wset)
         if torch is None:
             row["profile"] = model.profile
             model.close()
@@ -215,6 +258,11 @@ def main():
     p.add_argument("--round", type=int, default=0, help="Round number for a rotated comparison")
     p.add_argument("--slot", type=int, choices=[1, 2, 3], help="Engine position in this round")
     p.add_argument("--engine", choices=["swage", "torch", "unsloth"], required=True)
+    p.add_argument("--seed", type=int, default=19, help="Prompt order or random token seed")
+    p.add_argument("--adapter-seed", type=int, default=42)
+    p.add_argument("--checkpoint-blocks", action="store_true", help="Use BF16 block checkpoints for native supervised runs")
+    p.add_argument("--test-size", type=int, default=0, help="Score two checkpoints on separate UIT-VSFC test prompts")
+    p.add_argument("--select-by", choices=("loss", "macro_f1"), default="loss")
     p.add_argument("--steps", type=int, default=1024)
     p.add_argument("--length", type=int, default=48)
     p.add_argument("--batch", type=int, default=4)
@@ -233,6 +281,15 @@ def main():
     p.add_argument("--max-shared-mib", type=int, default=0,
                    help="Stop a worker after 10 seconds above this WDDM shared memory limit. Zero disables it.")
     args = p.parse_args()
+    if args.checkpoint_blocks and args.engine != "swage":
+        p.error("--checkpoint-blocks is specific to native supervised runs")
+    args.checkpoint_blocks = args.checkpoint_blocks or args.capacity
+    if not 0 <= args.adapter_seed < 2**32 or args.seed < 0:
+        p.error("Use nonnegative seeds and an adapter seed below 2**32")
+    if args.test_size and (args.capacity or args.test_size < 0 or args.batch < 1 or args.test_size % args.batch):
+        p.error("Use complete test batches for a supervised run")
+    if not args.test_size and args.select_by != "loss":
+        p.error("--select-by requires --test-size")
     if args.nf4_cache is not None and args.engine != "swage":
         p.error("--nf4-cache requires swage")
     if args.workspace_mib is not None and (args.engine != "swage" or not 0 <= args.workspace_mib < 2**31):
@@ -262,11 +319,13 @@ def main():
     row.update(round=args.round, slot=args.slot, source_hash_s=hash_s)
     report = dict(source_sha256=weights, optimizer="AdamW", betas=[0.9, 0.999], eps=1.e-8, weight_decay=0.01,
                   adapter_dtype="float32", targets=["q_proj", "v_proj"], alpha=4, dropout=0.,
-                  checkpoint_blocks=args.capacity, warmup=4, model=args.base.name, base_revision=args.base_revision, gpu=monitor.name, engine=args.engine,
+                  checkpoint_blocks=args.checkpoint_blocks, warmup=4, model=args.base.name, base_revision=args.base_revision, gpu=monitor.name, engine=args.engine,
                   quantization="NF4", block_size=64, double_quant=False, bf16=True, rank=4, lr=1.e-4,
-                  dataset="UIT-VSFC", dataset_revision=REVISION, labels=LABELS, seed=19, adapter_seed=42,
+                  dataset="UIT-VSFC", dataset_revision=REVISION, labels=LABELS, seed=args.seed, adapter_seed=args.adapter_seed,
                   steps=args.steps, batch=args.batch, length=args.length, validation_size=args.validation_size,
                   graph=args.graph, result=row)
+    if args.test_size:
+        report.update(test_size=args.test_size, select_by=args.select_by)
     if args.experimental_gate:
         report["experimental_gate"] = args.experimental_gate
     if args.workspace_mib is not None:

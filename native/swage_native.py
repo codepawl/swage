@@ -14,7 +14,8 @@ if sys.platform == "win32" and hasattr(sys.stdout, "reconfigure"):
 
 
 def _library():
-    path = Path(__file__).resolve().parents[1] / "build" / "native"
+    directory = Path(__file__).resolve().parent
+    path = directory if __package__ == "swage_cuda" else directory.parent / "build" / "native"
     if sys.platform == "win32":
         cuda = Path(os.environ["CUDA_PATH"]) / "bin"
         with os.add_dll_directory(str(cuda / "x64" if (cuda / "x64").exists() else cuda)):

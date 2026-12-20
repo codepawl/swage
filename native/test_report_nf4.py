@@ -2,7 +2,7 @@
 import copy
 import unittest
 
-from report_nf4 import diagnose, gate_pairs, rotated
+from report_nf4 import diagnose, gate_pairs, rotated, summarize
 
 
 def examples():
@@ -23,6 +23,31 @@ def examples():
                              validation_size=0, dataset="random", batch=1, warmup=4,
                              checkpoint_blocks=True, optimizer="AdamW"))
     return rows
+
+
+class SelectionTests(unittest.TestCase):
+    def test_test_split_must_follow_validation_winner(self):
+        report = examples()[0]
+        report.update(validation_size=3, test_size=3, dataset="UIT-VSFC", select_by="loss")
+        row = report["result"]
+        row.update(labelled_tokens=34, labelled_tokens_s=2.)
+        perfect = dict(f1=[1., 1., 1.], accuracy=1., macro_f1=1.,
+                       confusion=[[1, 0, 0], [0, 1, 0], [0, 0, 1]])
+        row["validation"] = [dict(perfect, step=step, loss=loss)
+                             for step, loss in [(0, .01), (17, .2), (34, .4)]]
+        row["test"] = dict(final=dict(perfect, step=34, loss=.1),
+                           selected=dict(perfect, step=17, loss=.5))
+        scores = summarize([report])["metrics"]["swage"]["test"]
+        self.assertEqual(scores["selected"]["step"], 17)
+        row["test"]["selected"] = row["test"]["final"]
+        with self.assertRaisesRegex(ValueError, "validation selection"):
+            summarize([report])
+
+    def test_mixed_prompt_seeds_cannot_share_a_summary(self):
+        first, second = examples()[:2]
+        first["seed"], second["seed"] = 19, 20
+        with self.assertRaisesRegex(ValueError, "seed"):
+            summarize([first, second])
 
 
 class RotationTests(unittest.TestCase):

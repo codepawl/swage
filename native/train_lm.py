@@ -12,10 +12,16 @@ from safetensors import safe_open
 from safetensors.numpy import save_file
 from tokenizers import Tokenizer
 
-from kernel_cache import default_directory
-from decoder import (ACTIVATION_STORAGE, BACKENDS, Decoder, attention_budget, read_config, shape,
-                     validate_gate, validate_storage)
-from weight_source import WeightSource, fingerprints
+if __package__:
+    from .kernel_cache import default_directory
+    from .decoder import (ACTIVATION_STORAGE, BACKENDS, Decoder, attention_budget, read_config, shape,
+                         validate_gate, validate_storage)
+    from .weight_source import WeightSource, fingerprints
+else:
+    from kernel_cache import default_directory
+    from decoder import (ACTIVATION_STORAGE, BACKENDS, Decoder, attention_budget, read_config, shape,
+                         validate_gate, validate_storage)
+    from weight_source import WeightSource, fingerprints
 
 
 def records(path, tokenizer, eos, length):

@@ -9,6 +9,7 @@ from tokenizers import Tokenizer
 
 REVISION = "c572aed01a811a1dbc68e9aed9f9e684980a10a2"
 DIGESTS = {
+    "test": "e528e33091e5ef0f933d6064ad432dac98ebac13576595961d50dcaac46c59cf",
     "train": "9e839fb8f13a5251f8a465243d52e46f25794fc8ace4f265de41c1609fe564f0",
     "valid": "b1d5833efd5f28ad62a24541183d5c7292e72a5b6f786a5d6544c1634a980ea8",
 }
@@ -52,7 +53,7 @@ class Feedback:
         limit = args.length-len(prefix)-len(suffix)
         if limit < 8 or args.length*args.batch > 256:
             raise ValueError("Use a short prompt with at most 256 positions per batch")
-        rng = np.random.default_rng(19)
+        rng = np.random.default_rng(getattr(args, "seed", 19))
         seen = set()
 
         def groups(split, count):
@@ -79,22 +80,27 @@ class Feedback:
 
         self.train = groups("train", args.steps)
         self.valid = groups("valid", getattr(args, "validation_size", 256) // args.batch)
+        count = getattr(args, "test_size", 0)
+        self.test = groups("test", count // args.batch) if count else []
         self.steps = {0, args.steps//2, args.steps}
         self.history = []
         self.digest = hashlib.sha256()
-        for x, y in self.train + self.valid:
+        for x, y in self.train + self.valid + self.test:
             self.digest.update(x.tobytes())
             self.digest.update(y.tobytes())
 
     def evaluate(self, model, step, torch=None):
         if step not in self.steps:
             return
+        self.history.append(self.score(model, step, self.valid, torch))
+
+    def score(self, model, step, batches, torch=None):
         start = perf_counter()
         losses, gold, pred = [], [], []
         if torch:
             model.eval()
         try:
-            for x, y in self.valid:
+            for x, y in batches:
                 rows = np.flatnonzero(y.ravel() != -100)
                 gold.extend(y.ravel()[rows] - self.first)
                 if torch:
@@ -117,5 +123,4 @@ class Feedback:
         loss = float(np.mean(losses))
         if not math.isfinite(loss):
             raise ValueError("Nonfinite validation loss")
-        self.history.append(dict(step=step, loss=loss, seconds=perf_counter()-start,
-                                 **metrics(gold, pred)))
+        return dict(step=step, loss=loss, seconds=perf_counter()-start, **metrics(gold, pred))

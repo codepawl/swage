@@ -1,4 +1,4 @@
-"""FP32 and mixed BF16 Llama and Qwen2 training and LoRA without a tensor framework."""
+"""FP32 and mixed BF16 Llama, Qwen2 and Qwen3 training and LoRA without a tensor framework."""
 from __future__ import annotations
 
 import ctypes as ct
@@ -14,21 +14,27 @@ import numpy as np
 from safetensors import safe_open
 from safetensors.numpy import save_file
 
-from swage_native import _library, _check
-from kernel_cache import KernelCache
-from weight_source import WeightSource, weight_files
-from packed_cache import PackedCache
+if __package__:
+    from .swage_native import _library, _check
+    from .kernel_cache import KernelCache
+    from .weight_source import WeightSource, weight_files
+    from .packed_cache import PackedCache
+else:
+    from swage_native import _library, _check
+    from kernel_cache import KernelCache
+    from weight_source import WeightSource, weight_files
+    from packed_cache import PackedCache
 
 
 def shape(config, batch, length, rank):
     c = config
-    if (c["model_type"] not in ("llama", "qwen2") or type(c.get("tie_word_embeddings")) is not bool
+    if (c["model_type"] not in ("llama", "qwen2", "qwen3") or type(c.get("tie_word_embeddings")) is not bool
             or c.get("hidden_act") != "silu" or c.get("attention_bias") or c.get("mlp_bias")
             or c.get("rope_scaling") or c.get("rope_interleaved") or c.get("attention_dropout")
             or c.get("rope_parameters") or c.get("use_sliding_window") or c.get("use_mrope")
             or (c.get("sliding_window") and c.get("use_sliding_window") is not False)
             or any(t != "full_attention" for t in (c.get("layer_types") or []))):
-        raise ValueError("Expected Llama or Qwen2 with standard RoPE, SiLU and no dropout")
+        raise ValueError("Expected Llama, Qwen2 or Qwen3 with standard RoPE, SiLU and no dropout")
     h, heads = c["hidden_size"], c["num_attention_heads"]
     kv = c.get("num_key_value_heads", heads)
     dims = (batch, length, h, heads, kv, c["intermediate_size"], c["vocab_size"],
@@ -42,7 +48,7 @@ def shape(config, batch, length, rank):
     return dims
 
 
-def specs(dims, tied=True, qkv_bias=False):
+def specs(dims, tied=True, qkv_bias=False, qk_norm=False):
     """Parameter order matches the CUDA builder. LoRA uses alpha equal to rank."""
     _, _, h, heads, kv, ff, vocab, rank, depth = dims
     yield "model.embed_tokens.weight", (vocab, h)
@@ -57,6 +63,8 @@ def specs(dims, tied=True, qkv_bias=False):
             if rank and name in ("q", "v"):
                 yield proj + "lora_A.weight", (rank, h)
                 yield proj + "lora_B.weight", (out, rank)
+            if qk_norm and name in ("q", "k"):
+                yield prefix + f"self_attn.{name}_norm.weight", (h//heads,)
         yield prefix + "post_attention_layernorm.weight", (h,)
         yield prefix + "mlp.gate_proj.weight", (ff, h)
         yield prefix + "mlp.up_proj.weight", (ff, h)
@@ -120,7 +128,7 @@ ACTIVATION_STORAGE = ("gpu", "host", "bf16")
 @lru_cache(maxsize=1)
 def _cudnn():
     """Keep the runtime and its directory alive for lazy sublibrary loads."""
-    if os.name != "nt":
+    if os.name != "nt" or __package__ == "swage_cuda":
         return None
     root = Path(__file__).resolve().parents[1] / "build/vendor/cudnn/nvidia/cudnn/bin"
     if not (root / "cudnn64_9.dll").is_file():
@@ -256,7 +264,8 @@ class Decoder:
                 (not flash and self._rows * length * self._dims[3] >= 2**31)):
             raise ValueError("Dense tensor too large. Use BF16 LoRA with FlashAttention.")
         qkv_bias = config["model_type"] == "qwen2"
-        self._spec = dict(specs(self.dims, config["tie_word_embeddings"], qkv_bias))
+        qk_norm = config["model_type"] == "qwen3"
+        self._spec = dict(specs(self.dims, config["tie_word_embeddings"], qkv_bias, qk_norm))
         self._index = {k: i for i, k in enumerate(self._spec)}
         self.names = tuple(k for k in self._spec if not rank or ".lora_" in k)
         self.count = sum(math.prod(self._spec[k]) for k in self.names)
@@ -272,10 +281,12 @@ class Decoder:
         angles = np.outer(np.arange(length), theta ** (-np.arange(0, d, 2, dtype=np.float64) / d))
         rope = np.concatenate([np.cos(angles), np.sin(angles)], axis=1).astype(np.float32)
         layout = np.asarray((*self.dims, int(bf16), int(flash), int(config["tie_word_embeddings"]),
-                             int(checkpoint_blocks), int(qkv_bias), mode, workspace_mib,
+                             int(checkpoint_blocks), 2 if qk_norm else int(qkv_bias), mode, workspace_mib,
                              ACTIVATION_STORAGE.index(activation_storage)), dtype=np.int32)
         self._owner = threading.get_ident()
         self._ptr, self._lib = ct.c_void_p(), _lib()
+        if qk_norm and not hasattr(self._lib, "lm_supports_qk_norm"):
+            raise RuntimeError("Rebuild swage native for Qwen3 query and key normalization")
         self.step = step
         self.lr = lr
         self.last_grad_norm = None
@@ -373,6 +384,19 @@ class Decoder:
                 raise ValueError("Base configuration mismatch")
             paths, mapping = weight_files(base)
             expected = {k for k in self._spec if ".lora_" not in k}
+            # Some tied checkpoints store a second copy of the output head.
+            # Verify it byte for byte before accepting a redundant tensor.
+            head = "lm_head.weight"
+            embedding = "model.embed_tokens.weight"
+            tied_views = {}
+            if config["tie_word_embeddings"]:
+                if mapping is None:
+                    with safe_open(paths[0], framework="numpy") as shard:
+                        duplicate = head in shard.keys()
+                else:
+                    duplicate = head in mapping
+                if duplicate:
+                    expected.add(head)
             if mapping is not None and set(mapping) != expected:
                 raise ValueError("Unexpected base weights or missing tensors in index")
             hit = False
@@ -387,12 +411,16 @@ class Decoder:
                         raise ValueError("Unexpected base weights or missing tensors")
                     # Sequential reads improve readahead on large mmap shards.
                     ordered = f.offset_keys() if hasattr(f, "offset_keys") else f.keys()
-                    views = mapped_bf16(path, f, ordered) if self._compact else None
+                    views = mapped_bf16(path, f, ordered) if self._compact or config["model_type"] == "qwen3" else None
                     for key in ordered:
                         projection = self.nf4 and key.endswith("_proj.weight")
                         if hit and projection:
                             continue
                         value = views[key] if views is not None else f.get_tensor(key)
+                        if head not in self._spec and head in expected and key in (head, embedding):
+                            tied_views[key] = value
+                            if key == head:
+                                continue
                         started = perf_counter()
                         self._transfer(key, value, loading=True)
                         elapsed = perf_counter() - started
@@ -400,6 +428,12 @@ class Decoder:
                         if projection:
                             self.pack_transfer_s += elapsed
                     del views
+            if tied_views:
+                left, right = tied_views[head], tied_views[embedding]
+                if left.dtype != right.dtype or left.shape != right.shape or any(
+                        not np.array_equal(left[i:i+256].view("u1"), right[i:i+256].view("u1"))
+                        for i in range(0, len(left), 256)):
+                    raise ValueError("Tied output head differs from input embeddings")
             if self._compact:
                 _check(self._lib.lm_check_base(self._handle()))
             if self._packed and not hit:

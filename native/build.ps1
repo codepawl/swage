@@ -1,11 +1,15 @@
-param([ValidatePattern('^sm_[0-9]+[a-z]?$')][string]$Arch='sm_86', [switch]$BenchFlash, [switch]$Vendor, [switch]$ExperimentalNF4)
+param([ValidatePattern('^sm_[0-9]+[a-z]?$')][string]$Arch='sm_86', [switch]$BenchFlash, [switch]$Vendor, [switch]$ExperimentalNF4, [string]$WheelOutput)
 $ErrorActionPreference='Stop'
 $gateFlag = if ($ExperimentalNF4) { '-DSWAGE_EXPERIMENTAL_NF4' } else { '' }
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
 $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (!$vs) { throw 'Install the Visual Studio x64 C++ tools.' }
 $root = Split-Path $PSScriptRoot
-$out = New-Item -Force -ItemType Directory -Path (Join-Path $root 'build/native')
+if ($WheelOutput -and ($BenchFlash -or $Vendor -or $ExperimentalNF4)) {
+    throw 'Use the standard CUDA build for wheels.'
+}
+$destination = if ($WheelOutput) { $WheelOutput } else { Join-Path $root 'build/native' }
+$out = New-Item -Force -ItemType Directory -Path $destination
 Push-Location $out.FullName
 try {
     if ($BenchFlash) {
@@ -23,6 +27,6 @@ try {
         if ($LASTEXITCODE) { throw 'Vendor build failed.' }
         return
     }
-    & cmd.exe /d /c "call `"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && nvcc -std=c++17 -O3 -arch=$Arch $gateFlag --shared ..\..\native\engine.cu ..\..\native\decoder.cu -lcublas -lcublasLt -o swage_native.dll"
+    & cmd.exe /d /c "call `"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && nvcc -std=c++17 -O3 -arch=$Arch $gateFlag --shared `"$PSScriptRoot\engine.cu`" `"$PSScriptRoot\decoder.cu`" -lcublas -lcublasLt -o swage_native.dll"
     if ($LASTEXITCODE) { throw 'CUDA build failed.' }
 } finally { Pop-Location }
