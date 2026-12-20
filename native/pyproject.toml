@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "swage-cuda"
 version = "0.4.0a1"
 requires-python = ">=3.11"
-description = "Single-GPU CUDA training and QLoRA for Llama, Qwen2 and Qwen3 without PyTorch"
+description = "Train language models on one NVIDIA GPU without PyTorch"
 license = "MIT"
 authors = [{name = "CodePawl"}]
 dynamic = ["dependencies"]

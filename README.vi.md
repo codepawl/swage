@@ -1,28 +1,21 @@
 # swage
 
-**Huấn luyện và fine-tune mô hình trên một thiết bị.**
+**Huấn luyện và fine-tune mô hình ngôn ngữ trên một GPU.**
 
-[Chạy thử](#chạy-thử) | [Cài đặt](#cài-trong-dự-án) | [Python API](README.md#python-api) | [Huấn luyện LLM](native/LLM.md) | [Benchmark](SWAGE-BENCH.md) | [English](README.md)
+[Benchmark](SWAGE-BENCH.md) | [Thiết bị đã kiểm thử](#thiết-bị-đã-kiểm-thử) | [English](README.md)
 
-swage native dùng C++ và CUDA để huấn luyện mà không cần PyTorch. Trên RTX 3060 12 GB, chúng tôi đã fine-tune [Qwen2.5-7B bằng QLoRA 4-bit](SWAGE-BENCH.md#native-4-bit-qlora) trong 1.024 bước. Với các câu ngắn để phân loại cảm xúc, mức VRAM đỉnh của tiến trình là 6,972 GiB.
-
-| Phiên bản | Cách bắt đầu | Mô hình hỗ trợ |
+| Gói | Mô hình và thiết bị | Bắt đầu |
 | --- | --- | --- |
-| [swage native](native/README.md) | [Cài bằng uv hoặc pip](native/LLM.md#install-swage-cuda) trên Windows với GPU NVIDIA | Llama, Qwen2 và [Qwen3-1.7B](SWAGE-BENCH.md#qwen3-and-14b), cập nhật toàn bộ trọng số hoặc dùng [LoRA và QLoRA 4-bit](native/LLM.md#native-4-bit-qlora). Hỗ trợ cả mạng phân loại. |
-| swage với PyTorch | [Cài gói wheel](#cài-trong-dự-án) hoặc [chạy thử trên CPU](#chạy-thử) | [Phân loại dữ liệu CSV](README.md#train-on-csv-data), [fine-tune mô hình ngôn ngữ với LoRA](README.md#lora-and-language-models) và [huấn luyện mô hình riêng](README.md#python-api). |
+| `swage-cuda` | Llama, Qwen2 và Qwen3-1.7B trên GPU NVIDIA, không cần PyTorch | [Cài bằng uv hoặc pip](native/LLM.md#install-swage-cuda) |
+| `swage-train` | [Mô hình PyTorch tùy chỉnh](README.md#python-api) trên CPU, CUDA hoặc Apple Silicon | [Chạy thử trên CPU](#chạy-thử) hoặc [cài gói wheel](#cài-trong-dự-án) |
 
-swage lưu số liệu và checkpoint riêng cho từng lần chạy. Bản native cho phép [dừng và tiếp tục giữa epoch](native/LLM.md#stop-and-resume-inside-an-epoch), đồng thời xuất bộ trọng số có loss thấp nhất trên tập kiểm định.
-
-[So sánh swage, PyTorch và Unsloth](SWAGE-BENCH.md#repeated-qlora-trials-and-fused-nf4-products) | [Chọn backend attention](native/LLM.md#automatic-attention-selection) | [Bộ nhớ khi dùng ngữ cảnh dài](SWAGE-BENCH.md#activation-memory)
-
-> [!NOTE]
-> [v0.3.0](https://github.com/codepawl/swage/releases/tag/v0.3.0) đang ở giai đoạn alpha. Gói wheel chỉ có bản dùng PyTorch. Chúng tôi vẫn đang cải thiện cách cài đặt và hiệu năng của bản native. [Thiết bị đã kiểm thử](#thiết-bị-đã-kiểm-thử). [Báo lỗi](https://github.com/codepawl/swage/issues/new/choose).
+swage đang ở giai đoạn alpha. [Gói wheel v0.3.0](https://github.com/codepawl/swage/releases/tag/v0.3.0) chỉ có bản dùng PyTorch. [Báo lỗi](https://github.com/codepawl/swage/issues/new/choose).
 
 ## Chạy thử
 
-Để train LLM bằng C++ và CUDA, xem [hướng dẫn swage native](native/LLM.md). Ví dụ chạy trên CPU bên dưới dùng gói PyTorch.
+Nếu GPU có ít VRAM, xem cách fine-tune bằng [QLoRA 4-bit](native/LLM.md#native-4-bit-qlora).
 
-Lệnh sau dùng [uv](https://docs.astral.sh/uv/) để huấn luyện mô hình phân loại trên CPU. Bạn có thể dùng ngay mô hình này để dự đoán. Lần chạy đầu, uv tải swage, PyTorch và NumPy vào môi trường riêng.
+Ví dụ này tự tạo dữ liệu và huấn luyện mô hình phân loại trên CPU. [uv](https://docs.astral.sh/uv/) cài swage, PyTorch và NumPy vào môi trường riêng.
 
 ```sh
 uvx --from https://github.com/codepawl/swage/releases/download/v0.3.0/swage_train-0.3.0-py3-none-any.whl swage demo swage-demo --device cpu

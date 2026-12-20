@@ -1,4 +1,4 @@
-"""Command line for the standalone CUDA wheel."""
+"""Train language models on one NVIDIA GPU without PyTorch."""
 import argparse
 import ctypes as ct
 import json

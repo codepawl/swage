@@ -1,28 +1,21 @@
 # swage
 
-**Train and fine-tune models on a single device.**
+**Train and fine-tune language models on one GPU.**
 
-[Quick start](#quick-start) | [Installation](#install-in-a-project) | [Python API](#python-api) | [Native LLM training](native/LLM.md) | [Benchmarks](SWAGE-BENCH.md) | [Tiếng Việt](README.vi.md)
+[Benchmarks](SWAGE-BENCH.md) | [Tested platforms](#platforms) | [Tiếng Việt](README.vi.md)
 
-swage native runs training in C++ and CUDA without PyTorch. On a 12 GB RTX 3060, we fine-tuned [Qwen2.5-7B with 4-bit QLoRA](SWAGE-BENCH.md#native-4-bit-qlora) for 1,024 updates. Peak dedicated GPU memory was 6.972 GiB on short sentiment prompts.
-
-| Choose | How to start | What you can train |
+| Trainer | Use it for | Get started |
 | --- | --- | --- |
-| [swage native](native/README.md) | [Install with uv or pip](native/LLM.md#install-swage-cuda) on Windows with an NVIDIA GPU | Llama, Qwen2 and [Qwen3-1.7B](SWAGE-BENCH.md#qwen3-and-14b) with full training, [LoRA and 4-bit QLoRA](native/LLM.md#native-4-bit-qlora). Also supports dense classifiers. |
-| swage with PyTorch | [Install the wheel](#install-in-a-project) or [run the CPU demo](#quick-start) | [CSV classifiers](#train-on-csv-data), [language models with LoRA](#lora-and-language-models) and [custom models](#python-api). |
+| `swage-cuda` | Llama, Qwen2 and Qwen3-1.7B on NVIDIA GPUs without PyTorch | [Install with uv or pip](native/LLM.md#install-swage-cuda) |
+| `swage-train` | [Custom PyTorch models](#python-api) on CPU, CUDA or Apple Silicon | [CPU demo](#quick-start) or [install the wheel](#install-in-a-project) |
 
-swage saves metrics and checkpoints for each run. The native trainer can [stop and resume inside an epoch](native/LLM.md#stop-and-resume-inside-an-epoch). It also exports the weights with the lowest validation loss.
-
-[Compare swage, PyTorch and Unsloth](SWAGE-BENCH.md#repeated-qlora-trials-and-fused-nf4-products) | [Choose an attention backend](native/LLM.md#automatic-attention-selection) | [Long-context memory](SWAGE-BENCH.md#activation-memory)
-
-> [!NOTE]
-> [v0.3.0](https://github.com/codepawl/swage/releases/tag/v0.3.0) is an early alpha. The wheel includes only the PyTorch trainer. Native builds and performance are still evolving. [Tested platforms](#platforms). [Report an issue](https://github.com/codepawl/swage/issues/new/choose).
+swage is in alpha. The [v0.3.0 wheel](https://github.com/codepawl/swage/releases/tag/v0.3.0) includes only the PyTorch trainer. [Report an issue](https://github.com/codepawl/swage/issues/new/choose).
 
 ## Quick start
 
-For a CUDA language model, start with the [native training guide](native/LLM.md). The CPU example below uses the PyTorch wheel.
+To fine-tune a language model with limited VRAM, start with [4-bit QLoRA](native/LLM.md#native-4-bit-qlora).
 
-One command takes you from sample data to a classifier you can use for predictions. The demo runs on CPU with [uv](https://docs.astral.sh/uv/) and generates its own data. The first run downloads swage, PyTorch and NumPy into an isolated environment.
+This CPU demo trains a classifier on generated data. [uv](https://docs.astral.sh/uv/) installs swage, PyTorch and NumPy in an isolated environment.
 
 ```sh
 uvx --from https://github.com/codepawl/swage/releases/download/v0.3.0/swage_train-0.3.0-py3-none-any.whl swage demo swage-demo --device cpu

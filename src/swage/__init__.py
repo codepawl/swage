@@ -1,4 +1,4 @@
-"""Swage. Single-device optimization for arbitrary PyTorch loss functions."""
+"""Train and fine-tune PyTorch models on one device."""
 from .trainer import Trainer, Config, seed_all
 from .checkpoint import restore_step, save_step
 from .loop import Loop, Replay

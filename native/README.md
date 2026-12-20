@@ -1,16 +1,10 @@
-# Swage Native
+# swage native
 
-**Train language models and dense classifiers on CUDA without PyTorch.**
+**Train language models and classifiers on one NVIDIA GPU without PyTorch.**
 
-[Train a language model](LLM.md) | [Fine-tune a LoRA adapter](LLM.md#run-a-first-experiment) | [Train a classifier](#train-on-csv-files) | [BF16 and FlashAttention](LLM.md#bf16-and-flashattention) | [Automatic attention selection](LLM.md#automatic-attention-selection) | [Activation memory](LLM.md#reduce-activation-memory) | [Long-context results](../SWAGE-BENCH.md#activation-memory)
+For [supported Llama and Qwen models](LLM.md#requirements), [install `swage-cuda`](LLM.md#install-swage-cuda) and run `swage-cuda doctor`. See [4-bit QLoRA](LLM.md#native-4-bit-qlora) for fine-tuning with limited VRAM.
 
-The C++ engine runs forward and backward passes, computes cross entropy and updates AdamW moments and weights on the GPU. It uses cuBLAS for matrix multiplication. Swage supplies the CUDA kernels for activations, gradients, loss and the optimizer update. CUDA Graphs replay fixed shapes. The decoder masks unused targets, and the classifier handles a short final batch separately.
-
-The Python interface uses NumPy for host data, validation, export and checkpoints. Only the optional comparison and export verification scripts import PyTorch. This source preview lives separately from the v0.3.0 wheel.
-
-The [4-bit QLoRA guide](LLM.md#native-4-bit-qlora) covers training from a local BF16 checkpoint, resuming a run and inspecting the memory used by NF4 weights. [Compare 7B results](../SWAGE-BENCH.md#native-4-bit-qlora) for Swage, PyTorch and Unsloth.
-
-To install the standalone language model trainer with pip or uv, follow [Install swage-cuda](LLM.md#install-swage-cuda). Run `swage-cuda doctor` to check the GPU with one update. The classifier scripts and optional vendor kernels still use a source checkout.
+For [CSV classifiers](#train-on-csv-files) or [cuDNN and CUTLASS](LLM.md#automatic-attention-selection), build from source.
 
 ## Build
 
@@ -68,6 +62,12 @@ with Trainer([32, 64, 2], batch=128) as trainer:
 ```
 
 `train_epoch(x, y)` replaces the current dataset. `train_epoch()` reuses it. A trainer belongs to one thread and one CUDA device. Keep the same device active until the context closes.
+
+## How training works
+
+The C++ engine runs the forward pass, backward pass and AdamW update on the GPU. It uses cuBLAS for matrix products and CUDA Graphs to replay fixed shapes. The decoder masks unused targets. The classifier handles a short final batch separately.
+
+Python and NumPy handle host data, validation, export and checkpoints. The optional comparison and export checks use PyTorch. [Compare the 7B runs](../SWAGE-BENCH.md#native-4-bit-qlora).
 
 ## Limits and measurements
 

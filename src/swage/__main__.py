@@ -1,4 +1,4 @@
-"""Train, fine-tune and inspect single-device Swage runs."""
+"""Train and fine-tune PyTorch models on one device."""
 import argparse
 import json
 import platform

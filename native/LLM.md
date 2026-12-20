@@ -1,14 +1,12 @@
-# Train a language model with Swage Native
+# Train a language model with swage
 
-**Train from random weights, continue pretraining or fine-tune a LoRA adapter without PyTorch.**
+Use `swage-cuda` to train from scratch, continue pretraining or fine-tune with LoRA or 4-bit QLoRA. It runs on one NVIDIA GPU without PyTorch.
 
-Swage runs the decoder, backward pass and AdamW update in C++ and CUDA. It uses cuBLAS for matrix multiplication. Python handles tokenization, data order and checkpoints. The training dependencies are NumPy, safetensors, ml-dtypes and tokenizers.
-
-[Startup and validation](../SWAGE-BENCH.md#startup-and-validation) | [Memory](../SWAGE-BENCH.md#activation-memory) | [Decoder source](decoder.cu) | [Python API](decoder.py)
+[Install](#install-swage-cuda) | [First run](#run-a-first-experiment) | [Resume training](#stop-and-resume-inside-an-epoch) | [Benchmarks](../SWAGE-BENCH.md)
 
 ## Requirements
 
-The source preview targets a single NVIDIA GPU. We tested Windows x64, CUDA Toolkit 13.5, Visual Studio 2026 with C++ tools, Python 3.13 and an RTX 3060 with 12 GB. The v0.3.0 wheel uses the separate PyTorch backend.
+We tested Windows x64, CUDA Toolkit 13.5, Visual Studio 2026 with C++ tools, Python 3.13 and an RTX 3060 with 12 GB.
 
 The decoder supports bias-free Llama models and Qwen2 models with Q, K and V biases, including the two Qwen2.5 checkpoints below. It accepts tied or separate output embeddings, standard split-half RoPE, RMSNorm, SiLU, grouped key/value heads and zero dropout. Use `model.safetensors` or a local `model.safetensors.index.json` with all its shards in the same directory.
 
