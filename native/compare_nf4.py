@@ -185,7 +185,7 @@ def worker(args, engine, pipe, started):
                             nf4_cache=args.nf4_cache, _source=args.source,
                             host_embeddings=args.host_embeddings, backend=args.backend, workspace_mib=args.workspace_mib,
                             experimental_gate=args.experimental_gate,
-                            checkpoint_blocks=args.checkpoint_blocks, activation_storage="bf16" if args.checkpoint_blocks else "gpu")
+                            checkpoint_blocks=args.checkpoint_blocks, activation_storage=args.storage)
             row["model_load_s"] = perf_counter()-begin
             update = model.run
             begin = perf_counter()
@@ -194,7 +194,7 @@ def worker(args, engine, pipe, started):
             digest = sha256()
             for k in model.names:
                 digest.update(model.read(k).tobytes())
-            row.update(activation_storage="bf16" if args.checkpoint_blocks else "gpu", buffer_bytes=model.buffer_bytes, plans=plans,
+            row.update(activation_storage=args.storage, buffer_bytes=model.buffer_bytes, plans=plans,
                        attention=model.attention, checkpointing=args.checkpoint_blocks,
                        initial_sha256=digest.hexdigest(), trainable=model.count,
                        projections=model.nf4_count, torch_imported="torch" in sys.modules)
@@ -261,6 +261,7 @@ def main():
     p.add_argument("--seed", type=int, default=19, help="Prompt order or random token seed")
     p.add_argument("--adapter-seed", type=int, default=42)
     p.add_argument("--checkpoint-blocks", action="store_true", help="Use BF16 block checkpoints for native supervised runs")
+    p.add_argument("--host-checkpoints", action="store_true", help="Offload BF16 block checkpoints to pinned RAM")
     p.add_argument("--test-size", type=int, default=0, help="Score two checkpoints on separate UIT-VSFC test prompts")
     p.add_argument("--select-by", choices=("loss", "macro_f1"), default="loss")
     p.add_argument("--steps", type=int, default=1024)
@@ -284,6 +285,9 @@ def main():
     if args.checkpoint_blocks and args.engine != "swage":
         p.error("--checkpoint-blocks is specific to native supervised runs")
     args.checkpoint_blocks = args.checkpoint_blocks or args.capacity
+    if args.host_checkpoints and (args.engine != "swage" or not args.checkpoint_blocks):
+        p.error("--host-checkpoints needs native block checkpointing")
+    args.storage = "bf16-host" if args.host_checkpoints else ("bf16" if args.checkpoint_blocks else "gpu")
     if not 0 <= args.adapter_seed < 2**32 or args.seed < 0:
         p.error("Use nonnegative seeds and an adapter seed below 2**32")
     if args.test_size and (args.capacity or args.test_size < 0 or args.batch < 1 or args.test_size % args.batch):
@@ -336,6 +340,8 @@ def main():
         report["requested_backend"] = args.backend
     if args.host_embeddings:
         report["host_embeddings"] = True
+    if args.host_checkpoints:
+        report["host_checkpoints"] = True
     if args.capacity:
         report.update(dataset="random", dataset_revision=None, labels=None, checkpoint_blocks=True, head_chunk=256)
     if "error" not in row:

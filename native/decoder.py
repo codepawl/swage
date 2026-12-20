@@ -122,7 +122,7 @@ def mapped_bf16(path, shard, keys):
 
 
 BACKENDS = ("native", "cudnn", "cutlass", "auto")
-ACTIVATION_STORAGE = ("gpu", "host", "bf16")
+ACTIVATION_STORAGE = ("gpu", "host", "bf16", "bf16-host")
 
 
 @lru_cache(maxsize=1)
@@ -172,9 +172,9 @@ def _lib():
     lib.lm_sdpa.argtypes = [p, i, ct.POINTER(i), ct.POINTER(f), ct.POINTER(f),
                            ct.POINTER(ct.c_size_t), ct.POINTER(ct.c_size_t)]
     lib.lm_sdpa.restype = ct.c_char_p
-    if hasattr(lib, "lm_packed_v1"):
-        lib.lm_packed_v1.argtypes = [p, p, ct.c_size_t, i]
-        lib.lm_packed_v1.restype = ct.c_char_p
+    if hasattr(lib, "lm_packed_v2"):
+        lib.lm_packed_v2.argtypes = [p, p, ct.c_size_t, i]
+        lib.lm_packed_v2.restype = ct.c_char_p
     lib.lm_tensor_v2.argtypes = [p, i, p, i, i, i]
     lib.lm_trace_step.argtypes = [p, p, p, p]
     lib.lm_trace_step.restype = ct.c_char_p
@@ -205,7 +205,7 @@ def validate_storage(storage, bf16, flash, rank, checkpoint, depth):
         raise ValueError("Unknown activation storage")
     if storage != "gpu" and not (bf16 and flash and rank and checkpoint):
         raise ValueError("Host or BF16 checkpoints require BF16 Flash LoRA with block checkpointing")
-    if storage == "host" and depth < 3:
+    if storage in ("host", "bf16-host") and depth < 3:
         raise ValueError("Offload requires at least three blocks")
 
 
@@ -329,7 +329,7 @@ class Decoder:
             self._packed = None
             self.cache_read_s = self.cache_write_s = self.transfer_s = self.pack_transfer_s = 0.
             if nf4_cache is not None:
-                if not hasattr(self._lib, "lm_packed_v1"):
+                if not hasattr(self._lib, "lm_packed_v2"):
                     raise RuntimeError("Rebuild with native/build.ps1 to use --nf4-cache")
                 source = _source or WeightSource(base)
                 source.verify(base)
@@ -374,7 +374,7 @@ class Decoder:
         return dict(selected=BACKENDS[chosen.value], candidates=candidates)
 
     def _packed_transfer(self, data, read):
-        _check(self._lib.lm_packed_v1(self._handle(), data.ctypes.data, data.nbytes, read))
+        _check(self._lib.lm_packed_v2(self._handle(), data.ctypes.data, data.nbytes, read))
 
     def _initialize(self, config, base, seed, adapter):
         rng = np.random.default_rng(seed)

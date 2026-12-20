@@ -230,7 +230,7 @@ struct Tensor {
     int width;
     BF* low = nullptr;
     unsigned char* codes = nullptr;
-    float* absmax = nullptr;
+    BF* absmax = nullptr;
     bool host_table = false;
     int projection = -1;
 };
@@ -319,7 +319,7 @@ struct Decoder {
     Buffer<float> pair_space, boundaries;
     float* mlp_grad = nullptr;
     BF* tuning_input = nullptr;
-    float* host = nullptr;
+    unsigned char* host = nullptr;
     size_t host_bytes = 0;
     bool fused_mlp = false, training_step = false, compact = false;
     size_t replay_end = 0;
@@ -328,7 +328,7 @@ struct Decoder {
     }
     Buffer<BF> frozen16, input16, weight16, dy16;
     Buffer<unsigned char> codes;
-    Buffer<float> absmax;
+    Buffer<BF> absmax;
     bool four_bit=false;
 #ifdef SWAGE_EXPERIMENTAL_NF4
     int fused_gate=0;
@@ -408,6 +408,7 @@ struct Decoder {
         const size_t end = fused_mlp ? replay_end : forward.size();
         require(end>begin && end<=forward.size(), "Invalid block replay range");
         float* saved = out.x;
+        const size_t stride = size_t(rows)*h*(compact ? sizeof(BF) : sizeof(float));
         if (checkpoint) {
             // Keep the residual, reuse the other activations. The decoder has
             // no stochastic layers and no weights change until backward ends.
@@ -419,18 +420,20 @@ struct Decoder {
             }
             // Copy only interior boundaries. The embedding and last output
             // stay on device. Copies share the graph's compute stream.
-            if (host && layer+1<depth) forward.emplace_back([=] {
-                if (training_step)
-                    check(cudaMemcpyAsync(host+size_t(layer)*rows*h,saved,rows*h*sizeof(float),
-                                          cudaMemcpyDeviceToHost,stream));
-            });
+            if (host && layer+1<depth) {
+                // Save the rounded residual, never its temporary FP32 input.
+                const void* source = out.low ? static_cast<const void*>(out.low) : saved;
+                forward.emplace_back([=] {
+                    if (training_step)
+                        check(cudaMemcpyAsync(host+layer*stride,source,stride,cudaMemcpyDeviceToHost,stream));
+                });
+            }
             recomputed.rewind();
         }
         backward.emplace_back([=] {
             if (host && layer) {
-                auto input=boundaries.p+size_t((layer-1)%2)*rows*h;
-                check(cudaMemcpyAsync(input,host+size_t(layer-1)*rows*h,rows*h*sizeof(float),
-                                      cudaMemcpyHostToDevice,stream));
+                auto input=reinterpret_cast<unsigned char*>(boundaries.p)+((layer-1)%2)*stride;
+                check(cudaMemcpyAsync(input,host+(layer-1)*stride,stride,cudaMemcpyHostToDevice,stream));
             }
             if (checkpoint) for (size_t j=begin; j<end; ++j) forward[j]();
             if (out.g!=carry.p)
@@ -520,7 +523,10 @@ struct Decoder {
         // Only temporary buffers are overwritten. No optimizer steps are taken.
         Buffer<float> out;
         // Fused gate/up and streamed heads do not use the tuner.
-        size_t largest = size_t(rows)*std::max(h,chunk<rows ? ff : std::max(ff,vocab));
+        // A single-tile head sharing the NF4 expansion has its own disjoint
+        // input/output slices. Do not allocate a second logits tile for tuning.
+        const bool shared_head = saved_tail && chunk==rows;
+        const size_t largest = size_t(rows)*std::max(h,chunk<rows || shared_head ? ff : std::max(ff,vocab));
         // The MLP scratch is idle until the first update.
         if (!mlp_grad || largest>size_t(rows)*ff) out.reserve(largest);
         float* dst=out.p ? out.p : mlp_grad;
@@ -531,16 +537,22 @@ struct Decoder {
         for (auto& p : params) {
             auto w = p.tensor;
             if (p.paired || (!w.low && !w.codes) || (chunk < rows && w.width == vocab) || uintptr_t(w.low)%256) continue;
+            // An untied input table is gathered, never multiplied. Its width
+            // can exceed the MLP scratch reserved for a shared output head.
+            if (shared_head && w.low && w.width==vocab && w.low!=head_weight.low) continue;
             require(p.loaded,"Load weights before tuning");
             int a=p.count/w.width,b=w.width;
             if (a%8 || b%8) continue;
             if (tuning.plans.count({true,b,a}) && tuning.plans.count({false,a,b})) continue;
             BF* matrix=materialize(w,p.count);
-            tuning.choose(true,b,rows,a,matrix,src,dst,stream,[&] {
-                mixed(true,false,b,rows,a,matrix,src,dst);
+            const bool output_head = shared_head && w.low && w.low==head_weight.low;
+            BF* input = output_head ? head_dy : src;
+            float* output = output_head ? logits.x : dst;
+            tuning.choose(true,b,rows,a,matrix,input,output,stream,[&] {
+                mixed(true,false,b,rows,a,matrix,input,output);
             });
-            tuning.choose(false,a,rows,b,matrix,src,dst,stream,[&] {
-                mixed(false,false,a,rows,b,matrix,src,dst,true);
+            tuning.choose(false,a,rows,b,matrix,input,output,stream,[&] {
+                mixed(false,false,a,rows,b,matrix,input,output,true);
             });
         }
         int selected=0;
@@ -782,7 +794,7 @@ struct Decoder {
         if (!checkpoint) output.x=values.take(rows*h);
         else if (compact) {
             output.x=input.g;
-            output.low=reinterpret_cast<BF*>(boundaries.p)+size_t(layer)*rows*h;
+            output.low=reinterpret_cast<BF*>(boundaries.p)+size_t(host ? layer%2 : layer)*rows*h;
         } else output.x=boundaries.p+size_t(host ? layer%2 : layer)*rows*h;
         int n=rows*ff;
         auto pair=reinterpret_cast<BF*>(checkpoint ? pair_space.p : values.take(n));
@@ -922,9 +934,9 @@ struct Decoder {
             selection_s=std::chrono::duration<double>(Clock::now()-begin).count();
         }
         fused_mlp=bf16 && rank && flash && int64_t(rows)*ff*2<INT_MAX;
-        bool offload=shape[16]==1;
-        compact=shape[16]==2;
-        require(shape[16]>=0 && shape[16]<=2 && (!compact || (checkpoint && fused_mlp)),
+        const bool offload=shape[16]==1 || shape[16]==3;
+        compact=shape[16]==2 || shape[16]==3;
+        require(shape[16]>=0 && shape[16]<=3 && (!compact || (checkpoint && fused_mlp)),
                 "Invalid checkpoint storage for this decoder");
         require(!offload || (checkpoint && fused_mlp && depth>2),
                 "Host checkpoints require BF16 Flash LoRA and at least three blocks");
@@ -939,7 +951,7 @@ struct Decoder {
                 pair_space.reserve(std::max(size_t(rows)*ff,(scratch+3)/4));
                 boundaries.reserve(size_t(rows)*h*(offload ? 2 : depth)/(compact ? 2 : 1));
                 if (offload) {
-                    host_bytes=size_t(depth-1)*rows*h*sizeof(float);
+                    host_bytes=size_t(depth-1)*rows*h*(compact ? sizeof(BF) : sizeof(float));
                     check(cudaMallocHost(&host,host_bytes));
                 }
             }
@@ -970,10 +982,14 @@ struct Decoder {
                 "Incomplete NF4 layout");
         if (compact_head()) {
             const size_t tile=size_t(chunk)*vocab;
-            // Between the decoder forward and its first replay, no projection
-            // needs the expanded NF4 weights. Reuse that space for the FP32
-            // scores and the disjoint BF16 derivative, both on the same stream.
-            if (four_bit && checkpoint && rows>chunk && 3*tile<=weight16.capacity) {
+            // All projections expand on demand. The output head only uses
+            // its dense frozen matrix, so the expansion buffer stays idle
+            // until backward, even when block checkpointing is disabled.
+            // Short runs also tune the head in place. Both GEMM directions
+            // need space for max(h,vocab) columns and aligned BF16 inputs.
+            const bool single_tile = rows==chunk && vocab>=h && tile%128==0 && fused_mlp;
+            const bool streamed = checkpoint && rows>chunk;
+            if (four_bit && (single_tile || streamed) && 3*tile<=weight16.capacity) {
                 logits={reinterpret_cast<float*>(weight16.p),nullptr,vocab};
                 head_dy=weight16.p+2*tile;
                 saved_tail=values.take(vocab);
@@ -1172,13 +1188,13 @@ API const char* lm_tensor_v2(void* handle,int idx,void* data,int n,int read,int 
         if (!read && idx>=0) e.params[idx].loaded=true;
     });
 }
-// The fixed NF4-64 layout stores all code bytes, then one float scale per group.
+// The fixed NF4-64 layout stores all code bytes, then one BF16 scale per group.
 // No trainable state, base pointers or serialized CUDA objects cross the ABI.
-API const char* lm_packed_v1(void* handle,void* data,size_t bytes,int read) {
+API const char* lm_packed_v2(void* handle,void* data,size_t bytes,int read) {
     return guarded([&] {
         auto& engine=*static_cast<Decoder*>(handle);
         const size_t codes=engine.codes.capacity;
-        const size_t scales=engine.absmax.capacity*sizeof(float);
+        const size_t scales=engine.absmax.capacity*sizeof(BF);
         require(engine.four_bit && data && bytes==codes+scales,"Invalid packed NF4 layout");
         for (auto& param:engine.params) if (param.tensor.codes) {
             if (read) require(param.loaded,"Missing NF4 projection");
@@ -1259,7 +1275,7 @@ API void lm_memory(void* handle,size_t* sizes) {
     sizes[9]=e.pair_space.capacity*sizeof(float);
     sizes[10]=e.boundaries.capacity*sizeof(float);
     sizes[11]=e.codes.capacity;
-    sizes[12]=e.absmax.capacity*sizeof(float);
+    sizes[12]=e.absmax.capacity*sizeof(BF);
     sizes[13]=e.weight16.capacity*sizeof(BF);
 }
 #ifdef SWAGE_EXPERIMENTAL_NF4

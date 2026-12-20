@@ -10,7 +10,7 @@ import numpy as np
 
 
 # Bump when packing, layer ordering, block size or scale representation changes.
-MAGIC = b"SWAGE-NF4-64-v1\0"
+MAGIC = b"SWAGE-NF4-64-v2\0"
 STRIPE = 64 << 20
 
 
@@ -42,8 +42,10 @@ class PackedCache:
                 packed = np.memmap(stream, dtype=np.uint8, mode="r", offset=stream.tell(), shape=self.size)
                 if checksum(packed) != expected:
                     raise ValueError("Corrupt payload")
-                scales = packed[self.codes:].view(np.float32)
-                if not np.isfinite(scales).all() or scales.min() < 0:
+                # Positive finite BF16 bit patterns sort below +Inf. This
+                # also rejects negative scales and NaNs without a float copy.
+                scales = packed[self.codes:].view(np.uint16)
+                if scales.max() >= 0x7F80:
                     raise ValueError("Invalid scales")
         except FileNotFoundError:
             return False

@@ -8,6 +8,7 @@ import unittest
 import numpy as np
 
 from decoder import Decoder, read_config
+from packed_cache import checksum, MAGIC
 from weight_source import WeightSource, fingerprint
 
 
@@ -63,6 +64,15 @@ class PackedTests(unittest.TestCase):
             for index in (0, len(original_bytes)-1):
                 damaged = bytearray(original_bytes)
                 damaged[index] ^= 1
+                path.write_bytes(damaged)
+                compare(cache, "rebuilt")
+                self.assertEqual(path.read_bytes(), original_bytes)
+            self.assertEqual(original_bytes[:16], MAGIC)
+            # A valid checksum must never legitimize negative or nonfinite scales.
+            for invalid in (0xbf80, 0x7f80, 0x7fc1):
+                damaged = bytearray(original_bytes)
+                damaged[-2:] = invalid.to_bytes(2, "little")
+                damaged[48:80] = checksum(memoryview(damaged)[80:])
                 path.write_bytes(damaged)
                 compare(cache, "rebuilt")
                 self.assertEqual(path.read_bytes(), original_bytes)

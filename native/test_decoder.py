@@ -352,13 +352,17 @@ class DecoderTests(unittest.TestCase):
                    intermediate_size=192, initializer_range=0.025, num_hidden_layers=3)
         for rank, flash in [(0, False), (3, True)]:
             opts = dict(rank=rank, flash=flash, bf16=bool(rank))
-            with Decoder(cfg, 2, 5, **opts) as saved, \
-                 Decoder(cfg, 2, 5, checkpoint_blocks=True, **opts) as recomputed:
-                for _ in range(3):
-                    self.assertAlmostEqual(saved.run(self.x, self.y), recomputed.run(self.x, self.y), places=5)
-                for key in (*saved.names, -1, -2):
-                    np.testing.assert_allclose(saved.read(key), recomputed.read(key),
-                                               atol=2e-6, rtol=1e-4, err_msg=str(key))
+            with Decoder(cfg, 2, 5, **opts) as saved:
+                # Compare checkpointing with the same attention math on both paths.
+                backend = saved.attention["selected"] if flash else "native"
+                with Decoder(cfg, 2, 5, checkpoint_blocks=True, backend=backend, **opts) as recomputed:
+                    if flash:
+                        self.assertEqual(recomputed.attention["selected"], backend)
+                    for _ in range(3):
+                        self.assertAlmostEqual(saved.run(self.x, self.y), recomputed.run(self.x, self.y), places=5)
+                    for key in (*saved.names, -1, -2):
+                        np.testing.assert_allclose(saved.read(key), recomputed.read(key),
+                                                   atol=2e-6, rtol=1e-4, err_msg=str(key))
 
     def test_fused_lora_vs_merged_projection(self):
         # Use nonzero B so both LoRA branches contribute on the first step.
@@ -418,6 +422,35 @@ class DecoderTests(unittest.TestCase):
                 if not graph:
                     self.assertGreaterEqual(model.tune(), 0)
 
+    def test_offloaded_bf16_residuals(self):
+        config = dict(CFG, model_type="qwen2", hidden_size=128, num_attention_heads=2,
+                   num_key_value_heads=1, intermediate_size=512, initializer_range=.02,
+                   num_hidden_layers=5, max_position_embeddings=512, tie_word_embeddings=False)
+        options = dict(rank=4, bf16=True, flash=True, backend="native",
+                       checkpoint_blocks=True, nf4=True, host_embeddings=True)
+        with self.assertRaisesRegex(ValueError, "three blocks"):
+            Decoder(dict(config, num_hidden_layers=2), 1, 16, activation_storage="bf16-host", **options)
+        rng = np.random.default_rng(1234)
+        for graph in (False, True):
+            with (Decoder(config, 1, 263, graph=graph, activation_storage="bf16", **options) as resident,
+                  Decoder(config, 1, 263, graph=graph, activation_storage="bf16-host", **options) as offload):
+                size = 2 * 263 * 128
+                self.assertEqual(offload.buffer_bytes["pinned_host"], 4*size)
+                self.assertEqual(offload.buffer_bytes["boundaries"], 2*size)
+                self.assertEqual(resident.buffer_bytes["boundaries"], 5*size)
+                for train in (True, True, False, True):
+                    inputs = rng.integers(0, 37, (1, 263))
+                    labels = np.roll(inputs, -1, axis=1)
+                    labels[:, :31] = -100
+                    expected, logits = resident.run(inputs, labels, train=train, last_logits=True)
+                    actual, tail = offload.run(inputs, labels, train=train, last_logits=True)
+                    self.assertEqual(actual, expected)
+                    np.testing.assert_array_equal(tail, logits)
+                group = [(inputs, labels), (inputs[:, ::-1], labels[:, ::-1])]
+                self.assertEqual(resident.update(group), offload.update(group))
+                for key in (*resident.names, -1, -2):
+                    np.testing.assert_array_equal(resident.read(key), offload.read(key))
+
     def test_compact_residuals(self):
         cfg = dict(CFG, model_type="qwen2", hidden_size=128, num_attention_heads=2,
                    num_key_value_heads=1, intermediate_size=512, initializer_range=0.02,
@@ -463,6 +496,12 @@ class DecoderTests(unittest.TestCase):
             rows = json.loads((run / "metrics.json").read_text(encoding="utf8"))
             self.assertEqual([row["activation_storage"] for row in rows], ["gpu", "host"])
             self.assertEqual(rows[-1]["step"], 2)
+            compact_run = Path(tmp) / "compact"
+            compact_args = args[:3] + [str(compact_run)] + args[4:-4]
+            fit(parser().parse_args(compact_args + ["--activation-storage", "bf16"]))
+            fit(parser().parse_args(compact_args + ["--activation-storage", "bf16-host", "--resume", "--epochs", "2"]))
+            with self.assertRaisesRegex(ValueError, "settings changed"):
+                fit(parser().parse_args(compact_args + ["--activation-storage", "host", "--resume", "--epochs", "3"]))
             nf_run = Path(tmp) / "nf4"
             nf_args = [str(base), str(data), str(data), str(nf_run), "--length", "8", "--rank", "4",
                        "--nf4", "--backend", "native", "--no-kernel-cache"]
@@ -537,6 +576,44 @@ class DecoderTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Nonfinite host embedding"):
                 host._transfer(table, bad, loading=True)
 
+    def test_nf4_short_head_matches_independent_dense_buffers(self):
+        # 48 x 512 logits and BF16 gradients exactly fill 2*128*288 BF16 entries.
+        for tied in (False, True):
+            config = dict(CFG, hidden_size=128, num_attention_heads=2, num_key_value_heads=1,
+                       intermediate_size=288, vocab_size=512, tie_word_embeddings=tied,
+                       initializer_range=.02)
+            options = dict(rank=4, bf16=True, flash=True, backend="native")
+            with (Decoder(config, 2, 24, graph=True, nf4=True, **options) as packed,
+                  Decoder(config, 2, 24, graph=False, **options) as dense):
+                self.assertLess(packed.buffer_bytes["dy16"], dense.buffer_bytes["dy16"])
+                for name in dense._spec:
+                    dense.write(name, packed.read(name))
+                for offset in range(3):
+                    inputs = np.arange(48).reshape(2, 24) + offset
+                    labels = inputs + 1
+                    labels[:, ::3] = -100
+                    for flags in (dict(train=False, score_slice=(7, 13)), dict(last_logits=True)):
+                        expected, output = dense.run(inputs, labels, **flags)
+                        actual, values = packed.run(inputs, labels, **flags)
+                        self.assertEqual(actual, expected)
+                        np.testing.assert_array_equal(values, output)
+                    for key in (*packed.names, -1, -2):
+                        np.testing.assert_array_equal(packed.read(key), dense.read(key))
+
+    def test_nf4_short_head_tuning_and_fallback(self):
+        for vocab, tied in ((512, True), (512, False), (520, False)):
+            config = dict(CFG, hidden_size=128, num_attention_heads=2, num_key_value_heads=1,
+                       intermediate_size=288, vocab_size=vocab, tie_word_embeddings=tied, initializer_range=.02)
+            with Decoder(config, 2, 24, rank=4, bf16=True, flash=True, nf4=True, backend="native") as model:
+                self.assertEqual(model.buffer_bytes["dy16"], 48 * (128 if vocab == 512 else vocab) * 2)
+                model.tune()
+                tokens = np.arange(48).reshape(2, 24)
+                for _ in range(2):
+                    loss, before = model.run(tokens, tokens+1, train=False, last_logits=True)
+                    updated, after = model.run(tokens, tokens+1, last_logits=True)
+                    self.assertEqual(loss, updated)
+                    np.testing.assert_array_equal(before, after)
+
     def test_nf4_checkpoint_head_reuse(self):
         config = dict(CFG, model_type="qwen2", hidden_size=128, num_attention_heads=2,
                    num_key_value_heads=1, intermediate_size=768, vocab_size=256,
@@ -559,6 +636,26 @@ class DecoderTests(unittest.TestCase):
                     np.testing.assert_array_equal(logits, tail)
                     for key in (*ref.names, -1, -2):
                         np.testing.assert_array_equal(model.read(key), ref.read(key))
+
+    def test_nf4_preserves_every_finite_bf16_scale(self):
+        # One 64-value group per nonnegative finite BF16 bit pattern,
+        # including zeros, subnormals and the largest finite exponent.
+        config = dict(CFG, hidden_size=128, num_attention_heads=2, num_key_value_heads=1,
+                      intermediate_size=16320, num_hidden_layers=1)
+        with Decoder(config, 1, 8, rank=4, bf16=True, flash=True, nf4=True, backend="native") as model:
+            key = "model.layers.0.mlp.gate_proj.weight"
+            patterns = np.arange(0x7f80, dtype=np.uint16)
+            values = (patterns.astype(np.uint32) << 16).view(np.float32)
+            groups = np.zeros((len(values), 64), np.float32)
+            groups[:, -1] = -values
+            model.write(key, groups.reshape(model._spec[key]))
+            count = model.buffer_bytes["nf4_codes"]
+            payload = np.empty(count + model.buffer_bytes["nf4_absmax"], np.uint8)
+            model._packed_transfer(payload, True)
+            scales = payload[count:].view(np.uint16)
+            # Q, K, V and O precede the gate matrix in the native layout.
+            begin = 128*(128+64+64+128)//64
+            np.testing.assert_array_equal(scales[begin:begin+patterns.size], patterns)
 
     def test_nf4_cuda_and_dense_parity(self):
         from ml_dtypes import bfloat16
@@ -590,7 +687,7 @@ class DecoderTests(unittest.TestCase):
                 np.testing.assert_array_equal(packed.read(name), w, err_msg=name)
             self.assertEqual(packed.nf4_count, 14)
             self.assertEqual(packed.buffer_bytes["nf4_codes"], total // 2)
-            self.assertEqual(packed.buffer_bytes["nf4_absmax"], total // 16)
+            self.assertEqual(packed.buffer_bytes["nf4_absmax"], total // 32)
             self.assertEqual(packed.buffer_bytes["frozen16"], 4*128*cfg["vocab_size"])
             for i in range(3):
                 if i == 0:

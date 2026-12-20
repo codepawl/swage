@@ -37,7 +37,9 @@ swage-cuda train --help
 
 The doctor runs one NF4 optimizer update and prints JSON. Check that `step` is 1 and `torch_imported` is false.
 
-The planner only reads the local config. Its budget includes a 512 MiB reserve. Compare it with free GPU memory and leave room for other applications. The planner assumes BF16 block checkpoints. If the base has a separate output head, try `--host-embeddings` in both commands to trade GPU memory for RAM. Reduce the batch or length if the budget still exceeds free memory.
+The planner reads the local config and budgets for BF16 block checkpoints plus a 512 MiB reserve. Compare the estimate with free VRAM and leave room for other applications.
+
+To move checkpoints to RAM, use `--host-checkpoints` with `plan` and `--checkpoint-blocks --activation-storage bf16-host` with `train`. If the model has a separate output head, add `--host-embeddings` to both commands to save more VRAM. Reduce the batch or length if the estimate still exceeds free memory.
 
 The standard build includes native FlashAttention. For cuDNN and CUTLASS, use the [vendor build](#automatic-attention-selection) and run the scripts from the checkout. We tested the Windows wheel with CPython 3.13. The Linux build path is experimental and untested.
 
@@ -60,7 +62,9 @@ Each update divides the accumulated gradient by the number of supervised tokens,
 
 `--nf4-cache` stores derived model weights. Use a private directory with enough space and keep the originals.
 
-The 7B cache needs about 3.42 GiB. Each run verifies the original files and checks the cache format, size, checksum and scales. An invalid cache triggers repacking. You can remove the cache between runs. The first write costs extra time. See [startup measurements](../SWAGE-BENCH.md#startup-and-replay).
+The Qwen2.5-7B cache takes 3.23 GiB. Rebuild the native library when upgrading to cache format v2. The first run creates a new file from the original weights and leaves the v1 file intact.
+
+Each run verifies the source files, cache format, size, checksum and scales. Missing or invalid caches trigger repacking. See [startup measurements](../SWAGE-BENCH.md#startup-and-replay).
 
 ## Run a first experiment
 
@@ -125,8 +129,8 @@ uv @uvArgs native/train_lm.py $q7 @pairs data/nf4-demo @qlora --resume --epochs 
 
 The first command trains one epoch. The second restores adapter weights, AdamW moments and the step counter. `best/` contains a PEFT adapter. Reload it with the same base and NF4 settings. Switching between BF16 and NF4 changes the effective base weights, so Swage rejects that change at resume.
 
-* The [CUDA quantizer](nf4.cuh) stores a four-bit code per weight and one FP32 absolute maximum for each group of 64. It leaves the embeddings and output head in BF16 and uses FP32 for norms, biases, adapters and optimizer state. There is no nested quantization.
-* `--nf4` turns on BF16 and tiled causal attention. Use a positive rank and a supported pretrained decoder with a hidden size divisible by 64. Swage expands the active projection into a reusable BF16 buffer for cuBLAS. Gate and up share a single expansion. Swage recomputes these weights during backward.
+* The [CUDA quantizer](nf4.cuh) stores a four-bit code per weight and one BF16 absolute maximum for each group of 64. The maximum comes from BF16 weights, so storing it in BF16 is exact. Code selection and reconstruction use FP32 arithmetic. It leaves the embeddings and output head in BF16 and uses FP32 for norms, biases, adapters and optimizer state. There is no nested quantization.
+* `--nf4` turns on BF16 and tiled causal attention. Use a positive rank and a supported pretrained decoder with a hidden size divisible by 64. Swage expands the active projection into a reusable BF16 buffer for cuBLAS. Gate and up share a single expansion. Swage recomputes these weights during backward. When the output scores and gradients fit, the output head reuses the expansion buffer.
 * Try `--batch 1 --activation-storage bf16 --checkpoint-blocks` for longer sequences. This changes residual precision. Record it with the results. To match the [8K capacity test](../results/swage-nf4-7b-8192-swage.json) in the training CLI, add `--length 8192 --no-graph --tune`. CUDA Graphs are on by default. Add `--no-graph` for eager execution.
 * For an untied head, `--host-embeddings` keeps the BF16 input table in system RAM. Each batch transfers only the selected rows. The output head remains on the GPU. The option trades host memory and transfer time for VRAM. Weight values and optimizer state are unchanged.
 * The Python API accepts `Decoder(..., rank=4, bf16=True, flash=True, nf4=True)`. Inspect `nf4_count` and `buffer_bytes` to check packing. Calling `loss, ms = model.run(x, y, trace=True)` applies **one real optimizer update** eagerly. CUDA events add overhead, so measure throughput separately.
@@ -169,7 +173,7 @@ Rebuild `native/build.ps1` after updating an existing checkout. The decoder libr
 | `--backend native`, `cudnn` or `cutlass` | Pin a backend for a controlled experiment. A forced vendor backend fails if unsupported. |
 | `--workspace-mib 256` | Limit additional workspace for each SDPA candidate in MiB. This does not cap total GPU memory. |
 | `--checkpoint-blocks` | Keep block boundaries and recompute internal activations during backward. This saves GPU memory at the cost of another forward pass through each block. |
-| `--activation-storage gpu`, `bf16` or `host` | Select where BF16 Flash LoRA keeps block checkpoints. The default keeps FP32 residuals on the GPU. |
+| `--activation-storage gpu`, `bf16`, `host` or `bf16-host` | Select where BF16 Flash LoRA keeps block checkpoints. The default keeps FP32 residuals on the GPU. |
 | `--tune` | Profile cuBLASLt projections for BF16 LoRA or reuse matching choices. |
 | `--kernel-cache PATH` | Set the tuning directory. The training CLI uses the local application cache by default. |
 | `--no-kernel-cache` | Skip cache reads and writes, including on resume. |
@@ -197,10 +201,11 @@ Use `--rank 4 --bf16 --flash --checkpoint-blocks` with one of the following sett
 | `--activation-storage gpu` | FP32 on GPU | Default precision, no transfers to host memory |
 | `--activation-storage bf16` | BF16 on GPU | Half the checkpoint bytes. The skip addition rounds each block output once. Forward and backward both use the rounded value, which can change loss and gradients. |
 | `--activation-storage host` | FP32 in pinned RAM with two GPU slots | Preserves FP32 residuals. Requires at least three blocks and adds transfers in both directions during training. |
+| `--activation-storage bf16-host` | BF16 in pinned RAM with two GPU slots | Same rounding as `bf16`. Requires at least three blocks. |
 
-For batch size B, length T, hidden width H and depth L, host mode pins `4 * B * T * H * (L - 1)` bytes until the decoder closes. Check available system RAM first. On SmolLM2-1.7B with batch one this takes 736 MiB at 4K and 1,472 MiB at 8K. The core copies each interior checkpoint on the compute stream. Validation skips the transfers.
+For batch size B, length T, hidden width H and depth L, `host` pins `4 * B * T * H * (L - 1)` bytes until the decoder closes. `bf16-host` pins half that amount. Check available system RAM first. On SmolLM2-1.7B with batch one the FP32 mode takes 736 MiB at 4K and 1,472 MiB at 8K. The core copies each interior checkpoint on the compute stream. Validation skips the transfers.
 
-Pass `activation_storage="bf16"` or `activation_storage="host"` to `Decoder` for the same behavior in Python. Start a new run when changing checkpoint precision. You can switch between FP32 storage locations on resume.
+In Python, pass the same mode to `Decoder`, for example `activation_storage="bf16-host"`. You can switch between RAM and GPU storage on resume if you keep the same checkpoint precision.
 
 The initial training JSON and `Decoder.buffer_bytes` expose selected allocation capacities in bytes. `pinned_host` is CPU memory. `pair_workspace` includes shared attention scratch. This breakdown excludes driver allocations and some model state. Use the [benchmark](../SWAGE-BENCH.md#activation-memory) for device-wide peaks.
 

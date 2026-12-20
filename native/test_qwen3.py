@@ -52,6 +52,18 @@ class QwenTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             plan(CONFIG, 1, 4, 4, host_embeddings=True)
 
+    def test_qwen2_7b_nf4_plan(self):
+        config = dict(CONFIG, model_type="qwen2", hidden_size=3584, num_attention_heads=28,
+                   num_key_value_heads=4, intermediate_size=18944, num_hidden_layers=28,
+                   head_dim=128, vocab_size=152064, tie_word_embeddings=False)
+        budget = plan(config, 4, 48, 4)
+        self.assertEqual(budget["cache_file_bytes"], 28*3584*(2*3584+2*512+3*18944)*34//64+80)
+        self.assertEqual(budget["components_bytes"]["output"], 4*152064+2*192*3584)
+        config["max_position_embeddings"] = 4096
+        offload = plan(config, 1, 4096, 4, host_checkpoints=True)
+        self.assertEqual(offload["components_bytes"]["checkpoints"], 2*4096*3584*2)
+        self.assertEqual(offload["pinned_host_bytes"], 27*4096*3584*2)
+
     def test_memory_budget(self):
         config = dict(CONFIG, tie_word_embeddings=False)
         direct = plan(config, 1, 16, 4)

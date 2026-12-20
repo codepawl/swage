@@ -12,7 +12,7 @@ namespace wm = nvcuda::wmma;
 
 template<bool DX,int M>
 __global__ void gate_mm(const B* __restrict__ x, const unsigned* __restrict__ codes,
-                        const float* __restrict__ absmax, void* out, int n, int k) {
+                        const B* __restrict__ absmax, void* out, int n, int k) {
     constexpr int K=32, lda=K+8, width=DX ? 64 : K, ldb=width+8;
     __shared__ __align__(32) B a[M][lda];
     __shared__ __align__(32) B b[64*K/width][ldb];
@@ -41,7 +41,7 @@ __global__ void gate_mm(const B* __restrict__ x, const unsigned* __restrict__ co
         if (t<64*K/span) {
             if constexpr (span==16) packed=*reinterpret_cast<const uint2*>(codes+index/8);
             else packed.x=codes[index/8];
-            scale=absmax[index/64];
+            scale=__bfloat162float(absmax[index/64]);
         }
         auto src=reinterpret_cast<const uint4*>(x+(row+ar)*k+s+ac);
         auto dst=reinterpret_cast<uint4*>(&a[ar][ac]);

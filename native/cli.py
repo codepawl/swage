@@ -48,6 +48,7 @@ def main():
     estimate.add_argument("--length", type=int, default=2048)
     estimate.add_argument("--rank", type=int, default=4)
     estimate.add_argument("--host-embeddings", action="store_true")
+    estimate.add_argument("--host-checkpoints", action="store_true", help="Estimate bf16-host checkpoint storage")
     estimate.add_argument("--accumulate-steps", type=int, default=1)
     estimate.add_argument("--reserve-mib", type=int, default=512)
     options = vars(command.parse_args(args))

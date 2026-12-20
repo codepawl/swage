@@ -183,7 +183,7 @@ def fit(a):
     if a.checkpoint_blocks:
         sig["checkpoint_blocks"] = True
     # Host and GPU keep identical precision, so either can resume the other.
-    if a.activation_storage == "bf16":
+    if a.activation_storage in ("bf16", "bf16-host"):
         sig["activation_storage"] = "bf16"
     if a.accumulate_steps != 1 or a.max_grad_norm or a.warmup_steps or a.decay_steps:
         sig.update(accumulate_steps=a.accumulate_steps, max_grad_norm=a.max_grad_norm,
@@ -306,7 +306,7 @@ def parser():
                    help="BF16 Flash training backend. Auto profiles the installed kernels")
     p.add_argument("--workspace-mib", type=int, help="Set a hard limit for the SDPA workspace in MiB")
     p.add_argument("--activation-storage", choices=ACTIVATION_STORAGE, default="gpu",
-                   help="Block residuals for BF16 Flash LoRA. FP32 on GPU (default), pinned host RAM or BF16 on GPU")
+                   help="Block residuals for BF16 Flash LoRA. gpu/host use FP32. bf16/bf16-host use BF16.")
     p.add_argument("--checkpoint-blocks", action="store_true",
                    help="Recompute each block during backward to save activation memory")
     p.add_argument("--no-graph", action="store_true")
