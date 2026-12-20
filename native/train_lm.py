@@ -1,6 +1,5 @@
 """Train a native causal decoder on text or prompt/completion JSONL."""
 import argparse
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -14,7 +13,8 @@ from tokenizers import Tokenizer
 
 from kernel_cache import default_directory
 from decoder import (ACTIVATION_STORAGE, BACKENDS, Decoder, attention_budget, read_config, shape,
-                     validate_gate, validate_storage, weight_files)
+                     validate_gate, validate_storage)
+from weight_source import WeightSource, fingerprints
 
 
 def records(path, tokenizer, eos, length):
@@ -68,11 +68,6 @@ def epoch(model, rows, order, train):
     return total / count
 
 
-def fingerprint(path):
-    with path.open("rb") as src:
-        return hashlib.file_digest(src, "sha256").hexdigest()
-
-
 def checkpoint(path, engine, signature, history):
     meta = {"signature": signature, "step": str(engine.step), "history": json.dumps(history)}
     state = {name: engine.read(name) for name in engine.names}
@@ -121,13 +116,10 @@ def fit(a):
     tokenizer.no_truncation()
     tokenizer.no_padding()
     train, valid = [records(p, tokenizer, eos, a.length) for p in (a.train, a.valid)]
-    files = [a.base / "config.json", a.base / "tokenizer.json", a.train, a.valid]
-    if not a.scratch:
-        weights, mapping = weight_files(a.base)
-        if mapping is not None:
-            files.append(a.base / "model.safetensors.index.json")
-        files.extend(weights)
-    sig = dict(files=list(map(fingerprint, files)), scratch=a.scratch, rank=a.rank,
+    source = None if a.scratch else WeightSource(a.base)
+    base_hashes = source.hashes if source else fingerprints([a.base/"config.json", a.base/"tokenizer.json"])
+    signature_files = base_hashes[:2] + fingerprints([a.train, a.valid]) + base_hashes[2:]
+    sig = dict(files=signature_files, scratch=a.scratch, rank=a.rank,
                seed=a.seed, lr=a.lr, wd=a.wd, batch=a.batch, length=a.length, graph=not a.no_graph)
     if a.nf4:
         sig["nf4"] = True
@@ -171,6 +163,8 @@ def fit(a):
                  experimental_gate=a.experimental_gate, checkpoint_blocks=a.checkpoint_blocks,
                  backend=a.backend, workspace_mib=workspace,
                  activation_storage=a.activation_storage, kernel_cache=a.kernel_cache) as engine:
+        if source:
+            source.verify(a.base)
         if engine.attention:
             print(json.dumps(dict(attention=engine.attention, setup_s=engine.setup_s, profile=engine.profile,
                                   activation_storage=a.activation_storage, buffer_bytes=engine.buffer_bytes)), flush=True)

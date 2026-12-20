@@ -16,6 +16,7 @@ from safetensors.numpy import save_file
 
 from swage_native import _library, _check
 from kernel_cache import KernelCache
+from weight_source import weight_files
 
 
 def shape(config, batch, length, rank):
@@ -78,23 +79,6 @@ def initial(name, size, rng, std):
 
 def read_config(folder):
     return json.loads((Path(folder) / "config.json").read_text(encoding="utf8"))
-
-
-def weight_files(base):
-    """Validate a local shard map before opening any model files."""
-    base = Path(base).resolve()
-    index = base / "model.safetensors.index.json"
-    if not index.is_file():
-        return [base / "model.safetensors"], None
-    mapping = json.loads(index.read_text(encoding="utf8"))["weight_map"]
-    paths = []
-    for name in sorted(set(mapping.values())):
-        path = base / name
-        if (path.name != name or path.suffix != ".safetensors" or ":" in name
-                or "\\" in name or path.resolve().parent != base):
-            raise ValueError("Invalid local safetensors shard path")
-        paths.append(path)
-    return paths, mapping
 
 
 def mapped_bf16(path, shard, keys):

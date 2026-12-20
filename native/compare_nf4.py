@@ -1,6 +1,6 @@
 """Matched NF4 Q/V fine-tuning on UIT-VSFC. Windows, single GPU, isolated workers."""
 import argparse
-from hashlib import file_digest, sha256
+from hashlib import sha256
 from importlib import metadata, util
 import json
 import os
@@ -11,20 +11,9 @@ import traceback
 
 import numpy as np
 from compare_sdpa import Monitor, run
-from decoder import BACKENDS, Decoder, initial, read_config, shape, specs, weight_files
+from decoder import BACKENDS, Decoder, initial, read_config, shape, specs
+from weight_source import WeightSource
 from quality import Feedback, LABELS, REVISION
-
-
-def source_digest(base):
-    paths, mapping = weight_files(base)
-    paths += [base/"config.json", base/"tokenizer.json"]
-    if mapping is not None:
-        paths.append(base/"model.safetensors.index.json")
-    manifest = {}
-    for path in paths:
-        with path.open("rb") as f:
-            manifest[path.name] = file_digest(f, "sha256").hexdigest()
-    return sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
 
 
 class Capacity:
@@ -176,6 +165,7 @@ def worker(args, engine, pipe, started):
                        projections=model.nf4_count, torch_imported="torch" in sys.modules)
         else:
             model, update, torch = reference(args, engine, config, row)
+        args.source.verify(args.base)
         row["ready_s"] = perf_counter()-started
         data.evaluate(model, 0, torch)
         for step, (x, y) in enumerate(data.train, 1):
@@ -260,7 +250,8 @@ def main():
     if args.round < 0 or bool(args.round) != bool(args.slot):
         p.error("Specify both a positive round and slot for a rotated comparison")
     begin = perf_counter()
-    weights = source_digest(args.base)
+    args.source = WeightSource(args.base)
+    weights = args.source.digest
     hash_s = perf_counter()-begin
     monitor = Monitor()
     row = run(args, args.engine, monitor, target=worker)
