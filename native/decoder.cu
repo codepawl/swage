@@ -179,15 +179,21 @@ __global__ void projection_bias(float* y, float* bias, int n, int width) {
     else y[i] += bias[i % width];
 }
 
+__device__ void advance_step(int* step, float* scale, float lr) {
+    int t = ++*step;
+    scale[0] = lr / (1.f - powf(.9f, t));
+    scale[1] = rsqrtf(1.f - powf(.999f, t));
+}
+
+__global__ void group_step(int* step, float* scale, float rate) {
+    advance_step(step,scale,rate);
+}
+
 // -100 marks prompt and padding positions. Denominator counts supervised tokens.
 __global__ void cross_entropy(const float* logits, const int* labels, const int* total, int vocab,
                               float* grad, BF* compact_grad, float* loss, int* step, float* scale, float lr) {
     int row = blockIdx.x, y = labels[row];
-    if (step && !row && !threadIdx.x) {
-        int t = ++*step;
-        scale[0] = lr / (1.f - powf(.9f, t));
-        scale[1] = rsqrtf(1.f - powf(.999f, t));
-    }
+    if (step && !row && !threadIdx.x) advance_step(step,scale,lr);
     logits += row * vocab;
     if (grad) grad += row * vocab;
     if (compact_grad) compact_grad += row * vocab;
@@ -305,7 +311,8 @@ struct Decoder {
     void mark(StepTrace::Kind k) { if (trace) trace->mark(k); }
     cudaStream_t stream = nullptr;
     cublasHandle_t blas = nullptr;
-    cudaGraphExec_t graph = nullptr;
+    cudaGraphExec_t graph = nullptr, micro_graph = nullptr;
+    Buffer<float> accumulated;
     Arena values, grads, recomputed, scales;
     // Gate/up storage can double as SDPA workspace only when block
     // activations are rematerialized before each backward pass.
@@ -377,6 +384,7 @@ struct Decoder {
     ~Decoder() {
         if (stream) cudaStreamSynchronize(stream);
         if (graph) cudaGraphExecDestroy(graph);
+        if (micro_graph) cudaGraphExecDestroy(micro_graph);
         if (host) cudaFreeHost(host);
         sdpa.plan.reset();
         if (blas) cublasDestroy(blas);
@@ -507,7 +515,7 @@ struct Decoder {
     }
 
     int tune() {
-        require(bf16 && rank && !graph && !tuning.lt, "Tune BF16 LoRA once before capture");
+        require(bf16 && rank && !graph && !micro_graph && !tuning.lt, "Tune BF16 LoRA once before capture");
         tuning.prepare();
         // Only temporary buffers are overwritten. No optimizer steps are taken.
         Buffer<float> out;
@@ -958,7 +966,7 @@ struct Decoder {
         require(train_count==train && frozen_count==frozen, "Unused weights");
     }
 
-    void run(bool training) {
+    void run(bool training, bool micro=false) {
         training_step=training;
         for (auto& f : forward) f();
         // Matrix gradients overwrite their buffers. Tied embedding scatter runs
@@ -973,7 +981,7 @@ struct Decoder {
                       cast(final_hidden.x+start*h,inputs().p,n*h),logits.x);
             cross_entropy<<<n,threads,0,stream>>>(logits.x,tokens.p+rows+start,tokens.p+2*rows,vocab,
                 training ? logits.g : nullptr, training ? head_dy : nullptr,
-                loss.p+start,training && !start ? step.p : nullptr,scale.p,lr);
+                loss.p+start,training && !micro && !start ? step.p : nullptr,scale.p,lr);
             if (training && compact_head())
                 mixed(false,false,h,n,vocab,head_weight.low,head_dy,final_hidden.g+start*h);
         }
@@ -984,28 +992,28 @@ struct Decoder {
                                       vocab*sizeof(float),cudaMemcpyDeviceToDevice,stream));
             if (trace) trace->backward=true;
             for (auto it=backward.rbegin();it!=backward.rend();++it) (*it)();
-            adamw<<<blocks(train_count),threads,0,stream>>>(trainable.p,derivative.p,m.p,v.p,
+            if (!micro) adamw<<<blocks(train_count),threads,0,stream>>>(trainable.p,derivative.p,m.p,v.p,
                 0,train_count,scale.p,lr,wd);
         }
         check(cudaGetLastError());
     }
 
-    void capture_graph() {
+    void capture_graph(cudaGraphExec_t& target, bool micro) {
         cudaGraph_t recorded = nullptr;
         check(cudaStreamBeginCapture(stream,cudaStreamCaptureModeThreadLocal));
-        try { run(true); }
+        try { run(true,micro); }
         catch (...) {
             cudaStreamEndCapture(stream,&recorded);
             if (recorded) cudaGraphDestroy(recorded);
             throw;
         }
         check(cudaStreamEndCapture(stream,&recorded));
-        auto status=cudaGraphInstantiate(&graph,recorded,0);
+        auto status=cudaGraphInstantiate(&target,recorded,0);
         cudaGraphDestroy(recorded);
         check(status);
     }
 
-    void process(const int* input, bool training, float* losses, float* last) {
+    void process(const int* input, bool training, float* losses, float* last, bool micro=false) {
         require(updates<INT_MAX && input[2*rows]>0, "Invalid step or target count");
         for (auto& p : params) require(p.loaded, "Missing parameter");
         for (int i=0;i<rows;++i) {
@@ -1020,14 +1028,15 @@ struct Decoder {
                                   cudaMemcpyHostToDevice,stream));
         }
         if (training && replay && updates && !trace) {
-            if (!graph) {
+            auto& target=micro ? micro_graph : graph;
+            if (!target) {
                 auto begin=Clock::now();
-                capture_graph();
+                capture_graph(target,micro);
                 capture_s=std::chrono::duration<double>(Clock::now()-begin).count();
             }
-            check(cudaGraphLaunch(graph,stream));
-        } else run(training);
-        if (training) ++updates;
+            check(cudaGraphLaunch(target,stream));
+        } else run(training,micro);
+        if (training && !micro) ++updates;
         check(cudaMemcpyAsync(losses,loss.p,rows*sizeof(float),cudaMemcpyDeviceToHost,stream));
         if (last) {
             float* tail=training && saved_tail ? saved_tail : logits.x+((rows-1)%chunk)*vocab;
@@ -1035,6 +1044,49 @@ struct Decoder {
         }
         check(cudaStreamSynchronize(stream));
     }
+    // Normalize each microbatch by the group's label count. AdamW runs once,
+    // including for a partial group at the end of an epoch.
+    void update_group(const int* data,int count,float rate,float clip,float* losses,float* norm) {
+        require(count>0 && std::isfinite(rate) && rate>0 && std::isfinite(clip) && clip>=0,
+                "Invalid optimizer group");
+        const size_t stride=size_t(2)*rows+1;
+        const int labels=data[2*rows];
+        int64_t total=0;
+        for (int batch=0;batch<count;++batch) {
+            auto input=data+size_t(batch)*stride;
+            require(input[2*rows]==labels,"Mismatched group denominator");
+            for (int i=0;i<rows;++i) total+=input[rows+i]!=-100;
+        }
+        require(total>0 && total==labels,"Invalid group label count");
+        if (count>1) accumulated.reserve(train_count);
+        float* gradient=count>1 ? accumulated.p : derivative.p;
+        const float one=1.f;
+        for (int batch=0;batch<count;++batch) {
+            auto output=losses+size_t(batch)*rows;
+            process(data+size_t(batch)*stride,true,output,nullptr,true);
+            for (int i=0;i<rows;++i) require(std::isfinite(output[i]),"Nonfinite microbatch loss");
+            if (batch==0 && count>1)
+                check(cudaMemcpyAsync(gradient,derivative.p,size_t(train_count)*sizeof(float),
+                                      cudaMemcpyDeviceToDevice,stream));
+            else if (batch>0)
+                check(cublasSaxpy(blas,train_count,&one,derivative.p,1,gradient,1));
+        }
+        if (clip>0) {
+            check(cublasSnrm2(blas,train_count,gradient,1,norm));
+            require(std::isfinite(*norm),"Nonfinite group gradient norm");
+            if (*norm>clip) {
+                const float factor=clip / *norm;
+                check(cublasSscal(blas,train_count,&factor,gradient,1));
+            }
+        }
+        group_step<<<1,1,0,stream>>>(step.p,scale.p,rate);
+        adamw<<<blocks(train_count),threads,0,stream>>>(trainable.p,gradient,m.p,v.p,
+            0,train_count,scale.p,rate,wd);
+        check(cudaGetLastError());
+        check(cudaStreamSynchronize(stream));
+        ++updates;
+    }
+
 };
 } // namespace
 
@@ -1146,6 +1198,12 @@ API const char* lm_scores(void* handle,int start,int count,float* output) {
         check(cudaMemcpy2DAsync(output,size_t(count)*sizeof(float),e.logits.x+start,
             size_t(e.vocab)*sizeof(float),size_t(count)*sizeof(float),e.rows,cudaMemcpyDeviceToHost,e.stream));
         check(cudaStreamSynchronize(e.stream));
+    });
+}
+API const char* lm_group_v1(void* handle,const int* data,int count,float rate,float clip,
+                            float* losses,float* norm) {
+    return guarded([&] {
+        static_cast<Decoder*>(handle)->update_group(data,count,rate,clip,losses,norm);
     });
 }
 API const char* lm_batch(void* handle,const int* input,int train,float* loss,float* last) {

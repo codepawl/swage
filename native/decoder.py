@@ -173,6 +173,9 @@ def _lib():
     if hasattr(lib, "lm_projection_ms"):
         lib.lm_projection_ms.argtypes = [p, p]
         lib.lm_projection_ms.restype = None
+    if hasattr(lib, "lm_group_v1"):
+        lib.lm_group_v1.argtypes = [p, p, i, f, f, p, p]
+        lib.lm_group_v1.restype = ct.c_char_p
     lib.lm_batch.argtypes = [p, p, i, p, p]
     for fn in (lib.lm_create_v7, lib.lm_tensor_v2, lib.lm_batch):
         fn.restype = ct.c_char_p
@@ -274,6 +277,8 @@ class Decoder:
         self._owner = threading.get_ident()
         self._ptr, self._lib = ct.c_void_p(), _lib()
         self.step = step
+        self.lr = lr
+        self.last_grad_norm = None
         self._loss = np.empty(self._rows, np.float32)
         start = perf_counter()
         vendor = self._lib.lm_has_vendor()
@@ -455,10 +460,7 @@ class Decoder:
         self._cache.save(self._winner, rows[:n.value].tolist())
         return selected.value
 
-    def run(self, tokens, targets, *, train=True, last_logits=False, score_slice=None, trace=False):
-        """A traced update runs eagerly and returns (loss, CUDA milliseconds by category)."""
-        if trace and (not train or last_logits or score_slice is not None):
-            raise ValueError("Trace one training step without logits")
+    def _batch(self, tokens, targets):
         x, y = np.asarray(tokens), np.asarray(targets)
         if (x.shape != self.dims[:2] or y.shape != x.shape or x.dtype.kind not in "iu"
                 or y.dtype.kind not in "iu" or x.min() < 0 or x.max() >= self._vocab
@@ -469,6 +471,38 @@ class Decoder:
             raise ValueError("Batch has no supervised tokens")
         buf = np.empty(2 * self._rows + 1, dtype=np.int32)
         buf[:self._rows], buf[self._rows:-1], buf[-1] = x.ravel(), y.ravel(), count
+        return buf, count
+
+    def update(self, batches, *, lr=None, max_grad_norm=0.):
+        """Take one AdamW step, weighting microbatches by their supervised token counts."""
+        rate = self.lr if lr is None else lr
+        if not (0 < rate <= np.finfo(np.float32).max and 0 <= max_grad_norm <= np.finfo(np.float32).max):
+            raise ValueError("Use a positive learning rate and a nonnegative clipping limit")
+        if not hasattr(self._lib, "lm_group_v1"):
+            raise RuntimeError("Rebuild with native/build.ps1 to use grouped updates")
+        inputs = [self._batch(tokens, targets) for tokens, targets in batches]
+        total = sum(count for _, count in inputs)
+        if not 0 < total < 2**31:
+            raise ValueError("Supply between 1 and 2147483647 supervised tokens")
+        packed = np.stack([data for data, _ in inputs])
+        packed[:, -1] = total
+        losses = np.empty((len(inputs), self._rows), np.float32)
+        norm = ct.c_float()
+        try:
+            _check(self._lib.lm_group_v1(self._handle(), packed.ctypes.data, len(inputs), rate,
+                                         max_grad_norm, losses.ctypes.data, ct.byref(norm)))
+        except RuntimeError:
+            self.close()
+            raise
+        self.last_grad_norm = norm.value if max_grad_norm else None
+        self.step += 1
+        return float(losses.sum(dtype=np.float64) / total)
+
+    def run(self, tokens, targets, *, train=True, last_logits=False, score_slice=None, trace=False):
+        """A traced update runs eagerly and returns (loss, CUDA milliseconds by category)."""
+        if trace and (not train or last_logits or score_slice is not None):
+            raise ValueError("Trace one training step without logits")
+        buf, count = self._batch(tokens, targets)
         if score_slice is not None:
             start, width = score_slice
             if (train or last_logits or type(start) is not int or type(width) is not int

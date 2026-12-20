@@ -3,6 +3,7 @@ import argparse
 import json
 import math
 from pathlib import Path
+from itertools import islice
 import shutil
 from time import perf_counter
 
@@ -68,8 +69,46 @@ def epoch(model, rows, order, train):
     return total / count
 
 
-def checkpoint(path, engine, signature, history):
+def rate_at(args, step):
+    """Linear warmup followed by optional linear decay to a tenth of the peak."""
+    if step <= args.warmup_steps:
+        return args.lr * step / args.warmup_steps
+    if args.decay_steps:
+        fraction = min(1., (step - args.warmup_steps) / args.decay_steps)
+        return args.lr * (1. - .9 * fraction)
+    return args.lr
+
+
+def train_epoch(engine, rows, order, args, progress, save):
+    position = progress["position"]
+    loss_sum = progress["loss_sum"]
+    labelled = progress["labelled"]
+    iterator = batches(rows, args.batch, args.length, order[position:])
+    while group := list(islice(iterator, args.accumulate_steps)):
+        count = sum(int(np.count_nonzero(labels != -100)) for _, labels in group)
+        rate = rate_at(args, engine.step + 1)
+        if args.accumulate_steps == 1 and not args.max_grad_norm and rate == args.lr:
+            loss = engine.run(*group[0])
+        else:
+            loss = engine.update(group, lr=rate, max_grad_norm=args.max_grad_norm)
+        labelled += count
+        loss_sum += count * loss
+        position = min(len(rows), position + len(group)*args.batch)
+        if position < len(rows):
+            stopping = engine.step == args.stop_after
+            if stopping or (args.checkpoint_every and engine.step % args.checkpoint_every == 0):
+                save(dict(position=position, loss_sum=loss_sum, labelled=labelled))
+                print(json.dumps(dict(step=engine.step, epoch_rows=position, labelled_tokens=labelled,
+                                      lr=rate, grad_norm=engine.last_grad_norm, stopped=stopping)), flush=True)
+            if stopping:
+                return None
+    return loss_sum / labelled
+
+
+def checkpoint(path, engine, signature, history, progress=None):
     meta = {"signature": signature, "step": str(engine.step), "history": json.dumps(history)}
+    if progress is not None:
+        meta["progress"] = json.dumps(progress, allow_nan=False)
     state = {name: engine.read(name) for name in engine.names}
     state["adam.m"] = engine.read(-1)
     state["adam.v"] = engine.read(-2)
@@ -87,6 +126,9 @@ def restore(path, engine):
 
 
 def fit(a):
+    if (a.accumulate_steps < 1 or min(a.warmup_steps, a.decay_steps, a.checkpoint_every, a.stop_after) < 0
+            or not math.isfinite(a.max_grad_norm) or a.max_grad_norm < 0):
+        raise ValueError("Use positive accumulation and nonnegative finite optimizer controls")
     if a.host_embeddings and not a.nf4:
         raise ValueError("--host-embeddings requires --nf4")
     if a.nf4_cache is not None and not a.nf4:
@@ -137,9 +179,14 @@ def fit(a):
     # Host and GPU keep identical precision, so either can resume the other.
     if a.activation_storage == "bf16":
         sig["activation_storage"] = "bf16"
+    if a.accumulate_steps != 1 or a.max_grad_norm or a.warmup_steps or a.decay_steps:
+        sig.update(accumulate_steps=a.accumulate_steps, max_grad_norm=a.max_grad_norm,
+                   warmup_steps=a.warmup_steps, decay_steps=a.decay_steps)
     signature = json.dumps(sig, sort_keys=True)
     path = a.output / "last.safetensors"
     step, history = 0, []
+    fresh = dict(position=0, loss_sum=0., labelled=0)
+    progress = fresh
     if a.resume:
         with safe_open(path, framework="numpy") as f:
             meta = f.metadata()
@@ -155,6 +202,18 @@ def fit(a):
             if json.dumps(saved, sort_keys=True) != signature:
                 raise ValueError("Inputs or settings changed since checkpoint")
             step, history = int(meta["step"]), json.loads(meta["history"])
+            if a.stop_after and a.stop_after <= step:
+                raise ValueError("Increase --stop-after beyond the saved optimizer step")
+            if "progress" in meta:
+                progress = json.loads(meta["progress"])
+                position = progress["position"]
+                group_rows = a.batch * a.accumulate_steps
+                completed = history[-1]["step"] if history else 0
+                if (type(position) is not int or not 0 < position < len(train) or position % group_rows
+                        or completed + position // group_rows != step
+                        or type(progress["labelled"]) is not int or not 0 < progress["labelled"] <= position*a.length
+                        or not math.isfinite(progress["loss_sum"])):
+                    raise ValueError("Invalid checkpoint progress. Resume a complete saved update.")
             if a.epochs <= len(history):
                 raise ValueError("Increase total epochs to resume")
     else:
@@ -182,7 +241,11 @@ def fit(a):
         best = min((r["valid_loss"] for r in history), default=math.inf)
         for i in range(len(history) + 1, a.epochs + 1):
             order = np.random.default_rng([a.seed, i]).permutation(len(train))
-            loss = epoch(engine, train, order, True)
+            loss = train_epoch(engine, train, order, a, progress,
+                               lambda current: checkpoint(path, engine, signature, history, current))
+            if loss is None:
+                return
+            progress = fresh
             val = epoch(engine, valid, range(len(valid)), False)
             if val < best:
                 engine.export(a.output / "best", cfg, a.base_id or a.base.name)
@@ -190,6 +253,9 @@ def fit(a):
                     shutil.copyfile(a.base / "tokenizer.json", a.output / "best/tokenizer.json")
                 best = val
             row = dict(epoch=i, step=engine.step, train_loss=loss, valid_loss=val, best_loss=best)
+            if "accumulate_steps" in sig:
+                row.update(lr=rate_at(a, engine.step), grad_norm=engine.last_grad_norm,
+                           accumulate_steps=a.accumulate_steps)
             if a.nf4:
                 row.update(nf4=True, nf4_count=engine.nf4_count, host_embeddings=a.host_embeddings)
                 if a.experimental_gate:
@@ -205,6 +271,8 @@ def fit(a):
             tmp.write_text(json.dumps(history, indent=2), encoding="utf8")
             tmp.replace(a.output / "metrics.json")
             print(json.dumps(row), flush=True)
+            if engine.step == a.stop_after:
+                return
 
 
 def parser():
@@ -236,6 +304,12 @@ def parser():
     p.add_argument("--checkpoint-blocks", action="store_true",
                    help="Recompute each block during backward to save activation memory")
     p.add_argument("--no-graph", action="store_true")
+    p.add_argument("--accumulate-steps", type=int, default=1, help="Microbatches per optimizer update")
+    p.add_argument("--max-grad-norm", type=float, default=0., help="Clip the global gradient norm after accumulation")
+    p.add_argument("--warmup-steps", type=int, default=0, help="Increase learning rate over these optimizer steps")
+    p.add_argument("--decay-steps", type=int, default=0, help="After warmup, decay linearly to 10 percent of peak")
+    p.add_argument("--checkpoint-every", type=int, default=0, help="Save progress every N optimizer updates")
+    p.add_argument("--stop-after", type=int, default=0, help="Save and stop at this absolute optimizer step")
     p.add_argument("--epochs", type=int, default=1)
     p.add_argument("--length", type=int, default=64)
     p.add_argument("--batch", type=int, default=1)
