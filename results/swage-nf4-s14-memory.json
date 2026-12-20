@@ -1,0 +1,446 @@
+{
+  "revision": "92fe160",
+  "qwen14_revision": "97e1e76335b7017d8f67c08a19d103c0504298c9",
+  "configs": [
+    {
+      "model": "Qwen2.5-7B",
+      "length": 128,
+      "host_embeddings": false,
+      "assumptions": "NF4-64 Q/V LoRA, BF16 block checkpoints, default attention workspace",
+      "components_bytes": {
+        "nf4": 3670474752,
+        "tables": 2179989504,
+        "optimizer_and_adapters": 20185088,
+        "expanded": 271581184,
+        "checkpoints": 25690112,
+        "workspaces": 32243712,
+        "output": 116785152
+      },
+      "estimated_bytes": 6316949504,
+      "reserve_mib": 512,
+      "budget_bytes": 6853820416,
+      "host_embedding_bytes": 0,
+      "cache_file_bytes": 3670474832,
+      "trainable": 1261568,
+      "excludes": [
+        "allocator rounding",
+        "CUDA context",
+        "kernel probes",
+        "other applications"
+      ]
+    },
+    {
+      "model": "Qwen2.5-7B",
+      "length": 128,
+      "host_embeddings": true,
+      "assumptions": "NF4-64 Q/V LoRA, BF16 block checkpoints, default attention workspace",
+      "components_bytes": {
+        "nf4": 3670474752,
+        "tables": 1089994752,
+        "optimizer_and_adapters": 20185088,
+        "expanded": 271581184,
+        "checkpoints": 25690112,
+        "workspaces": 32243712,
+        "output": 116785152
+      },
+      "estimated_bytes": 5226954752,
+      "reserve_mib": 512,
+      "budget_bytes": 5763825664,
+      "host_embedding_bytes": 1090912256,
+      "cache_file_bytes": 3670474832,
+      "trainable": 1261568,
+      "excludes": [
+        "allocator rounding",
+        "CUDA context",
+        "kernel probes",
+        "other applications"
+      ]
+    },
+    {
+      "model": "Qwen2.5-7B",
+      "length": 2048,
+      "host_embeddings": false,
+      "assumptions": "NF4-64 Q/V LoRA, BF16 block checkpoints, default attention workspace",
+      "components_bytes": {
+        "nf4": 3670474752,
+        "tables": 2179989504,
+        "optimizer_and_adapters": 20185088,
+        "expanded": 271581184,
+        "checkpoints": 411041792,
+        "workspaces": 515899392,
+        "output": 15288320
+      },
+      "estimated_bytes": 7084460032,
+      "reserve_mib": 512,
+      "budget_bytes": 7621330944,
+      "host_embedding_bytes": 0,
+      "cache_file_bytes": 3670474832,
+      "trainable": 1261568,
+      "excludes": [
+        "allocator rounding",
+        "CUDA context",
+        "kernel probes",
+        "other applications"
+      ],
+      "source": "swage-nf4-s9-long-2048.json",
+      "measured_bytes": 7252951040
+    },
+    {
+      "model": "Qwen2.5-7B",
+      "length": 2048,
+      "host_embeddings": true,
+      "assumptions": "NF4-64 Q/V LoRA, BF16 block checkpoints, default attention workspace",
+      "components_bytes": {
+        "nf4": 3670474752,
+        "tables": 1089994752,
+        "optimizer_and_adapters": 20185088,
+        "expanded": 271581184,
+        "checkpoints": 411041792,
+        "workspaces": 515899392,
+        "output": 15288320
+      },
+      "estimated_bytes": 5994465280,
+      "reserve_mib": 512,
+      "budget_bytes": 6531336192,
+      "host_embedding_bytes": 1104674816,
+      "cache_file_bytes": 3670474832,
+      "trainable": 1261568,
+      "excludes": [
+        "allocator rounding",
+        "CUDA context",
+        "kernel probes",
+        "other applications"
+      ]
+    },
+    {
+      "model": "Qwen2.5-7B",
+      "length": 4096,
+      "host_embeddings": false,
+      "assumptions": "NF4-64 Q/V LoRA, BF16 block checkpoints, default attention workspace",
+      "components_bytes": {
+        "nf4": 3670474752,
+        "tables": 2179989504,
+        "optimizer_and_adapters": 20185088,
+        "expanded": 271581184,
+        "checkpoints": 822083584,
+        "workspaces": 1031798784,
+        "output": 29968384
+      },
+      "estimated_bytes": 8026081280,
+      "reserve_mib": 512,
+      "budget_bytes": 8562952192,
+      "host_embedding_bytes": 0,
+      "cache_file_bytes": 3670474832,
+      "trainable": 1261568,
+      "excludes": [
+        "allocator rounding",
+        "CUDA context",
+        "kernel probes",
+        "other applications"
+      ],
+      "source": "swage-nf4-s9-auto-4096.json",
+      "measured_bytes": 8205066240
+    },
+    {
+      "model": "Qwen2.5-7B",
+      "length": 4096,
+      "host_embeddings": true,
+      "assumptions": "NF4-64 Q/V LoRA, BF16 block checkpoints, default attention workspace",
+      "components_bytes": {
+        "nf4": 3670474752,
+        "tables": 1089994752,
+        "optimizer_and_adapters": 20185088,
+        "expanded": 271581184,
+        "checkpoints": 822083584,
+        "workspaces": 1031798784,
+        "output": 29968384
+      },
+      "estimated_bytes": 6936086528,
+      "reserve_mib": 512,
+      "budget_bytes": 7472957440,
+      "host_embedding_bytes": 1119354880,
+      "cache_file_bytes": 3670474832,
+      "trainable": 1261568,
+      "excludes": [
+        "allocator rounding",
+        "CUDA context",
+        "kernel probes",
+        "other applications"
+      ]
+    },
+    {
+      "model": "Qwen2.5-7B",
+      "length": 8192,
+      "host_embeddings": false,
+      "assumptions": "NF4-64 Q/V LoRA, BF16 block checkpoints, default attention workspace",
+      "components_bytes": {
+        "nf4": 3670474752,
+        "tables": 2179989504,
+        "optimizer_and_adapters": 20185088,
+        "expanded": 271581184,
+        "checkpoints": 1644167168,
+        "workspaces": 2063597568,
+        "output": 59328512
+      },
+      "estimated_bytes": 9909323776,
+      "reserve_mib": 512,
+      "budget_bytes": 10446194688,
+      "host_embedding_bytes": 0,
+      "cache_file_bytes": 3670474832,
+      "trainable": 1261568,
+      "excludes": [
+        "allocator rounding",
+        "CUDA context",
+        "kernel probes",
+        "other applications"
+      ],
+      "source": "swage-nf4-s9-shared-8192.json",
+      "measured_bytes": 10098806784
+    },
+    {
+      "model": "Qwen2.5-7B",
+      "length": 8192,
+      "host_embeddings": true,
+      "assumptions": "NF4-64 Q/V LoRA, BF16 block checkpoints, default attention workspace",
+      "components_bytes": {
+        "nf4": 3670474752,
+        "tables": 1089994752,
+        "optimizer_and_adapters": 20185088,
+        "expanded": 271581184,
+        "checkpoints": 1644167168,
+        "workspaces": 2063597568,
+        "output": 59328512
+      },
+      "estimated_bytes": 8819329024,
+      "reserve_mib": 512,
+      "budget_bytes": 9356199936,
+      "host_embedding_bytes": 1148715008,
+      "cache_file_bytes": 3670474832,
+      "trainable": 1261568,
+      "excludes": [
+        "allocator rounding",
+        "CUDA context",
+        "kernel probes",
+        "other applications"
+      ],
+      "source": "swage-nf4-s9-host-8192.json",
+      "measured_bytes": 9008279552
+    },
+    {
+      "model": "Qwen2.5-14B",
+      "length": 128,
+      "host_embeddings": false,
+      "assumptions": "NF4-64 Q/V LoRA, BF16 block checkpoints, default attention workspace",
+      "components_bytes": {
+        "nf4": 7431782400,
+        "tables": 3114270720,
+        "optimizer_and_adapters": 50331648,
+        "expanded": 283115520,
+        "checkpoints": 62914560,
+        "workspaces": 32505856,
+        "output": 116785152
+      },
+      "estimated_bytes": 11091705856,
+      "reserve_mib": 512,
+      "budget_bytes": 11628576768,
+      "host_embedding_bytes": 0,
+      "cache_file_bytes": 7431782480,
+      "trainable": 3145728,
+      "excludes": [
+        "allocator rounding",
+        "CUDA context",
+        "kernel probes",
+        "other applications"
+      ]
+    },
+    {
+      "model": "Qwen2.5-14B",
+      "length": 128,
+      "host_embeddings": true,
+      "assumptions": "NF4-64 Q/V LoRA, BF16 block checkpoints, default attention workspace",
+      "components_bytes": {
+        "nf4": 7431782400,
+        "tables": 1557135360,
+        "optimizer_and_adapters": 50331648,
+        "expanded": 283115520,
+        "checkpoints": 62914560,
+        "workspaces": 32505856,
+        "output": 116785152
+      },
+      "estimated_bytes": 9534570496,
+      "reserve_mib": 512,
+      "budget_bytes": 10071441408,
+      "host_embedding_bytes": 1558446080,
+      "cache_file_bytes": 7431782480,
+      "trainable": 3145728,
+      "excludes": [
+        "allocator rounding",
+        "CUDA context",
+        "kernel probes",
+        "other applications"
+      ]
+    },
+    {
+      "model": "Qwen2.5-14B",
+      "length": 2048,
+      "host_embeddings": false,
+      "assumptions": "NF4-64 Q/V LoRA, BF16 block checkpoints, default attention workspace",
+      "components_bytes": {
+        "nf4": 7431782400,
+        "tables": 3114270720,
+        "optimizer_and_adapters": 50331648,
+        "expanded": 283115520,
+        "checkpoints": 1006632960,
+        "workspaces": 520093696,
+        "output": 21579776
+      },
+      "estimated_bytes": 12427806720,
+      "reserve_mib": 512,
+      "budget_bytes": 12964677632,
+      "host_embedding_bytes": 0,
+      "cache_file_bytes": 7431782480,
+      "trainable": 3145728,
+      "excludes": [
+        "allocator rounding",
+        "CUDA context",
+        "kernel probes",
+        "other applications"
+      ]
+    },
+    {
+      "model": "Qwen2.5-14B",
+      "length": 2048,
+      "host_embeddings": true,
+      "assumptions": "NF4-64 Q/V LoRA, BF16 block checkpoints, default attention workspace",
+      "components_bytes": {
+        "nf4": 7431782400,
+        "tables": 1557135360,
+        "optimizer_and_adapters": 50331648,
+        "expanded": 283115520,
+        "checkpoints": 1006632960,
+        "workspaces": 520093696,
+        "output": 21579776
+      },
+      "estimated_bytes": 10870671360,
+      "reserve_mib": 512,
+      "budget_bytes": 11407542272,
+      "host_embedding_bytes": 1578106880,
+      "cache_file_bytes": 7431782480,
+      "trainable": 3145728,
+      "excludes": [
+        "allocator rounding",
+        "CUDA context",
+        "kernel probes",
+        "other applications"
+      ]
+    },
+    {
+      "model": "Qwen2.5-14B",
+      "length": 4096,
+      "host_embeddings": false,
+      "assumptions": "NF4-64 Q/V LoRA, BF16 block checkpoints, default attention workspace",
+      "components_bytes": {
+        "nf4": 7431782400,
+        "tables": 3114270720,
+        "optimizer_and_adapters": 50331648,
+        "expanded": 283115520,
+        "checkpoints": 2013265920,
+        "workspaces": 1040187392,
+        "output": 42551296
+      },
+      "estimated_bytes": 13975504896,
+      "reserve_mib": 512,
+      "budget_bytes": 14512375808,
+      "host_embedding_bytes": 0,
+      "cache_file_bytes": 7431782480,
+      "trainable": 3145728,
+      "excludes": [
+        "allocator rounding",
+        "CUDA context",
+        "kernel probes",
+        "other applications"
+      ]
+    },
+    {
+      "model": "Qwen2.5-14B",
+      "length": 4096,
+      "host_embeddings": true,
+      "assumptions": "NF4-64 Q/V LoRA, BF16 block checkpoints, default attention workspace",
+      "components_bytes": {
+        "nf4": 7431782400,
+        "tables": 1557135360,
+        "optimizer_and_adapters": 50331648,
+        "expanded": 283115520,
+        "checkpoints": 2013265920,
+        "workspaces": 1040187392,
+        "output": 42551296
+      },
+      "estimated_bytes": 12418369536,
+      "reserve_mib": 512,
+      "budget_bytes": 12955240448,
+      "host_embedding_bytes": 1599078400,
+      "cache_file_bytes": 7431782480,
+      "trainable": 3145728,
+      "excludes": [
+        "allocator rounding",
+        "CUDA context",
+        "kernel probes",
+        "other applications"
+      ]
+    },
+    {
+      "model": "Qwen2.5-14B",
+      "length": 8192,
+      "host_embeddings": false,
+      "assumptions": "NF4-64 Q/V LoRA, BF16 block checkpoints, default attention workspace",
+      "components_bytes": {
+        "nf4": 7431782400,
+        "tables": 3114270720,
+        "optimizer_and_adapters": 50331648,
+        "expanded": 283115520,
+        "checkpoints": 4026531840,
+        "workspaces": 2080374784,
+        "output": 84494336
+      },
+      "estimated_bytes": 17070901248,
+      "reserve_mib": 512,
+      "budget_bytes": 17607772160,
+      "host_embedding_bytes": 0,
+      "cache_file_bytes": 7431782480,
+      "trainable": 3145728,
+      "excludes": [
+        "allocator rounding",
+        "CUDA context",
+        "kernel probes",
+        "other applications"
+      ]
+    },
+    {
+      "model": "Qwen2.5-14B",
+      "length": 8192,
+      "host_embeddings": true,
+      "assumptions": "NF4-64 Q/V LoRA, BF16 block checkpoints, default attention workspace",
+      "components_bytes": {
+        "nf4": 7431782400,
+        "tables": 1557135360,
+        "optimizer_and_adapters": 50331648,
+        "expanded": 283115520,
+        "checkpoints": 4026531840,
+        "workspaces": 2080374784,
+        "output": 84494336
+      },
+      "estimated_bytes": 15513765888,
+      "reserve_mib": 512,
+      "budget_bytes": 16050636800,
+      "host_embedding_bytes": 1641021440,
+      "cache_file_bytes": 7431782480,
+      "trainable": 3145728,
+      "excludes": [
+        "allocator rounding",
+        "CUDA context",
+        "kernel probes",
+        "other applications"
+      ]
+    }
+  ]
+}

@@ -2,6 +2,46 @@
 
 Measured on 2026-12-19 and 2026-12-20 on one Windows desktop with an RTX 3060. These measurements cover language model updates, native classifier epochs and low-level training loops. They exclude inference and distributed training.
 
+## Startup and replay
+
+We ran Qwen2.5-7B on the same RTX 3060 with 1,024 distinct Vietnamese UIT-VSFC prompts. Each of 256 updates used four 48-position prompts. Each prompt supervised one sentiment digit. The [23-run breakdown](results/swage-nf4-s10-summary.json) includes all short trials, cache misses and slow updates. We checked the source, initial adapter and batch hashes across engines.
+
+| Training configuration | Ready (s) | Updates (s) | P95 (ms) | Total (s) | Peak GiB | Labels/s | Validation macro-F1 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [swage, direct](results/swage-nf4-s10-real-direct-1.json) | 15.00 | 122.46 | 534 | 186.09 | 6.974 | 8.36 | 0.6221 |
+| [swage, cached NF4](results/swage-nf4-s10-real-cached-1.json) | 8.34 | 124.95 | 539 | 179.64 | 6.976 | 8.20 | 0.6221 |
+| [swage, cached NF4 and CUDA Graphs](results/swage-nf4-s10-real-graph-1.json) | 8.92 | 108.47 | 448 | 158.40 | 6.978 | 9.44 | 0.6221 |
+| [PyTorch and PEFT](results/swage-nf4-s10-real-torch-1.json) | 48.54 | 134.86 | 577 | 233.44 | 7.333 | 7.59 | 0.6245 |
+| [Unsloth](results/swage-nf4-s10-real-unsloth-1.json) | 43.08 | 105.98 | 414 | 190.99 | 6.864 | 9.66 | 0.6272 |
+
+Ready includes source hashing and worker setup. Total includes hashing, worker startup, updates and three validation passes on the same 256 prompts. GPU queue time is excluded. P95 uses the nearest rank over all updates. Peak memory is sampled dedicated GPU memory for the process. Labels/s divides the supervised token count by total update time.
+
+swage finished first with a populated NF4 cache and CUDA Graphs. Unsloth spent less time on updates and used less VRAM. All three swage runs produced identical training losses at every step. Across engines the neutral class had zero F1 on ten neutral validation prompts. One run per configuration cannot establish a ranking or measure conversational quality.
+
+Four trials with [parallel shard verification](https://github.com/codepawl/swage/commit/72ed487) cut median hashing time from 8.70 to 3.16 seconds against [the baseline](https://github.com/codepawl/swage/commit/810eb57). With [packed NF4](https://github.com/codepawl/swage/commit/1262818), the [first write](results/swage-nf4-s10-packed-1.json) took 27.18 seconds to reach ready, including kernel selection. Three automatic cache hits had a median of 9.06 seconds. The automatic selector chose native attention for these runs.
+
+With cuDNN pinned, median setup across three 12-step trials went from 17.37 to 7.35 seconds. The first direct run also had a kernel cache miss. A [slow cache hit](results/swage-nf4-s10-cached3-1.json) included five steps with overlapping GPU activity. We kept it in the median. Disk caching stays opt-in.
+
+To repeat the supervised comparison, use the [benchmark commands](native/LLM.md#native-4-bit-qlora) with `--steps 256 --batch 4 --length 48 --validation-size 256`. Build with `-Vendor` and set `--backend cudnn` for swage. Add `--nf4-cache cache/private` on a repeat run, then add `--graph`. The standard wheel has native attention only.
+
+The scripts and tests are in [92fe160](https://github.com/codepawl/swage/tree/92fe160). For the [Qwen3 run](native/LLM.md#evaluate-held-out-prompts), use [the 1.7B base](https://huggingface.co/Qwen/Qwen3-1.7B/tree/70d244cc86ccca08cf5af4e1e306ecf908b1ad5e) with its tokenizer config and both original shards. Use the default attention setting for each engine.
+
+## Qwen3 and 14B
+
+The [Qwen3-1.7B check](results/swage-nf4-s14-parity.json) matched the Transformers tokenizer and top prediction on one Vietnamese prompt. Relative L2 error was 0.00000183 for pretrained FP32 logits and 0.00000067 for full gradients on a tiny two-layer configuration. The [Windows installation check](results/swage-nf4-s13-install.json) stopped after one accumulated update, resumed through step three and reloaded the exported adapter with identical validation loss.
+
+The [held-out comparison](results/swage-nf4-s12-q3-summary.json) used 128 train, 32 validation and 32 separate test prompts. With `--steps 32 --validation-size 32 --test-size 32 --select-by macro_f1`, each engine selected step 32. Warm throughput divides 192 padded positions by the median update time after four warmup steps. Only four positions per update carried labels.
+
+| Qwen3-1.7B | Warm positions/s | Peak GiB | Test macro-F1 |
+| --- | ---: | ---: | ---: |
+| [swage](results/swage-nf4-s12-q3-swage.json) | 1562.4 | 2.284 | 0.4451 |
+| [PyTorch and PEFT](results/swage-nf4-s12-q3-torch.json) | 601.3 | 2.628 | 0.4851 |
+| [Unsloth](results/swage-nf4-s12-q3-unsloth.json) | 1432.7 | 2.497 | 0.4851 |
+
+swage ran faster in this short check and scored lower on test prompts. Only two test prompts were neutral. Repeat across seeds and a larger held-out split before drawing conclusions.
+
+We checked the [VRAM planner](results/swage-nf4-s14-memory.json) against four earlier 7B trials at 2K, 4K and 8K. The estimate before adding a reserve fell 0.16 to 0.18 GiB below peak process memory. It budgets 512 MiB extra by default. Other applications, allocator rounding and kernel probes can change the peak.
+
 ## Long context on a 12 GB RTX 3060
 
 We tested Qwen2.5-7B on Windows with NF4 weights, rank 4 Q and V adapters, BF16 compute, checkpointing and one sequence per step. Each row links to its raw file. The [comparison](results/swage-nf4-s9-summary.json) checks hashes for the local model, initial adapter and input batches. The control used [488e328](https://github.com/codepawl/swage/tree/488e328e55c705d272296af97cc09935b142dada).

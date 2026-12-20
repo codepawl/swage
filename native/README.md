@@ -10,6 +10,8 @@ The Python interface uses NumPy for host data, validation, export and checkpoint
 
 The [4-bit QLoRA guide](LLM.md#native-4-bit-qlora) covers training from a local BF16 checkpoint, resuming a run and inspecting the memory used by NF4 weights. [Compare 7B results](../SWAGE-BENCH.md#native-4-bit-qlora) for Swage, PyTorch and Unsloth.
 
+To install the standalone language model trainer with pip or uv, follow [Install swage-cuda](LLM.md#install-swage-cuda). Run `swage-cuda doctor` to check the GPU with one update. The classifier scripts and optional vendor kernels still use a source checkout.
+
 ## Build
 
 We tested Windows x64, Visual Studio 2026 C++ tools, CUDA Toolkit 13.5, Python 3.13 and an RTX 3060. Other systems are unverified. Run these commands from the repository root in PowerShell. The build targets `sm_86` by default.

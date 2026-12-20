@@ -8,10 +8,10 @@ swage native runs training in C++ and CUDA without PyTorch. On a 12 GB RTX 3060,
 
 | Choose | How to start | What you can train |
 | --- | --- | --- |
-| [swage native](native/README.md) | [Build from source](native/LLM.md#requirements) on Windows with an NVIDIA GPU | Llama and Qwen2 with full training, [LoRA and 4-bit QLoRA](native/LLM.md#native-4-bit-qlora). Also supports dense classifiers. |
+| [swage native](native/README.md) | [Install with uv or pip](native/LLM.md#install-swage-cuda) on Windows with an NVIDIA GPU | Llama, Qwen2 and [Qwen3-1.7B](SWAGE-BENCH.md#qwen3-and-14b) with full training, [LoRA and 4-bit QLoRA](native/LLM.md#native-4-bit-qlora). Also supports dense classifiers. |
 | swage with PyTorch | [Install the wheel](#install-in-a-project) or [run the CPU demo](#quick-start) | [CSV classifiers](#train-on-csv-data), [language models with LoRA](#lora-and-language-models) and [custom models](#python-api). |
 
-swage saves metrics and checkpoints for each run. Resume from the last completed epoch or export the weights with the lowest validation loss.
+swage saves metrics and checkpoints for each run. The native trainer can [stop and resume inside an epoch](native/LLM.md#stop-and-resume-inside-an-epoch). It also exports the weights with the lowest validation loss.
 
 [Compare swage, PyTorch and Unsloth](SWAGE-BENCH.md#repeated-qlora-trials-and-fused-nf4-products) | [Choose an attention backend](native/LLM.md#automatic-attention-selection) | [Long-context memory](SWAGE-BENCH.md#activation-memory)
 

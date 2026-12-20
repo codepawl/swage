@@ -1,0 +1,50 @@
+{
+  "torch": "2.11.0+cu128",
+  "transformers": "5.18.0",
+  "tiny": {
+    "loss_error": 2.9802322387695312e-08,
+    "logits": {
+      "relative_l2": 4.487814351250563e-07,
+      "max_abs": 5.960464477539062e-07,
+      "limit": 2e-05
+    },
+    "model.layers.0.self_attn.q_norm.weight": {
+      "relative_l2": 1.0632619478201377e-06,
+      "max_abs": 1.0710209608078003e-08,
+      "limit": 0.0001
+    },
+    "model.layers.0.self_attn.k_norm.weight": {
+      "relative_l2": 1.1450906640675385e-06,
+      "max_abs": 1.1175870895385742e-08,
+      "limit": 0.0001
+    },
+    "model.layers.1.self_attn.q_norm.weight": {
+      "relative_l2": 8.630212278148974e-07,
+      "max_abs": 5.1513779908418655e-09,
+      "limit": 0.0001
+    },
+    "model.layers.1.self_attn.k_norm.weight": {
+      "relative_l2": 9.410072721038887e-07,
+      "max_abs": 6.868503987789154e-09,
+      "limit": 0.0001
+    },
+    "gradient": {
+      "relative_l2": 6.742564551132091e-07,
+      "max_abs": 2.8111389838159084e-07,
+      "limit": 0.0001
+    }
+  },
+  "pretrained": {
+    "relative_l2": 1.8283230929228012e-06,
+    "max_abs": 2.384185791015625e-05,
+    "limit": 0.001,
+    "tokenizer_match": true,
+    "top_token": 128521,
+    "length": 7
+  },
+  "model": "Qwen3-1.7B",
+  "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+  "test": "native/check_qwen3.py",
+  "comparison": "FP32 native CUDA and Transformers eager CPU",
+  "discarded": "One earlier prompt was misencoded and omitted the tokenizer comparison. Repeated with a verified UTF-8 prompt and AutoTokenizer assertion."
+}

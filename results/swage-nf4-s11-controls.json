@@ -1,0 +1,32 @@
+{
+  "training_commit": "e314a4d",
+  "revision": "92fe160",
+  "platform": "Windows RTX 3060",
+  "torch_present": false,
+  "checks": [
+    {
+      "stage": "training controls",
+      "tests": 45,
+      "failed": 0
+    },
+    {
+      "stage": "Qwen3 and packaging",
+      "tests": 50,
+      "failed": 0
+    },
+    {
+      "stage": "expanded CPU reporting suite",
+      "tests": 9,
+      "failed": 0,
+      "added_tests": 2
+    }
+  ],
+  "test_group": {
+    "source": "native/test_group.py",
+    "combined_batch_atol": 2e-05,
+    "combined_batch_rtol": 0.0002,
+    "optimizer_replay": "exact adapter weights, AdamW moments, epoch losses, schedule and step count",
+    "clipping": "clip after accumulation"
+  },
+  "test_report": "native/test_report_nf4.py"
+}

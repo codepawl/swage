@@ -8,10 +8,10 @@ swage native dùng C++ và CUDA để huấn luyện mà không cần PyTorch. T
 
 | Phiên bản | Cách bắt đầu | Mô hình hỗ trợ |
 | --- | --- | --- |
-| [swage native](native/README.md) | [Biên dịch từ mã nguồn](native/LLM.md#requirements) trên Windows với GPU NVIDIA | Llama và Qwen2, cập nhật toàn bộ trọng số hoặc dùng [LoRA và QLoRA 4-bit](native/LLM.md#native-4-bit-qlora). Hỗ trợ cả mạng phân loại. |
+| [swage native](native/README.md) | [Cài bằng uv hoặc pip](native/LLM.md#install-swage-cuda) trên Windows với GPU NVIDIA | Llama, Qwen2 và [Qwen3-1.7B](SWAGE-BENCH.md#qwen3-and-14b), cập nhật toàn bộ trọng số hoặc dùng [LoRA và QLoRA 4-bit](native/LLM.md#native-4-bit-qlora). Hỗ trợ cả mạng phân loại. |
 | swage với PyTorch | [Cài gói wheel](#cài-trong-dự-án) hoặc [chạy thử trên CPU](#chạy-thử) | [Phân loại dữ liệu CSV](README.md#train-on-csv-data), [fine-tune mô hình ngôn ngữ với LoRA](README.md#lora-and-language-models) và [huấn luyện mô hình riêng](README.md#python-api). |
 
-swage lưu số liệu và checkpoint riêng cho từng lần chạy. Bạn có thể tiếp tục từ epoch vừa hoàn thành hoặc xuất bộ trọng số có loss thấp nhất trên tập kiểm định.
+swage lưu số liệu và checkpoint riêng cho từng lần chạy. Bản native cho phép [dừng và tiếp tục giữa epoch](native/LLM.md#stop-and-resume-inside-an-epoch), đồng thời xuất bộ trọng số có loss thấp nhất trên tập kiểm định.
 
 [So sánh swage, PyTorch và Unsloth](SWAGE-BENCH.md#repeated-qlora-trials-and-fused-nf4-products) | [Chọn backend attention](native/LLM.md#automatic-attention-selection) | [Bộ nhớ khi dùng ngữ cảnh dài](SWAGE-BENCH.md#activation-memory)
 

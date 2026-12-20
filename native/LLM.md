@@ -12,9 +12,55 @@ The source preview targets a single NVIDIA GPU. We tested Windows x64, CUDA Tool
 
 The decoder supports bias-free Llama models and Qwen2 models with Q, K and V biases, including the two Qwen2.5 checkpoints below. It accepts tied or separate output embeddings, standard split-half RoPE, RMSNorm, SiLU, grouped key/value heads and zero dropout. Use `model.safetensors` or a local `model.safetensors.index.json` with all its shards in the same directory.
 
+For [Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B/tree/70d244cc86ccca08cf5af4e1e306ecf908b1ad5e), the decoder applies per-head RMSNorm before rotary embeddings. An extra tied output head must match the input table byte for byte. Qwen3 variants where head width times attention heads differs from hidden size are unsupported.
+
 Sliding-window attention, scaled RoPE, Qwen3.5, GGUF, prequantized weights and distributed execution are outside this preview. The loader uses 64-bit offsets for frozen weights. Each tensor and the total trainable parameter count must fit in a signed 32-bit index. Use LoRA for the 3B models.
 
 By default, BF16 checkpoint tensors expand to FP32. Full training needs about 16 bytes per parameter for weights, gradients and optimizer moments, before activations and workspaces. Use [BF16 and FlashAttention](#bf16-and-flashattention) to reduce memory for LoRA. Start with short sequences.
+
+## Install swage-cuda
+
+Use Python 3.11 or later and a local CUDA Toolkit with nvcc and cuBLAS. On Windows, install the Visual Studio x64 C++ tools, Git and PowerShell 7. Run either installer inside your environment. Both compile the extension locally.
+
+```powershell
+$env:SWAGE_CUDA_ARCH = 'sm_86'
+uv pip install "git+https://github.com/codepawl/swage.git#subdirectory=native"
+```
+
+With pip, run `pip install "git+https://github.com/codepawl/swage.git#subdirectory=native"`. Choose the architecture for your GPU before installing. The default is `sm_86`. Set `CUDA_PATH` to the Toolkit on Windows.
+
+```powershell
+swage-cuda doctor
+swage-cuda plan data/Qwen2.5-7B --length 4096 --rank 4
+swage-cuda train --help
+```
+
+The doctor runs one NF4 optimizer update and prints JSON. Check that `step` is 1 and `torch_imported` is false.
+
+The planner only reads the local config. Its budget includes a 512 MiB reserve. Compare it with free GPU memory and leave room for other applications. The planner assumes BF16 block checkpoints. If the base has a separate output head, try `--host-embeddings` in both commands to trade GPU memory for RAM. Reduce the batch or length if the budget still exceeds free memory.
+
+The standard build includes native FlashAttention. For cuDNN and CUTLASS, use the [vendor build](#automatic-attention-selection) and run the scripts from the checkout. We tested the Windows wheel with CPython 3.13. The Linux build path is experimental and untested.
+
+### Stop and resume inside an epoch
+
+Use local JSONL files with one `{"text":"..."}` or `{"prompt":"...","completion":"..."}` per line. Prompt tokens do not contribute to loss. This example assumes enough training rows for more than ten updates.
+
+```powershell
+$runArgs = @('data/Qwen2.5-7B','data/train.jsonl','data/valid.jsonl','runs/first',
+  '--rank','4','--nf4','--length','512','--checkpoint-blocks','--activation-storage','bf16',
+  '--accumulate-steps','4','--max-grad-norm','1','--warmup-steps','5','--decay-steps','100',
+  '--checkpoint-every','10','--nf4-cache','cache/private','--base-id','Qwen/Qwen2.5-7B')
+swage-cuda train @runArgs --stop-after 10
+swage-cuda train @runArgs --resume
+```
+
+Each update divides the accumulated gradient by the number of supervised tokens, clips the global norm once and takes one AdamW step. The last group can be smaller. Warmup reaches the peak learning rate at the specified step. Optional linear decay ends at 10% of the peak. LoRA targets Q and V with alpha equal to rank and zero dropout.
+
+`--stop-after` counts absolute optimizer steps. A checkpoint stores the shuffled data position, optimizer moments, step and partial loss totals. The seed and epoch reproduce the order. Resume with matching inputs and settings. The run writes `last.safetensors`, a validation loss winner under `best/` and one row per completed epoch in `metrics.json`.
+
+`--nf4-cache` stores derived model weights. Use a private directory with enough space and keep the originals.
+
+The 7B cache needs about 3.42 GiB. Each run verifies the original files and checks the cache format, size, checksum and scales. An invalid cache triggers repacking. You can remove the cache between runs. The first write costs extra time. See [startup measurements](../SWAGE-BENCH.md#startup-and-replay).
 
 ## Run a first experiment
 
@@ -104,6 +150,12 @@ uv @uvArgs native/train_lm.py data/words @pairs data/scratch --scratch --epochs 
 ```
 
 For [SmolLM2-1.7B](https://huggingface.co/HuggingFaceTB/SmolLM2-1.7B/tree/effd688a12921b4cc83e3312b6feb579f70f9c71), use its own three files. We tested `--length 32 --batch 1 --rank 4 --lr 0.0001`. Full training at that size exceeds the test GPU's memory.
+
+## Evaluate held-out prompts
+
+For supervised runs, `compare_nf4.py` accepts `--seed` for prompt order and `--adapter-seed` for LoRA initialization. Defaults are 19 and 42. To score both the validation winner and final adapter, add `--test-size 256 --select-by macro_f1` to each engine and provide the [pinned test split](https://huggingface.co/datasets/ura-hcmut/UIT-VSFC/blob/c572aed01a811a1dbc68e9aed9f9e684980a10a2/UIT-VSFC_test.csv) as `test.csv`. The default selection metric is loss. Use a multiple of the batch size. The sampler removes repeated tokenized prompts across all splits.
+
+The benchmark keeps the best trained adapter in CPU memory, choosing the earlier step on a tie. It evaluates test prompts only after training and records both scores in JSON. Step zero is a baseline. Test scores never select a checkpoint. Extra copies and test inference count toward wall time. Use separate timing runs with identical options across engines.
 
 ## BF16 and FlashAttention
 
@@ -276,6 +328,7 @@ uv @fast python @bench results/local-unsloth.json --engine unsloth --base-revisi
 uv @uvArgs @bench results/local-swage.json --engine swage --base-revision $rev7
 uv run --no-project python native/report_nf4.py results/local-torch.json results/local-unsloth.json results/local-swage.json
 uv @control python native/check_nf4.py
+uv @control python native/check_qwen3.py --base data/Qwen3-1.7B
 uv @control python native/check_lm_export.py data/nf4-demo data/words/valid.jsonl --base $q7 --length 512 --batch 2
 ```
 

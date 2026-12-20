@@ -1,0 +1,267 @@
+{
+  "wheel": "swage_cuda-0.4.0a1-cp313-cp313-win_amd64.whl",
+  "sha256": "75bf49fe7f062cf50c6c8863ebfec1b3a089ab020650f0d319a7cadc547141fc",
+  "platform": "Windows x64 CPython 3.13 sm_86",
+  "installers": [
+    "uv pip",
+    "pip"
+  ],
+  "model": "Qwen3-1.7B",
+  "configuration": {
+    "nf4": true,
+    "rank": 4,
+    "length": 48,
+    "accumulate_steps": 2,
+    "max_grad_norm": 1,
+    "warmup_steps": 2,
+    "decay_steps": 3,
+    "checkpoint_blocks": true,
+    "activation_storage": "bf16"
+  },
+  "examples": {
+    "train": 5,
+    "validation": 1
+  },
+  "uv_doctor": {
+    "ok": true,
+    "architecture": "sm_86",
+    "runtime": 13050,
+    "driver": 13050,
+    "vendor_build": false,
+    "step": 1,
+    "loss": 3.5074772238731384,
+    "nf4_projections": 14,
+    "torch_imported": false
+  },
+  "pip_doctor": {
+    "ok": true,
+    "architecture": "sm_86",
+    "runtime": 13050,
+    "driver": 13050,
+    "vendor_build": false,
+    "step": 1,
+    "loss": 3.5074772238731384,
+    "nf4_projections": 14,
+    "torch_imported": false
+  },
+  "uv_until_stop": [
+    {
+      "attention": {
+        "selected": "native",
+        "candidates": {
+          "native": {
+            "ms": null,
+            "workspace_bytes": 0,
+            "version": null,
+            "relative_l2": 0.0,
+            "skipped": null
+          },
+          "cudnn": {
+            "ms": null,
+            "workspace_bytes": 0,
+            "version": null,
+            "relative_l2": null,
+            "skipped": "not built"
+          },
+          "cutlass": {
+            "ms": null,
+            "workspace_bytes": 0,
+            "version": null,
+            "relative_l2": null,
+            "skipped": "not built"
+          }
+        },
+        "workspace_mib": 256
+      },
+      "setup_s": 0.1634673999997176,
+      "profile": {
+        "selection_s": 3e-06,
+        "capture_s": 0.0,
+        "cache": "miss",
+        "attention_reused": false,
+        "projections_reused": 0,
+        "weights_s": 4.427528399999574,
+        "nf4_cache": "built",
+        "cache_read_s": 4.090000038559083e-05,
+        "cache_write_s": 1.268134400001145,
+        "base_transfer_s": 1.8863220999974146,
+        "nf4_transfer_and_pack_s": 1.5414308999861532
+      },
+      "activation_storage": "bf16",
+      "buffer_bytes": {
+        "values": 33366016,
+        "recomputed": 4194304,
+        "scales": 4194304,
+        "grads": 8388608,
+        "dy16": 14585856,
+        "carry": 393216,
+        "attention_scratch": 0,
+        "frozen16": 622329856,
+        "pinned_host": 0,
+        "pair_workspace": 1179648,
+        "boundaries": 5505024,
+        "nf4_codes": 704643072,
+        "nf4_absmax": 88080384,
+        "weight16": 50331648
+      }
+    },
+    {
+      "step": 0,
+      "trainable": 802816,
+      "initial_valid_loss": 7.038671612739563
+    },
+    {
+      "step": 1,
+      "epoch_rows": 2,
+      "labelled_tokens": 17,
+      "lr": 5e-06,
+      "grad_norm": 1.3222641944885254,
+      "stopped": true
+    }
+  ],
+  "pip_resume": [
+    {
+      "attention": {
+        "selected": "native",
+        "candidates": {
+          "native": {
+            "ms": null,
+            "workspace_bytes": 0,
+            "version": null,
+            "relative_l2": 0.0,
+            "skipped": null
+          },
+          "cudnn": {
+            "ms": null,
+            "workspace_bytes": 0,
+            "version": null,
+            "relative_l2": null,
+            "skipped": "not built"
+          },
+          "cutlass": {
+            "ms": null,
+            "workspace_bytes": 0,
+            "version": null,
+            "relative_l2": null,
+            "skipped": "not built"
+          }
+        },
+        "workspace_mib": 256
+      },
+      "setup_s": 0.16106979999858595,
+      "profile": {
+        "selection_s": 2.4e-06,
+        "capture_s": 0.0,
+        "cache": "miss",
+        "attention_reused": false,
+        "projections_reused": 0,
+        "weights_s": 1.686312400001043,
+        "nf4_cache": "hit",
+        "cache_read_s": 0.466945800000758,
+        "cache_write_s": 0.0,
+        "base_transfer_s": 0.3532296000066708,
+        "nf4_transfer_and_pack_s": 0.0
+      },
+      "activation_storage": "bf16",
+      "buffer_bytes": {
+        "values": 33366016,
+        "recomputed": 4194304,
+        "scales": 4194304,
+        "grads": 8388608,
+        "dy16": 14585856,
+        "carry": 393216,
+        "attention_scratch": 0,
+        "frozen16": 622329856,
+        "pinned_host": 0,
+        "pair_workspace": 1179648,
+        "boundaries": 5505024,
+        "nf4_codes": 704643072,
+        "nf4_absmax": 88080384,
+        "weight16": 50331648
+      }
+    },
+    {
+      "step": 1,
+      "trainable": 802816,
+      "initial_valid_loss": 7.040182431538899
+    },
+    {
+      "epoch": 1,
+      "step": 3,
+      "train_loss": 6.326221211024676,
+      "valid_loss": 7.0268499453862505,
+      "best_loss": 7.0268499453862505,
+      "lr": 7e-06,
+      "grad_norm": 2.8604514598846436,
+      "accumulate_steps": 2,
+      "nf4": true,
+      "nf4_count": 196,
+      "host_embeddings": false,
+      "bf16": true,
+      "flash": true,
+      "tune": false,
+      "attention": {
+        "selected": "native",
+        "candidates": {
+          "native": {
+            "ms": null,
+            "workspace_bytes": 0,
+            "version": null,
+            "relative_l2": 0.0,
+            "skipped": null
+          },
+          "cudnn": {
+            "ms": null,
+            "workspace_bytes": 0,
+            "version": null,
+            "relative_l2": null,
+            "skipped": "not built"
+          },
+          "cutlass": {
+            "ms": null,
+            "workspace_bytes": 0,
+            "version": null,
+            "relative_l2": null,
+            "skipped": "not built"
+          }
+        },
+        "workspace_mib": 256
+      },
+      "activation_storage": "bf16",
+      "buffer_bytes": {
+        "values": 33366016,
+        "recomputed": 4194304,
+        "scales": 4194304,
+        "grads": 8388608,
+        "dy16": 14585856,
+        "carry": 393216,
+        "attention_scratch": 0,
+        "frozen16": 622329856,
+        "pinned_host": 0,
+        "pair_workspace": 1179648,
+        "boundaries": 5505024,
+        "nf4_codes": 704643072,
+        "nf4_absmax": 88080384,
+        "weight16": 50331648
+      },
+      "profile": {
+        "selection_s": 2.4e-06,
+        "capture_s": 0.0282651,
+        "cache": "miss",
+        "attention_reused": false,
+        "projections_reused": 0,
+        "weights_s": 1.686312400001043,
+        "nf4_cache": "hit",
+        "cache_read_s": 0.466945800000758,
+        "cache_write_s": 0.0,
+        "base_transfer_s": 0.3532296000066708,
+        "nf4_transfer_and_pack_s": 0.0
+      }
+    }
+  ],
+  "uv_reload": {
+    "reloaded": 7.0268499453862505,
+    "expected": 7.0268499453862505,
+    "torch_imported": false
+  }
+}
