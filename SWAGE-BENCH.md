@@ -42,6 +42,28 @@ swage ran faster in this short check and scored lower on test prompts. Only two 
 
 We checked the [VRAM planner](results/swage-nf4-s14-memory.json) against four earlier 7B trials at 2K, 4K and 8K. The estimate before adding a reserve fell 0.16 to 0.18 GiB below peak process memory. It budgets 512 MiB extra by default. Other applications, allocator rounding and kernel probes can change the peak.
 
+### Fitting Qwen2.5-14B on 12 GB
+
+[Qwen2.5-14B](https://huggingface.co/Qwen/Qwen2.5-14B/tree/97e1e76335b7017d8f67c08a19d103c0504298c9) completed 12 optimizer updates on an RTX 3060. We kept the BF16 input table in host memory and recomputed decoder blocks from BF16 checkpoints. The output head stayed on the GPU. With rank 4 and 128 positions, the adapters contained 3,145,728 trainable parameters.
+
+The [direct run](results/swage-nf4-s14-14b-host.json) used 9.106 GiB of dedicated GPU memory against a 9.380 GiB budget. The host table and lookup buffer took 1.451 GiB. Peak process working set reached 5.590 GiB, including mapped files. Sampled WDDM shared memory peaked at 0.078 GiB.
+
+Ready time included 6.19 seconds of source verification and 21.50 seconds of weight loading. The slowest update took 0.803 seconds. Warm throughput was 161.88 padded positions/s. With one sentiment digit per example, the 12 updates averaged 1.27 supervised tokens/s. Eight validation prompts are enough to exercise scoring. They cannot measure answer quality.
+
+| NF4 trial | Ready (s) | Total (s) | Peak process RAM (GiB) | Warm positions/s | Validation loss |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Direct, auto](results/swage-nf4-s14-14b-host.json) | 31.72 | 48.51 | 5.590 | 161.88 | 3.13685 |
+| [Cache creation, auto](results/swage-nf4-s14-14b-packed-1.json) | 44.16 | 61.55 | 10.373 | 166.35 | 3.14483 |
+| [Cache reuse, auto](results/swage-nf4-s14-14b-packed-2.json) | 12.20 | 28.74 | 8.983 | 164.48 | 3.14483 |
+| [Cache reuse, fixed](results/swage-nf4-s14-14b-fixed-cached.json) | 11.55 | 27.88 | 8.980 | 165.09 | 3.12753 |
+| [Direct, fixed](results/swage-nf4-s14-14b-fixed-direct.json) | 18.35 | 35.17 | 5.586 | 164.00 | 3.12753 |
+
+The cache took 7,431,782,480 bytes on disk. The first write increased setup time and peak process RAM. Reuse cut automatic setup from 31.72 to 12.20 seconds. All five runs used identical inputs and initial adapters.
+
+Automatic selection chose cuDNN throughout, but the projection tuner selected different numbers of plans. The direct run differed from the cache creation run by up to 0.09172296524047852 in update loss. Cache creation and reuse produced identical update losses. With cuDNN pinned and projection tuning disabled, the direct and cached runs also matched at every update. These runs do not establish the cause of the automatic variation.
+
+Use the vendor build with [the supervised runner](native/LLM.md#evaluate-held-out-prompts) at [92fe160](https://github.com/codepawl/swage/tree/92fe160). Pass `--engine swage --steps 12 --validation-size 8 --batch 1 --length 128 --host-embeddings --checkpoint-blocks --max-shared-mib 2048`. Add psutil to the benchmark environment to capture Windows working set. Repeat with the same `--nf4-cache` directory and fresh result filenames. For the fixed pair, add `--backend cudnn --no-tune`. All runs used eager execution.
+
 ## Long context on a 12 GB RTX 3060
 
 We tested Qwen2.5-7B on Windows with NF4 weights, rank 4 Q and V adapters, BF16 compute, checkpointing and one sequence per step. Each row links to its raw file. The [comparison](results/swage-nf4-s9-summary.json) checks hashes for the local model, initial adapter and input batches. The control used [488e328](https://github.com/codepawl/swage/tree/488e328e55c705d272296af97cc09935b142dada).
