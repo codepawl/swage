@@ -1,22 +1,22 @@
 # Swage
 
-**A single-device framework for training and fine-tuning.**
+**Train and fine-tune models on a single device.**
 
 [Quick start](#quick-start) | [Installation](#install-in-a-project) | [Python API](#python-api) | [Native LLM training](native/LLM.md) | [Benchmarks](SWAGE-BENCH.md) | [Tiếng Việt](README.vi.md)
 
-The last epoch is not always the best one. Swage keeps both. You can resume from the last completed epoch and export the weights with the lowest validation loss.
+Swage Native runs training in C++ and CUDA without PyTorch. On a 12 GB RTX 3060, we fine-tuned [Qwen2.5-7B with 4-bit QLoRA](SWAGE-BENCH.md#native-4-bit-qlora) for 1,024 updates. Peak dedicated GPU memory was 6.972 GiB on short sentiment prompts.
 
-Each run has its own directory with the settings, metrics and checkpoints. Choose the engine that fits your experiment.
+| Choose | How to start | What you can train |
+| --- | --- | --- |
+| [Swage Native](native/README.md) | [Build from source](native/LLM.md#requirements) on Windows with an NVIDIA GPU | Llama and Qwen2 with full training, [LoRA and 4-bit QLoRA](native/LLM.md#native-4-bit-qlora). Also supports dense classifiers. |
+| Swage with PyTorch | [Install the wheel](#install-in-a-project) or [run the CPU demo](#quick-start) | [CSV classifiers](#train-on-csv-data), [language models with LoRA](#lora-and-language-models) and [custom models](#python-api). |
 
-| Engine | Use it for |
-| --- | --- |
-| [Swage Native](native/README.md) | [Train a language model](native/LLM.md) or [fine-tune with LoRA and 4-bit QLoRA](native/LLM.md#native-4-bit-qlora) on NVIDIA GPUs without PyTorch. For Llama and Qwen2, the [optional BF16 build](native/LLM.md#automatic-attention-selection) selects between Swage, cuDNN and CUTLASS attention on your GPU. Dense classifiers are also supported. [7B on a 12 GB GPU](SWAGE-BENCH.md#native-4-bit-qlora) · [Startup and validation](SWAGE-BENCH.md#startup-and-validation) · [Long-context results](SWAGE-BENCH.md#activation-memory). |
-| [Swage v0.3.0](#quick-start) | Use the PyTorch trainer for [CSV data](#train-on-csv-data), [language models and LoRA](#lora-and-language-models) or your own model and loss function. |
+Swage saves metrics and checkpoints for each run. Resume from the last completed epoch or export the weights with the lowest validation loss.
+
+[Compare Swage, PyTorch and Unsloth](SWAGE-BENCH.md#repeated-qlora-trials-and-fused-nf4-products) · [Choose an attention backend](native/LLM.md#automatic-attention-selection) · [Long-context memory](SWAGE-BENCH.md#activation-memory)
 
 > [!NOTE]
-> **[v0.3.0 (early alpha)](https://github.com/codepawl/swage/releases/tag/v0.3.0)**
->
-> The release wheel uses PyTorch. Swage Native currently builds from source only. We are still fixing bugs and tuning performance across models and devices. [See what we tested](#platforms) or [report an issue](https://github.com/codepawl/swage/issues/new).
+> [v0.3.0](https://github.com/codepawl/swage/releases/tag/v0.3.0) is an early alpha. The wheel includes only the PyTorch trainer. Native builds and performance are still evolving. [Tested platforms](#platforms) · [Report an issue](https://github.com/codepawl/swage/issues/new/choose)
 
 ## Quick start
 
@@ -235,7 +235,7 @@ LoRA exports need their original base. Review adapter metadata for local paths b
 
 ### What the benchmarks measure
 
-The [benchmarks](SWAGE-BENCH.md) cover language model training steps, synthetic classifier epochs and low-level optimizer updates. They include CUDA graph setup costs and numerical checks. They do not measure data loading, validation or time to a target accuracy.
+The [benchmarks](SWAGE-BENCH.md) cover language model training steps, synthetic classifier epochs and low-level optimizer updates. The QLoRA reports separate setup, update time and validation scores. The [startup measurements](SWAGE-BENCH.md#startup-and-validation) include kernel selection. The runs use fixed update counts and do not measure time to a target accuracy.
 
 ## Low-level loops
 

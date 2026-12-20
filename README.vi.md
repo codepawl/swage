@@ -1,22 +1,22 @@
 # Swage
 
-**Framework huấn luyện và fine-tune mô hình trên một thiết bị.**
+**Huấn luyện và fine-tune mô hình trên một thiết bị.**
 
 [Chạy thử](#chạy-thử) | [Cài đặt](#cài-trong-dự-án) | [Python API](README.md#python-api) | [Huấn luyện LLM](native/LLM.md) | [Benchmark](SWAGE-BENCH.md) | [English](README.md)
 
-Epoch cuối chưa chắc là epoch tốt nhất. Swage giữ lại cả hai. Bạn có thể tiếp tục huấn luyện từ epoch vừa hoàn thành. Khi xuất mô hình, Swage chọn bộ trọng số có loss thấp nhất trên tập kiểm định.
+Swage Native dùng C++ và CUDA để huấn luyện mà không cần PyTorch. Trên RTX 3060 12 GB, chúng tôi đã fine-tune [Qwen2.5-7B bằng QLoRA 4-bit](SWAGE-BENCH.md#native-4-bit-qlora) trong 1.024 bước. Với các câu ngắn để phân loại cảm xúc, mức VRAM đỉnh của tiến trình là 6,972 GiB.
 
-Mỗi lần chạy có một thư mục riêng chứa cấu hình, số liệu và checkpoint. Bạn có thể chọn một trong hai cách chạy.
+| Phiên bản | Cách bắt đầu | Mô hình hỗ trợ |
+| --- | --- | --- |
+| [Swage Native](native/README.md) | [Biên dịch từ mã nguồn](native/LLM.md#requirements) trên Windows với GPU NVIDIA | Llama và Qwen2, cập nhật toàn bộ trọng số hoặc dùng [LoRA và QLoRA 4-bit](native/LLM.md#native-4-bit-qlora). Hỗ trợ cả mạng phân loại. |
+| Swage với PyTorch | [Cài gói wheel](#cài-trong-dự-án) hoặc [chạy thử trên CPU](#chạy-thử) | [Phân loại dữ liệu CSV](README.md#train-on-csv-data), [fine-tune mô hình ngôn ngữ với LoRA](README.md#lora-and-language-models) và [huấn luyện mô hình riêng](README.md#python-api). |
 
-| Phiên bản | Phạm vi |
-| --- | --- |
-| [Swage Native](native/README.md) | [Huấn luyện mô hình ngôn ngữ](native/LLM.md) hoặc [fine-tune bằng LoRA và QLoRA 4-bit](native/LLM.md#native-4-bit-qlora) trên GPU NVIDIA mà không cần PyTorch. Với Llama và Qwen2, [bản BF16 mở rộng](native/LLM.md#automatic-attention-selection) tự đo trên GPU rồi chọn cách tính attention của Swage, cuDNN hoặc CUTLASS. Có thể huấn luyện cả mạng phân loại. [Chạy 7B trên GPU 12 GB](SWAGE-BENCH.md#native-4-bit-qlora) · [Khởi động và chất lượng sau huấn luyện](SWAGE-BENCH.md#startup-and-validation) · [Đo với ngữ cảnh dài](SWAGE-BENCH.md#activation-memory). |
-| [Swage v0.3.0](#chạy-thử) | Dùng PyTorch để [phân loại CSV](README.md#train-on-csv-data), [fine-tune mô hình ngôn ngữ với LoRA](README.md#lora-and-language-models) hoặc huấn luyện mô hình riêng. |
+Swage lưu số liệu và checkpoint riêng cho từng lần chạy. Bạn có thể tiếp tục từ epoch vừa hoàn thành hoặc xuất bộ trọng số có loss thấp nhất trên tập kiểm định.
+
+[So sánh Swage, PyTorch và Unsloth](SWAGE-BENCH.md#repeated-qlora-trials-and-fused-nf4-products) · [Chọn backend attention](native/LLM.md#automatic-attention-selection) · [Bộ nhớ khi dùng ngữ cảnh dài](SWAGE-BENCH.md#activation-memory)
 
 > [!NOTE]
-> **[v0.3.0 (bản alpha)](https://github.com/codepawl/swage/releases/tag/v0.3.0)**
->
-> Gói cài đặt bên dưới dùng PyTorch. Swage Native hiện cần biên dịch từ mã nguồn. Chúng tôi vẫn đang sửa lỗi và tối ưu hiệu năng. [Xem phạm vi kiểm thử](#thiết-bị-đã-kiểm-thử) hoặc [báo lỗi](https://github.com/codepawl/swage/issues/new).
+> [v0.3.0](https://github.com/codepawl/swage/releases/tag/v0.3.0) đang ở giai đoạn alpha. Gói wheel chỉ có bản dùng PyTorch. Chúng tôi vẫn đang cải thiện cách cài đặt và hiệu năng của bản native. [Thiết bị đã kiểm thử](#thiết-bị-đã-kiểm-thử) · [Báo lỗi](https://github.com/codepawl/swage/issues/new/choose)
 
 ## Chạy thử
 
