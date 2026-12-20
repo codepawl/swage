@@ -1,0 +1,213 @@
+{
+  "failures": [
+    {
+      "stage": "isolated baseline",
+      "error": "RuntimeError: cuDNN 9 runtime unavailable",
+      "exit_code": 0,
+      "updates": 0,
+      "resolution": "Restored the runtime library search path for the isolated build. Repeated as control-fixed."
+    },
+    {
+      "stage": "first automatic head tuning",
+      "error": "RuntimeError: invalid argument",
+      "exit_code": 0,
+      "updates": 0,
+      "resolution": "Skip the unused untied input lookup table when selecting a GEMM for a shared output head. Added an untied tuning test. Repeated as tuned."
+    },
+    {
+      "stage": "initial checkpoint test",
+      "failure": "1 of 55 failed. Loss 3.7046520028795515 vs 3.7044854845319475.",
+      "resolution": "Matched the attention backend between checkpoint runs. Same tolerances. Separate fixed probes reproduced both loss values."
+    }
+  ],
+  "checkpoint_probes": [
+    {
+      "requested": "native",
+      "actual": [
+        "native",
+        "native"
+      ],
+      "losses": [
+        [
+          3.706803458077567,
+          3.7054104464394704,
+          3.7044854845319475
+        ],
+        [
+          3.706803458077567,
+          3.7054104464394704,
+          3.7044854845319475
+        ]
+      ],
+      "max_diff": 0.0
+    },
+    {
+      "requested": "cudnn",
+      "actual": [
+        "cudnn",
+        "cudnn"
+      ],
+      "losses": [
+        [
+          3.706803458077567,
+          3.7054104464394704,
+          3.7046520028795515
+        ],
+        [
+          3.706803458077567,
+          3.7054104464394704,
+          3.7046520028795515
+        ]
+      ],
+      "max_diff": 0.0
+    },
+    {
+      "requested": "cutlass",
+      "error": "CUTLASS requires length aligned to 32 for LSE"
+    },
+    {
+      "requested": "auto",
+      "actual": [
+        "native",
+        "native"
+      ],
+      "losses": [
+        [
+          3.706803458077567,
+          3.7054104464394704,
+          3.7044854845319475
+        ],
+        [
+          3.706803458077567,
+          3.7054104464394704,
+          3.7044854845319475
+        ]
+      ],
+      "max_diff": 0.0
+    },
+    {
+      "requested": "auto",
+      "actual": [
+        "native",
+        "native"
+      ],
+      "losses": [
+        [
+          3.706803458077567,
+          3.7054104464394704,
+          3.7044854845319475
+        ],
+        [
+          3.706803458077567,
+          3.7054104464394704,
+          3.7044854845319475
+        ]
+      ],
+      "max_diff": 0.0
+    },
+    {
+      "requested": "auto",
+      "actual": [
+        "native",
+        "native"
+      ],
+      "losses": [
+        [
+          3.706803458077567,
+          3.7054104464394704,
+          3.7044854845319475
+        ],
+        [
+          3.706803458077567,
+          3.7054104464394704,
+          3.7044854845319475
+        ]
+      ],
+      "max_diff": 0.0
+    }
+  ],
+  "nf4_vs_bitsandbytes": {
+    "bitsandbytes": "0.51.0",
+    "torch": "2.11.0+cu128",
+    "seed": 123,
+    "projections": {
+      "model.layers.0.self_attn.q_proj.weight": {
+        "values": 262144,
+        "mismatched": 0,
+        "max_abs": 0.0
+      },
+      "model.layers.0.self_attn.k_proj.weight": {
+        "values": 65536,
+        "mismatched": 0,
+        "max_abs": 0.0
+      },
+      "model.layers.0.self_attn.v_proj.weight": {
+        "values": 65536,
+        "mismatched": 0,
+        "max_abs": 0.0
+      },
+      "model.layers.0.self_attn.o_proj.weight": {
+        "values": 262144,
+        "mismatched": 0,
+        "max_abs": 0.0
+      },
+      "model.layers.0.mlp.gate_proj.weight": {
+        "values": 786432,
+        "mismatched": 0,
+        "max_abs": 0.0
+      },
+      "model.layers.0.mlp.up_proj.weight": {
+        "values": 786432,
+        "mismatched": 0,
+        "max_abs": 0.0
+      },
+      "model.layers.0.mlp.down_proj.weight": {
+        "values": 786432,
+        "mismatched": 0,
+        "max_abs": 0.0
+      }
+    }
+  },
+  "finite_scale_patterns": 32640,
+  "final_suite": {
+    "native_tests": 57,
+    "failures": 0,
+    "torch_available": false
+  },
+  "wheel_doctor": {
+    "ok": true,
+    "architecture": "sm_86",
+    "runtime": 13050,
+    "driver": 13050,
+    "vendor_build": false,
+    "step": 1,
+    "loss": 3.5074772238731384,
+    "nf4_projections": 14,
+    "torch_imported": false
+  },
+  "plan": {
+    "assumptions": "NF4-64 Q/V LoRA, BF16 block checkpoints, default attention workspace",
+    "components_bytes": {
+      "nf4": 3466559488,
+      "tables": 1089994752,
+      "optimizer_and_adapters": 20185088,
+      "expanded": 271581184,
+      "checkpoints": 58720256,
+      "workspaces": 1031798784,
+      "output": 29968384
+    },
+    "estimated_bytes": 5968807936,
+    "reserve_mib": 512,
+    "budget_bytes": 6505678848,
+    "pinned_host_bytes": 792723456,
+    "host_embedding_bytes": 1119354880,
+    "cache_file_bytes": 3466559568,
+    "trainable": 1261568,
+    "excludes": [
+      "allocator rounding",
+      "CUDA context",
+      "kernel probes",
+      "other applications"
+    ]
+  }
+}

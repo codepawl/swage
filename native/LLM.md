@@ -130,14 +130,14 @@ uv @uvArgs native/train_lm.py $q7 @pairs data/nf4-demo @qlora --resume --epochs 
 The first command trains one epoch. The second restores adapter weights, AdamW moments and the step counter. `best/` contains a PEFT adapter. Reload it with the same base and NF4 settings. Switching between BF16 and NF4 changes the effective base weights, so Swage rejects that change at resume.
 
 * The [CUDA quantizer](nf4.cuh) stores a four-bit code per weight and one BF16 absolute maximum for each group of 64. The maximum comes from BF16 weights, so storing it in BF16 is exact. Code selection and reconstruction use FP32 arithmetic. It leaves the embeddings and output head in BF16 and uses FP32 for norms, biases, adapters and optimizer state. There is no nested quantization.
-* `--nf4` turns on BF16 and tiled causal attention. Use a positive rank and a supported pretrained decoder with a hidden size divisible by 64. Swage expands the active projection into a reusable BF16 buffer for cuBLAS. Gate and up share a single expansion. Swage recomputes these weights during backward. When the output scores and gradients fit, the output head reuses the expansion buffer.
+* `--nf4` turns on BF16 and tiled causal attention. Use a positive rank and a supported pretrained decoder with a hidden size divisible by 64. Swage expands the active projection into a reusable BF16 buffer for cuBLAS. Gate and up share a single expansion. Swage recomputes these weights during backward.
 * Try `--batch 1 --activation-storage bf16 --checkpoint-blocks` for longer sequences. This changes residual precision. Record it with the results. To match the [8K capacity test](../results/swage-nf4-7b-8192-swage.json) in the training CLI, add `--length 8192 --no-graph --tune`. CUDA Graphs are on by default. Add `--no-graph` for eager execution.
 * For an untied head, `--host-embeddings` keeps the BF16 input table in system RAM. Each batch transfers only the selected rows. The output head remains on the GPU. The option trades host memory and transfer time for VRAM. Weight values and optimizer state are unchanged.
 * The Python API accepts `Decoder(..., rank=4, bf16=True, flash=True, nf4=True)`. Inspect `nf4_count` and `buffer_bytes` to check packing. Calling `loss, ms = model.run(x, y, trace=True)` applies **one real optimizer update** eagerly. CUDA events add overhead, so measure throughput separately.
 
 With block checkpointing, the frozen BF16 MLP recomputes only the gate and up outputs needed for backward. It skips the activation, down projection and residual addition during replay. The down projection still runs on the original forward pass and to compute input gradients.
 
-For more than 256 positions, the checkpointed NF4 head can reuse the projection buffer. Each tile needs room for FP32 logits and their BF16 derivatives. The decoder preserves the final logit row for callers that request it. Smaller workspaces use the original separate allocations.
+The NF4 output head reuses the projection buffer when an aligned tile of FP32 scores and BF16 gradients fits. Short batches can reuse it without block checkpointing. Batches above 256 positions need block checkpointing for reuse. The decoder saves the final logit row and falls back to separate buffers when necessary.
 
 ## Full training
 

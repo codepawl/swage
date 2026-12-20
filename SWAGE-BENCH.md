@@ -2,6 +2,58 @@
 
 Measured on 2026-12-19 and 2026-12-20 on one Windows desktop with an RTX 3060. These measurements cover language model updates, native classifier epochs and low-level training loops. They exclude inference and distributed training.
 
+## NF4 memory and held-out quality
+
+Qwen2.5-7B, rank 4 Q/V LoRA, NF4 groups of 64 and BF16 compute. We ran each setting once on the RTX 3060. We verified matching model, adapter and batch hashes for each workload in the [comparison](results/swage-nf4-s15-summary.json). VRAM and shared GPU memory are sampled per process. RAM is peak process working set and can overlap shared GPU memory.
+
+### Vietnamese sentiment
+
+Each of 256 updates used four UIT-VSFC prompts of 48 positions, with one supervised digit per prompt. We evaluated the final adapter on 256 test examples separate from the 256 validation examples. Positions/s includes padding and uses the median step after four warmups. Labels/s counts all 1,024 targets across all updates. Update time excludes startup and evaluation.
+
+| Trainer | VRAM GiB | RAM GiB | Positions/s | Labels/s | Updates (s) | Correct | Test macro-F1 | Test loss |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [swage before](results/swage-nf4-s15-control-1.json) | 6.977 | 4.09 | 482.2 | 9.85 | 103.98 | 230/256 | 0.6167 | 0.3152 |
+| [swage](results/swage-nf4-s15-tuned-1.json) | 6.567 | 4.09 | 461.1 | 9.56 | 107.14 | 230/256 | 0.6167 | 0.3152 |
+| [swage, embeddings in RAM](results/swage-nf4-s15-host-1.json) | 5.552 | 5.11 | 461.9 | 9.52 | 107.60 | 229/256 | 0.6140 | 0.3149 |
+| [PyTorch + PEFT](results/swage-nf4-s15-torch-1.json) | 7.333 | 2.82 | 417.8 | 8.54 | 119.97 | 231/256 | 0.6193 | 0.3123 |
+| [Unsloth](results/swage-nf4-s15-unsloth-1.json) | 6.864 | 3.01 | 497.0 | 9.85 | 103.99 | 231/256 | 0.6193 | 0.3101 |
+
+The new GPU-resident run matched all 256 training losses, final test loss and test macro-F1 of the previous trainer. Updates took 3.16 seconds longer. Total time including hashing, startup and evaluation fell from 183.14 to 174.06 seconds in this run. Startup varies with the file cache and kernel selection.
+
+Unsloth processed the most positions per second. PyTorch and Unsloth each classified one more test prompt correctly than the GPU-resident swage runs. The optional embedding offload run got one fewer right. The automatic runs tuned kernels independently, so that difference cannot be attributed to storage alone. All trainers missed all 15 neutral examples. A single seed and this small, imbalanced test set cannot establish equivalent quality across tasks.
+
+### What changed
+
+The [QLoRA paper](https://arxiv.org/abs/2305.14314) describes compressing quantization constants. Here each group maximum is already a BF16 input magnitude. Storing it as BF16 saves 194.47 MiB across the 7B projections without rounding the maximum again. The output head also borrows the idle projection buffer.
+
+We fixed cuDNN and disabled projection tuning for 34 steps. Peak VRAM went from [6.909](results/swage-nf4-s15-control-fixed-1.json) GiB to [6.720](results/swage-nf4-s15-scales-fixed-1.json) GiB with BF16 scales, then [6.560](results/swage-nf4-s15-shared-fixed-1.json) GiB with buffer reuse. Moving embeddings to RAM brought it to [5.544](results/swage-nf4-s15-host-fixed-1.json) GiB. All training losses and validation scores matched exactly. The [diagnostics](results/swage-nf4-s15-diagnostics.json) include failed attempts and numerical checks.
+
+### 4K capacity
+
+Seven eager updates used random next-token inputs, batch one and block checkpointing. Only three steps count toward warm speed. These runs measure capacity and throughput, with no task quality evaluation.
+
+| Trainer | VRAM GiB | Shared GiB | RAM GiB | Ready (s) | First (s) | Positions/s | Updates (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [swage before](results/swage-nf4-s15-long-control-1.json) | 7.642 | 0.078 | 4.09 | 30.9 | 7.60 | 557.2 | 51.67 |
+| [swage](results/swage-nf4-s15-long-shared-1.json) | 7.452 | 0.078 | 4.09 | 22.0 | 7.53 | 556.5 | 52.10 |
+| [swage, checkpoints in RAM](results/swage-nf4-s15-long-offload-1.json) | 6.743 | 0.816 | 4.83 | 21.6 | 7.86 | 505.7 | 55.32 |
+| [swage, checkpoints and embeddings in RAM](results/swage-nf4-s15-long-host-1.json) | 5.727 | 0.816 | 5.87 | 16.1 | 7.71 | 538.1 | 53.26 |
+| [PyTorch + PEFT, 6 GiB shared cap](results/swage-nf4-s15-long-torch-spill-1.json) | 11.235 | 3.766 | 5.16 | 20.6 | 54.82 | 89.6 | 346.90 |
+| [Unsloth](results/swage-nf4-s15-long-unsloth-1.json) | 8.071 | 0.078 | 3.01 | 52.4 | 30.70 | 494.6 | 80.08 |
+
+Moving checkpoints to RAM left two GPU slots and pinned 756 MiB in system memory. Windows counted the pinned allocation as shared GPU memory. The mode saved 727 MiB of dedicated VRAM versus the new GPU-resident run and reduced warm throughput by 9.1%. Moving both checkpoints and embeddings to RAM saved 1.725 GiB versus the same baseline at 3.3% lower warm throughput. With only three timed steps, the faster result for both options together needs a repeat. With automatic kernel selection, the 4K losses differed slightly.
+
+Ready time ends before initial evaluation. First is the first optimizer update. Unsloth logged block compilation before the first update finished. The 30.70 seconds include the update itself, so the timing does not isolate compilation.
+
+The [first PyTorch run](results/swage-nf4-s15-long-torch-1.json) exceeded the 2 GiB shared memory budget for ten seconds. It peaked at 11.227 GiB dedicated and 3.766 GiB shared before completing any updates. The monitor stopped it after 42.55 seconds. We repeated the run with `--max-shared-mib 6144`. The retry measures performance under memory pressure on this desktop. It cannot isolate kernel speed.
+
+### Repeat the comparison
+
+Use the [vendor build and benchmark runner](native/LLM.md#native-4-bit-qlora) at [c2bd582](https://github.com/codepawl/swage/tree/c2bd582) and the [previous trainer](https://github.com/codepawl/swage/tree/e3c6c76). The reference environments used PyTorch 2.11.0+cu128, PEFT 0.22.0, bitsandbytes 0.51.0 and Unsloth 2026.12.11. Install psutil for working set measurements. Leave the packed weight cache off.
+
+* For sentiment, use `--steps 256 --batch 4 --length 48 --validation-size 256 --test-size 256 --select-by macro_f1`. Enable `--graph` only for swage. Repeat with `--host-embeddings` for the RAM row.
+* For 4K, use `--capacity --length 4096 --steps 7 --max-shared-mib 2048`. For swage, add `--host-checkpoints` and then `--host-embeddings` for the two offload runs. Use [these training flags](native/LLM.md#native-4-bit-qlora) outside the benchmark.
+
 ## Startup and replay
 
 We ran Qwen2.5-7B on the same RTX 3060 with 1,024 distinct Vietnamese UIT-VSFC prompts. Each of 256 updates used four 48-position prompts. Each prompt supervised one sentiment digit. The [23-run breakdown](results/swage-nf4-s10-summary.json) includes all short trials, cache misses and slow updates. We checked the source, initial adapter and batch hashes across engines.

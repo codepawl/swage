@@ -1,0 +1,1376 @@
+{
+  "fixed": {
+    "common": {
+      "source_sha256": "e40eb761e06a373d957fb828b0415ffa8301ab38e542d5ee974de0db2aaeccfc",
+      "optimizer": "AdamW",
+      "betas": [
+        0.9,
+        0.999
+      ],
+      "eps": 1e-08,
+      "weight_decay": 0.01,
+      "adapter_dtype": "float32",
+      "targets": [
+        "q_proj",
+        "v_proj"
+      ],
+      "alpha": 4,
+      "dropout": 0.0,
+      "checkpoint_blocks": false,
+      "warmup": 4,
+      "model": "Qwen2.5-7B",
+      "base_revision": "d149729398750b98c0af14eb82c78cfe92750796",
+      "gpu": "NVIDIA GeForce RTX 3060",
+      "quantization": "NF4",
+      "block_size": 64,
+      "double_quant": false,
+      "bf16": true,
+      "rank": 4,
+      "lr": 0.0001,
+      "dataset": "UIT-VSFC",
+      "dataset_revision": "c572aed01a811a1dbc68e9aed9f9e684980a10a2",
+      "labels": [
+        "negative",
+        "neutral",
+        "positive"
+      ],
+      "seed": 19,
+      "adapter_seed": 42,
+      "steps": 34,
+      "batch": 4,
+      "length": 48,
+      "validation_size": 32,
+      "no_tune": true,
+      "requested_backend": "cudnn",
+      "initial_sha256": "cd108a3480071ca8069f1e94ea7fc3d3e56be70d6b09f291fcbdb6c9ecf297e3",
+      "batches_sha256": "31dbf71335d7add195e9313ebe9b5f97c1b4445550e234af9ad4e5565ed8b8bd",
+      "projections": 196,
+      "trainable": 1261568,
+      "checkpointing": false,
+      "labelled_tokens": 136
+    },
+    "rows": {
+      "control-fixed": {
+        "file": "swage-nf4-s15-control-fixed-1.json",
+        "engine": "swage",
+        "options": {
+          "graph": true
+        },
+        "activation_storage": "gpu",
+        "host_peak_gib": 4.089141845703125,
+        "pinned_checkpoint_mib": 0.0,
+        "embedding_host_mib": 0.0,
+        "total_with_hash_s": 42.12164240000129,
+        "overlap_steps": [],
+        "slow_steps": [],
+        "ready_s": 16.574364399999467,
+        "updates_s": 14.292538200003037,
+        "wall_s": 36.90034700000069,
+        "median_step_ms": 407.36604999983683,
+        "p95_step_ms": 466.87239999846497,
+        "warm_tokens_s": 474.4140708241048,
+        "mean_tokens_s": 456.74182630476463,
+        "examples_s": 9.515454714682596,
+        "peak_gib": 6.9091339111328125,
+        "mean_last_loss": 4.261471789549379,
+        "first_update_s": 0.45789089999925636,
+        "model_load_s": 15.131645600000411,
+        "tuning_s": 1.2000000424450263e-06,
+        "labelled_tokens_s": 9.515454714682596,
+        "shared_peak_gib": 0.078125,
+        "selected": "cudnn",
+        "validation": {
+          "0": {
+            "correct": 14,
+            "accuracy": 0.4375,
+            "loss": 9.00222098827362,
+            "macro_f1": 0.2745098039215686,
+            "f1": [
+              0.0,
+              0.0,
+              0.8235294117647058
+            ],
+            "recall": [
+              0.0,
+              null,
+              0.8235294117647058
+            ]
+          },
+          "17": {
+            "correct": 17,
+            "accuracy": 0.53125,
+            "loss": 3.4146288707852364,
+            "macro_f1": 0.25757575757575757,
+            "f1": [
+              0.0,
+              0.0,
+              0.7727272727272727
+            ],
+            "recall": [
+              0.0,
+              null,
+              1.0
+            ]
+          },
+          "34": {
+            "correct": 30,
+            "accuracy": 0.9375,
+            "loss": 0.8068722058087587,
+            "macro_f1": 0.6243386243386243,
+            "f1": [
+              0.9285714285714286,
+              0.0,
+              0.9444444444444444
+            ],
+            "recall": [
+              0.8666666666666667,
+              null,
+              1.0
+            ]
+          }
+        },
+        "best_macro_f1_step": 34,
+        "best_loss_step": 34,
+        "vs_control": {
+          "dedicated_saved_mib": 0.0,
+          "warm_change_pct": 0.0,
+          "updates_change_pct": 0.0
+        }
+      },
+      "scales-fixed": {
+        "file": "swage-nf4-s15-scales-fixed-1.json",
+        "engine": "swage",
+        "options": {
+          "graph": true
+        },
+        "activation_storage": "gpu",
+        "host_peak_gib": 4.0895538330078125,
+        "pinned_checkpoint_mib": 0.0,
+        "embedding_host_mib": 0.0,
+        "total_with_hash_s": 31.365587799999048,
+        "overlap_steps": [],
+        "slow_steps": [],
+        "ready_s": 9.032928199998423,
+        "updates_s": 14.032184699999561,
+        "wall_s": 28.77152599999863,
+        "median_step_ms": 408.64105000036943,
+        "p95_step_ms": 445.05780000145023,
+        "warm_tokens_s": 470.4466977152455,
+        "mean_tokens_s": 465.21622538222465,
+        "examples_s": 9.692004695463012,
+        "peak_gib": 6.7196807861328125,
+        "mean_last_loss": 4.261471789549379,
+        "first_update_s": 0.44505780000145023,
+        "model_load_s": 8.479013799998938,
+        "tuning_s": 1.6000012692529708e-06,
+        "labelled_tokens_s": 9.692004695463012,
+        "shared_peak_gib": 0.078125,
+        "selected": "cudnn",
+        "validation": {
+          "0": {
+            "correct": 14,
+            "accuracy": 0.4375,
+            "loss": 9.00222098827362,
+            "macro_f1": 0.2745098039215686,
+            "f1": [
+              0.0,
+              0.0,
+              0.8235294117647058
+            ],
+            "recall": [
+              0.0,
+              null,
+              0.8235294117647058
+            ]
+          },
+          "17": {
+            "correct": 17,
+            "accuracy": 0.53125,
+            "loss": 3.4146288707852364,
+            "macro_f1": 0.25757575757575757,
+            "f1": [
+              0.0,
+              0.0,
+              0.7727272727272727
+            ],
+            "recall": [
+              0.0,
+              null,
+              1.0
+            ]
+          },
+          "34": {
+            "correct": 30,
+            "accuracy": 0.9375,
+            "loss": 0.8068722058087587,
+            "macro_f1": 0.6243386243386243,
+            "f1": [
+              0.9285714285714286,
+              0.0,
+              0.9444444444444444
+            ],
+            "recall": [
+              0.8666666666666667,
+              null,
+              1.0
+            ]
+          }
+        },
+        "best_macro_f1_step": 34,
+        "best_loss_step": 34,
+        "vs_control": {
+          "dedicated_saved_mib": 194.0,
+          "warm_change_pct": -0.8362680099196051,
+          "updates_change_pct": -1.8216043669795456
+        }
+      },
+      "shared-fixed": {
+        "file": "swage-nf4-s15-shared-fixed-1.json",
+        "engine": "swage",
+        "options": {
+          "graph": true
+        },
+        "activation_storage": "gpu",
+        "host_peak_gib": 4.089290618896484,
+        "pinned_checkpoint_mib": 0.0,
+        "embedding_host_mib": 0.0,
+        "total_with_hash_s": 38.510556899998846,
+        "overlap_steps": [],
+        "slow_steps": [],
+        "ready_s": 14.92898249999962,
+        "updates_s": 13.866849999998522,
+        "wall_s": 35.25962789999903,
+        "median_step_ms": 404.9487499996758,
+        "p95_step_ms": 438.77789999896777,
+        "warm_tokens_s": 474.1340725219024,
+        "mean_tokens_s": 470.7630067391438,
+        "examples_s": 9.807562640398828,
+        "peak_gib": 6.5595245361328125,
+        "mean_last_loss": 4.261471789549379,
+        "first_update_s": 0.4086815000009665,
+        "model_load_s": 14.010306399999536,
+        "tuning_s": 1.5999994502635673e-06,
+        "labelled_tokens_s": 9.807562640398828,
+        "shared_peak_gib": 0.078125,
+        "selected": "cudnn",
+        "validation": {
+          "0": {
+            "correct": 14,
+            "accuracy": 0.4375,
+            "loss": 9.00222098827362,
+            "macro_f1": 0.2745098039215686,
+            "f1": [
+              0.0,
+              0.0,
+              0.8235294117647058
+            ],
+            "recall": [
+              0.0,
+              null,
+              0.8235294117647058
+            ]
+          },
+          "17": {
+            "correct": 17,
+            "accuracy": 0.53125,
+            "loss": 3.4146288707852364,
+            "macro_f1": 0.25757575757575757,
+            "f1": [
+              0.0,
+              0.0,
+              0.7727272727272727
+            ],
+            "recall": [
+              0.0,
+              null,
+              1.0
+            ]
+          },
+          "34": {
+            "correct": 30,
+            "accuracy": 0.9375,
+            "loss": 0.8068722058087587,
+            "macro_f1": 0.6243386243386243,
+            "f1": [
+              0.9285714285714286,
+              0.0,
+              0.9444444444444444
+            ],
+            "recall": [
+              0.8666666666666667,
+              null,
+              1.0
+            ]
+          }
+        },
+        "best_macro_f1_step": 34,
+        "best_loss_step": 34,
+        "vs_control": {
+          "dedicated_saved_mib": 358.0,
+          "warm_change_pct": -0.05901981400256995,
+          "updates_change_pct": -2.978394698321851
+        }
+      },
+      "host-fixed": {
+        "file": "swage-nf4-s15-host-fixed-1.json",
+        "engine": "swage",
+        "options": {
+          "graph": true,
+          "host_embeddings": true
+        },
+        "activation_storage": "gpu",
+        "host_peak_gib": 5.105518341064453,
+        "pinned_checkpoint_mib": 0.0,
+        "embedding_host_mib": 1040.8125,
+        "total_with_hash_s": 40.50814639999953,
+        "overlap_steps": [],
+        "slow_steps": [],
+        "ready_s": 16.93270560000019,
+        "updates_s": 13.796690799999851,
+        "wall_s": 36.88348589999987,
+        "median_step_ms": 404.41180000016175,
+        "p95_step_ms": 412.1684000001551,
+        "warm_tokens_s": 474.76359492953276,
+        "mean_tokens_s": 473.15693992359894,
+        "examples_s": 9.857436248408312,
+        "peak_gib": 5.543891906738281,
+        "mean_last_loss": 4.261471789549379,
+        "first_update_s": 0.4066507999996247,
+        "model_load_s": 15.881060399999114,
+        "tuning_s": 2.2999993234407157e-06,
+        "labelled_tokens_s": 9.857436248408312,
+        "shared_peak_gib": 0.078125,
+        "selected": "cudnn",
+        "validation": {
+          "0": {
+            "correct": 14,
+            "accuracy": 0.4375,
+            "loss": 9.00222098827362,
+            "macro_f1": 0.2745098039215686,
+            "f1": [
+              0.0,
+              0.0,
+              0.8235294117647058
+            ],
+            "recall": [
+              0.0,
+              null,
+              0.8235294117647058
+            ]
+          },
+          "17": {
+            "correct": 17,
+            "accuracy": 0.53125,
+            "loss": 3.4146288707852364,
+            "macro_f1": 0.25757575757575757,
+            "f1": [
+              0.0,
+              0.0,
+              0.7727272727272727
+            ],
+            "recall": [
+              0.0,
+              null,
+              1.0
+            ]
+          },
+          "34": {
+            "correct": 30,
+            "accuracy": 0.9375,
+            "loss": 0.8068722058087587,
+            "macro_f1": 0.6243386243386243,
+            "f1": [
+              0.9285714285714286,
+              0.0,
+              0.9444444444444444
+            ],
+            "recall": [
+              0.8666666666666667,
+              null,
+              1.0
+            ]
+          }
+        },
+        "best_macro_f1_step": 34,
+        "best_loss_step": 34,
+        "vs_control": {
+          "dedicated_saved_mib": 1398.0078125,
+          "warm_change_pct": 0.07367490277445654,
+          "updates_change_pct": -3.4692746177378053
+        }
+      }
+    }
+  },
+  "quality": {
+    "common": {
+      "source_sha256": "e40eb761e06a373d957fb828b0415ffa8301ab38e542d5ee974de0db2aaeccfc",
+      "optimizer": "AdamW",
+      "betas": [
+        0.9,
+        0.999
+      ],
+      "eps": 1e-08,
+      "weight_decay": 0.01,
+      "adapter_dtype": "float32",
+      "targets": [
+        "q_proj",
+        "v_proj"
+      ],
+      "alpha": 4,
+      "dropout": 0.0,
+      "checkpoint_blocks": false,
+      "warmup": 4,
+      "model": "Qwen2.5-7B",
+      "base_revision": "d149729398750b98c0af14eb82c78cfe92750796",
+      "gpu": "NVIDIA GeForce RTX 3060",
+      "quantization": "NF4",
+      "block_size": 64,
+      "double_quant": false,
+      "bf16": true,
+      "rank": 4,
+      "lr": 0.0001,
+      "dataset": "UIT-VSFC",
+      "dataset_revision": "c572aed01a811a1dbc68e9aed9f9e684980a10a2",
+      "labels": [
+        "negative",
+        "neutral",
+        "positive"
+      ],
+      "seed": 19,
+      "adapter_seed": 42,
+      "steps": 256,
+      "batch": 4,
+      "length": 48,
+      "validation_size": 256,
+      "test_size": 256,
+      "select_by": "macro_f1",
+      "initial_sha256": "cd108a3480071ca8069f1e94ea7fc3d3e56be70d6b09f291fcbdb6c9ecf297e3",
+      "batches_sha256": "f15609e507c9a07ac47c345b98ea676d9825e92cafc527713235ba60e28da5c5",
+      "projections": 196,
+      "trainable": 1261568,
+      "checkpointing": false,
+      "labelled_tokens": 1024
+    },
+    "rows": {
+      "control": {
+        "file": "swage-nf4-s15-control-1.json",
+        "engine": "swage",
+        "options": {
+          "graph": true
+        },
+        "activation_storage": "gpu",
+        "host_peak_gib": 4.090869903564453,
+        "pinned_checkpoint_mib": 0.0,
+        "embedding_host_mib": 0.0,
+        "total_with_hash_s": 183.1368080000011,
+        "overlap_steps": [],
+        "slow_steps": [],
+        "ready_s": 19.44033909999962,
+        "updates_s": 103.9788312000037,
+        "wall_s": 178.91106580000087,
+        "median_step_ms": 398.1465999995635,
+        "p95_step_ms": 452.45989999966696,
+        "warm_tokens_s": 482.23443324697615,
+        "mean_tokens_s": 472.7116032440866,
+        "examples_s": 9.848158400918472,
+        "peak_gib": 6.977489471435547,
+        "mean_last_loss": 0.26486959841531643,
+        "first_update_s": 0.4001566000006278,
+        "model_load_s": 16.30127320000065,
+        "tuning_s": 1.9307935999986512,
+        "labelled_tokens_s": 9.848158400918472,
+        "shared_peak_gib": 0.078125,
+        "selected": "cudnn",
+        "validation": {
+          "0": {
+            "correct": 108,
+            "accuracy": 0.421875,
+            "loss": 8.82371699437499,
+            "macro_f1": 0.27287948012145635,
+            "f1": [
+              0.0,
+              0.030534351145038167,
+              0.7881040892193308
+            ],
+            "recall": [
+              0.0,
+              0.2,
+              0.7910447761194029
+            ]
+          },
+          "128": {
+            "correct": 233,
+            "accuracy": 0.91015625,
+            "loss": 0.3274720574154344,
+            "macro_f1": 0.6191736863217008,
+            "f1": [
+              0.9333333333333333,
+              0.0,
+              0.924187725631769
+            ],
+            "recall": [
+              0.9375,
+              0.0,
+              0.9552238805970149
+            ]
+          },
+          "256": {
+            "correct": 234,
+            "accuracy": 0.9140625,
+            "loss": 0.2973289738638414,
+            "macro_f1": 0.622147791500942,
+            "f1": [
+              0.9411764705882353,
+              0.0,
+              0.9252669039145908
+            ],
+            "recall": [
+              0.9285714285714286,
+              0.0,
+              0.9701492537313433
+            ]
+          }
+        },
+        "best_macro_f1_step": 256,
+        "best_loss_step": 256,
+        "test": {
+          "final": {
+            "step": 256,
+            "correct": 230,
+            "accuracy": 0.8984375,
+            "loss": 0.3152367278307793,
+            "macro_f1": 0.616747760397958,
+            "f1": [
+              0.9203539823008849,
+              0.0,
+              0.9298892988929889
+            ],
+            "recall": [
+              0.9454545454545454,
+              0.0,
+              0.9618320610687023
+            ]
+          },
+          "selected": {
+            "step": 256,
+            "correct": 230,
+            "accuracy": 0.8984375,
+            "loss": 0.3152367278307793,
+            "macro_f1": 0.616747760397958,
+            "f1": [
+              0.9203539823008849,
+              0.0,
+              0.9298892988929889
+            ],
+            "recall": [
+              0.9454545454545454,
+              0.0,
+              0.9618320610687023
+            ]
+          }
+        },
+        "vs_control": {
+          "dedicated_saved_mib": 0.0,
+          "warm_change_pct": 0.0,
+          "updates_change_pct": 0.0,
+          "accuracy": 0.0,
+          "macro_f1": 0.0,
+          "loss": 0.0
+        }
+      },
+      "tuned": {
+        "file": "swage-nf4-s15-tuned-1.json",
+        "engine": "swage",
+        "options": {
+          "graph": true
+        },
+        "activation_storage": "gpu",
+        "host_peak_gib": 4.091251373291016,
+        "pinned_checkpoint_mib": 0.0,
+        "embedding_host_mib": 0.0,
+        "total_with_hash_s": 174.06039219999911,
+        "overlap_steps": [],
+        "slow_steps": [],
+        "ready_s": 9.935396700000638,
+        "updates_s": 107.1353579999959,
+        "wall_s": 171.84678390000045,
+        "median_step_ms": 416.38144999978977,
+        "p95_step_ms": 443.7632000008307,
+        "warm_tokens_s": 461.0664226227411,
+        "mean_tokens_s": 458.78411121752987,
+        "examples_s": 9.558002317031873,
+        "peak_gib": 6.5673370361328125,
+        "mean_last_loss": 0.26486959841531643,
+        "first_update_s": 0.41230580000046757,
+        "model_load_s": 7.7245150999988255,
+        "tuning_s": 1.8093863999984023,
+        "labelled_tokens_s": 9.558002317031873,
+        "shared_peak_gib": 0.078125,
+        "selected": "cudnn",
+        "validation": {
+          "0": {
+            "correct": 108,
+            "accuracy": 0.421875,
+            "loss": 8.82371699437499,
+            "macro_f1": 0.27287948012145635,
+            "f1": [
+              0.0,
+              0.030534351145038167,
+              0.7881040892193308
+            ],
+            "recall": [
+              0.0,
+              0.2,
+              0.7910447761194029
+            ]
+          },
+          "128": {
+            "correct": 233,
+            "accuracy": 0.91015625,
+            "loss": 0.3274720574154344,
+            "macro_f1": 0.6191736863217008,
+            "f1": [
+              0.9333333333333333,
+              0.0,
+              0.924187725631769
+            ],
+            "recall": [
+              0.9375,
+              0.0,
+              0.9552238805970149
+            ]
+          },
+          "256": {
+            "correct": 234,
+            "accuracy": 0.9140625,
+            "loss": 0.2973289738638414,
+            "macro_f1": 0.622147791500942,
+            "f1": [
+              0.9411764705882353,
+              0.0,
+              0.9252669039145908
+            ],
+            "recall": [
+              0.9285714285714286,
+              0.0,
+              0.9701492537313433
+            ]
+          }
+        },
+        "best_macro_f1_step": 256,
+        "best_loss_step": 256,
+        "test": {
+          "final": {
+            "step": 256,
+            "correct": 230,
+            "accuracy": 0.8984375,
+            "loss": 0.3152367278307793,
+            "macro_f1": 0.616747760397958,
+            "f1": [
+              0.9203539823008849,
+              0.0,
+              0.9298892988929889
+            ],
+            "recall": [
+              0.9454545454545454,
+              0.0,
+              0.9618320610687023
+            ]
+          },
+          "selected": {
+            "step": 256,
+            "correct": 230,
+            "accuracy": 0.8984375,
+            "loss": 0.3152367278307793,
+            "macro_f1": 0.616747760397958,
+            "f1": [
+              0.9203539823008849,
+              0.0,
+              0.9298892988929889
+            ],
+            "recall": [
+              0.9454545454545454,
+              0.0,
+              0.9618320610687023
+            ]
+          }
+        },
+        "vs_control": {
+          "dedicated_saved_mib": 419.99609375,
+          "warm_change_pct": -4.3895684681217855,
+          "updates_change_pct": 3.0357398362370613,
+          "accuracy": 0.0,
+          "macro_f1": 0.0,
+          "loss": 0.0
+        },
+        "equal_training_losses": true,
+        "max_abs_training_loss_delta": 0.0
+      },
+      "host": {
+        "file": "swage-nf4-s15-host-1.json",
+        "engine": "swage",
+        "options": {
+          "graph": true,
+          "host_embeddings": true
+        },
+        "activation_storage": "gpu",
+        "host_peak_gib": 5.107028961181641,
+        "pinned_checkpoint_mib": 0.0,
+        "embedding_host_mib": 1040.8125,
+        "total_with_hash_s": 176.37804529999812,
+        "overlap_steps": [],
+        "slow_steps": [],
+        "ready_s": 11.390397099999973,
+        "updates_s": 107.59613319998789,
+        "wall_s": 173.69734629999948,
+        "median_step_ms": 415.6793000001926,
+        "p95_step_ms": 447.4274999993213,
+        "warm_tokens_s": 461.9018206024884,
+        "mean_tokens_s": 456.8193906061815,
+        "examples_s": 9.51707063762878,
+        "peak_gib": 5.551704406738281,
+        "mean_last_loss": 0.26469180618732935,
+        "first_update_s": 0.42482679999920947,
+        "model_load_s": 8.84657949999928,
+        "tuning_s": 1.9406125000004977,
+        "labelled_tokens_s": 9.51707063762878,
+        "shared_peak_gib": 0.078125,
+        "selected": "cudnn",
+        "validation": {
+          "0": {
+            "correct": 108,
+            "accuracy": 0.421875,
+            "loss": 8.82371699437499,
+            "macro_f1": 0.27287948012145635,
+            "f1": [
+              0.0,
+              0.030534351145038167,
+              0.7881040892193308
+            ],
+            "recall": [
+              0.0,
+              0.2,
+              0.7910447761194029
+            ]
+          },
+          "128": {
+            "correct": 232,
+            "accuracy": 0.90625,
+            "loss": 0.3276632916094968,
+            "macro_f1": 0.6162107233587378,
+            "f1": [
+              0.9244444444444444,
+              0.0,
+              0.924187725631769
+            ],
+            "recall": [
+              0.9285714285714286,
+              0.0,
+              0.9552238805970149
+            ]
+          },
+          "256": {
+            "correct": 234,
+            "accuracy": 0.9140625,
+            "loss": 0.2987213805463398,
+            "macro_f1": 0.622147791500942,
+            "f1": [
+              0.9411764705882353,
+              0.0,
+              0.9252669039145908
+            ],
+            "recall": [
+              0.9285714285714286,
+              0.0,
+              0.9701492537313433
+            ]
+          }
+        },
+        "best_macro_f1_step": 256,
+        "best_loss_step": 256,
+        "test": {
+          "final": {
+            "step": 256,
+            "correct": 229,
+            "accuracy": 0.89453125,
+            "loss": 0.314867150682403,
+            "macro_f1": 0.6140087145969498,
+            "f1": [
+              0.9155555555555556,
+              0.0,
+              0.9264705882352942
+            ],
+            "recall": [
+              0.9363636363636364,
+              0.0,
+              0.9618320610687023
+            ]
+          },
+          "selected": {
+            "step": 256,
+            "correct": 229,
+            "accuracy": 0.89453125,
+            "loss": 0.314867150682403,
+            "macro_f1": 0.6140087145969498,
+            "f1": [
+              0.9155555555555556,
+              0.0,
+              0.9264705882352942
+            ],
+            "recall": [
+              0.9363636363636364,
+              0.0,
+              0.9618320610687023
+            ]
+          }
+        },
+        "vs_control": {
+          "dedicated_saved_mib": 1460.00390625,
+          "warm_change_pct": -4.216333642453618,
+          "updates_change_pct": 3.4788831132620546,
+          "accuracy": -0.00390625,
+          "macro_f1": -0.002739045801008144,
+          "loss": -0.00036957714837626554
+        },
+        "equal_training_losses": false,
+        "max_abs_training_loss_delta": 0.03561115264892578
+      },
+      "torch": {
+        "file": "swage-nf4-s15-torch-1.json",
+        "engine": "torch",
+        "options": {
+          "graph": false
+        },
+        "activation_storage": null,
+        "host_peak_gib": 2.815174102783203,
+        "pinned_checkpoint_mib": 0.0,
+        "embedding_host_mib": 0.0,
+        "total_with_hash_s": 208.053087899998,
+        "overlap_steps": [],
+        "slow_steps": [],
+        "ready_s": 27.919378299999153,
+        "updates_s": 119.97368279998045,
+        "wall_s": 205.2349437999983,
+        "median_step_ms": 459.4114499996067,
+        "p95_step_ms": 523.1244000005972,
+        "warm_tokens_s": 417.82761629417143,
+        "mean_tokens_s": 409.68984908086867,
+        "examples_s": 8.535205189184763,
+        "peak_gib": 7.332965850830078,
+        "mean_last_loss": 0.2608605572604574,
+        "first_update_s": 0.46999589999904856,
+        "model_load_s": 17.626933800000188,
+        "tuning_s": null,
+        "labelled_tokens_s": 8.535205189184763,
+        "shared_peak_gib": 0.078125,
+        "selected": null,
+        "validation": {
+          "0": {
+            "correct": 104,
+            "accuracy": 0.40625,
+            "loss": 8.695317581295967,
+            "macro_f1": 0.2692038204816167,
+            "f1": [
+              0.0,
+              0.028985507246376812,
+              0.7786259541984732
+            ],
+            "recall": [
+              0.0,
+              0.2,
+              0.7611940298507462
+            ]
+          },
+          "128": {
+            "correct": 232,
+            "accuracy": 0.90625,
+            "loss": 0.32716024669934995,
+            "macro_f1": 0.6164782459746488,
+            "f1": [
+              0.9285714285714286,
+              0.0,
+              0.920863309352518
+            ],
+            "recall": [
+              0.9285714285714286,
+              0.0,
+              0.9552238805970149
+            ]
+          },
+          "256": {
+            "correct": 235,
+            "accuracy": 0.91796875,
+            "loss": 0.2990523903281428,
+            "macro_f1": 0.6245345591505002,
+            "f1": [
+              0.9417040358744395,
+              0.0,
+              0.931899641577061
+            ],
+            "recall": [
+              0.9375,
+              0.0,
+              0.9701492537313433
+            ]
+          }
+        },
+        "best_macro_f1_step": 256,
+        "best_loss_step": 256,
+        "test": {
+          "final": {
+            "step": 256,
+            "correct": 231,
+            "accuracy": 0.90234375,
+            "loss": 0.31228646375529934,
+            "macro_f1": 0.6192852018522141,
+            "f1": [
+              0.9210526315789473,
+              0.0,
+              0.9368029739776952
+            ],
+            "recall": [
+              0.9545454545454546,
+              0.0,
+              0.9618320610687023
+            ]
+          },
+          "selected": {
+            "step": 256,
+            "correct": 231,
+            "accuracy": 0.90234375,
+            "loss": 0.31228646375529934,
+            "macro_f1": 0.6192852018522141,
+            "f1": [
+              0.9210526315789473,
+              0.0,
+              0.9368029739776952
+            ],
+            "recall": [
+              0.9545454545454546,
+              0.0,
+              0.9618320610687023
+            ]
+          }
+        },
+        "vs_control": {
+          "dedicated_saved_mib": -364.0078125,
+          "warm_change_pct": -13.355914159663252,
+          "updates_change_pct": 15.382796108960473,
+          "accuracy": 0.00390625,
+          "macro_f1": 0.002537441454256162,
+          "loss": -0.002950264075479936
+        }
+      },
+      "unsloth": {
+        "file": "swage-nf4-s15-unsloth-1.json",
+        "engine": "unsloth",
+        "options": {
+          "graph": false
+        },
+        "activation_storage": null,
+        "host_peak_gib": 3.0143089294433594,
+        "pinned_checkpoint_mib": 0.0,
+        "embedding_host_mib": 0.0,
+        "total_with_hash_s": 202.5370944999995,
+        "overlap_steps": [],
+        "slow_steps": [],
+        "ready_s": 40.30864889999975,
+        "updates_s": 103.9858197000085,
+        "wall_s": 198.77876549999928,
+        "median_step_ms": 386.3398000012239,
+        "p95_step_ms": 398.5904000001028,
+        "warm_tokens_s": 497.0082433471793,
+        "mean_tokens_s": 472.6798340562197,
+        "examples_s": 9.84749654283791,
+        "peak_gib": 6.8642120361328125,
+        "mean_last_loss": 0.2614755086688092,
+        "first_update_s": 5.030084199999692,
+        "model_load_s": 22.815499800000907,
+        "tuning_s": null,
+        "labelled_tokens_s": 9.84749654283791,
+        "shared_peak_gib": 0.078125,
+        "selected": null,
+        "validation": {
+          "0": {
+            "correct": 97,
+            "accuracy": 0.37890625,
+            "loss": 8.755478844046593,
+            "macro_f1": 0.2593996755487439,
+            "f1": [
+              0.0,
+              0.027210884353741496,
+              0.7509881422924901
+            ],
+            "recall": [
+              0.0,
+              0.2,
+              0.7089552238805971
+            ]
+          },
+          "128": {
+            "correct": 233,
+            "accuracy": 0.91015625,
+            "loss": 0.3300710264593363,
+            "macro_f1": 0.6191555362682225,
+            "f1": [
+              0.9327354260089686,
+              0.0,
+              0.9247311827956989
+            ],
+            "recall": [
+              0.9285714285714286,
+              0.0,
+              0.9626865671641791
+            ]
+          },
+          "256": {
+            "correct": 236,
+            "accuracy": 0.921875,
+            "loss": 0.2975584004452685,
+            "macro_f1": 0.6272267899965741,
+            "f1": [
+              0.9464285714285714,
+              0.0,
+              0.935251798561151
+            ],
+            "recall": [
+              0.9464285714285714,
+              0.0,
+              0.9701492537313433
+            ]
+          }
+        },
+        "best_macro_f1_step": 256,
+        "best_loss_step": 256,
+        "test": {
+          "final": {
+            "step": 256,
+            "correct": 231,
+            "accuracy": 0.90234375,
+            "loss": 0.3101142572995741,
+            "macro_f1": 0.6192852018522141,
+            "f1": [
+              0.9210526315789473,
+              0.0,
+              0.9368029739776952
+            ],
+            "recall": [
+              0.9545454545454546,
+              0.0,
+              0.9618320610687023
+            ]
+          },
+          "selected": {
+            "step": 256,
+            "correct": 231,
+            "accuracy": 0.90234375,
+            "loss": 0.3101142572995741,
+            "macro_f1": 0.6192852018522141,
+            "f1": [
+              0.9210526315789473,
+              0.0,
+              0.9368029739776952
+            ],
+            "recall": [
+              0.9545454545454546,
+              0.0,
+              0.9618320610687023
+            ]
+          }
+        },
+        "vs_control": {
+          "dedicated_saved_mib": 115.99609375,
+          "warm_change_pct": 3.063615760643268,
+          "updates_change_pct": 0.006721079592986179,
+          "accuracy": 0.00390625,
+          "macro_f1": 0.002537441454256162,
+          "loss": -0.005122470531205181
+        }
+      }
+    }
+  },
+  "capacity": {
+    "common": {
+      "source_sha256": "e40eb761e06a373d957fb828b0415ffa8301ab38e542d5ee974de0db2aaeccfc",
+      "optimizer": "AdamW",
+      "betas": [
+        0.9,
+        0.999
+      ],
+      "eps": 1e-08,
+      "weight_decay": 0.01,
+      "adapter_dtype": "float32",
+      "targets": [
+        "q_proj",
+        "v_proj"
+      ],
+      "alpha": 4,
+      "dropout": 0.0,
+      "checkpoint_blocks": true,
+      "warmup": 4,
+      "model": "Qwen2.5-7B",
+      "base_revision": "d149729398750b98c0af14eb82c78cfe92750796",
+      "gpu": "NVIDIA GeForce RTX 3060",
+      "quantization": "NF4",
+      "block_size": 64,
+      "double_quant": false,
+      "bf16": true,
+      "rank": 4,
+      "lr": 0.0001,
+      "dataset": "random",
+      "dataset_revision": null,
+      "labels": null,
+      "seed": 19,
+      "adapter_seed": 42,
+      "steps": 7,
+      "batch": 1,
+      "length": 4096,
+      "validation_size": 0,
+      "head_chunk": 256,
+      "initial_sha256": "cd108a3480071ca8069f1e94ea7fc3d3e56be70d6b09f291fcbdb6c9ecf297e3",
+      "batches_sha256": "aebda017434650af5c850b7ac3ea5ef14bb9ac13121aa1d77c56d79f2bb54f15",
+      "projections": 196,
+      "trainable": 1261568,
+      "checkpointing": true,
+      "labelled_tokens": 28663
+    },
+    "rows": {
+      "long-control": {
+        "file": "swage-nf4-s15-long-control-1.json",
+        "engine": "swage",
+        "options": {
+          "graph": false
+        },
+        "activation_storage": "bf16",
+        "host_peak_gib": 4.093898773193359,
+        "pinned_checkpoint_mib": 0.0,
+        "embedding_host_mib": 0.0,
+        "total_with_hash_s": 86.12226589999773,
+        "overlap_steps": [],
+        "slow_steps": [],
+        "ready_s": 30.894479099999444,
+        "updates_s": 51.665509999997084,
+        "wall_s": 82.79529039999943,
+        "median_step_ms": 7351.236299999073,
+        "p95_step_ms": 7600.428799998554,
+        "warm_tokens_s": 557.1851907413882,
+        "mean_tokens_s": 554.9543593008492,
+        "examples_s": 0.1354869041261839,
+        "peak_gib": 7.641563415527344,
+        "mean_last_loss": 13.561872084644579,
+        "first_update_s": 7.600428799998554,
+        "model_load_s": 27.430013699999108,
+        "tuning_s": 3.0136455000010756,
+        "labelled_tokens_s": 554.780161852687,
+        "shared_peak_gib": 0.078125,
+        "selected": "cudnn",
+        "vs_control": {
+          "dedicated_saved_mib": 0.0,
+          "warm_change_pct": 0.0,
+          "updates_change_pct": 0.0
+        }
+      },
+      "long-shared": {
+        "file": "swage-nf4-s15-long-shared-1.json",
+        "engine": "swage",
+        "options": {
+          "graph": false
+        },
+        "activation_storage": "bf16",
+        "host_peak_gib": 4.093757629394531,
+        "pinned_checkpoint_mib": 0.0,
+        "embedding_host_mib": 0.0,
+        "total_with_hash_s": 79.02975380000134,
+        "overlap_steps": [],
+        "slow_steps": [],
+        "ready_s": 22.045762200001263,
+        "updates_s": 52.09937550000177,
+        "wall_s": 74.37570770000093,
+        "median_step_ms": 7360.776999999871,
+        "p95_step_ms": 7764.09220000096,
+        "warm_tokens_s": 556.4629929693662,
+        "mean_tokens_s": 550.3328921859923,
+        "examples_s": 0.13435861625634576,
+        "peak_gib": 7.452106475830078,
+        "mean_last_loss": 13.562193483272873,
+        "first_update_s": 7.531281800000215,
+        "model_load_s": 18.839696999999433,
+        "tuning_s": 2.7991266999997606,
+        "labelled_tokens_s": 550.1601453936627,
+        "shared_peak_gib": 0.078125,
+        "selected": "cudnn",
+        "vs_control": {
+          "dedicated_saved_mib": 194.00390625,
+          "warm_change_pct": -0.12961539251628018,
+          "updates_change_pct": 0.8397584771827615
+        }
+      },
+      "long-offload": {
+        "file": "swage-nf4-s15-long-offload-1.json",
+        "engine": "swage",
+        "options": {
+          "graph": false,
+          "host_checkpoints": true
+        },
+        "activation_storage": "bf16-host",
+        "host_peak_gib": 4.832057952880859,
+        "pinned_checkpoint_mib": 756.0,
+        "embedding_host_mib": 0.0,
+        "total_with_hash_s": 80.1926642999988,
+        "overlap_steps": [],
+        "slow_steps": [],
+        "ready_s": 21.61187439999958,
+        "updates_s": 55.322263300002305,
+        "wall_s": 77.23479409999891,
+        "median_step_ms": 7856.55670000051,
+        "p95_step_ms": 8298.474900000656,
+        "warm_tokens_s": 505.73391257148154,
+        "mean_tokens_s": 518.2723607043532,
+        "examples_s": 0.12653133806258623,
+        "peak_gib": 6.742610931396484,
+        "mean_last_loss": 13.56217606153262,
+        "first_update_s": 7.85655670000051,
+        "model_load_s": 18.338423500001227,
+        "tuning_s": 2.885446000000229,
+        "labelled_tokens_s": 518.1096775554157,
+        "shared_peak_gib": 0.81640625,
+        "selected": "cudnn",
+        "vs_control": {
+          "dedicated_saved_mib": 920.52734375,
+          "warm_change_pct": -9.23414315829999,
+          "updates_change_pct": 7.077745482441622
+        }
+      },
+      "long-host": {
+        "file": "swage-nf4-s15-long-host-1.json",
+        "engine": "swage",
+        "options": {
+          "graph": false,
+          "host_embeddings": true,
+          "host_checkpoints": true
+        },
+        "activation_storage": "bf16-host",
+        "host_peak_gib": 5.874359130859375,
+        "pinned_checkpoint_mib": 756.0,
+        "embedding_host_mib": 1067.5,
+        "total_with_hash_s": 72.87723689999984,
+        "overlap_steps": [],
+        "slow_steps": [],
+        "ready_s": 16.08832959999927,
+        "updates_s": 53.2624395999992,
+        "wall_s": 69.58299269999952,
+        "median_step_ms": 7601.705900000525,
+        "p95_step_ms": 7708.062300000165,
+        "warm_tokens_s": 538.0774175962154,
+        "mean_tokens_s": 538.3155599954988,
+        "examples_s": 0.13142469726452607,
+        "peak_gib": 5.726978302001953,
+        "mean_last_loss": 13.562006154400587,
+        "first_update_s": 7.708062300000165,
+        "model_load_s": 13.010655799998858,
+        "tuning_s": 2.6854769000001397,
+        "labelled_tokens_s": 538.1465853847301,
+        "shared_peak_gib": 0.81640625,
+        "selected": "cudnn",
+        "vs_control": {
+          "dedicated_saved_mib": 1960.53515625,
+          "warm_change_pct": -3.429339735276904,
+          "updates_change_pct": 3.090900680167885
+        }
+      },
+      "long-torch-spill": {
+        "file": "swage-nf4-s15-long-torch-spill-1.json",
+        "engine": "torch",
+        "options": {
+          "graph": false
+        },
+        "activation_storage": null,
+        "host_peak_gib": 5.1643829345703125,
+        "pinned_checkpoint_mib": 0.0,
+        "embedding_host_mib": 0.0,
+        "total_with_hash_s": 371.1121312000032,
+        "overlap_steps": [],
+        "slow_steps": [],
+        "ready_s": 20.645971300000383,
+        "updates_s": 346.89572659999976,
+        "wall_s": 368.6004103000014,
+        "median_step_ms": 51351.98870000022,
+        "p95_step_ms": 54823.35300000341,
+        "warm_tokens_s": 89.59038353621756,
+        "mean_tokens_s": 82.65307930143877,
+        "examples_s": 0.020178974438827824,
+        "peak_gib": 11.234756469726562,
+        "mean_last_loss": 13.57159491947719,
+        "first_update_s": 54.82335300000341,
+        "model_load_s": 16.755144400001882,
+        "tuning_s": null,
+        "labelled_tokens_s": 82.6271349057317,
+        "shared_peak_gib": 3.765625,
+        "selected": null,
+        "vs_control": {
+          "dedicated_saved_mib": -3679.4296875,
+          "warm_change_pct": -83.9208964945732,
+          "updates_change_pct": 571.4261150233867
+        }
+      },
+      "long-unsloth": {
+        "file": "swage-nf4-s15-long-unsloth-1.json",
+        "engine": "unsloth",
+        "options": {
+          "graph": false
+        },
+        "activation_storage": null,
+        "host_peak_gib": 3.012359619140625,
+        "pinned_checkpoint_mib": 0.0,
+        "embedding_host_mib": 0.0,
+        "total_with_hash_s": 138.5665136000007,
+        "overlap_steps": [],
+        "slow_steps": [],
+        "ready_s": 52.37477129999934,
+        "updates_s": 80.07778140000119,
+        "wall_s": 133.89699099999962,
+        "median_step_ms": 8281.955699998434,
+        "p95_step_ms": 30700.480999999854,
+        "warm_tokens_s": 494.56917524936466,
+        "mean_tokens_s": 358.05187779589977,
+        "examples_s": 0.08741500922751459,
+        "peak_gib": 8.07125473022461,
+        "mean_last_loss": 13.571713992527553,
+        "first_update_s": 30.700480999999854,
+        "model_load_s": 30.635496900000362,
+        "tuning_s": null,
+        "labelled_tokens_s": 357.9394870697501,
+        "shared_peak_gib": 0.078125,
+        "selected": null,
+        "vs_control": {
+          "dedicated_saved_mib": -440.00390625,
+          "warm_change_pct": -11.237918116363954,
+          "updates_change_pct": 54.99272415970675
+        }
+      }
+    },
+    "first_torch_attempt": {
+      "file": "swage-nf4-s15-long-torch-1.json",
+      "shared_limit_mib": 2048,
+      "error": "Worker exceeded the shared memory budget for 10 seconds",
+      "wall_s": 42.55462280000029,
+      "shared_peak_bytes": 4043309056,
+      "dedicated_peak_bytes": 12054839296,
+      "partial_steps": []
+    },
+    "retry_shared_limit_mib": 6144
+  },
+  "control_commit": "e3c6c76",
+  "candidate_commit": "c2bd5826b94bbe4cd30d362d5fdcb4198bf77e18",
+  "method": {
+    "device": "RTX 3060 12 GB, Windows",
+    "sampling": "Per-process dedicated and shared high-water marks",
+    "speed": "Batch x length divided by the median time after the first four updates, including padding",
+    "total": "Source hash plus worker wall time, including model load and evaluations",
+    "workload": "One run per condition, one seed. Do not infer significance from small differences.",
+    "matching": "Per group, identical source, adapter and batch hashes plus all settings except engine, graph and explicit offload flags. Raw reports retain all options.",
+    "fixed": "All training losses, validation losses, accuracies, macro-F1 values and confusion matrices matched the control.",
+    "quality": "UIT-VSFC. Test uses a separate 256-example split. Comparison uses the final checkpoint.",
+    "capacity": "Random next-token inputs, 7 updates, last 3 for warm speed. No task evaluation."
+  }
+}
