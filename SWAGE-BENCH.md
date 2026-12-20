@@ -2,6 +2,76 @@
 
 Measured on 2026-12-19 and 2026-12-20 on one Windows desktop with an RTX 3060. These measurements cover language model updates, native classifier epochs and low-level training loops. They exclude inference and distributed training.
 
+## Streaming NF4 at 4K and 8K
+
+swage stayed below 6 GB of dedicated VRAM in all six eager runs. It beat Unsloth on warm throughput in four pairs. Median speed at 4K was 520.7 versus 498.6 tokens/s. At 8K it was 492.8 versus 463.5 tokens/s. Median peak process RAM at 8K was 9.06 GB for swage and 3.24 GB for Unsloth.
+
+We trained Qwen2.5-7B on an RTX 3060 12 GB. Both trainers used rank 4 Q/V LoRA, BF16 compute, NF4 groups of 64, batch one and block checkpointing. Three data and adapter seed pairs ran seven updates each. Each sequence contained Vietnamese UIT-VSFC reviews separated by EOS. We matched model, batch, held-out and initial adapter hashes within pairs. The [raw comparison](results/swage-nf4-s16-summary.json) includes timing and memory for every pair.
+
+| Context | Trainer | VRAM GB | Shared GB | RAM GB | Warm tokens/s, median (range) | Updates (s) | Initial loss | Final loss |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4K | swage | 5.685 | 1.548 | 6.982 | 520.7 (473.6 to 557.2) | 55.00 | 2.6016 | 2.5124 |
+| 4K | Unsloth | 8.299 | 0.084 | 3.237 | 498.6 (443.6 to 502.4) | 71.95 | 2.5926 | 2.5228 |
+| 8K | swage | 5.538 | 3.592 | 9.061 | 492.8 (459.2 to 493.9) | 123.79 | 2.5355 | 2.4581 |
+| 8K | Unsloth | 10.321 | 0.084 | 3.237 | 463.5 (462.9 to 472.6) | 134.07 | 2.5285 | 2.4685 |
+
+Memory columns show the maximum across runs in decimal GB. VRAM is sampled dedicated memory for the worker. Windows counts pinned transfers toward shared GPU memory, which can overlap the process working set in the RAM column. A peak below 6 GB on this desktop does not guarantee a fit on a 6 GB card.
+
+Warm speed uses the median step time of updates 5 to 7. Update time includes all seven steps and excludes setup and evaluation. Times and losses in the first table are medians across seeds. Other light desktop tasks could run concurrently. Run order was not randomized.
+
+### Matched seeds
+
+The target requires fewer than 6,000,000,000 dedicated bytes and higher warm throughput than Unsloth in the same pair. Links point to the complete run logs.
+
+| Context | Data, LoRA seeds | swage tokens/s | Unsloth tokens/s | Speed change | swage loss | Unsloth loss | Target met |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 4K | 19, 42 | [557.2](results/swage-nf4-s16-prefetch-4096-19-1.json) | [502.4](results/swage-nf4-s16-unsloth-4096-19-1.json) | +10.9% | 2.5124 | 2.5228 | yes |
+| 4K | 37, 43 | [520.7](results/swage-nf4-s16-prefetch-4096-37-1.json) | [443.6](results/swage-nf4-s16-unsloth-4096-37-1.json) | +17.4% | 2.5171 | 2.5281 | yes |
+| 4K | 73, 44 | [473.6](results/swage-nf4-s16-prefetch-4096-73-1.json) | [498.6](results/swage-nf4-s16-unsloth-4096-73-1.json) | -5.0% | 2.5123 | 2.5228 | no |
+| 8K | 19, 42 | [459.2](results/swage-nf4-s16-prefetch-8192-19-1.json) | [472.6](results/swage-nf4-s16-unsloth-8192-19-1.json) | -2.8% | 2.4581 | 2.4685 | no |
+| 8K | 37, 43 | [493.9](results/swage-nf4-s16-prefetch-8192-37-1.json) | [463.5](results/swage-nf4-s16-unsloth-8192-37-1.json) | +6.6% | 2.4626 | 2.4718 | yes |
+| 8K | 73, 44 | [492.8](results/swage-nf4-s16-prefetch-8192-73-1.json) | [462.9](results/swage-nf4-s16-unsloth-8192-73-1.json) | +6.5% | 2.4579 | 2.4680 | yes |
+
+We scored next-token cross-entropy on 8,192 fixed test targets at steps 0 and 7. Lower is better. swage ended with lower loss in all six eager pairs. The largest absolute gap was 0.01097. The trainers had different initial losses, even with matched adapter weights.
+
+Each 8K run trained on twice as many tokens as its 4K counterpart. These short runs on packed reviews cannot establish long-run quality, sentiment classification accuracy or long-range retrieval.
+
+swage completed seven updates faster in five of six eager pairs. Unsloth was faster after warmup at 4K for seed 73. During step 5 the median GPU activity from other processes was 19%.
+
+At 8K, Unsloth won on warm speed for seed 19 and total update time for seed 37. Step 3 in the 8K seed 37 run took 34.40 seconds. The median concurrent GPU activity reported for other processes was 23.5% during that step. We retained it in the total.
+
+### 8K CUDA Graphs follow-up
+
+We added this test after the first eager 8K pair missed the speed target. It uses the same three Unsloth reference runs as above. Only swage enables `--graph`. The two comparisons therefore share a baseline.
+
+| Context | Data, LoRA seeds | swage tokens/s | Unsloth tokens/s | Speed change | swage loss | Unsloth loss | Target met |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 8K | 19, 42 | [434.4](results/swage-nf4-s16-graph-8192-19-1.json) | [472.6](results/swage-nf4-s16-unsloth-8192-19-1.json) | -8.1% | 2.4586 | 2.4685 | no |
+| 8K | 37, 43 | [490.3](results/swage-nf4-s16-graph-8192-37-1.json) | [463.5](results/swage-nf4-s16-unsloth-8192-37-1.json) | +5.8% | 2.4621 | 2.4718 | yes |
+| 8K | 73, 44 | [496.6](results/swage-nf4-s16-graph-8192-73-1.json) | [462.9](results/swage-nf4-s16-unsloth-8192-73-1.json) | +7.3% | 2.4580 | 2.4680 | yes |
+
+With CUDA Graphs, median warm speed was 490.3 tokens/s at a maximum 5.595 GB dedicated. Graphs met both targets in two of three pairs. Median time for seven updates was 122.14 seconds versus 123.79 seconds for eager swage.
+
+### Transfer and kernel checks
+
+At data seed 19 and adapter seed 42 we also ran the [previous trainer](https://github.com/codepawl/swage/tree/eef450d) with host embeddings and BF16 checkpoints in RAM. The serial checkpoint run already prefetches weights. Only its checkpoint copies share the compute stream.
+
+| Configuration | VRAM GB | Warm tokens/s | Updates (s) | Final loss |
+| --- | ---: | ---: | ---: | ---: |
+| [4K, previous trainer](results/swage-nf4-s16-before-4096-19-1.json) | 6.149 | 520.9 | 55.63 | 2.5130 |
+| [4K, streamed weights and serial checkpoints](results/swage-nf4-s16-serial-4096-19-1.json) | 5.685 | 516.5 | 55.72 | 2.5122 |
+| [4K, streamed weights and async checkpoints](results/swage-nf4-s16-prefetch-4096-19-1.json) | 5.685 | 557.2 | 52.17 | 2.5124 |
+| [8K, previous trainer](results/swage-nf4-s16-before-8192-19-1.json) | 7.281 | 492.9 | 115.39 | 2.4594 |
+| [8K, streamed weights and async checkpoints](results/swage-nf4-s16-prefetch-8192-19-1.json) | 5.538 | 459.2 | 123.79 | 2.4581 |
+
+The async checkpoint run processed 7.9% more tokens per second than the serial checkpoint run. They tuned matrix kernels independently and ran under different desktop loads. A single pair cannot isolate the transfer effect.
+
+The [NF4 expansion test](results/swage-nf4-s16-expand.json) compared two unpacking kernels on identical inputs. Warp shuffles replaced a replicated lookup table in shared memory. All outputs matched bit for bit. Across the [second run](results/swage-nf4-s16-expand-repro.json), the two largest matrices improved by about 2.9% and 1.09%, while the three smaller cases slowed down. The first run slowed the down projection by 0.46%. The microbenchmark excludes matrix multiplication and transfers.
+
+### Reproduction
+
+Follow the [training flags](native/LLM.md#stream-frozen-weights-from-ram) and [packed-text commands](native/LLM.md#native-4-bit-qlora) at [20ba9c6](https://github.com/codepawl/swage/tree/20ba9c635f25c38797841294e678f5d833941311). Use the vendor build, automatic kernel selection, eager execution and no packed disk cache. We used six host layers at 4K and 17 at 8K. Unsloth 2026.12.11 ran with PyTorch 2.11.0+cu128, PEFT 0.22.0 and bitsandbytes 0.51.0. The shared memory guard allowed 4 GiB when streaming weights and 2 GiB otherwise.
+
 ## NF4 memory and held-out quality
 
 Qwen2.5-7B, rank 4 Q/V LoRA, NF4 groups of 64 and BF16 compute. We ran each setting once on the RTX 3060. We verified matching model, adapter and batch hashes for each workload in the [comparison](results/swage-nf4-s15-summary.json). VRAM and shared GPU memory are sampled per process. RAM is peak process working set and can overlap shared GPU memory.
