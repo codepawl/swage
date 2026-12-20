@@ -174,11 +174,19 @@ class PackedText:
         if step not in self.steps:
             return
         start = perf_counter()
+        losses = self.block_losses(model, self.test, torch)
+        loss = float(np.mean(losses))
+        if not math.isfinite(loss):
+            raise ValueError("Nonfinite held-out loss")
+        self.history.append(dict(step=step, loss=loss, seconds=perf_counter()-start))
+
+    @staticmethod
+    def block_losses(model, batches, torch=None):
         losses = []
         if torch:
             model.eval()
         try:
-            for x, y in self.test:
+            for x, y in batches:
                 if torch is None:
                     losses.append(model.run(x, y, train=False))
                     continue
@@ -197,7 +205,4 @@ class PackedText:
         finally:
             if torch:
                 model.train()
-        loss = float(np.mean(losses))
-        if not math.isfinite(loss):
-            raise ValueError("Nonfinite held-out loss")
-        self.history.append(dict(step=step, loss=loss, seconds=perf_counter()-start))
+        return losses

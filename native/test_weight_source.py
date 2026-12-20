@@ -44,6 +44,49 @@ class SourceTests(unittest.TestCase):
 
 
 class PackedTests(unittest.TestCase):
+    def test_stream_embedding_parity_and_modified_shard(self):
+        import os
+        from ml_dtypes import bfloat16
+        from safetensors.numpy import load_file, save_file
+
+        config = dict(model_type="qwen2", hidden_size=128, num_attention_heads=2, num_key_value_heads=1,
+                      intermediate_size=320, num_hidden_layers=4, vocab_size=53, rms_norm_eps=1.e-6,
+                      tie_word_embeddings=False, hidden_act="silu", max_position_embeddings=1024)
+        options = dict(rank=4, nf4=True, bf16=True, flash=True, backend="native", checkpoint_blocks=True,
+                       activation_storage="bf16-host", host_layers=3, async_checkpoints=True)
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)/"thử"
+            with Decoder(config, 1, 8) as original:
+                original.export(base, config, "tiny")
+            config = read_config(base)
+            shard = base/"model.safetensors"
+            with self.assertRaisesRegex(ValueError, "all-BF16"):
+                Decoder(config, 1, 513, base=base, stream_embeddings=True, **options)
+            tensors = {key: value.astype(bfloat16) for key, value in load_file(shard).items()}
+            save_file(tensors, shard)
+            with (Decoder(config, 1, 513, base=base, stream_embeddings=True, **options) as streamed,
+                  Decoder(config, 1, 513, base=base, **options) as resident):
+                embedding = "model.embed_tokens.weight"
+                self.assertEqual(streamed.buffer_bytes["embedding_host"], 2*512*128)
+                np.testing.assert_array_equal(streamed.read(embedding), resident.read(embedding))
+                with self.assertRaisesRegex(RuntimeError, "read-only"):
+                    streamed.write(embedding, resident.read(embedding))
+                for offset in (0, 4, 9):
+                    x = (np.arange(513)[None, :]+offset) % 53
+                    y = (x+3) % 53
+                    expected, logits = resident.run(x, y, last_logits=True)
+                    actual, tail = streamed.run(x, y, last_logits=True)
+                    self.assertEqual(expected, actual)
+                    np.testing.assert_array_equal(logits, tail)
+                group = [(x, y), (x[:, ::-1], y[:, ::-1])]
+                self.assertEqual(streamed.update(group), resident.update(group))
+                for key in (*resident.names, -1, -2):
+                    np.testing.assert_array_equal(streamed.read(key), resident.read(key))
+                stamp = shard.stat().st_mtime + 10
+                os.utime(shard, (stamp, stamp))
+                with self.assertRaisesRegex(RuntimeError, "changed"):
+                    streamed.run(x, y)
+
     def test_packed_cache_and_repair(self):
         config = dict(model_type="qwen2", hidden_size=128, num_attention_heads=2, num_key_value_heads=1,
                       intermediate_size=192, num_hidden_layers=2, vocab_size=37, rms_norm_eps=1.e-6,

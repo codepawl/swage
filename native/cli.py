@@ -50,6 +50,7 @@ def main():
     estimate.add_argument("--host-layers", type=int, default=0, help="Prefetch NF4 codes from RAM for the first N blocks")
     estimate.add_argument("--async-checkpoints", action="store_true", help="Overlap host checkpoint copies with compute")
     estimate.add_argument("--host-embeddings", action="store_true")
+    estimate.add_argument("--stream-embeddings", action="store_true", help="Read BF16 input rows from the shard")
     estimate.add_argument("--host-checkpoints", action="store_true", help="Estimate bf16-host checkpoint storage")
     estimate.add_argument("--accumulate-steps", type=int, default=1)
     estimate.add_argument("--reserve-mib", type=int, default=512)

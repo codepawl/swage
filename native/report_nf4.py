@@ -113,7 +113,7 @@ def packed_pairs(reports):
     """Compare matched long-text runs, keeping storage policy out of data matching."""
     groups = {}
     options = ("host_layers", "async_checkpoints", "host_embeddings", "host_checkpoints", "graph",
-               "no_tune", "requested_backend")
+               "no_tune", "requested_backend", "stream_embeddings")
     policies = {}
     for report in reports:
         engine = report["engine"]

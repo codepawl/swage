@@ -6,10 +6,12 @@ else:
 
 
 def plan(config, batch, length, rank, *, host_embeddings=False, host_checkpoints=False, host_layers=0,
+         stream_embeddings=False,
          async_checkpoints=False, accumulate_steps=1, reserve_mib=512):
     _, _, width, heads, kv_heads, hidden, vocab, _, layers = shape(config, batch, length, rank)
     if rank <= 0 or width % 64 or width // heads not in (64, 128) or reserve_mib < 0 or accumulate_steps < 1:
         raise ValueError("Use BF16 Flash LoRA dimensions, positive rank and accumulation, and nonnegative reserve")
+    host_embeddings = host_embeddings or stream_embeddings
     if host_embeddings and config["tie_word_embeddings"]:
         raise ValueError("Host embeddings require an untied head")
     if host_checkpoints and layers < 3:
@@ -33,6 +35,10 @@ def plan(config, batch, length, rank, *, host_embeddings=False, host_checkpoints
                  expanded=2*expansion, checkpoints=2*(2 if host_checkpoints else layers)*rows*width,
                  workspaces=rows*(8*hidden + 28*width),
                  output=4*vocab+2*rows*width if shared else 4*tile+2*max(rows*width, tile))
+    if host_embeddings:
+        parts["workspaces"] -= 2*rows*width
+    if hidden >= 2*width:
+        parts["workspaces"] -= 4*rows*width
     if config["model_type"] == "qwen3":
         parts["query_key_norm"] = 8*rows*(width+kv_width)
     cache_size = parts["nf4"] + 80
@@ -47,6 +53,7 @@ def plan(config, batch, length, rank, *, host_embeddings=False, host_checkpoints
                 budget_bytes=estimated + reserve_mib*2**20,
                 pinned_host_bytes=pinned + host_layers*layer_bytes + staging, pinned_embedding_bytes=staging,
                 pinned_checkpoint_bytes=pinned, pinned_code_bytes=host_layers*layer_bytes,
-                host_embedding_bytes=2*vocab*width + staging if host_embeddings else 0,
+                host_embedding_bytes=staging + (2*vocab*width if host_embeddings and not stream_embeddings else 0),
+                embedding_file_bytes=2*vocab*width if stream_embeddings else 0,
                 cache_file_bytes=cache_size, trainable=trainable,
                 excludes=["allocator rounding", "CUDA context", "kernel probes", "other applications"])

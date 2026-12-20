@@ -2,6 +2,8 @@
 // Fixed-shape Llama and Qwen2 decoder. Dense tensors are row-major. Attention uses [B,H,T,D].
 #include "runtime.cuh"
 #include <functional>
+#include <filesystem>
+#include <fstream>
 #include <chrono>
 #include <cstring>
 #include <cfloat>
@@ -404,6 +406,17 @@ struct Decoder {
     // Untied, frozen embeddings need only the rows referenced by this batch.
     // Stage them in the same BF16 buffer consumed before the first projection.
     std::vector<uint16_t> host_table;
+    bool stream_table=false;
+    std::filesystem::path table_path;
+    std::filesystem::file_time_type table_time;
+    std::streamoff table_offset=0;
+    BF* packed_input=nullptr;
+
+    void read_rows(std::ifstream& file, void* destination, int row, size_t bytes) {
+        file.seekg(table_offset+std::streamoff(row)*h*sizeof(BF));
+        file.read(static_cast<char*>(destination),bytes);
+        require(bool(file),"Unable to read BF16 embedding rows");
+    }
     // Keep the transfer window small. Each slot is released by the copy
     // stream before the CPU refills it. The full input table stays pageable.
     static constexpr int gather_rows=256;
@@ -534,8 +547,8 @@ struct Decoder {
         size_t capacity = train ? trainable.capacity : (compact ? logical_frozen : base.capacity);
         require(n < INT_MAX && n + offset <= capacity, "Unexpected parameter layout");
         Tensor w{nullptr, train ? derivative.p + offset : nullptr, out};
-        if (compact && keep_dense && !offset && !host_table.empty()) {
-            require(host_table.size()==n,"Unexpected host embedding size");
+        if (compact && keep_dense && !offset && (stream_table || !host_table.empty())) {
+            require(stream_table || host_table.size()==n,"Unexpected host embedding size");
             w.host_table=true;
         } else if (compact && !scale_vector && four_bit && !keep_dense) {
             require(n%64==0 && n+packed_count<=absmax.capacity*64 && n<=weight16.capacity,
@@ -731,7 +744,14 @@ struct Decoder {
     }
 
     Tensor norm(Tensor x, bool transient=false, bool pack_mlp=false) {
-        auto w = param(1, h, false, true), y = tmp(h,transient);
+        auto w = param(1, h, false, true);
+        // The forward MLP product uses only the first half of mlp_grad
+        // (BF16). Its FP32 derivative dies before gate/up writes dNorm.
+        Tensor y{};
+        if (pack_mlp && checkpoint && transient && ff>=2*h) {
+            auto tail=mlp_grad+size_t(rows)*(ff-h);
+            y=Tensor{tail,tail,h};
+        } else y=tmp(h,transient);
         forward.emplace_back([=] {
             // Frozen gate/up GEMM consumes BF16 directly. Backward needs
             // the original residual and scale, never the normalized output.
@@ -977,6 +997,7 @@ struct Decoder {
             require(major>=8,"BF16 requires compute capability 8.0 or later");
             logical_frozen=frozen;
             four_bit=shape[18]!=0;
+            stream_table=shape[18]==5;
             if (four_bit) {
                 require(rank && flash && h%64==0 && int64_t(rows)*ff*2<INT_MAX &&
                         int64_t(ff)*h*2<INT_MAX && int64_t(h)*h<INT_MAX,
@@ -984,7 +1005,7 @@ struct Decoder {
                 size_t total=size_t(depth)*h*(2*h+2*kv*d+3*ff);
                 require(total<=frozen,"NF4 projection count exceeds base");
                 layer_bytes=total/2/depth;
-                require(!host_layers || (host_layers>=3 && host_layers<=depth && checkpoint && shape[18]<=2),
+                require(!host_layers || (host_layers>=3 && host_layers<=depth && checkpoint && (shape[18]<=2 || stream_table)),
                         "Use 3 to depth host layers with checkpointed NF4");
                 if (host_layers) {
                     weights_copy.init();
@@ -1000,17 +1021,17 @@ struct Decoder {
                     widest=ff;
                 }
 #else
-                require(shape[18]<3,"Rebuild with the experimental NF4 gate kernel");
+                require(shape[18]<3 || stream_table,"Rebuild with the experimental NF4 gate kernel");
 #endif
                 weight16.reserve(size_t(h)*std::max(h,widest));
-                if (shape[18]==2) {
+                if (shape[18]==2 || stream_table) {
                     require(!tied,"Host embedding lookup needs an untied output head");
-                    host_table.resize(size_t(vocab)*h);
+                    if (!stream_table) host_table.resize(size_t(vocab)*h);
                     size_t window=std::min(rows,2*gather_rows);
                     check(cudaMallocHost(&embedding_rows,window*h*sizeof(BF)));
                     for (auto& event:gathered) check(cudaEventCreateWithFlags(&event,cudaEventDisableTiming));
                 }
-                frozen16.reserve(size_t(vocab)*h*(tied || !host_table.empty() ? 1 : 2));
+                frozen16.reserve(size_t(vocab)*h*(tied || stream_table || !host_table.empty() ? 1 : 2));
             } else frozen16.reserve(frozen);
         } else base.reserve(frozen);
         carry.reserve(rows*h);
@@ -1059,15 +1080,22 @@ struct Decoder {
             }
         }
         auto table=param(vocab,h,false,false,true);
-        Tensor input{values.take(rows*h),carry.p,h};
         int n=rows*h;
-        if (table.host_table) forward.emplace_back([=] {
-            gather_bf16<<<blocks(n),threads,0,stream>>>(nullptr,dy16.p,input.x,n,h);
-        });
-        else if (table.low) forward.emplace_back([=] {
-            gather_bf16<<<blocks(n),threads,0,stream>>>(tokens.p,table.low,input.x,n,h);
-        });
-        else forward.emplace_back([=] { embed<false><<<blocks(n),threads,0,stream>>>(tokens.p,table.x,input.x,n,h); });
+        Tensor input{nullptr,carry.p,h};
+        if (table.host_table) {
+            // Gather directly into the persistent input for the first block.
+            // Its norm and skip addition already accept BF16 residuals.
+            packed_input=reinterpret_cast<BF*>(values.take(n/2));
+            input.low=packed_input;
+        } else {
+            input.x=values.take(n);
+            if (table.low) forward.emplace_back([=] {
+                gather_bf16<<<blocks(n),threads,0,stream>>>(tokens.p,table.low,input.x,n,h);
+            });
+            else forward.emplace_back([=] {
+                embed<false><<<blocks(n),threads,0,stream>>>(tokens.p,table.x,input.x,n,h);
+            });
+        }
         if (!rank) backward.emplace_back([=] {
             if (!tied) check(cudaMemsetAsync(table.g,0,size_t(vocab)*h*sizeof(float),stream));
             embed<true><<<blocks(n),threads,0,stream>>>(tokens.p,table.g,input.g,n,h);
@@ -1160,7 +1188,14 @@ struct Decoder {
             require(x>=0 && x<vocab && (y==-100 || (y>=0 && y<vocab)), "Invalid token id");
         }
         check(cudaMemcpyAsync(tokens.p,input,(2*rows+1)*sizeof(int),cudaMemcpyHostToDevice,stream));
-        if (!host_table.empty()) {
+        if (packed_input) {
+            std::ifstream file;
+            if (stream_table) {
+                require(!table_path.empty() && std::filesystem::last_write_time(table_path)==table_time,
+                        "Embedding shard changed during training");
+                file.open(table_path,std::ios::binary);
+                require(bool(file),"Cannot reopen embedding shard");
+            }
             // process() synchronizes at return. Only copies within this batch
             // can still own a slot. Embeddings are staged outside graph capture.
             for (int start=0;start<rows;start+=gather_rows) {
@@ -1168,9 +1203,13 @@ struct Decoder {
                 if (start>=2*gather_rows) check(cudaEventSynchronize(gathered[slot]));
                 auto dst=embedding_rows+size_t(slot)*gather_rows*h;
                 int count=std::min(rows-start,gather_rows);
-                for (int i=0;i<count;++i)
-                    std::memcpy(dst+size_t(i)*h,host_table.data()+size_t(input[start+i])*h,h*sizeof(BF));
-                check(cudaMemcpyAsync(dy16.p+size_t(start)*h,dst,size_t(count)*h*sizeof(BF),
+                for (int i=0;i<count;++i) {
+                    auto output=dst+size_t(i)*h;
+                    int token=input[start+i];
+                    if (stream_table) read_rows(file,output,token,h*sizeof(BF));
+                    else std::memcpy(output,host_table.data()+size_t(token)*h,h*sizeof(BF));
+                }
+                check(cudaMemcpyAsync(packed_input+size_t(start)*h,dst,size_t(count)*h*sizeof(BF),
                                       cudaMemcpyHostToDevice,stream));
                 if (start+2*gather_rows<rows) check(cudaEventRecord(gathered[slot],stream));
             }
@@ -1238,6 +1277,20 @@ struct Decoder {
 };
 } // namespace
 
+API const char* lm_embedding_source(void* handle,const char* path,int64_t offset) {
+    return guarded([&] {
+        auto& decoder=*static_cast<Decoder*>(handle);
+        require(decoder.stream_table && path && offset>=0 && decoder.table_path.empty(),
+                "Invalid embedding source");
+        auto source=std::filesystem::u8path(path);
+        auto size=std::filesystem::file_size(source);
+        auto bytes=size_t(decoder.vocab)*decoder.h*sizeof(BF);
+        require(bytes<=size && uint64_t(offset)<=size-bytes,"Invalid embedding shard size");
+        decoder.table_time=std::filesystem::last_write_time(source);
+        decoder.table_path=source;
+        decoder.table_offset=offset;
+    });
+}
 API int lm_embedding_window_rows() { return 2*Decoder::gather_rows; }
 API const char* lm_create_v8(void** out,const int* shape,size_t frozen,int train,const float* rotary,
                           float eps,float lr,float wd,int graph,int start,void* library,int host_layers,int async_copy) {
@@ -1268,9 +1321,10 @@ API const char* lm_table_slice(void* handle,int index,const void* data,int offse
         }
         require(!parameter.loaded && offset==parameter.received,"Out of order table slice");
         if (tensor.host_table) {
-            auto dst=decoder.host_table.data()+offset;
-            std::memcpy(dst,data,size_t(count)*sizeof(BF));
-            for (int i=0;i<count;++i) require((dst[i]&0x7f80)!=0x7f80,"Nonfinite host embedding");
+            auto src=static_cast<const uint16_t*>(data);
+            for (int i=0;i<count;++i) require((src[i]&0x7f80)!=0x7f80,"Nonfinite host embedding");
+            if (decoder.stream_table) require(!decoder.table_path.empty(),"Missing embedding shard");
+            else std::memcpy(decoder.host_table.data()+offset,data,size_t(count)*sizeof(BF));
         } else {
             check(cudaMemcpyAsync(tensor.low+offset,data,size_t(count)*sizeof(BF),
                                   cudaMemcpyHostToDevice,decoder.stream));
@@ -1292,6 +1346,12 @@ API const char* lm_tensor_v2(void* handle,int idx,void* data,int n,int read,int 
             auto& p=e.params.at(idx);
             require(p.count==n && (!read || p.loaded), "Unexpected parameter size or missing weights");
             if (p.tensor.host_table) {
+                if (e.stream_table) {
+                    require(read && bytes==sizeof(BF),"Streamed embeddings are read-only");
+                    std::ifstream file(e.table_path,std::ios::binary);
+                    e.read_rows(file,data,0,size_t(n)*bytes);
+                    return;
+                }
                 require(bytes==sizeof(BF) && size_t(n)==e.host_table.size(),"Invalid host embedding transfer");
                 if (read) std::memcpy(data,e.host_table.data(),size_t(n)*bytes);
                 else {

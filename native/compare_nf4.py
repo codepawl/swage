@@ -70,7 +70,7 @@ class Capacity:
         pass
 
 
-def reference(args, engine, config, row):
+def reference(args, engine, config, row, *, with_optimizer=False):
     if engine == "unsloth":
         triton = util.find_spec("triton")
         if triton and triton.origin:
@@ -163,6 +163,8 @@ def reference(args, engine, config, row):
         return loss.item()
 
     torch.cuda.synchronize()
+    if with_optimizer:
+        return model, update, torch, opt, params
     return model, update, torch
 
 
@@ -188,7 +190,8 @@ def worker(args, engine, pipe, started):
                             nf4=True, base=args.base, graph=args.graph, seed=args.adapter_seed, kernel_cache=args.kernel_cache,
                             nf4_cache=args.nf4_cache, _source=args.source,
                             host_layers=args.host_layers, async_checkpoints=args.async_checkpoints,
-                            host_embeddings=args.host_embeddings, backend=args.backend, workspace_mib=args.workspace_mib,
+                            host_embeddings=args.host_embeddings, stream_embeddings=args.stream_embeddings,
+                            backend=args.backend, workspace_mib=args.workspace_mib,
                             experimental_gate=args.experimental_gate,
                             checkpoint_blocks=args.checkpoint_blocks, activation_storage=args.storage)
             row["model_load_s"] = perf_counter()-begin
@@ -279,6 +282,7 @@ def main():
     p.add_argument("--backend", choices=BACKENDS, default="auto", help="Pin Swage attention for an ablation")
     p.add_argument("--host-layers", type=int, default=0, help="Prefetch NF4 codes from RAM for the first N blocks")
     p.add_argument("--async-checkpoints", action="store_true", help="Overlap host checkpoint copies with compute")
+    p.add_argument("--stream-embeddings", action="store_true")
     p.add_argument("--host-embeddings", action="store_true", help="Run the native embedding offload ablation")
     p.add_argument("--experimental-gate", type=int, choices=[64, 192], default=0, nargs="?", const=64,
                    help="Tile rows for the experimental WMMA NF4 gate/up pair")
@@ -290,6 +294,8 @@ def main():
     p.add_argument("--max-shared-mib", type=int, default=0,
                    help="Stop a worker after 10 seconds above this WDDM shared memory limit. Zero disables it.")
     args = p.parse_args()
+    if args.stream_embeddings:
+        args.host_embeddings = True
     if (args.async_checkpoints or args.host_layers) and args.engine != "swage":
         p.error("Async checkpoints and host layers require swage")
     if args.async_checkpoints and not args.host_checkpoints:
@@ -358,6 +364,8 @@ def main():
         report["async_checkpoints"] = True
     if args.host_embeddings:
         report["host_embeddings"] = True
+    if args.stream_embeddings:
+        report["stream_embeddings"] = True
     if args.host_checkpoints:
         report["host_checkpoints"] = True
     if args.capacity:

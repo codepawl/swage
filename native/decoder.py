@@ -184,6 +184,9 @@ def _lib():
     if not hasattr(lib, "lm_create_v7"):
         raise RuntimeError("Rebuild Swage Native with native/build.ps1")
     p, i, f = ct.c_void_p, ct.c_int, ct.c_float
+    if hasattr(lib, "lm_embedding_source"):
+        lib.lm_embedding_source.argtypes = [p, ct.c_char_p, ct.c_int64]
+        lib.lm_embedding_source.restype = ct.c_char_p
     if hasattr(lib, "lm_table_slice"):
         lib.lm_table_slice.argtypes = [p, i, p, i, i]
         lib.lm_table_slice.restype = ct.c_char_p
@@ -262,7 +265,7 @@ class Decoder:
     def __init__(self, config, batch, length, *, rank=0, base=None, lr=1e-4, wd=0.01,
                  graph=True, seed=42, step=0, adapter=None, bf16=False, flash=False, checkpoint_blocks=False,
                  backend="auto", workspace_mib=None, activation_storage="gpu", kernel_cache=None, nf4=False,
-                 host_embeddings=False, experimental_gate=0, nf4_cache=None, _source=None,
+                 host_embeddings=False, stream_embeddings=False, experimental_gate=0, nf4_cache=None, _source=None,
                  host_layers=0, async_checkpoints=False):
         if nf4_cache is not None and (not nf4 or base is None):
             raise ValueError("The packed cache needs NF4 and a pretrained base")
@@ -279,6 +282,10 @@ class Decoder:
         self.nf4 = bool(nf4)
         if nf4 and not (bf16 and flash and rank > 0 and self._dims[2] % 64 == 0):
             raise ValueError("NF4 requires BF16 flash LoRA and a hidden size divisible by 64")
+        if stream_embeddings and base is None:
+            raise ValueError("Streamed embeddings require BF16 pretrained shards")
+        self.stream_embeddings = stream_embeddings
+        host_embeddings = host_embeddings or stream_embeddings
         if host_embeddings and (not nf4 or config["tie_word_embeddings"]):
             raise ValueError("Host embeddings require NF4 and an untied head")
         if type(host_layers) is not int or (host_layers and not (
@@ -287,6 +294,8 @@ class Decoder:
         if async_checkpoints and activation_storage not in ("host", "bf16-host"):
             raise ValueError("Async copies require host or bf16-host checkpoints")
         quant_mode = 2 if host_embeddings else int(self.nf4)
+        if stream_embeddings:
+            quant_mode = 5
         validate_gate(experimental_gate, nf4, host_embeddings, batch * length, self._dims[5])
         if experimental_gate:
             quant_mode = 4 if experimental_gate == 192 else 3
@@ -319,6 +328,8 @@ class Decoder:
                              ACTIVATION_STORAGE.index(activation_storage)), dtype=np.int32)
         self._owner = threading.get_ident()
         self._ptr, self._lib = ct.c_void_p(), _lib()
+        if stream_embeddings and not hasattr(self._lib, "lm_embedding_source"):
+            raise RuntimeError("Rebuild the native library for streamed embeddings")
         if qk_norm and not hasattr(self._lib, "lm_supports_qk_norm"):
             raise RuntimeError("Rebuild swage native for Qwen3 query and key normalization")
         self.step = step
@@ -372,7 +383,8 @@ class Decoder:
                 if hasattr(self._lib, "lm_embedding_window_rows"):
                     window = min(window, self._lib.lm_embedding_window_rows())
                     self.buffer_bytes["pinned_embedding_rows"] = window*self._dims[2]*2
-                self.buffer_bytes["embedding_host"] = (self._vocab + window)*self._dims[2]*2
+                resident = 0 if stream_embeddings else self._vocab
+                self.buffer_bytes["embedding_host"] = (resident + window)*self._dims[2]*2
             load = perf_counter()
             self._packed = None
             self.cache_read_s = self.cache_write_s = self.transfer_s = self.pack_transfer_s = 0.
@@ -464,6 +476,11 @@ class Decoder:
                         projection = self.nf4 and key.endswith("_proj.weight")
                         if hit and projection:
                             continue
+                        if key == embedding and self.stream_embeddings:
+                            if views is None:
+                                raise ValueError("Streamed embeddings need an all-BF16 safetensors shard")
+                            offset, _ = views.entries[key]
+                            _check(self._lib.lm_embedding_source(self._handle(), str(path.resolve()).encode(), offset))
                         if (self.nf4 and views is not None and not config["tie_word_embeddings"]
                                 and key in (head, embedding) and hasattr(self._lib, "lm_table_slice")):
                             started = perf_counter()
