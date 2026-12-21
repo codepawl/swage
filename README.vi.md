@@ -68,6 +68,7 @@ Xem [native/LLM.md](native/LLM.md) cho dừng/tiếp tục giữa epoch, cờ b�
 - Chọn lớp LoRA linh hoạt (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`, preset `qv`, `attn`, `mlp`, `all`) kèm `--alpha`.
 - Tự căn `--fit`, offload checkpoint bất đồng bộ, stream embedding, nạp trước lớp NF4 đóng băng từ RAM và tự bật `--tune` (`--no-tune` để tắt).
 - Hỗ trợ `--pack` đóng gói nhiều mẫu ngắn với block-diagonal FlashAttention, reset vị trí RoPE và `--target-tokens-per-step` tự gom theo ngân sách token.
+- Hỗ trợ `--dpo` trên 1 GPU (`--beta`, JSONL `prompt`/`chosen`/`rejected`) dùng lại đúng 1 bản trọng số NF4 làm reference model.
 - Lệnh `generate` có KV-cache, fused `nf4::gemv` khi decode và live streaming.
 - Tải và cache safetensors trực tiếp từ HuggingFace Hub với resume HTTP `Range` và kiểm tra SHA-256 LFS.
 - Dừng và tiếp tục giữa epoch với tích lũy gradient theo số token có nhãn, giới hạn chuẩn gradient, warmup và giảm tuyến tính.

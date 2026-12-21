@@ -232,6 +232,21 @@ pub type FnLmPrefill =
     unsafe extern "C" fn(*mut c_void, *const i32, i32, *mut f32) -> *const c_char;
 pub type FnLmDecodeStep =
     unsafe extern "C" fn(*mut c_void, i32, *mut f32) -> *const c_char;
+pub type FnLmLogprob =
+    unsafe extern "C" fn(*mut c_void, *const i32, i32, *mut f64) -> *const c_char;
+pub type FnLmDpoGroup = unsafe extern "C" fn(
+    *mut c_void,
+    *const i32,
+    *const i32,
+    *const f64,
+    *const f64,
+    i32,
+    f32,
+    f32,
+    f32,
+    *mut f64,
+    *mut f32,
+) -> *const c_char;
 pub type FnLmClose = unsafe extern "C" fn(*mut c_void);
 
 #[allow(dead_code)]
@@ -527,6 +542,8 @@ pub struct NativeLib {
     pub lm_logits_at: Option<FnLmLogitsAt>,
     pub lm_prefill: Option<FnLmPrefill>,
     pub lm_decode_step: Option<FnLmDecodeStep>,
+    pub lm_logprob: Option<FnLmLogprob>,
+    pub lm_dpo_group: Option<FnLmDpoGroup>,
     pub lm_close: FnLmClose,
 }
 
@@ -587,6 +604,8 @@ impl NativeLib {
                 lm_logits_at: load_opt!(library, "lm_logits_at", FnLmLogitsAt),
                 lm_prefill: load_opt!(library, "lm_prefill", FnLmPrefill),
                 lm_decode_step: load_opt!(library, "lm_decode_step", FnLmDecodeStep),
+                lm_logprob: load_opt!(library, "lm_logprob", FnLmLogprob),
+                lm_dpo_group: load_opt!(library, "lm_dpo_group", FnLmDpoGroup),
                 lm_close: load_req!(library, "lm_close", FnLmClose),
                 path,
                 _library: library,

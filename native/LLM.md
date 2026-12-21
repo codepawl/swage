@@ -2,7 +2,7 @@
 
 Use the standalone Rust `swage` binary (or the Python `swage-cuda` CLI) to fine-tune Llama, Qwen2, and Qwen3-1.7B models on NVIDIA GPUs without PyTorch. It downloads safetensors checkpoints directly, plans memory for your GPU and RAM, trains LoRA or 4-bit QLoRA adapters, and runs KV-cached prompt generation.
 
-[Install](#install-swage-and-swage-cuda) | [QLoRA](#native-4-bit-qlora) | [Packing](#sequence-packing) | [Resume](#stop-and-resume-inside-an-epoch) | [Benchmarks](../SWAGE-BENCH.md) | [Reproduce](BENCHMARKS.md)
+[Install](#install-swage-and-swage-cuda) | [QLoRA](#native-4-bit-qlora) | [Packing](#sequence-packing) | [DPO](#single-gpu-dpo) | [Resume](#stop-and-resume-inside-an-epoch) | [Benchmarks](../SWAGE-BENCH.md) | [Reproduce](BENCHMARKS.md)
 
 ## Requirements
 
@@ -91,6 +91,26 @@ swage train Qwen/Qwen2.5-7B data/train.jsonl data/valid.jsonl runs/qwen-packed \
 Use `--target-tokens-per-step N` to accumulate microbatches until reaching at least `N` supervised tokens per optimizer step. Do not combine `--target-tokens-per-step` with `--accumulate-steps` greater than 1. When `--pack` is off and rows average `<= 0.6 * length`, `swage` prints a hint on stderr suggesting `--pack`.
 
 `--pack` requires the `native` or `auto` attention backend (it rejects `--backend cudnn` and `--backend cutlass`). Checkpoints record `pack: true` and `target_tokens_per_step` in the signature so resume stays strict.
+
+## Single-GPU DPO
+
+Pass `--dpo` to align a LoRA adapter with Direct Preference Optimization on one GPU. `swage` toggles `lora_enabled` off on the same frozen NF4 base model to compute reference log-probabilities once before training, avoiding a second base copy in VRAM.
+
+Provide UTF-8 JSONL rows with `prompt`, `chosen`, and `rejected` strings:
+
+```jsonl
+{"prompt":"What color is the sky?\nAnswer:", "chosen":" Blue.", "rejected":" Green."}
+```
+
+Run DPO training with `--beta` (KL penalty, default `0.1`) and `--accumulate-steps` for larger preference groups:
+
+```sh
+swage train Qwen/Qwen2.5-7B data/dpo_train.jsonl data/dpo_valid.jsonl runs/qwen-dpo \
+  --dpo --beta 0.1 --rank 4 --alpha 8 --targets all --length 4096 \
+  --accumulate-steps 4 --lr 0.00001 --fit
+```
+
+`--dpo` requires `--batch 1`, positive `--rank`, and a pretrained base. It does not combine with `--pack` or `--target-tokens-per-step`. Metrics report `train_loss`, `train_reward_acc`, `train_margin`, `valid_loss`, `valid_reward_acc`, and `valid_margin`.
 
 ### LoRA targets and scaling
 

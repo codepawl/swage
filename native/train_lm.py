@@ -69,6 +69,118 @@ def records(path, tokenizer, eos, length):
     return rows
 
 
+def dpo_records(path, tokenizer, eos, length):
+    """Parse {"prompt", "chosen", "rejected"} JSONL pairs and mask prompt tokens in both branches."""
+    pairs = []
+    with path.open(encoding="utf-8-sig") as source_file:
+        for line_number, raw_line in enumerate(source_file, 1):
+            if not raw_line.strip():
+                continue
+            row = json.loads(raw_line)
+            if not isinstance(row, dict) or set(row) != {"prompt", "chosen", "rejected"}:
+                raise ValueError(f"Expected prompt, chosen, and rejected at {path.name}:{line_number}")
+            if not all(isinstance(row[key], str) for key in ("prompt", "chosen", "rejected")):
+                raise ValueError(f"Expected string prompt, chosen, and rejected at {path.name}:{line_number}")
+            prompt_ids = tokenizer.encode(row["prompt"], add_special_tokens=False).ids
+            chosen_ids = tokenizer.encode(row["chosen"], add_special_tokens=False).ids
+            rejected_ids = tokenizer.encode(row["rejected"], add_special_tokens=False).ids
+            if not prompt_ids or not chosen_ids or not rejected_ids:
+                raise ValueError(f"Empty prompt, chosen, or rejected at line {line_number}.")
+            needed = max(len(prompt_ids) + len(chosen_ids), len(prompt_ids) + len(rejected_ids))
+            if needed > length:
+                raise ValueError(
+                    f"Oversized DPO pair at line {line_number} ({needed} tokens > --length {length}). "
+                    f"Pass --length {needed} or larger."
+                )
+            prefix = len(prompt_ids) - 1
+            encoded_pair = []
+            for answer_ids in (chosen_ids, rejected_ids):
+                combined = prompt_ids + answer_ids + [eos]
+                inputs = combined[:-1]
+                labels = combined[1:]
+                labels[:prefix] = [-100] * prefix
+                encoded_pair.append((inputs, labels))
+            pairs.append((encoded_pair[0], encoded_pair[1]))
+    if not pairs:
+        raise ValueError(f"Empty DPO dataset {path.name}")
+    return pairs
+
+
+def _pad_pair_arrays(pair, length):
+    output = []
+    for inputs, labels in pair:
+        padded_inputs = np.zeros((1, length), dtype=np.int32)
+        padded_labels = np.full((1, length), -100, dtype=np.int32)
+        count = len(inputs)
+        padded_inputs[0, :count] = inputs
+        padded_labels[0, :count] = labels
+        output.append((padded_inputs, padded_labels))
+    return output[0], output[1]
+
+
+def compute_dpo_references(engine, pairs, length):
+    refs = []
+    for pair in pairs:
+        (chosen_x, chosen_y), (rejected_x, rejected_y) = _pad_pair_arrays(pair, length)
+        ref_w = engine.logprob(chosen_x, chosen_y, use_lora=False)
+        ref_l = engine.logprob(rejected_x, rejected_y, use_lora=False)
+        refs.append((ref_w, ref_l))
+    return refs
+
+
+def evaluate_dpo(engine, pairs, ref_logprobs, length, beta):
+    loss_sum = 0.0
+    margin_sum = 0.0
+    acc_sum = 0.0
+    for pair, (ref_w, ref_l) in zip(pairs, ref_logprobs):
+        (chosen_x, chosen_y), (rejected_x, rejected_y) = _pad_pair_arrays(pair, length)
+        pol_w = engine.logprob(chosen_x, chosen_y, use_lora=True)
+        pol_l = engine.logprob(rejected_x, rejected_y, use_lora=True)
+        margin = beta * ((pol_w - ref_w) - (pol_l - ref_l))
+        neg_margin = -margin
+        pair_loss = (neg_margin + math.log1p(math.exp(-neg_margin))
+                     if neg_margin > 0.0 else math.log1p(math.exp(neg_margin)))
+        loss_sum += pair_loss
+        margin_sum += margin
+        acc_sum += 1.0 if margin > 0.0 else 0.0
+    total = len(pairs)
+    return loss_sum / total, acc_sum / total, margin_sum / total
+
+
+def train_dpo_epoch(engine, pairs, ref_logprobs, order, args, progress, save):
+    position = progress["position"]
+    loss_sum = progress["loss_sum"]
+    seen_pairs = progress["pairs"]
+    acc_sum = progress["reward_acc_sum"]
+    margin_sum = progress["margin_sum"]
+    while position < len(order):
+        indices = order[position:position + args.accumulate_steps]
+        group_pairs = [_pad_pair_arrays(pairs[index], args.length) for index in indices]
+        group_refs = [ref_logprobs[index] for index in indices]
+        rate = rate_at(args, engine.step + 1)
+        stats = engine.update_dpo_group(
+            group_pairs, group_refs, beta=args.beta, lr=rate, max_grad_norm=args.max_grad_norm,
+        )
+        group_size = len(indices)
+        seen_pairs += group_size
+        loss_sum += stats["loss"] * group_size
+        acc_sum += stats["accuracy"] * group_size
+        margin_sum += stats["margin"] * group_size
+        position = min(len(order), position + group_size)
+        if position < len(order):
+            stopping = engine.step == args.stop_after
+            if stopping or (args.checkpoint_every and engine.step % args.checkpoint_every == 0):
+                save(dict(position=position, loss_sum=loss_sum, pairs=seen_pairs,
+                          reward_acc_sum=acc_sum, margin_sum=margin_sum))
+                print(json.dumps(dict(step=engine.step, epoch_rows=position, pairs=seen_pairs,
+                                      lr=rate, grad_norm=stats["grad_norm"],
+                                      reward_acc=stats["accuracy"], margin=stats["margin"],
+                                      stopped=stopping)), flush=True)
+            if stopping:
+                return None
+    return loss_sum / seen_pairs, acc_sum / seen_pairs, margin_sum / seen_pairs
+
+
 def pack_records(rows, length):
     """Pack variable-length examples using deterministic Best-Fit Decreasing."""
     indexed = sorted(enumerate(rows), key=lambda item: (-len(item[1][0]), item[0]))
@@ -241,6 +353,17 @@ def fit(a):
         raise ValueError("Use positive accumulation and nonnegative finite optimizer controls")
     if a.target_tokens_per_step > 0 and a.accumulate_steps != 1:
         raise ValueError("Use either --target-tokens-per-step or --accumulate-steps, not both.")
+    if a.dpo:
+        if a.rank <= 0 or a.scratch:
+            raise ValueError("--dpo requires a pretrained base and a positive --rank")
+        if a.batch != 1:
+            raise ValueError("--dpo requires --batch 1 (use --accumulate-steps for larger groups)")
+        if a.pack:
+            raise ValueError("--dpo does not support --pack")
+        if a.target_tokens_per_step > 0:
+            raise ValueError("--dpo does not support --target-tokens-per-step")
+        if not (math.isfinite(a.beta) and a.beta > 0.0):
+            raise ValueError("--beta must be finite and positive")
     if a.host_checkpoints:
         a.checkpoint_blocks = True
         a.activation_storage = "bf16-host"
@@ -364,8 +487,12 @@ def fit(a):
     tokenizer.no_padding()
     if a.pack and a.backend in ("cudnn", "cutlass"):
         raise ValueError("--pack requires the native or auto attention backend")
-    train, valid = [records(p, tokenizer, eos, a.length) for p in (a.train, a.valid)]
-    pack_stats = None
+    if a.dpo:
+        train, valid = [dpo_records(path_item, tokenizer, eos, a.length) for path_item in (a.train, a.valid)]
+        pack_stats = None
+    else:
+        train, valid = [records(p, tokenizer, eos, a.length) for p in (a.train, a.valid)]
+        pack_stats = None
     if a.pack:
         train, pack_stats = pack_records(train, a.length)
         valid, valid_pack_stats = pack_records(valid, a.length)
@@ -380,7 +507,7 @@ def fit(a):
                 file=sys.stderr,
                 flush=True,
             )
-    elif len(train) >= 4:
+    elif not a.dpo and len(train) >= 4:
         average_length = sum(len(item[0]) for item in train) / len(train)
         if average_length <= 0.6 * a.length:
             padding_percent = (1.0 - average_length / a.length) * 100.0
@@ -422,10 +549,14 @@ def fit(a):
         sig["pack"] = True
     if a.target_tokens_per_step > 0:
         sig["target_tokens_per_step"] = a.target_tokens_per_step
+    if a.dpo:
+        sig["dpo"] = True
+        sig["beta"] = a.beta
     signature = json.dumps(sig, sort_keys=True)
     path = a.output / "last.safetensors"
     step, history = 0, []
-    fresh = dict(position=0, loss_sum=0., labelled=0)
+    fresh = (dict(position=0, loss_sum=0., pairs=0, reward_acc_sum=0., margin_sum=0.)
+             if a.dpo else dict(position=0, loss_sum=0., labelled=0))
     progress = fresh
     if a.resume:
         with safe_open(path, framework="numpy") as f:
@@ -449,7 +580,15 @@ def fit(a):
                 position = progress["position"]
                 group_rows = a.batch * a.accumulate_steps
                 completed = history[-1]["step"] if history else 0
-                if a.target_tokens_per_step > 0:
+                if a.dpo:
+                    if (type(position) is not int or not 0 < position < len(train) or position % group_rows
+                            or completed + position // group_rows != step
+                            or type(progress.get("pairs")) is not int or progress["pairs"] != position
+                            or not math.isfinite(progress["loss_sum"])
+                            or not math.isfinite(progress.get("reward_acc_sum", math.nan))
+                            or not math.isfinite(progress.get("margin_sum", math.nan))):
+                        raise ValueError("Invalid checkpoint progress. Resume a complete saved update.")
+                elif a.target_tokens_per_step > 0:
                     updates_in_epoch = progress.get("updates_in_epoch")
                     if (type(position) is not int or not 0 < position < len(train) or position % a.batch
                             or type(updates_in_epoch) is not int or updates_in_epoch < 1
@@ -488,6 +627,67 @@ def fit(a):
             started = perf_counter()
             plans = engine.tune()
             print(json.dumps(dict(selected_plans=plans, tuning_seconds=perf_counter()-started, profile=engine.profile)), flush=True)
+        if a.dpo:
+            ref_started = perf_counter()
+            train_refs = compute_dpo_references(engine, train, a.length)
+            valid_refs = compute_dpo_references(engine, valid, a.length)
+            print(
+                f"[dpo] Computed reference log-probs for {len(train)} train / {len(valid)} valid pairs "
+                f"in {perf_counter()-ref_started:.2f}s (0 extra base VRAM).",
+                file=sys.stderr,
+                flush=True,
+            )
+            init_loss, init_acc, init_margin = evaluate_dpo(engine, valid, valid_refs, a.length, a.beta)
+            print(json.dumps(dict(step=step, trainable=engine.count, initial_valid_loss=init_loss,
+                                  initial_valid_reward_acc=init_acc, initial_valid_margin=init_margin)), flush=True)
+            best = min((r["valid_loss"] for r in history), default=math.inf)
+            for i in range(len(history) + 1, a.epochs + 1):
+                order = np.random.default_rng([a.seed, i]).permutation(len(train))
+                result = train_dpo_epoch(
+                    engine, train, train_refs, order, a, progress,
+                    lambda current: checkpoint(path, engine, signature, history, current),
+                )
+                if result is None:
+                    return
+                train_loss, train_acc, train_margin = result
+                progress = fresh
+                valid_loss, valid_acc, valid_margin = evaluate_dpo(engine, valid, valid_refs, a.length, a.beta)
+                if valid_loss < best:
+                    engine.export(a.output / "best", cfg, a.base_id or a.base.name)
+                    best = valid_loss
+                row = dict(
+                    epoch=i, step=engine.step, dpo=True, beta=a.beta,
+                    train_loss=train_loss, train_reward_acc=train_acc, train_margin=train_margin,
+                    valid_loss=valid_loss, valid_reward_acc=valid_acc, valid_margin=valid_margin,
+                    best_loss=best,
+                )
+                if "accumulate_steps" in sig:
+                    row.update(lr=rate_at(a, engine.step), grad_norm=engine.last_grad_norm,
+                               accumulate_steps=a.accumulate_steps)
+                if a.nf4:
+                    row.update(nf4=True, nf4_count=engine.nf4_count, host_embeddings=a.host_embeddings,
+                               stream_embeddings=a.stream_embeddings, host_layers=a.host_layers,
+                               async_checkpoints=a.async_checkpoints)
+                if a.bf16 or a.flash:
+                    row.update(bf16=a.bf16, flash=a.flash, tune=a.tune)
+                if custom_targets:
+                    row["lora_targets"] = list(targets)
+                if custom_alpha:
+                    row["lora_alpha"] = int(alpha) if alpha.is_integer() else alpha
+                if 0 < effective_ckpt < depth:
+                    row["checkpoint_layers"] = effective_ckpt
+                if engine.attention:
+                    row.update(attention=engine.attention, activation_storage=a.activation_storage,
+                               buffer_bytes=engine.buffer_bytes, profile=engine.profile)
+                history.append(row)
+                checkpoint(path, engine, signature, history)
+                metrics_temp = a.output / "metrics.tmp"
+                metrics_temp.write_text(json.dumps(history, indent=2), encoding="utf8")
+                metrics_temp.replace(a.output / "metrics.json")
+                print(json.dumps(row), flush=True)
+                if engine.step == a.stop_after:
+                    return
+            return
         before = epoch(engine, valid, range(len(valid)), False, packed=a.pack)
         print(json.dumps(dict(step=step, trainable=engine.count, initial_valid_loss=before)), flush=True)
         best = min((r["valid_loss"] for r in history), default=math.inf)
@@ -585,6 +785,10 @@ def parser():
                    help="Checkpoint only the first N layers and keep activations for the rest")
     p.add_argument("--pack", action="store_true",
                    help="Pack multiple sequences per row with block-diagonal attention and RoPE reset")
+    p.add_argument("--dpo", action="store_true",
+                   help="Train LoRA with DPO on prompt/chosen/rejected JSONL using one base model")
+    p.add_argument("--beta", type=float, default=0.1,
+                   help="DPO KL penalty coefficient (default 0.1)")
     p.add_argument("--no-graph", action="store_true")
     p.add_argument("--accumulate-steps", type=int, default=1, help="Microbatches per optimizer update")
     p.add_argument("--target-tokens-per-step", type=int, default=0,

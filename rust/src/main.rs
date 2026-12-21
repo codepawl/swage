@@ -163,6 +163,10 @@ struct TrainCmd {
     #[arg(long)]
     pack: bool,
     #[arg(long)]
+    dpo: bool,
+    #[arg(long, default_value_t = 0.1)]
+    beta: f32,
+    #[arg(long)]
     no_graph: bool,
     #[arg(long, default_value_t = 1)]
     accumulate_steps: usize,
@@ -411,6 +415,8 @@ fn dispatch(cli: Cli) -> Result<()> {
                 checkpoint_blocks: cmd.checkpoint_blocks,
                 checkpoint_layers: cmd.checkpoint_layers,
                 pack: cmd.pack,
+                dpo: cmd.dpo,
+                beta: cmd.beta,
                 no_graph: cmd.no_graph,
                 accumulate_steps: cmd.accumulate_steps,
                 target_tokens_per_step: cmd.target_tokens_per_step,

@@ -538,7 +538,7 @@ struct Decoder {
     cudaStream_t stream = nullptr;
     cublasHandle_t blas = nullptr;
     cudaGraphExec_t graph = nullptr, micro_graph = nullptr;
-    Buffer<float> accumulated;
+    Buffer<float> accumulated, dpo_chosen_grad;
     Arena values, grads, recomputed, scales;
     // Gate/up storage can double as SDPA workspace only when block
     // activations are rematerialized before each backward pass.
@@ -620,6 +620,7 @@ struct Decoder {
     bool tied_head = false;
     int target_mask = 5;
     float lora_scale = 1.f;
+    bool lora_enabled = true;
     bool packed_seq = false;
     // Lazily allocated KV-cache buffers for fast single-batch inference.
     Buffer<BF> kv_k16, kv_v16, kv_in16;
@@ -851,7 +852,8 @@ struct Decoder {
         return dst;
     }
 
-    Tensor linear(Tensor x, Tensor w, bool accumulate=false, Tensor dst={}, bool add_output=false, float gemm_scale=1.f) {
+    Tensor linear(Tensor x, Tensor w, bool accumulate=false, Tensor dst={}, bool add_output=false,
+                  float gemm_scale=1.f, bool dynamic_lora=false) {
         Tensor y = dst.x ? dst : tmp(w.width);
         // Small trainable adapters stay FP32. All full-training matrices
         // retain FP32 master weights and reuse one BF16 conversion buffer.
@@ -872,6 +874,7 @@ struct Decoder {
             });
         } else {
             forward.emplace_back([=] {
+                if (dynamic_lora && !lora_enabled) return;
                 gemm(true, false, w.width, rows, x.width, w.x, x.x, y.x, add_output, 1, gemm_scale);
             });
             backward.emplace_back([=] {
@@ -922,7 +925,7 @@ struct Decoder {
         // Scale the FP32 B projection by alpha / rank and add directly to
         // the base projection so both branches share the output gradient.
         auto a = linear(x, param(rank, x.width, true), accumulate);
-        return linear(a, param(out, rank, true), false, y, true, lora_scale);
+        return linear(a, param(out, rank, true), false, y, true, lora_scale, true);
     }
 
     Tensor norm(Tensor x, bool transient=false, bool pack_mlp=false) {
@@ -1135,12 +1138,12 @@ struct Decoder {
                     CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
                 mark(StepTrace::Other);
             }
-            if (has_gate) {
+            if (has_gate && lora_enabled) {
                 gemm(true,false,rank,rows,h,gate_A.x,input.x,gate_a.x);
                 gemm(true,false,ff,rows,rank,gate_B.x,gate_a.x,grad,false,1,lora_scale);
                 add_pair_half<<<blocks(n),threads,0,stream>>>(pair,grad,ff,n,0);
             }
-            if (has_up) {
+            if (has_up && lora_enabled) {
                 gemm(true,false,rank,rows,h,up_A.x,input.x,up_a.x);
                 gemm(true,false,ff,rows,rank,up_B.x,up_a.x,grad,false,1,lora_scale);
                 add_pair_half<<<blocks(n),threads,0,stream>>>(pair,grad,ff,n,ff);
@@ -1148,13 +1151,13 @@ struct Decoder {
         });
         replay_end=forward.size();
         forward.emplace_back([=] {
-            if (has_down) {
+            if (has_down && lora_enabled) {
                 gated_pair_f32<<<blocks(n),threads,0,stream>>>(pair,grad,ff,n);
                 gemm(true,false,rank,rows,ff,down_A.x,grad,down_a.x);
             }
             gated_pair<false><<<blocks(n),threads,0,stream>>>(pair,product,nullptr,ff,n);
             mixed(true,false,h,rows,ff,materialize(down,h*ff),product,output.x);
-            if (has_down)
+            if (has_down && lora_enabled)
                 gemm(true,false,h,rows,rank,down_B.x,down_a.x,output.x,true,1,lora_scale);
         });
         backward.emplace_back([=] {
@@ -1805,6 +1808,127 @@ struct Decoder {
         ++updates;
     }
 
+    void eval_logprob(const int* input, bool use_lora, double* out_logprob) {
+        require(input && out_logprob, "Invalid logprob arguments");
+        require(use_lora || rank > 0, "Reference logprob toggle requires LoRA");
+        require(input[2 * rows] > 0, "Invalid target count");
+        struct RestoreLora {
+            bool& flag;
+            bool previous;
+            ~RestoreLora() { flag = previous; }
+        } guard{lora_enabled, lora_enabled};
+        lora_enabled = use_lora;
+        std::vector<float> host_losses(rows);
+        process(input, false, host_losses.data(), nullptr, false);
+        double total_logprob = 0.0;
+        for (int i = 0; i < rows; ++i) {
+            require(std::isfinite(host_losses[i]), "Nonfinite logprob loss");
+            total_logprob -= double(host_losses[i]);
+        }
+        *out_logprob = total_logprob;
+    }
+
+    void update_dpo_group(const int* chosen_data, const int* rejected_data,
+                          const double* ref_chosen, const double* ref_rejected,
+                          int count, float beta, float rate, float clip,
+                          double* out_metrics, float* out_norm) {
+        require(rank > 0 && batch == 1 && !packed_seq,
+                "DPO requires LoRA, batch=1, and unpacked sequences");
+        require(chosen_data && rejected_data && ref_chosen && ref_rejected && out_metrics && out_norm,
+                "Invalid DPO pointers");
+        require(count > 0 && std::isfinite(beta) && beta > 0.f &&
+                std::isfinite(rate) && rate > 0.f &&
+                std::isfinite(clip) && clip >= 0.f,
+                "Invalid DPO hyperparameters");
+        const size_t stride = size_t(2) * rows + 1;
+        for (int k = 0; k < count; ++k) {
+            const int* chosen = chosen_data + size_t(k) * stride;
+            const int* rejected = rejected_data + size_t(k) * stride;
+            require(chosen[2 * rows] == 1 && rejected[2 * rows] == 1,
+                    "DPO microbatches must use denominator 1");
+            int64_t chosen_labels = 0, rejected_labels = 0;
+            for (int i = 0; i < rows; ++i) {
+                chosen_labels += chosen[rows + i] != -100;
+                rejected_labels += rejected[rows + i] != -100;
+            }
+            require(chosen_labels > 0 && rejected_labels > 0,
+                    "DPO pair has no supervised completion tokens");
+            require(std::isfinite(ref_chosen[k]) && std::isfinite(ref_rejected[k]),
+                    "Nonfinite reference logprob");
+        }
+        accumulated.reserve(train_count);
+        dpo_chosen_grad.reserve(train_count);
+        check(cudaMemsetAsync(accumulated.p, 0, size_t(train_count) * sizeof(float), stream));
+        std::vector<float> host_losses(rows);
+        double loss_sum = 0.0, rw_sum = 0.0, rl_sum = 0.0, margin_sum = 0.0, acc_sum = 0.0;
+        const bool previous_lora = lora_enabled;
+        lora_enabled = true;
+        try {
+            for (int k = 0; k < count; ++k) {
+                const int* chosen = chosen_data + size_t(k) * stride;
+                const int* rejected = rejected_data + size_t(k) * stride;
+                process(chosen, true, host_losses.data(), nullptr, true);
+                double pol_w = 0.0;
+                for (int i = 0; i < rows; ++i) {
+                    require(std::isfinite(host_losses[i]), "Nonfinite chosen DPO loss");
+                    pol_w -= double(host_losses[i]);
+                }
+                check(cudaMemcpyAsync(dpo_chosen_grad.p, derivative.p,
+                                      size_t(train_count) * sizeof(float),
+                                      cudaMemcpyDeviceToDevice, stream));
+                process(rejected, true, host_losses.data(), nullptr, true);
+                double pol_l = 0.0;
+                for (int i = 0; i < rows; ++i) {
+                    require(std::isfinite(host_losses[i]), "Nonfinite rejected DPO loss");
+                    pol_l -= double(host_losses[i]);
+                }
+                const double r_w = double(beta) * (pol_w - ref_chosen[k]);
+                const double r_l = double(beta) * (pol_l - ref_rejected[k]);
+                const double margin = r_w - r_l;
+                const double neg_margin = -margin;
+                const double pair_loss = neg_margin > 0.0
+                    ? neg_margin + std::log1p(std::exp(-neg_margin))
+                    : std::log1p(std::exp(neg_margin));
+                const double sigma_neg = neg_margin >= 0.0
+                    ? 1.0 / (1.0 + std::exp(-neg_margin))
+                    : std::exp(neg_margin) / (1.0 + std::exp(neg_margin));
+                const float coeff_w = float((double(beta) * sigma_neg) / double(count));
+                const float coeff_l = -coeff_w;
+                check(cublasSaxpy(blas, train_count, &coeff_w, dpo_chosen_grad.p, 1, accumulated.p, 1));
+                check(cublasSaxpy(blas, train_count, &coeff_l, derivative.p, 1, accumulated.p, 1));
+                loss_sum += pair_loss;
+                rw_sum += r_w;
+                rl_sum += r_l;
+                margin_sum += margin;
+                acc_sum += margin > 0.0 ? 1.0 : 0.0;
+            }
+        } catch (...) {
+            lora_enabled = previous_lora;
+            throw;
+        }
+        lora_enabled = previous_lora;
+        *out_norm = 0.f;
+        if (clip > 0.f) {
+            check(cublasSnrm2(blas, train_count, accumulated.p, 1, out_norm));
+            require(std::isfinite(*out_norm), "Nonfinite DPO gradient norm");
+            if (*out_norm > clip) {
+                const float factor = clip / *out_norm;
+                check(cublasSscal(blas, train_count, &factor, accumulated.p, 1));
+            }
+        }
+        group_step<<<1, 1, 0, stream>>>(step.p, scale.p, rate);
+        adamw<<<blocks(train_count), threads, 0, stream>>>(
+            trainable.p, accumulated.p, m.p, v.p, 0, train_count, scale.p, rate, wd);
+        check(cudaGetLastError());
+        check(cudaStreamSynchronize(stream));
+        ++updates;
+        out_metrics[0] = loss_sum / double(count);
+        out_metrics[1] = rw_sum / double(count);
+        out_metrics[2] = rl_sum / double(count);
+        out_metrics[3] = margin_sum / double(count);
+        out_metrics[4] = acc_sum / double(count);
+    }
+
 };
 } // namespace
 
@@ -2165,6 +2289,19 @@ API const char* lm_tune_v2(void* handle,int* rows,int capacity,int* count,int* s
             p[2]=std::get<2>(key);
             p[3]=plan.slot;
         }
+    });
+}
+API const char* lm_logprob(void* handle,const int* input,int use_lora,double* out_logprob) {
+    return guarded([&] {
+        static_cast<Decoder*>(handle)->eval_logprob(input,use_lora!=0,out_logprob);
+    });
+}
+API const char* lm_dpo_group(void* handle,const int* chosen_data,const int* rejected_data,
+                             const double* ref_chosen,const double* ref_rejected,int count,
+                             float beta,float rate,float clip,double* out_metrics,float* out_norm) {
+    return guarded([&] {
+        static_cast<Decoder*>(handle)->update_dpo_group(
+            chosen_data,rejected_data,ref_chosen,ref_rejected,count,beta,rate,clip,out_metrics,out_norm);
     });
 }
 API void lm_close(void* handle) { delete static_cast<Decoder*>(handle); }

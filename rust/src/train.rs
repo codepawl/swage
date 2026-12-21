@@ -57,6 +57,8 @@ pub struct TrainArgs {
     pub checkpoint_blocks: bool,
     pub checkpoint_layers: Option<usize>,
     pub pack: bool,
+    pub dpo: bool,
+    pub beta: f32,
     pub no_graph: bool,
     pub accumulate_steps: usize,
     pub target_tokens_per_step: usize,
@@ -72,6 +74,145 @@ pub struct TrainArgs {
     pub lr: f32,
     pub wd: f32,
     pub lib_override: Option<PathBuf>,
+}
+
+pub type DpoPair = ((Vec<i32>, Vec<i32>), (Vec<i32>, Vec<i32>));
+
+pub fn read_dpo_records(
+    path: &Path,
+    tokenizer: &Tokenizer,
+    eos: usize,
+    length: usize,
+) -> Result<Vec<DpoPair>> {
+    let raw_content = fs::read_to_string(path)
+        .with_context(|| format!("Failed to read dataset {}", path.display()))?;
+    let content = raw_content.strip_prefix('\u{feff}').unwrap_or(&raw_content);
+    let mut pairs = Vec::new();
+    for (line_offset, raw_line) in content.lines().enumerate() {
+        let line_number = line_offset + 1;
+        if raw_line.trim().is_empty() {
+            continue;
+        }
+        let parsed: Value = serde_json::from_str(raw_line)
+            .with_context(|| format!("Invalid JSON at {}:{line_number}", path.display()))?;
+        let Some(object) = parsed.as_object() else {
+            bail!(
+                "Expected prompt, chosen, and rejected at {}:{line_number}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            );
+        };
+        if object.len() != 3
+            || !object.contains_key("prompt")
+            || !object.contains_key("chosen")
+            || !object.contains_key("rejected")
+        {
+            bail!(
+                "Expected prompt, chosen, and rejected at {}:{line_number}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            );
+        }
+        let prompt = object["prompt"]
+            .as_str()
+            .with_context(|| format!("Expected string prompt at line {line_number}"))?;
+        let chosen = object["chosen"]
+            .as_str()
+            .with_context(|| format!("Expected string chosen at line {line_number}"))?;
+        let rejected = object["rejected"]
+            .as_str()
+            .with_context(|| format!("Expected string rejected at line {line_number}"))?;
+        let encode = |text: &str| -> Result<Vec<i32>> {
+            let encoded = tokenizer
+                .encode(text, false)
+                .map_err(|err| anyhow::anyhow!("Tokenize error: {err}"))?;
+            Ok(encoded.get_ids().iter().map(|id| *id as i32).collect())
+        };
+        let prompt_ids = encode(prompt)?;
+        let chosen_ids = encode(chosen)?;
+        let rejected_ids = encode(rejected)?;
+        if prompt_ids.is_empty() || chosen_ids.is_empty() || rejected_ids.is_empty() {
+            bail!("Empty prompt, chosen, or rejected at line {line_number}.");
+        }
+        let needed = (prompt_ids.len() + chosen_ids.len()).max(prompt_ids.len() + rejected_ids.len());
+        if needed > length {
+            bail!(
+                "Oversized DPO pair at line {line_number} ({needed} tokens > --length {length}). Pass --length {needed} or larger."
+            );
+        }
+        let prefix = prompt_ids.len() - 1;
+        let build_branch = |answer_ids: &[i32]| -> (Vec<i32>, Vec<i32>) {
+            let mut combined = prompt_ids.clone();
+            combined.extend_from_slice(answer_ids);
+            combined.push(eos as i32);
+            let inputs = combined[..combined.len() - 1].to_vec();
+            let mut labels = combined[1..].to_vec();
+            for label in labels.iter_mut().take(prefix) {
+                *label = -100;
+            }
+            (inputs, labels)
+        };
+        pairs.push((build_branch(&chosen_ids), build_branch(&rejected_ids)));
+    }
+    if pairs.is_empty() {
+        bail!(
+            "Empty DPO dataset {}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        );
+    }
+    Ok(pairs)
+}
+
+fn pad_dpo_pair(pair: &DpoPair, length: usize) -> DpoPair {
+    let pad_branch = |branch: &(Vec<i32>, Vec<i32>)| -> (Vec<i32>, Vec<i32>) {
+        let mut inputs = vec![0i32; length];
+        let mut labels = vec![-100i32; length];
+        let count = branch.0.len();
+        inputs[..count].copy_from_slice(&branch.0);
+        labels[..count].copy_from_slice(&branch.1);
+        (inputs, labels)
+    };
+    (pad_branch(&pair.0), pad_branch(&pair.1))
+}
+
+fn compute_dpo_references(decoder: &Decoder, pairs: &[DpoPair], length: usize) -> Result<Vec<(f64, f64)>> {
+    let mut refs = Vec::with_capacity(pairs.len());
+    for pair in pairs {
+        let (chosen, rejected) = pad_dpo_pair(pair, length);
+        let ref_w = decoder.logprob(&chosen.0, &chosen.1, false)?;
+        let ref_l = decoder.logprob(&rejected.0, &rejected.1, false)?;
+        refs.push((ref_w, ref_l));
+    }
+    Ok(refs)
+}
+
+fn evaluate_dpo(
+    decoder: &Decoder,
+    pairs: &[DpoPair],
+    refs: &[(f64, f64)],
+    length: usize,
+    beta: f32,
+) -> Result<(f64, f64, f64)> {
+    let mut loss_sum = 0.0;
+    let mut acc_sum = 0.0;
+    let mut margin_sum = 0.0;
+    for (pair, &(ref_w, ref_l)) in pairs.iter().zip(refs.iter()) {
+        let (chosen, rejected) = pad_dpo_pair(pair, length);
+        let pol_w = decoder.logprob(&chosen.0, &chosen.1, true)?;
+        let pol_l = decoder.logprob(&rejected.0, &rejected.1, true)?;
+        let margin = f64::from(beta) * ((pol_w - ref_w) - (pol_l - ref_l));
+        let neg_margin = -margin;
+        let pair_loss = if neg_margin > 0.0 {
+            neg_margin + (-neg_margin).exp().ln_1p()
+        } else {
+            neg_margin.exp().ln_1p()
+        };
+        loss_sum += pair_loss;
+        margin_sum += margin;
+        if margin > 0.0 {
+            acc_sum += 1.0;
+        }
+    }
+    let total = pairs.len() as f64;
+    Ok((loss_sum / total, acc_sum / total, margin_sum / total))
 }
 
 pub fn read_records(
@@ -448,6 +589,10 @@ fn build_signature(
     if args.target_tokens_per_step > 0 {
         signature.insert("target_tokens_per_step".into(), json!(args.target_tokens_per_step));
     }
+    if args.dpo {
+        signature.insert("dpo".into(), json!(true));
+        signature.insert("beta".into(), json!(args.beta));
+    }
     signature
 }
 
@@ -460,6 +605,23 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
     }
     if args.target_tokens_per_step > 0 && args.accumulate_steps != 1 {
         bail!("Use either --target-tokens-per-step or --accumulate-steps, not both.");
+    }
+    if args.dpo {
+        if args.rank == 0 || args.scratch {
+            bail!("--dpo requires a pretrained base and a positive --rank");
+        }
+        if args.batch != 1 {
+            bail!("--dpo requires --batch 1 (use --accumulate-steps for larger groups)");
+        }
+        if args.pack {
+            bail!("--dpo does not support --pack");
+        }
+        if args.target_tokens_per_step > 0 {
+            bail!("--dpo does not support --target-tokens-per-step");
+        }
+        if !(args.beta > 0.0 && args.beta.is_finite()) {
+            bail!("--beta must be finite and positive");
+        }
     }
     if args.host_checkpoints {
         args.checkpoint_blocks = true;
@@ -670,8 +832,22 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
     if args.pack && matches!(args.backend.as_str(), "cudnn" | "cutlass") {
         bail!("--pack requires the native or auto attention backend");
     }
-    let train_rows = read_records(&args.train, &tokenizer, eos, args.length)?;
-    let valid_rows = read_records(&args.valid, &tokenizer, eos, args.length)?;
+    let (dpo_train, dpo_valid) = if args.dpo {
+        (
+            read_dpo_records(&args.train, &tokenizer, eos, args.length)?,
+            read_dpo_records(&args.valid, &tokenizer, eos, args.length)?,
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let (train_rows, valid_rows) = if args.dpo {
+        (Vec::new(), Vec::new())
+    } else {
+        (
+            read_records(&args.train, &tokenizer, eos, args.length)?,
+            read_records(&args.valid, &tokenizer, eos, args.length)?,
+        )
+    };
     let (packed_train, packed_valid) = if args.pack {
         let (pt, train_stats) = pack_records(&train_rows, args.length);
         let (pv, valid_stats) = pack_records(&valid_rows, args.length);
@@ -694,7 +870,7 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         }
         (Some(pt), Some(pv))
     } else {
-        if train_rows.len() >= 4 {
+        if !args.dpo && train_rows.len() >= 4 {
             let total_len: usize = train_rows.iter().map(|item| item.0.len()).sum();
             let average_len = total_len as f64 / train_rows.len() as f64;
             if average_len <= 0.6 * args.length as f64 {
@@ -707,10 +883,14 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         }
         (None, None)
     };
-    let train_len = packed_train
-        .as_ref()
-        .map(Vec::len)
-        .unwrap_or(train_rows.len());
+    let train_len = if args.dpo {
+        dpo_train.len()
+    } else {
+        packed_train
+            .as_ref()
+            .map(Vec::len)
+            .unwrap_or(train_rows.len())
+    };
 
     let weight_source = if args.scratch {
         None
@@ -753,6 +933,7 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         updates_in_epoch: 0,
     };
 
+    let mut dpo_progress_extra: Option<(usize, f64, f64)> = None;
     if args.resume {
         let meta = read_safetensors_metadata(&checkpoint_path)?;
         let saved_raw = meta
@@ -805,7 +986,26 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
                 .get("updates_in_epoch")
                 .and_then(Value::as_u64)
                 .map(|value| value as usize);
-            let valid_progress = if args.target_tokens_per_step > 0 {
+            let valid_progress = if args.dpo {
+                let pairs_seen = parsed.get("pairs").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let acc_sum = parsed
+                    .get("reward_acc_sum")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(f64::NAN);
+                let margin_sum = parsed
+                    .get("margin_sum")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(f64::NAN);
+                dpo_progress_extra = Some((pairs_seen, acc_sum, margin_sum));
+                position > 0
+                    && position < train_len
+                    && position % group_rows == 0
+                    && completed + position / group_rows == step
+                    && pairs_seen == position
+                    && loss_sum.is_finite()
+                    && acc_sum.is_finite()
+                    && margin_sum.is_finite()
+            } else if args.target_tokens_per_step > 0 {
                 let count = updates_in_epoch.unwrap_or(0);
                 position > 0
                     && position < train_len
@@ -912,6 +1112,193 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
                 "profile": decoder.profile(),
             })
         );
+    }
+    if args.dpo {
+        let ref_started = Instant::now();
+        let train_refs = compute_dpo_references(&decoder, &dpo_train, args.length)?;
+        let valid_refs = compute_dpo_references(&decoder, &dpo_valid, args.length)?;
+        eprintln!(
+            "[dpo] Computed reference log-probs for {} train / {} valid pairs in {:.2}s (0 extra base VRAM).",
+            dpo_train.len(),
+            dpo_valid.len(),
+            ref_started.elapsed().as_secs_f64(),
+        );
+        let (init_loss, init_acc, init_margin) =
+            evaluate_dpo(&decoder, &dpo_valid, &valid_refs, args.length, args.beta)?;
+        println!(
+            "{}",
+            json!({
+                "step": step,
+                "trainable": decoder.trainable_count,
+                "initial_valid_loss": init_loss,
+                "initial_valid_reward_acc": init_acc,
+                "initial_valid_margin": init_margin,
+            })
+        );
+        let mut best_loss = history
+            .iter()
+            .filter_map(|row| row.get("valid_loss").and_then(Value::as_f64))
+            .fold(f64::INFINITY, f64::min);
+        let base_label = args.base_id.clone().unwrap_or_else(|| {
+            base_path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string()
+        });
+        let (mut dpo_pos, mut dpo_loss_sum, mut dpo_pairs, mut dpo_acc_sum, mut dpo_margin_sum) =
+            if let Some((pairs_seen, acc_sum, margin_sum)) = dpo_progress_extra {
+                (progress.position, progress.loss_sum, pairs_seen, acc_sum, margin_sum)
+            } else {
+                (0usize, 0.0f64, 0usize, 0.0f64, 0.0f64)
+            };
+        for epoch_index in (history.len() + 1)..=args.epochs {
+            let mut order: Vec<usize> = (0..dpo_train.len()).collect();
+            let mut shuffle_rng = ChaCha8Rng::seed_from_u64(
+                args.seed ^ (epoch_index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+            );
+            order.shuffle(&mut shuffle_rng);
+            while dpo_pos < order.len() {
+                let end = (dpo_pos + args.accumulate_steps).min(order.len());
+                let slice = &order[dpo_pos..end];
+                let group_pairs: Vec<DpoPair> = slice
+                    .iter()
+                    .map(|&pair_index| pad_dpo_pair(&dpo_train[pair_index], args.length))
+                    .collect();
+                let group_refs: Vec<(f64, f64)> =
+                    slice.iter().map(|&pair_index| train_refs[pair_index]).collect();
+                let rate = rate_at(args.lr, args.warmup_steps, args.decay_steps, decoder.step + 1);
+                let stats = decoder.update_dpo_group(
+                    &group_pairs,
+                    &group_refs,
+                    args.beta,
+                    Some(rate),
+                    args.max_grad_norm,
+                )?;
+                let group_size = slice.len();
+                dpo_pairs += group_size;
+                dpo_loss_sum += stats.loss * (group_size as f64);
+                dpo_acc_sum += stats.accuracy * (group_size as f64);
+                dpo_margin_sum += stats.margin * (group_size as f64);
+                dpo_pos = end;
+                if dpo_pos < order.len() {
+                    let stopping = args.stop_after > 0 && decoder.step == args.stop_after;
+                    if stopping || (args.checkpoint_every > 0 && decoder.step % args.checkpoint_every == 0) {
+                        let current_progress = json!({
+                            "position": dpo_pos,
+                            "loss_sum": dpo_loss_sum,
+                            "pairs": dpo_pairs,
+                            "reward_acc_sum": dpo_acc_sum,
+                            "margin_sum": dpo_margin_sum,
+                        });
+                        save_checkpoint(
+                            &checkpoint_path,
+                            &decoder,
+                            &signature,
+                            &history,
+                            Some(&current_progress),
+                        )?;
+                        println!(
+                            "{}",
+                            json!({
+                                "step": decoder.step,
+                                "epoch_rows": dpo_pos,
+                                "pairs": dpo_pairs,
+                                "lr": rate,
+                                "grad_norm": stats.grad_norm,
+                                "reward_acc": stats.accuracy,
+                                "margin": stats.margin,
+                                "stopped": stopping,
+                            })
+                        );
+                    }
+                    if stopping {
+                        return Ok(());
+                    }
+                }
+            }
+            let train_loss = dpo_loss_sum / (dpo_pairs as f64);
+            let train_acc = dpo_acc_sum / (dpo_pairs as f64);
+            let train_margin = dpo_margin_sum / (dpo_pairs as f64);
+            dpo_pos = 0;
+            dpo_loss_sum = 0.0;
+            dpo_pairs = 0;
+            dpo_acc_sum = 0.0;
+            dpo_margin_sum = 0.0;
+            let (valid_loss, valid_acc, valid_margin) =
+                evaluate_dpo(&decoder, &dpo_valid, &valid_refs, args.length, args.beta)?;
+            if valid_loss < best_loss {
+                let best_dir = args.output.join("best");
+                decoder.export(&best_dir, &config, &base_label)?;
+                best_loss = valid_loss;
+            }
+            let mut row = json!({
+                "epoch": epoch_index,
+                "step": decoder.step,
+                "dpo": true,
+                "beta": args.beta,
+                "train_loss": train_loss,
+                "train_reward_acc": train_acc,
+                "train_margin": train_margin,
+                "valid_loss": valid_loss,
+                "valid_reward_acc": valid_acc,
+                "valid_margin": valid_margin,
+                "best_loss": best_loss,
+            });
+            if let Some(object) = row.as_object_mut() {
+                if signature_map.contains_key("accumulate_steps") {
+                    object.insert(
+                        "lr".into(),
+                        json!(rate_at(args.lr, args.warmup_steps, args.decay_steps, decoder.step)),
+                    );
+                    object.insert("grad_norm".into(), json!(decoder.last_grad_norm));
+                    object.insert("accumulate_steps".into(), json!(args.accumulate_steps));
+                }
+                if args.nf4 {
+                    object.insert("nf4".into(), json!(true));
+                    object.insert("nf4_count".into(), json!(decoder.nf4_count));
+                    object.insert("host_embeddings".into(), json!(args.host_embeddings));
+                    object.insert("stream_embeddings".into(), json!(args.stream_embeddings));
+                    object.insert("host_layers".into(), json!(args.host_layers));
+                    object.insert("async_checkpoints".into(), json!(args.async_checkpoints));
+                }
+                if args.bf16 || args.flash {
+                    object.insert("bf16".into(), json!(args.bf16));
+                    object.insert("flash".into(), json!(args.flash));
+                    object.insert("tune".into(), json!(args.tune));
+                }
+                if custom_targets {
+                    object.insert("lora_targets".into(), json!(targets));
+                }
+                if custom_alpha {
+                    let alpha_json = if alpha.fract() == 0.0 {
+                        json!(alpha as i64)
+                    } else {
+                        json!(alpha)
+                    };
+                    object.insert("lora_alpha".into(), alpha_json);
+                }
+                if effective_ckpt > 0 && effective_ckpt < depth {
+                    object.insert("checkpoint_layers".into(), json!(effective_ckpt));
+                }
+                if let Some(ref attention) = decoder.attention {
+                    object.insert("attention".into(), json!(attention));
+                    object.insert("activation_storage".into(), json!(args.activation_storage));
+                    object.insert("buffer_bytes".into(), json!(decoder.buffer_bytes));
+                    object.insert("profile".into(), json!(decoder.profile()));
+                }
+            }
+            history.push(row.clone());
+            save_checkpoint(&checkpoint_path, &decoder, &signature, &history, None)?;
+            let metrics_tmp = args.output.join("metrics.tmp");
+            fs::write(&metrics_tmp, serde_json::to_string_pretty(&history)?)?;
+            fs::rename(&metrics_tmp, args.output.join("metrics.json"))?;
+            println!("{}", serde_json::to_string(&row)?);
+            if args.stop_after > 0 && decoder.step == args.stop_after {
+                return Ok(());
+            }
+        }
+        return Ok(());
     }
     let initial_valid_loss = if let Some(ref rows) = packed_valid {
         evaluate_packed_epoch(&mut decoder, rows, args.batch, args.length)?
@@ -1216,5 +1603,40 @@ mod tests {
             groups.push((items, sum));
         }
         assert_eq!(groups, vec![(2, 11), (2, 11), (1, 3)]);
+    }
+
+    #[test]
+    fn dpo_records_masks_prompt_and_rejects_oversized() {
+        let dir = std::env::temp_dir().join(format!("swage-dpo-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let tok_path = dir.join("tokenizer.json");
+        let vocab: serde_json::Map<String, Value> = (0..16)
+            .map(|i| (format!("w{i}"), json!(i)))
+            .collect();
+        fs::write(
+            &tok_path,
+            serde_json::to_string(&json!({
+                "version": "1.0",
+                "model": { "type": "WordLevel", "vocab": vocab, "unk_token": "w0" },
+                "pre_tokenizer": { "type": "Whitespace" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let data_path = dir.join("pairs.jsonl");
+        fs::write(
+            &data_path,
+            "{\"prompt\":\"w1 w2\",\"chosen\":\" w3 w4\",\"rejected\":\" w5 w6\"}\n",
+        )
+        .unwrap();
+        let tokenizer = Tokenizer::from_file(&tok_path).unwrap();
+        let pairs = read_dpo_records(&data_path, &tokenizer, 2, 16).unwrap();
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].0 .1[0], -100);
+        assert_eq!(pairs[0].1 .1[0], -100);
+        assert!(pairs[0].0 .1[1..].iter().all(|&label| label != -100));
+        let err = read_dpo_records(&data_path, &tokenizer, 2, 3).unwrap_err();
+        assert!(err.to_string().contains("--length 4"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

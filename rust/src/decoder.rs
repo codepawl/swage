@@ -75,6 +75,18 @@ pub struct ProfileReport {
 }
 
 #[derive(Debug, Clone)]
+pub struct DpoMetrics {
+    pub loss: f64,
+    #[allow(dead_code)]
+    pub chosen_reward: f64,
+    #[allow(dead_code)]
+    pub rejected_reward: f64,
+    pub margin: f64,
+    pub accuracy: f64,
+    pub grad_norm: Option<f32>,
+}
+
+#[derive(Debug, Clone)]
 pub struct DecoderOptions<'a> {
     pub rank: usize,
     pub alpha: Option<f64>,
@@ -1307,6 +1319,119 @@ impl Decoder {
         self.step += 1;
         let total_loss: f64 = losses.iter().map(|entry| f64::from(*entry)).sum();
         Ok(total_loss / (total_supervised as f64))
+    }
+
+    pub fn logprob(&self, tokens: &[i32], targets: &[i32], use_lora: bool) -> Result<f64> {
+        let logprob_fn = self
+            .library
+            .lm_logprob
+            .context("Rebuild native library for DPO logprob evaluation")?;
+        if self.packed {
+            bail!("logprob requires unpacked sequences");
+        }
+        if !use_lora && self.dims.rank == 0 {
+            bail!("Reference logprob toggle requires a positive LoRA rank");
+        }
+        let (packed, count) = self.pack_batch(tokens, targets)?;
+        if count == 0 {
+            bail!("logprob requires at least one supervised token");
+        }
+        let mut output = 0.0f64;
+        unsafe {
+            check_status(logprob_fn(
+                self.handle,
+                packed.as_ptr(),
+                i32::from(use_lora),
+                &mut output,
+            ))?;
+        }
+        if !output.is_finite() {
+            bail!("Nonfinite sequence logprob");
+        }
+        Ok(output)
+    }
+
+    pub fn update_dpo_group(
+        &mut self,
+        pairs: &[((Vec<i32>, Vec<i32>), (Vec<i32>, Vec<i32>))],
+        ref_logprobs: &[(f64, f64)],
+        beta: f32,
+        lr: Option<f32>,
+        max_grad_norm: f32,
+    ) -> Result<DpoMetrics> {
+        let dpo_fn = self
+            .library
+            .lm_dpo_group
+            .context("Rebuild native library for DPO training")?;
+        if self.dims.batch != 1 || self.dims.rank == 0 || self.packed {
+            bail!("DPO requires LoRA, batch=1, and unpacked sequences");
+        }
+        if pairs.is_empty() || pairs.len() != ref_logprobs.len() {
+            bail!("Provide a non-empty list of preference pairs matching ref_logprobs");
+        }
+        let rate = lr.unwrap_or(self.lr);
+        if !(beta > 0.0
+            && beta.is_finite()
+            && rate > 0.0
+            && rate.is_finite()
+            && max_grad_norm >= 0.0
+            && max_grad_norm.is_finite())
+        {
+            bail!("Use positive finite beta and lr, and nonnegative max_grad_norm");
+        }
+        let stride = 2 * self.rows + 1;
+        let mut chosen_data = Vec::with_capacity(pairs.len() * stride);
+        let mut rejected_data = Vec::with_capacity(pairs.len() * stride);
+        let mut ref_chosen = Vec::with_capacity(pairs.len());
+        let mut ref_rejected = Vec::with_capacity(pairs.len());
+        for (pair, &(ref_w, ref_l)) in pairs.iter().zip(ref_logprobs.iter()) {
+            let (mut chosen_row, chosen_count) = self.pack_batch(&pair.0 .0, &pair.0 .1)?;
+            let (mut rejected_row, rejected_count) = self.pack_batch(&pair.1 .0, &pair.1 .1)?;
+            if chosen_count == 0 || rejected_count == 0 {
+                bail!("DPO pair has no supervised completion tokens");
+            }
+            if !(ref_w.is_finite() && ref_l.is_finite()) {
+                bail!("Reference logprobs must be finite");
+            }
+            chosen_row[2 * self.rows] = 1;
+            rejected_row[2 * self.rows] = 1;
+            chosen_data.extend_from_slice(&chosen_row);
+            rejected_data.extend_from_slice(&rejected_row);
+            ref_chosen.push(ref_w);
+            ref_rejected.push(ref_l);
+        }
+        let mut metrics = [0.0f64; 5];
+        let mut grad_norm = 0.0f32;
+        unsafe {
+            check_status(dpo_fn(
+                self.handle,
+                chosen_data.as_ptr(),
+                rejected_data.as_ptr(),
+                ref_chosen.as_ptr(),
+                ref_rejected.as_ptr(),
+                pairs.len() as i32,
+                beta,
+                rate,
+                max_grad_norm,
+                metrics.as_mut_ptr(),
+                &mut grad_norm,
+            ))?;
+        }
+        let recorded_norm = if max_grad_norm > 0.0 {
+            Some(grad_norm)
+        } else {
+            None
+        };
+        self.last_grad_norm = recorded_norm;
+        self.step += 1;
+        Ok(DpoMetrics {
+            loss: metrics[0],
+            chosen_reward: metrics[1],
+            rejected_reward: metrics[2],
+            margin: metrics[3],
+            accuracy: metrics[4],
+            grad_norm: recorded_norm,
+        })
     }
 
     pub fn run(&mut self, tokens: &[i32], targets: &[i32], train: bool) -> Result<f64> {

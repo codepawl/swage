@@ -301,6 +301,15 @@ def _lib():
     if hasattr(lib, "lm_decode_step"):
         lib.lm_decode_step.argtypes = [p, i, p]
         lib.lm_decode_step.restype = ct.c_char_p
+    if hasattr(lib, "lm_logprob"):
+        lib.lm_logprob.argtypes = [p, p, i, ct.POINTER(ct.c_double)]
+        lib.lm_logprob.restype = ct.c_char_p
+    if hasattr(lib, "lm_dpo_group"):
+        lib.lm_dpo_group.argtypes = [
+            p, p, p, p, p,
+            i, f, f, f, ct.POINTER(ct.c_double), ct.POINTER(f),
+        ]
+        lib.lm_dpo_group.restype = ct.c_char_p
     lib.lm_tune_v2.argtypes = [p, p, i, ct.POINTER(i), ct.POINTER(i), ct.POINTER(i)]
     for fn in (lib.lm_identity, lib.lm_tune_v2, lib.lm_check_base, lib.lm_scores):
         fn.restype = ct.c_char_p
@@ -757,6 +766,82 @@ class Decoder:
         self.last_grad_norm = norm.value if max_grad_norm else None
         self.step += 1
         return float(losses.sum(dtype=np.float64) / total)
+
+    def logprob(self, tokens, targets, *, use_lora=True):
+        """Return exact sequence log-probability over supervised tokens (label != -100)."""
+        if not hasattr(self._lib, "lm_logprob"):
+            raise RuntimeError("Rebuild the native library for DPO logprob evaluation")
+        if self.packed:
+            raise ValueError("logprob requires unpacked sequences")
+        if not use_lora and self.dims[7] <= 0:
+            raise ValueError("Reference logprob toggle requires a positive LoRA rank")
+        packed, count = self._batch(tokens, targets)
+        if count <= 0:
+            raise ValueError("logprob requires at least one supervised token")
+        output = ct.c_double(0.0)
+        try:
+            _check(self._lib.lm_logprob(self._handle(), packed.ctypes.data, int(use_lora), ct.byref(output)))
+        except RuntimeError:
+            self.close()
+            raise
+        if not math.isfinite(output.value):
+            raise FloatingPointError("Nonfinite sequence logprob")
+        return float(output.value)
+
+    def update_dpo_group(self, pairs, ref_logprobs, *, beta=0.1, lr=None, max_grad_norm=0.0):
+        """Run one exact DPO optimizer step over preference pairs reusing the single base model."""
+        if not hasattr(self._lib, "lm_dpo_group"):
+            raise RuntimeError("Rebuild the native library for DPO training")
+        if self.dims[0] != 1 or self.dims[7] <= 0 or self.packed:
+            raise ValueError("DPO requires LoRA, batch=1, and unpacked sequences")
+        if not pairs or len(pairs) != len(ref_logprobs):
+            raise ValueError("Provide a non-empty list of preference pairs matching ref_logprobs")
+        rate = self.lr if lr is None else lr
+        if not (math.isfinite(beta) and beta > 0.0 and math.isfinite(rate) and rate > 0.0
+                and math.isfinite(max_grad_norm) and max_grad_norm >= 0.0):
+            raise ValueError("Use positive finite beta and lr, and nonnegative max_grad_norm")
+        chosen_rows = []
+        rejected_rows = []
+        ref_chosen = np.empty(len(pairs), dtype=np.float64)
+        ref_rejected = np.empty(len(pairs), dtype=np.float64)
+        for index, (pair, refs) in enumerate(zip(pairs, ref_logprobs)):
+            (chosen_x, chosen_y), (rejected_x, rejected_y) = pair
+            chosen_buf, chosen_count = self._batch(chosen_x, chosen_y)
+            rejected_buf, rejected_count = self._batch(rejected_x, rejected_y)
+            if chosen_count <= 0 or rejected_count <= 0:
+                raise ValueError("DPO pair has no supervised completion tokens")
+            chosen_buf[2 * self._rows] = 1
+            rejected_buf[2 * self._rows] = 1
+            chosen_rows.append(chosen_buf)
+            rejected_rows.append(rejected_buf)
+            ref_w, ref_l = float(refs[0]), float(refs[1])
+            if not (math.isfinite(ref_w) and math.isfinite(ref_l)):
+                raise ValueError("Reference logprobs must be finite")
+            ref_chosen[index] = ref_w
+            ref_rejected[index] = ref_l
+        chosen_data = np.stack(chosen_rows)
+        rejected_data = np.stack(rejected_rows)
+        metrics = (ct.c_double * 5)()
+        norm = ct.c_float(0.0)
+        try:
+            _check(self._lib.lm_dpo_group(
+                self._handle(), chosen_data.ctypes.data, rejected_data.ctypes.data,
+                ref_chosen.ctypes.data, ref_rejected.ctypes.data, len(pairs),
+                float(beta), float(rate), float(max_grad_norm), metrics, ct.byref(norm),
+            ))
+        except RuntimeError:
+            self.close()
+            raise
+        self.last_grad_norm = norm.value if max_grad_norm else None
+        self.step += 1
+        return dict(
+            loss=float(metrics[0]),
+            chosen_reward=float(metrics[1]),
+            rejected_reward=float(metrics[2]),
+            margin=float(metrics[3]),
+            accuracy=float(metrics[4]),
+            grad_norm=self.last_grad_norm,
+        )
 
     def logits_at(self, tokens, position):
         """Run one forward pass and return FP32 logits for a single position."""
