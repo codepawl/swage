@@ -1,6 +1,7 @@
 //! Greedy and sampled autoregressive generation with native CUDA and no PyTorch.
 
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -43,6 +44,7 @@ pub struct GenerateArgs {
     pub async_checkpoints: bool,
     pub backend: String,
     pub stop_on_eos: bool,
+    pub stream: bool,
     pub lib_override: Option<PathBuf>,
 }
 
@@ -58,7 +60,11 @@ pub struct GenerateReport {
     pub generated_tokens: usize,
     pub stop_reason: String,
     pub seconds: f64,
+    pub prefill_seconds: f64,
+    pub decode_seconds: f64,
+    pub decode_tokens_per_second: f64,
     pub tokens_per_second: f64,
+    pub kv_cache: bool,
     pub torch_imported: bool,
 }
 
@@ -319,10 +325,12 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
     )?;
 
     let started = Instant::now();
-    for _ in 0..limit {
-        let mut padded = vec![0i32; total_length];
-        padded[..token_ids.len()].copy_from_slice(&token_ids);
-        let logits = decoder.logits_at(&padded, token_ids.len() - 1)?;
+    let prefill_started = Instant::now();
+    let mut logits = decoder.prefill(&prompt_ids)?;
+    let prefill_seconds = prefill_started.elapsed().as_secs_f64();
+    let decode_started = Instant::now();
+    let mut emitted_text = String::new();
+    for step_index in 0..limit {
         let next_token = sample_next_token(
             &logits,
             args.temperature,
@@ -336,6 +344,26 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
         }
         token_ids.push(next_token as i32);
         generated.push(next_token as u32);
+        if args.stream {
+            let decoded = tokenizer
+                .decode(&generated, true)
+                .map_err(|err| anyhow::anyhow!("Decode error: {err}"))?;
+            if let Some(delta) = decoded.strip_prefix(&emitted_text) {
+                if !delta.is_empty() {
+                    print!("{delta}");
+                    let _ = io::stdout().flush();
+                }
+                emitted_text = decoded;
+            }
+        }
+        if step_index + 1 < limit {
+            logits = decoder.decode_step(next_token as i32)?;
+        }
+    }
+    let decode_seconds = decode_started.elapsed().as_secs_f64();
+    if args.stream {
+        println!();
+        let _ = io::stdout().flush();
     }
     let elapsed = started.elapsed().as_secs_f64();
     let completion = tokenizer
@@ -356,11 +384,19 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
         generated_tokens: generated.len(),
         stop_reason,
         seconds: elapsed,
+        prefill_seconds,
+        decode_seconds,
+        decode_tokens_per_second: if decode_seconds > 0.0 {
+            generated.len() as f64 / decode_seconds
+        } else {
+            0.0
+        },
         tokens_per_second: if elapsed > 0.0 {
             generated.len() as f64 / elapsed
         } else {
             0.0
         },
+        kv_cache: true,
         torch_imported: false,
     })
 }

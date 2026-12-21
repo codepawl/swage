@@ -104,9 +104,8 @@ def main():
             report = dict(ok=True, **result)
         elif action == "generate":
             as_json = options.pop("as_json")
-            report = generate_text(**options)
+            report = generate_text(**options, stream=not as_json)
             if not as_json:
-                print(report["completion"])
                 return 0
         else:
             revision = options.pop("revision")

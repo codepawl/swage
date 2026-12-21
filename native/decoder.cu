@@ -192,6 +192,140 @@ __global__ void extract_pair_half(const BF* pair, float* out, int ff, int n, int
     out[i] = __bfloat162float(pair[j]);
 }
 
+__global__ void kv_rotate_q(const float* q_in, float* q_out, const float* rope,
+                            int m, int kv_pos, int heads, int d) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = m * heads * d;
+    if (i >= total) return;
+    int j = i % d;
+    int t = i / (heads * d);
+    int pos = kv_pos + t;
+    int shift = j < d / 2 ? d / 2 : -d / 2;
+    float c = rope[pos * d + j % (d / 2)];
+    float s = rope[pos * d + j % (d / 2) + d / 2] * (shift > 0 ? -1.f : 1.f);
+    q_out[i] = c * q_in[i] + s * q_in[i + shift];
+}
+
+template<class T>
+__global__ void kv_write_kv(const float* k_in, const float* v_in, T* k_cache, T* v_cache,
+                            const float* rope, int m, int kv_pos, int max_time, int kv, int d) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = m * kv * d;
+    if (i >= total) return;
+    int j = i % d;
+    int head = (i / d) % kv;
+    int t = i / (kv * d);
+    int pos = kv_pos + t;
+    int shift = j < d / 2 ? d / 2 : -d / 2;
+    float c = rope[pos * d + j % (d / 2)];
+    float s = rope[pos * d + j % (d / 2) + d / 2] * (shift > 0 ? -1.f : 1.f);
+    float k_rot = c * k_in[i] + s * k_in[i + shift];
+    size_t dst = (size_t(head) * max_time + pos) * d + j;
+    if constexpr (std::is_same_v<T, BF>) {
+        k_cache[dst] = __float2bfloat16(k_rot);
+        v_cache[dst] = __float2bfloat16(v_in[i]);
+    } else {
+        k_cache[dst] = k_rot;
+        v_cache[dst] = v_in[i];
+    }
+}
+
+// Multi-warp online-softmax GQA attention against a [kv, max_time, d] cache.
+// Grid: (m, heads), Block: 256 threads (8 warps), smem: (16 + 8 * d) floats.
+template<class T>
+__global__ void kv_attention(const float* q, const T* k_cache, const T* v_cache, float* out,
+                             int m, int kv_pos, int max_time, int heads, int kv, int d) {
+    extern __shared__ float smem[];
+    float* s_max = smem;
+    float* s_sum = smem + 8;
+    float* s_acc = smem + 16;
+
+    const int q_row = blockIdx.x;
+    const int head = blockIdx.y;
+    const int group = heads / kv;
+    const int kv_head = head / group;
+    const int end = kv_pos + q_row + 1;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const float scale = rsqrtf(float(d));
+
+    const float* q_ptr = q + (size_t(q_row) * heads + head) * d;
+    const T* k_base = k_cache + size_t(kv_head) * max_time * d;
+    const T* v_base = v_cache + size_t(kv_head) * max_time * d;
+
+    const int elems = (d + 31) >> 5;
+    float q_reg[8];
+    float acc[8];
+    for (int e = 0; e < elems; ++e) {
+        int col = lane + e * 32;
+        q_reg[e] = col < d ? q_ptr[col] : 0.f;
+        acc[e] = 0.f;
+    }
+
+    float local_max = -FLT_MAX;
+    float local_sum = 0.f;
+    for (int key = warp; key < end; key += 8) {
+        const T* k_row = k_base + size_t(key) * d;
+        float dot = 0.f;
+        for (int e = 0; e < elems; ++e) {
+            int col = lane + e * 32;
+            if (col < d) dot += q_reg[e] * float(k_row[col]);
+        }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+            dot += __shfl_xor_sync(0xffffffff, dot, offset);
+        dot *= scale;
+        float next_max = fmaxf(local_max, dot);
+        float rescale = expf(local_max - next_max);
+        float weight = expf(dot - next_max);
+        local_sum = local_sum * rescale + weight;
+        local_max = next_max;
+        const T* v_row = v_base + size_t(key) * d;
+        for (int e = 0; e < elems; ++e) {
+            int col = lane + e * 32;
+            if (col < d) acc[e] = acc[e] * rescale + weight * float(v_row[col]);
+        }
+    }
+
+    if (!lane) {
+        s_max[warp] = local_max;
+        s_sum[warp] = local_sum;
+    }
+    for (int e = 0; e < elems; ++e) {
+        int col = lane + e * 32;
+        if (col < d) s_acc[warp * d + col] = acc[e];
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float global_max = -FLT_MAX;
+        for (int w = 0; w < 8; ++w)
+            if (s_sum[w] > 0.f) global_max = fmaxf(global_max, s_max[w]);
+        float global_sum = 0.f;
+        float warp_scale[8];
+        for (int w = 0; w < 8; ++w) {
+            if (s_sum[w] > 0.f) {
+                float factor = expf(s_max[w] - global_max);
+                warp_scale[w] = factor;
+                global_sum += s_sum[w] * factor;
+            } else {
+                warp_scale[w] = 0.f;
+            }
+        }
+        float inv_sum = 1.f / global_sum;
+        float* out_ptr = out + (size_t(q_row) * heads + head) * d;
+        for (int e = 0; e < elems; ++e) {
+            int col = lane + e * 32;
+            if (col < d) {
+                float merged = 0.f;
+                for (int w = 0; w < 8; ++w)
+                    if (warp_scale[w] != 0.f) merged += s_acc[w * d + col] * warp_scale[w];
+                out_ptr[col] = merged * inv_sum;
+            }
+        }
+    }
+}
+
 __global__ void gated_pair_f32(const BF* pair, float* out, int ff, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -480,9 +614,16 @@ struct Decoder {
     std::vector<Param> params;
     std::vector<std::function<void()>> forward, backward;
     int rows, batch, time, h, heads, kv, d, ff, vocab, rank;
+    int depth = 0;
+    bool tied_head = false;
     int target_mask = 5;
     float lora_scale = 1.f;
     bool packed_seq = false;
+    // Lazily allocated KV-cache buffers for fast single-batch inference.
+    Buffer<BF> kv_k16, kv_v16, kv_in16;
+    Buffer<float> kv_k32, kv_v32, kv_x, kv_norm, kv_q, kv_q_rot, kv_k_tmp, kv_v_tmp;
+    Buffer<float> kv_gate, kv_up, kv_lora, kv_logits;
+    int kv_len = 0;
     bool has_lora(int bit) const { return rank && ((target_mask >> bit) & 1); }
     int train_count = 0, updates = 0, chunk = 0;
     size_t frozen_count = 0;
@@ -1067,7 +1208,7 @@ struct Decoder {
     void init(const int* shape, size_t frozen, int train, const float* rotary,
               float epsilon, float rate, float decay, bool capture, int start, void* library) {
         batch=shape[0]; time=shape[1]; h=shape[2]; heads=shape[3]; kv=shape[4];
-        ff=shape[5]; vocab=shape[6]; rank=shape[7]; int depth=shape[8];
+        ff=shape[5]; vocab=shape[6]; rank=shape[7]; depth=shape[8];
         for (int i=0; i<9; ++i)
             require(shape[i] >= (i==7 ? 0 : 1) && shape[i] <= (1<<20), "Invalid dimension");
         require(depth<=256 && h%heads==0 && heads%kv==0 && (h/heads)%2==0 &&
@@ -1076,6 +1217,7 @@ struct Decoder {
                 (rank==0 || frozen>0) && start>=0, "Invalid decoder shape");
         bf16=shape[9]!=0; flash=shape[10]!=0;
         const bool tied = shape[11]!=0;
+        tied_head = tied;
         checkpoint = shape[12]!=0;
         require(shape[13]>=0 && shape[13]<=2,"Invalid attention projection layout");
         qkv_bias = shape[13]==1;
@@ -1327,6 +1469,182 @@ struct Decoder {
                                   cudaMemcpyHostToDevice,stream));
             if (start+2*gather_rows<rows) check(cudaEventRecord(gathered[slot],stream));
         }
+    }
+
+    void ensure_kv_buffers(int chunk_size) {
+        size_t cache_elems = size_t(depth) * kv * time * d;
+        if (bf16) {
+            kv_k16.reserve(cache_elems);
+            kv_v16.reserve(cache_elems);
+        } else {
+            kv_k32.reserve(cache_elems);
+            kv_v32.reserve(cache_elems);
+        }
+        kv_in16.reserve(size_t(chunk_size) * std::max(h, ff));
+        kv_x.reserve(size_t(chunk_size) * h);
+        kv_norm.reserve(size_t(chunk_size) * h);
+        kv_q.reserve(size_t(chunk_size) * h);
+        kv_q_rot.reserve(size_t(chunk_size) * h);
+        kv_k_tmp.reserve(size_t(chunk_size) * kv * d);
+        kv_v_tmp.reserve(size_t(chunk_size) * kv * d);
+        kv_gate.reserve(size_t(chunk_size) * ff);
+        kv_up.reserve(size_t(chunk_size) * ff);
+        if (rank > 0) kv_lora.reserve(size_t(chunk_size) * rank);
+        kv_logits.reserve(size_t(vocab));
+    }
+
+    void infer_linear(const float* in, int m, int in_dim, int out_dim, const Param& param, float* out) {
+        auto w = param.tensor;
+        if (w.codes) {
+            if (m == 1 && (in_dim % 64) == 0) {
+                nf4::gemv<<<blocks(out_dim * 32), threads, 0, stream>>>(
+                    reinterpret_cast<const unsigned*>(w.codes), w.absmax, in, out, out_dim, in_dim);
+                return;
+            }
+            BF* weights = materialize(w, out_dim * in_dim);
+            mixed_impl(true, false, out_dim, m, in_dim, weights, cast(in, kv_in16.p, m * in_dim), out);
+        } else if (w.low) {
+            mixed_impl(true, false, out_dim, m, in_dim, w.low, cast(in, kv_in16.p, m * in_dim), out);
+        } else if (bf16 && !rank) {
+            BF* weights = cast(w.x, weight16.p, out_dim * in_dim);
+            mixed_impl(true, false, out_dim, m, in_dim, weights, cast(in, kv_in16.p, m * in_dim), out);
+        } else {
+            gemm(true, false, out_dim, m, in_dim, w.x, const_cast<float*>(in), out);
+        }
+    }
+
+    void infer_project(const float* in, int m, int in_dim, int out_dim, int lora_bit,
+                       bool biased, float* out, int& p_cursor) {
+        const auto& base_param = params.at(p_cursor++);
+        infer_linear(in, m, in_dim, out_dim, base_param, out);
+        if (biased) {
+            const auto& bias_param = params.at(p_cursor++);
+            int n = m * out_dim;
+            projection_bias<false><<<blocks(n), threads, 0, stream>>>(out, bias_param.tensor.x, n, out_dim);
+        }
+        if (has_lora(lora_bit)) {
+            const auto& lora_a = params.at(p_cursor++);
+            const auto& lora_b = params.at(p_cursor++);
+            gemm(true, false, rank, m, in_dim, lora_a.tensor.x, const_cast<float*>(in), kv_lora.p);
+            gemm(true, false, out_dim, m, rank, lora_b.tensor.x, kv_lora.p, out, true, 1, lora_scale);
+        }
+    }
+
+    void forward_kv_chunk(const int* ids, int m, int kv_pos, float* out_logits) {
+        const auto& embed_param = params.at(0);
+        int n = m * h;
+        if (embed_param.tensor.host_table) {
+            std::ifstream file;
+            if (stream_table) {
+                require(!table_path.empty() && std::filesystem::last_write_time(table_path) == table_time,
+                        "Embedding shard changed during inference");
+                file.open(table_path, std::ios::binary);
+                require(bool(file), "Cannot reopen embedding shard");
+            }
+            for (int i = 0; i < m; ++i) {
+                uint16_t* dst = embedding_rows + size_t(i) * h;
+                int token = ids[i];
+                if (stream_table) read_rows(file, dst, token, size_t(h) * sizeof(BF));
+                else std::memcpy(dst, host_table.data() + size_t(token) * h, size_t(h) * sizeof(BF));
+            }
+            check(cudaMemcpyAsync(kv_in16.p, embedding_rows, size_t(n) * sizeof(BF),
+                                  cudaMemcpyHostToDevice, stream));
+            gather_bf16<<<blocks(n), threads, 0, stream>>>(nullptr, kv_in16.p, kv_x.p, n, h);
+        } else {
+            check(cudaMemcpyAsync(tokens.p, ids, size_t(m) * sizeof(int), cudaMemcpyHostToDevice, stream));
+            if (embed_param.tensor.low)
+                gather_bf16<<<blocks(n), threads, 0, stream>>>(tokens.p, embed_param.tensor.low, kv_x.p, n, h);
+            else
+                embed<false><<<blocks(n), threads, 0, stream>>>(tokens.p, embed_param.tensor.x, kv_x.p, n, h);
+        }
+
+        int p_cursor = 1;
+        size_t layer_stride = size_t(kv) * time * d;
+        size_t smem_bytes = size_t(16 + 8 * d) * sizeof(float);
+        for (int layer = 0; layer < depth; ++layer) {
+            enter_layer(layer, +1);
+            const auto& in_norm = params.at(p_cursor++);
+            rms<false><<<m, threads, 0, stream>>>(kv_x.p, in_norm.tensor.x, kv_norm.p, nullptr, nullptr, nullptr, h, eps);
+
+            infer_project(kv_norm.p, m, h, h, 0, qkv_bias, kv_q.p, p_cursor);
+            float* q_src = kv_q.p;
+            if (qk_norm) {
+                const auto& q_norm_param = params.at(p_cursor++);
+                rms<false><<<m * heads, threads, 0, stream>>>(kv_q.p, q_norm_param.tensor.x, kv_q.p, nullptr, nullptr, nullptr, d, eps);
+            }
+            infer_project(kv_norm.p, m, h, kv * d, 1, qkv_bias, kv_k_tmp.p, p_cursor);
+            if (qk_norm) {
+                const auto& k_norm_param = params.at(p_cursor++);
+                rms<false><<<m * kv, threads, 0, stream>>>(kv_k_tmp.p, k_norm_param.tensor.x, kv_k_tmp.p, nullptr, nullptr, nullptr, d, eps);
+            }
+            infer_project(kv_norm.p, m, h, kv * d, 2, qkv_bias, kv_v_tmp.p, p_cursor);
+
+            kv_rotate_q<<<blocks(m * heads * d), threads, 0, stream>>>(q_src, kv_q_rot.p, rope.p, m, kv_pos, heads, d);
+            if (bf16) {
+                BF* k_layer = kv_k16.p + size_t(layer) * layer_stride;
+                BF* v_layer = kv_v16.p + size_t(layer) * layer_stride;
+                kv_write_kv<BF><<<blocks(m * kv * d), threads, 0, stream>>>(
+                    kv_k_tmp.p, kv_v_tmp.p, k_layer, v_layer, rope.p, m, kv_pos, time, kv, d);
+                kv_attention<BF><<<dim3(m, heads), threads, smem_bytes, stream>>>(
+                    kv_q_rot.p, k_layer, v_layer, kv_q.p, m, kv_pos, time, heads, kv, d);
+            } else {
+                float* k_layer = kv_k32.p + size_t(layer) * layer_stride;
+                float* v_layer = kv_v32.p + size_t(layer) * layer_stride;
+                kv_write_kv<float><<<blocks(m * kv * d), threads, 0, stream>>>(
+                    kv_k_tmp.p, kv_v_tmp.p, k_layer, v_layer, rope.p, m, kv_pos, time, kv, d);
+                kv_attention<float><<<dim3(m, heads), threads, smem_bytes, stream>>>(
+                    kv_q_rot.p, k_layer, v_layer, kv_q.p, m, kv_pos, time, heads, kv, d);
+            }
+            infer_project(kv_q.p, m, h, h, 3, false, kv_norm.p, p_cursor);
+            add<<<blocks(n), threads, 0, stream>>>(kv_x.p, kv_norm.p, kv_x.p, n);
+
+            const auto& post_norm = params.at(p_cursor++);
+            rms<false><<<m, threads, 0, stream>>>(kv_x.p, post_norm.tensor.x, kv_norm.p, nullptr, nullptr, nullptr, h, eps);
+            infer_project(kv_norm.p, m, h, ff, 4, false, kv_gate.p, p_cursor);
+            infer_project(kv_norm.p, m, h, ff, 5, false, kv_up.p, p_cursor);
+            int mlp_n = m * ff;
+            swiglu<false><<<blocks(mlp_n), threads, 0, stream>>>(kv_gate.p, kv_up.p, kv_gate.p, nullptr, nullptr, nullptr, mlp_n);
+            infer_project(kv_gate.p, m, ff, h, 6, false, kv_norm.p, p_cursor);
+            add<<<blocks(n), threads, 0, stream>>>(kv_x.p, kv_norm.p, kv_x.p, n);
+        }
+        const auto& final_norm = params.at(p_cursor++);
+        const auto& head_param = tied_head ? params.at(0) : params.at(p_cursor++);
+        require(p_cursor == int(params.size()), "KV parameter cursor mismatch");
+        if (out_logits) {
+            const float* last_hidden = kv_x.p + size_t(m - 1) * h;
+            rms<false><<<1, threads, 0, stream>>>(last_hidden, final_norm.tensor.x, kv_norm.p, nullptr, nullptr, nullptr, h, eps);
+            infer_linear(kv_norm.p, 1, h, vocab, head_param, kv_logits.p);
+            check(cudaMemcpyAsync(out_logits, kv_logits.p, size_t(vocab) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        }
+    }
+
+    void prefill(const int* input, int count, float* out_logits) {
+        require(batch == 1, "KV-cache generation requires batch=1");
+        require(input && out_logits && count > 0 && count <= time, "Invalid prefill input or length");
+        for (auto& p : params) require(p.loaded, "Missing parameter");
+        for (int i = 0; i < count; ++i)
+            require(input[i] >= 0 && input[i] < vocab, "Invalid token id");
+        const int chunk_cap = std::min(time, 256);
+        ensure_kv_buffers(chunk_cap);
+        kv_len = 0;
+        for (int pos = 0; pos < count; pos += chunk_cap) {
+            int m = std::min(chunk_cap, count - pos);
+            bool last = (pos + m) == count;
+            forward_kv_chunk(input + pos, m, pos, last ? out_logits : nullptr);
+        }
+        kv_len = count;
+        check(cudaGetLastError());
+        check(cudaStreamSynchronize(stream));
+    }
+
+    void decode_step(int token_id, float* out_logits) {
+        require(batch == 1, "KV-cache generation requires batch=1");
+        require(out_logits && kv_len > 0 && kv_len < time, "Call prefill first and stay within context length");
+        require(token_id >= 0 && token_id < vocab, "Invalid token id");
+        forward_kv_chunk(&token_id, 1, kv_len, out_logits);
+        ++kv_len;
+        check(cudaGetLastError());
+        check(cudaStreamSynchronize(stream));
     }
 
     void logits_at(const int* input, int position, float* out) {
@@ -1672,6 +1990,16 @@ API const char* lm_gpu_memory(size_t* free_bytes,size_t* total_bytes) {
 API const char* lm_logits_at(void* handle,const int* input,int position,float* output) {
     return guarded([&] {
         static_cast<Decoder*>(handle)->logits_at(input,position,output);
+    });
+}
+API const char* lm_prefill(void* handle,const int* tokens,int count,float* output) {
+    return guarded([&] {
+        static_cast<Decoder*>(handle)->prefill(tokens,count,output);
+    });
+}
+API const char* lm_decode_step(void* handle,int token_id,float* output) {
+    return guarded([&] {
+        static_cast<Decoder*>(handle)->decode_step(token_id,output);
     });
 }
 API const char* lm_scores(void* handle,int start,int count,float* output) {

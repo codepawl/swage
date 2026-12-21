@@ -440,12 +440,11 @@ fn dispatch(cli: Cli) -> Result<()> {
                 async_checkpoints: cmd.async_checkpoints,
                 backend: cmd.backend,
                 stop_on_eos: !cmd.no_stop_on_eos,
+                stream: !cmd.json,
                 lib_override,
             })?;
             if cmd.json {
                 println!("{}", serde_json::to_string(&report)?);
-            } else {
-                println!("{}", report.completion);
             }
         }
     }

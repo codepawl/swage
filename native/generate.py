@@ -75,11 +75,9 @@ def generate_text(base, prompt, *, adapter=None, revision=None, cache_dir=None,
                   max_new_tokens=64, length=None, temperature=0.0, top_k=40, top_p=0.95,
                   seed=42, nf4=False, bf16=False, flash=False, fit=False, vram_gb=None, ram_gb=None,
                   host_embeddings=False, stream_embeddings=False, host_layers=0,
-                  host_checkpoints=False, async_checkpoints=False, backend="auto", stop_on_eos=True):
-    """Generate text from a local or HuggingFace model without PyTorch.
-
-    Re-runs the prefix on each step because KV caching is not implemented yet.
-    """
+                  host_checkpoints=False, async_checkpoints=False, backend="auto",
+                  stop_on_eos=True, stream=False):
+    """Generate text from a local or HuggingFace model using native CUDA KV-cache and no PyTorch."""
     if max_new_tokens < 1:
         raise ValueError("max_new_tokens must be positive")
     resolved_base, _, _ = resolve_model(base, revision=revision, cache_dir=cache_dir)
@@ -141,10 +139,12 @@ def generate_text(base, prompt, *, adapter=None, revision=None, cache_dir=None,
                  host_layers=host_layers, async_checkpoints=async_checkpoints,
                  backend=backend, graph=False) as engine:
         started = perf_counter()
-        for _ in range(limit):
-            token_array = np.zeros((1, total_length), dtype=np.int32)
-            token_array[0, :len(token_ids)] = token_ids
-            step_logits = engine.logits_at(token_array, len(token_ids) - 1)
+        prefill_started = perf_counter()
+        step_logits = engine.prefill(prompt_ids)
+        prefill_seconds = perf_counter() - prefill_started
+        decode_started = perf_counter()
+        emitted_text = ""
+        for step_index in range(limit):
             next_token = sample_next_token(
                 step_logits, temperature=temperature, top_k=top_k, top_p=top_p, rng=generator,
             )
@@ -153,6 +153,20 @@ def generate_text(base, prompt, *, adapter=None, revision=None, cache_dir=None,
                 break
             token_ids.append(next_token)
             generated.append(next_token)
+            if stream:
+                decoded = tokenizer.decode(generated, skip_special_tokens=True)
+                if decoded.startswith(emitted_text):
+                    delta = decoded[len(emitted_text):]
+                    if delta:
+                        sys.stdout.write(delta)
+                        sys.stdout.flush()
+                    emitted_text = decoded
+            if step_index + 1 < limit:
+                step_logits = engine.decode_step(next_token)
+        decode_seconds = perf_counter() - decode_started
+        if stream:
+            sys.stdout.write("\n")
+            sys.stdout.flush()
         elapsed = perf_counter() - started
     completion = tokenizer.decode(generated, skip_special_tokens=True)
     full_text = tokenizer.decode(token_ids, skip_special_tokens=True)
@@ -167,6 +181,10 @@ def generate_text(base, prompt, *, adapter=None, revision=None, cache_dir=None,
         generated_tokens=len(generated),
         stop_reason=stop_reason,
         seconds=elapsed,
+        prefill_seconds=prefill_seconds,
+        decode_seconds=decode_seconds,
+        decode_tokens_per_second=(len(generated) / decode_seconds if decode_seconds > 0 else 0.0),
         tokens_per_second=(len(generated) / elapsed if elapsed > 0 else 0.0),
+        kv_cache=True,
         torch_imported="torch" in sys.modules,
     )

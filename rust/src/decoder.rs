@@ -1339,6 +1339,7 @@ impl Decoder {
         Ok(total_loss / (total_supervised as f64))
     }
 
+    #[allow(dead_code)]
     pub fn logits_at(&self, tokens: &[i32], position: usize) -> Result<Vec<f32>> {
         let logits_fn = self
             .library
@@ -1360,6 +1361,58 @@ impl Decoder {
                 self.handle,
                 tokens.as_ptr(),
                 position as i32,
+                output.as_mut_ptr(),
+            ))?;
+        }
+        validate_all_finite(&output, "logits")?;
+        Ok(output)
+    }
+
+    pub fn prefill(&self, tokens: &[i32]) -> Result<Vec<f32>> {
+        let prefill_fn = self
+            .library
+            .lm_prefill
+            .context("Rebuild the native library for KV-cache inference")?;
+        if self.dims.batch != 1 {
+            bail!("KV-cache generation requires batch=1");
+        }
+        let vocab_i32 = self.vocab as i32;
+        if tokens.is_empty()
+            || tokens.len() > self.dims.length
+            || tokens.iter().any(|token| *token < 0 || *token >= vocab_i32)
+        {
+            bail!("Invalid prefill tokens or length");
+        }
+        let mut output = vec![0.0f32; self.vocab];
+        unsafe {
+            check_status(prefill_fn(
+                self.handle,
+                tokens.as_ptr(),
+                tokens.len() as i32,
+                output.as_mut_ptr(),
+            ))?;
+        }
+        validate_all_finite(&output, "logits")?;
+        Ok(output)
+    }
+
+    pub fn decode_step(&self, token_id: i32) -> Result<Vec<f32>> {
+        let decode_fn = self
+            .library
+            .lm_decode_step
+            .context("Rebuild the native library for KV-cache inference")?;
+        if self.dims.batch != 1 {
+            bail!("KV-cache generation requires batch=1");
+        }
+        let vocab_i32 = self.vocab as i32;
+        if token_id < 0 || token_id >= vocab_i32 {
+            bail!("Token ID out of vocabulary range");
+        }
+        let mut output = vec![0.0f32; self.vocab];
+        unsafe {
+            check_status(decode_fn(
+                self.handle,
+                token_id,
                 output.as_mut_ptr(),
             ))?;
         }

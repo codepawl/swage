@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 from itertools import islice
 import shutil
+import sys
 from time import perf_counter
 
 import numpy as np
@@ -290,6 +291,16 @@ def fit(a):
         train, pack_stats = pack_records(train, a.length)
         valid, valid_pack_stats = pack_records(valid, a.length)
         print(json.dumps(dict(train_packing=pack_stats, valid_packing=valid_pack_stats)), flush=True)
+    elif len(train) >= 4:
+        average_length = sum(len(item[0]) for item in train) / len(train)
+        if average_length <= 0.6 * a.length:
+            padding_percent = (1.0 - average_length / a.length) * 100.0
+            print(
+                f"[hint] Training rows average {average_length:.0f} tokens inside --length {a.length} "
+                f"({padding_percent:.0f}% padding). Pass --pack for faster SFT training.",
+                file=sys.stderr,
+                flush=True,
+            )
     source = None if a.scratch else WeightSource(a.base)
     base_hashes = source.hashes if source else fingerprints([a.base/"config.json", a.base/"tokenizer.json"])
     signature_files = base_hashes[:2] + fingerprints([a.train, a.valid]) + base_hashes[2:]

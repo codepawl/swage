@@ -55,4 +55,35 @@ __global__ void expand(const unsigned* codes,const B* scales,uint4* dst,int vect
     }
     if (index<vectors) dst[index]=out;
 }
+
+// Fused NF4-64 matrix-vector multiply for single-token decode (rows x cols) * (cols).
+// One warp owns one output row and reads 4-bit codes directly into registers.
+__global__ void gemv(const unsigned* codes, const B* scales, const float* x,
+                     float* out, int rows, int cols) {
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (warp >= rows) return;
+    const int lane = threadIdx.x & 31;
+    const int vectors = cols >> 3;
+    const int groups = cols >> 6;
+    const unsigned* row_codes = codes + size_t(warp) * vectors;
+    const B* row_scales = scales + size_t(warp) * groups;
+    float acc = 0.f;
+    for (int vec = lane; vec < vectors; vec += 32) {
+        const unsigned packed = row_codes[vec];
+        const float scale = __bfloat162float(row_scales[vec >> 3]);
+        const int base = vec << 3;
+        #pragma unroll
+        for (int pair = 0; pair < 4; ++pair) {
+            const unsigned byte = (packed >> (8 * pair)) & 0xFFu;
+            const float w0 = levels[byte >> 4] * scale;
+            const float w1 = levels[byte & 15u] * scale;
+            acc = fmaf(w0, x[base + 2 * pair], acc);
+            acc = fmaf(w1, x[base + 2 * pair + 1], acc);
+        }
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        acc += __shfl_xor_sync(0xffffffff, acc, offset);
+    if (!lane) out[warp] = acc;
+}
 } // namespace nf4

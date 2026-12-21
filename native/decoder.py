@@ -292,6 +292,12 @@ def _lib():
     if hasattr(lib, "lm_logits_at"):
         lib.lm_logits_at.argtypes = [p, p, i, p]
         lib.lm_logits_at.restype = ct.c_char_p
+    if hasattr(lib, "lm_prefill"):
+        lib.lm_prefill.argtypes = [p, p, i, p]
+        lib.lm_prefill.restype = ct.c_char_p
+    if hasattr(lib, "lm_decode_step"):
+        lib.lm_decode_step.argtypes = [p, i, p]
+        lib.lm_decode_step.restype = ct.c_char_p
     lib.lm_tune_v2.argtypes = [p, p, i, ct.POINTER(i), ct.POINTER(i), ct.POINTER(i)]
     for fn in (lib.lm_identity, lib.lm_tune_v2, lib.lm_check_base, lib.lm_scores):
         fn.restype = ct.c_char_p
@@ -751,6 +757,40 @@ class Decoder:
         packed = np.ascontiguousarray(token_array.ravel(), dtype=np.int32)
         output = np.empty(self._vocab, dtype=np.float32)
         _check(self._lib.lm_logits_at(self._handle(), packed.ctypes.data, index, output.ctypes.data))
+        if not np.isfinite(output).all():
+            raise FloatingPointError("Nonfinite logits")
+        return output
+
+    def prefill(self, tokens):
+        """Populate the KV cache for a prompt (batch=1) and return last-token FP32 logits."""
+        if not hasattr(self._lib, "lm_prefill"):
+            raise RuntimeError("Rebuild the native library for KV-cache inference")
+        if self.dims[0] != 1:
+            raise ValueError("KV-cache generation requires batch=1")
+        token_array = np.asarray(tokens, dtype=np.int32).ravel()
+        if (token_array.size == 0 or token_array.size > self.dims[1]
+                or token_array.min() < 0 or token_array.max() >= self._vocab):
+            raise ValueError("Invalid prefill tokens or length")
+        packed = np.ascontiguousarray(token_array, dtype=np.int32)
+        output = np.empty(self._vocab, dtype=np.float32)
+        _check(self._lib.lm_prefill(self._handle(), packed.ctypes.data, packed.size, output.ctypes.data))
+        if not np.isfinite(output).all():
+            raise FloatingPointError("Nonfinite logits")
+        return output
+
+    def decode_step(self, token_id):
+        """Advance the KV cache by one token and return next-token FP32 logits."""
+        if not hasattr(self._lib, "lm_decode_step"):
+            raise RuntimeError("Rebuild the native library for KV-cache inference")
+        if self.dims[0] != 1:
+            raise ValueError("KV-cache generation requires batch=1")
+        if isinstance(token_id, bool) or not isinstance(token_id, (int, np.integer)):
+            raise ValueError("Token ID must be an integer")
+        value = int(token_id)
+        if not 0 <= value < self._vocab:
+            raise ValueError("Token ID out of range")
+        output = np.empty(self._vocab, dtype=np.float32)
+        _check(self._lib.lm_decode_step(self._handle(), value, output.ctypes.data))
         if not np.isfinite(output).all():
             raise FloatingPointError("Nonfinite logits")
         return output

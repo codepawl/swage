@@ -593,6 +593,17 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         );
         (Some(pt), Some(pv))
     } else {
+        if train_rows.len() >= 4 {
+            let total_len: usize = train_rows.iter().map(|item| item.0.len()).sum();
+            let average_len = total_len as f64 / train_rows.len() as f64;
+            if average_len <= 0.6 * args.length as f64 {
+                let padding_pct = (1.0 - average_len / args.length as f64) * 100.0;
+                eprintln!(
+                    "[hint] Training rows average {average_len:.0} tokens inside --length {} ({padding_pct:.0}% padding). Pass --pack for faster SFT training.",
+                    args.length
+                );
+            }
+        }
         (None, None)
     };
     let train_len = packed_train

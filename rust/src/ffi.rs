@@ -209,6 +209,10 @@ pub type FnLmGroupV1 = unsafe extern "C" fn(
 ) -> *const c_char;
 pub type FnLmLogitsAt =
     unsafe extern "C" fn(*mut c_void, *const i32, i32, *mut f32) -> *const c_char;
+pub type FnLmPrefill =
+    unsafe extern "C" fn(*mut c_void, *const i32, i32, *mut f32) -> *const c_char;
+pub type FnLmDecodeStep =
+    unsafe extern "C" fn(*mut c_void, i32, *mut f32) -> *const c_char;
 pub type FnLmClose = unsafe extern "C" fn(*mut c_void);
 
 #[allow(dead_code)]
@@ -494,7 +498,10 @@ pub struct NativeLib {
     pub lm_batch_packed: Option<FnLmBatch>,
     pub lm_group_v1: Option<FnLmGroupV1>,
     pub lm_group_packed: Option<FnLmGroupV1>,
+    #[allow(dead_code)]
     pub lm_logits_at: Option<FnLmLogitsAt>,
+    pub lm_prefill: Option<FnLmPrefill>,
+    pub lm_decode_step: Option<FnLmDecodeStep>,
     pub lm_close: FnLmClose,
 }
 
@@ -552,6 +559,8 @@ impl NativeLib {
                 lm_group_v1: load_opt!(library, "lm_group_v1", FnLmGroupV1),
                 lm_group_packed: load_opt!(library, "lm_group_packed", FnLmGroupV1),
                 lm_logits_at: load_opt!(library, "lm_logits_at", FnLmLogitsAt),
+                lm_prefill: load_opt!(library, "lm_prefill", FnLmPrefill),
+                lm_decode_step: load_opt!(library, "lm_decode_step", FnLmDecodeStep),
                 lm_close: load_req!(library, "lm_close", FnLmClose),
                 path,
                 _library: library,
