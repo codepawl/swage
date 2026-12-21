@@ -55,6 +55,7 @@ pub struct TrainArgs {
     pub workspace_mib: Option<i32>,
     pub activation_storage: String,
     pub checkpoint_blocks: bool,
+    pub checkpoint_layers: Option<usize>,
     pub pack: bool,
     pub no_graph: bool,
     pub accumulate_steps: usize,
@@ -386,6 +387,8 @@ fn build_signature(
     workspace: i32,
     targets: &[String],
     alpha: f64,
+    effective_ckpt: usize,
+    depth: usize,
 ) -> BTreeMap<String, Value> {
     let mut signature = BTreeMap::new();
     signature.insert("batch".into(), json!(args.batch));
@@ -411,6 +414,9 @@ fn build_signature(
     }
     if args.checkpoint_blocks {
         signature.insert("checkpoint_blocks".into(), json!(true));
+    }
+    if effective_ckpt > 0 && effective_ckpt < depth {
+        signature.insert("checkpoint_layers".into(), json!(effective_ckpt));
     }
     if matches!(args.activation_storage.as_str(), "bf16" | "bf16-host") {
         signature.insert("activation_storage".into(), json!("bf16"));
@@ -518,6 +524,24 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
     };
 
     let config = read_config(&base_path)?;
+    let depth = config.num_hidden_layers;
+    if let Some(ckpt_layers) = args.checkpoint_layers {
+        if ckpt_layers > depth {
+            bail!("Use 0 to depth checkpoint layers");
+        }
+        if (args.host_checkpoints || matches!(args.activation_storage.as_str(), "host" | "bf16-host"))
+            && ckpt_layers < depth
+        {
+            bail!("Host checkpoints require checkpointing all layers");
+        }
+        if args.host_layers > 0 && ckpt_layers < depth {
+            bail!("Host layers require checkpointing all layers");
+        }
+        args.checkpoint_blocks = ckpt_layers > 0;
+        if ckpt_layers == 0 && args.activation_storage == "bf16" {
+            args.activation_storage = "gpu".into();
+        }
+    }
     if args.fit {
         let vram_bytes = args.vram_gb.map(|value| (value * 1e9) as u64);
         let ram_bytes = args.ram_gb.map(|value| (value * 1e9) as u64);
@@ -547,12 +571,23 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
             );
         }
         let rec = &fit_report.recommended;
-        args.activation_storage = rec.activation_storage.clone();
-        args.host_checkpoints = rec.host_checkpoints;
+        match args.checkpoint_layers {
+            None => {
+                args.checkpoint_layers = Some(rec.checkpoint_layers);
+                args.checkpoint_blocks = rec.checkpoint_blocks;
+                args.activation_storage = rec.activation_storage.clone();
+            }
+            Some(layers) if rec.host_checkpoints && layers == depth => {
+                args.activation_storage = rec.activation_storage.clone();
+            }
+            Some(_) => {}
+        }
+        let full_ckpt = args.checkpoint_layers == Some(depth);
+        args.host_checkpoints = args.host_checkpoints || (rec.host_checkpoints && full_ckpt);
         args.host_embeddings = args.host_embeddings || rec.host_embeddings;
         args.stream_embeddings = args.stream_embeddings || rec.stream_embeddings;
-        args.async_checkpoints = args.async_checkpoints || rec.async_checkpoints;
-        if args.host_layers == 0 {
+        args.async_checkpoints = args.async_checkpoints || (rec.async_checkpoints && full_ckpt);
+        if args.host_layers == 0 && full_ckpt {
             args.host_layers = rec.host_layers;
         }
         println!(
@@ -566,6 +601,9 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         );
     }
 
+    let effective_ckpt = args
+        .checkpoint_layers
+        .unwrap_or(if args.checkpoint_blocks { depth } else { 0 });
     let dims = shape(&config, args.batch, args.length, args.rank)?;
     let targets = resolve_lora_targets(args.targets.as_deref(), args.rank)?;
     let alpha = resolve_lora_alpha(args.alpha, args.rank)?;
@@ -662,7 +700,15 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         args.nf4,
         args.checkpoint_blocks,
     )?;
-    let mut signature_map = build_signature(&args, &signature_files, workspace, &targets, alpha);
+    let mut signature_map = build_signature(
+        &args,
+        &signature_files,
+        workspace,
+        &targets,
+        alpha,
+        effective_ckpt,
+        depth,
+    );
     let mut signature = canonical_json_string(&signature_map)?;
     let checkpoint_path = args.output.join("last.safetensors");
     let mut step = 0usize;
@@ -783,6 +829,7 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         bf16: args.bf16,
         flash: args.flash,
         checkpoint_blocks: args.checkpoint_blocks,
+        checkpoint_layers: Some(effective_ckpt),
         backend: &args.backend,
         workspace_mib: Some(workspace),
         activation_storage: &args.activation_storage,
@@ -1047,6 +1094,9 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
             }
             if args.pack {
                 object.insert("pack".into(), json!(true));
+            }
+            if effective_ckpt > 0 && effective_ckpt < depth {
+                object.insert("checkpoint_layers".into(), json!(effective_ckpt));
             }
             if args.target_tokens_per_step > 0 {
                 object.insert("target_tokens_per_step".into(), json!(args.target_tokens_per_step));

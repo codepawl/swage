@@ -117,8 +117,9 @@ def generate_text(base, prompt, *, adapter=None, revision=None, cache_dir=None,
         if not plan_info["fits"]:
             raise ValueError(plan_info["advice"])
         recommended = plan_info["recommended"]
-        checkpoint_blocks = recommended["checkpoint_blocks"]
-        activation_storage = recommended["activation_storage"]
+        # Inference never runs backward, so keep all blocks checkpointed to avoid allocating training activations.
+        checkpoint_blocks = True
+        activation_storage = "bf16-host" if recommended["host_checkpoints"] else "bf16"
         host_embeddings = host_embeddings or recommended["host_embeddings"]
         stream_embeddings = stream_embeddings or recommended["stream_embeddings"]
         host_layers = host_layers or recommended["host_layers"]

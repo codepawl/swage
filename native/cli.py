@@ -92,6 +92,8 @@ def main():
     estimate.add_argument("--host-embeddings", action="store_true")
     estimate.add_argument("--stream-embeddings", action="store_true", help="Read BF16 input rows from the shard")
     estimate.add_argument("--host-checkpoints", action="store_true", help="Estimate bf16-host checkpoint storage")
+    estimate.add_argument("--checkpoint-layers", type=int, default=None,
+                          help="Checkpoint only the first N layers and keep activations for the rest")
     estimate.add_argument("--accumulate-steps", type=int, default=1)
     estimate.add_argument("--reserve-mib", type=int, default=512)
     options = vars(command.parse_args(args))

@@ -89,6 +89,7 @@ pub struct DecoderOptions<'a> {
     pub bf16: bool,
     pub flash: bool,
     pub checkpoint_blocks: bool,
+    pub checkpoint_layers: Option<usize>,
     pub backend: &'a str,
     pub workspace_mib: Option<i32>,
     pub activation_storage: &'a str,
@@ -119,6 +120,7 @@ impl Default for DecoderOptions<'_> {
             bf16: false,
             flash: false,
             checkpoint_blocks: false,
+            checkpoint_layers: None,
             backend: "auto",
             workspace_mib: None,
             activation_storage: "gpu",
@@ -311,18 +313,33 @@ impl Decoder {
         } else {
             1.0
         };
+        let resolved_ckpt = options
+            .checkpoint_layers
+            .unwrap_or(if options.checkpoint_blocks {
+                dims.layers
+            } else {
+                0
+            });
+        if resolved_ckpt > dims.layers {
+            bail!("Use 0 to depth checkpoint layers");
+        }
+        if matches!(options.activation_storage, "host" | "bf16-host") && resolved_ckpt != dims.layers
+        {
+            bail!("Host checkpoints require checkpointing all layers");
+        }
+        let checkpoint_blocks = resolved_ckpt > 0;
         let workspace_mib = attention_budget(
             options.workspace_mib,
             &dims,
             options.nf4,
-            options.checkpoint_blocks,
+            checkpoint_blocks,
         )?;
         validate_storage(
             options.activation_storage,
             options.bf16,
             options.flash,
             options.rank,
-            options.checkpoint_blocks,
+            checkpoint_blocks,
             dims.layers,
         )?;
         let head_dim = dims.hidden / dims.heads;
@@ -346,9 +363,9 @@ impl Decoder {
         if options.host_layers != 0
             && !((3..=dims.layers).contains(&options.host_layers)
                 && options.nf4
-                && options.checkpoint_blocks)
+                && resolved_ckpt == dims.layers)
         {
-            bail!("Use 3 to depth host layers with checkpointed NF4 and the standard gate");
+            bail!("Use 3 to depth host layers with all layers checkpointed in NF4 and the standard gate");
         }
         if options.async_checkpoints
             && !matches!(options.activation_storage, "host" | "bf16-host")
@@ -418,7 +435,7 @@ impl Decoder {
             i32::from(options.bf16),
             i32::from(options.flash),
             i32::from(config.tie_word_embeddings),
-            i32::from(options.checkpoint_blocks),
+            i32::from(checkpoint_blocks),
             if qk_norm { 2 } else { i32::from(qkv_bias) },
             mode,
             workspace_mib,
@@ -459,6 +476,10 @@ impl Decoder {
         if options.packed {
             cache_key.push(1024);
         }
+        if resolved_ckpt > 0 && resolved_ckpt < dims.layers {
+            cache_key.push(2048);
+            cache_key.push(resolved_ckpt as i32);
+        }
         let runtime_key = [
             usize::from(vendor),
             cudnn_pair.map(|(_, version)| version).unwrap_or(0),
@@ -480,7 +501,29 @@ impl Decoder {
         let custom_lora = options.rank > 0 && (target_mask != 5 || lora_scale != 1.0);
         let mut raw_handle: *mut c_void = std::ptr::null_mut();
         unsafe {
-            let status = if let Some(create_v10) = library.lm_create_v10 {
+            let status = if let Some(create_v11) = library.lm_create_v11 {
+                create_v11(
+                    &mut raw_handle,
+                    layout.as_ptr(),
+                    frozen_count,
+                    trainable_count as i32,
+                    rope.as_ptr(),
+                    config.rms_norm_eps,
+                    options.lr,
+                    options.wd,
+                    i32::from(options.graph),
+                    options.step as i32,
+                    cudnn_handle,
+                    options.host_layers as i32,
+                    i32::from(options.async_checkpoints),
+                    target_mask,
+                    lora_scale,
+                    i32::from(options.packed),
+                    resolved_ckpt as i32,
+                )
+            } else if resolved_ckpt > 0 && resolved_ckpt < dims.layers {
+                bail!("Rebuild the native library for selective checkpointing");
+            } else if let Some(create_v10) = library.lm_create_v10 {
                 create_v10(
                     &mut raw_handle,
                     layout.as_ptr(),

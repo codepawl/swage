@@ -88,6 +88,8 @@ struct PlanCmd {
     stream_embeddings: bool,
     #[arg(long)]
     host_checkpoints: bool,
+    #[arg(long)]
+    checkpoint_layers: Option<usize>,
     #[arg(long, default_value_t = 1)]
     accumulate_steps: usize,
     #[arg(long, default_value_t = 512)]
@@ -156,6 +158,8 @@ struct TrainCmd {
     activation_storage: String,
     #[arg(long)]
     checkpoint_blocks: bool,
+    #[arg(long)]
+    checkpoint_layers: Option<usize>,
     #[arg(long)]
     pack: bool,
     #[arg(long)]
@@ -230,6 +234,8 @@ struct GenerateCmd {
     host_layers: usize,
     #[arg(long)]
     host_checkpoints: bool,
+    #[arg(long)]
+    checkpoint_layers: Option<usize>,
     #[arg(long)]
     async_checkpoints: bool,
     #[arg(long, default_value = "auto")]
@@ -357,6 +363,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                         host_layers: cmd.host_layers,
                         stream_embeddings: cmd.stream_embeddings,
                         async_checkpoints: cmd.async_checkpoints,
+                        checkpoint_layers: cmd.checkpoint_layers,
                         accumulate_steps: cmd.accumulate_steps,
                         reserve_mib: cmd.reserve_mib,
                     },
@@ -402,6 +409,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 workspace_mib: cmd.workspace_mib,
                 activation_storage: cmd.activation_storage,
                 checkpoint_blocks: cmd.checkpoint_blocks,
+                checkpoint_layers: cmd.checkpoint_layers,
                 pack: cmd.pack,
                 no_graph: cmd.no_graph,
                 accumulate_steps: cmd.accumulate_steps,

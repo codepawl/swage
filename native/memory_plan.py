@@ -68,21 +68,27 @@ def detect_gpu_memory():
 
 
 def plan(config, batch, length, rank, *, targets=None, host_embeddings=False, host_checkpoints=False, host_layers=0,
-         stream_embeddings=False,
-         async_checkpoints=False, accumulate_steps=1, reserve_mib=512):
+         stream_embeddings=False, async_checkpoints=False, checkpoint_layers=None, accumulate_steps=1, reserve_mib=512):
     _, _, width, heads, kv_heads, hidden, vocab, _, layers = shape(config, batch, length, rank)
     if rank <= 0 or width % 64 or width // heads not in (64, 128) or reserve_mib < 0 or accumulate_steps < 1:
         raise ValueError("Use BF16 Flash LoRA dimensions, positive rank and accumulation, and nonnegative reserve")
     resolved_targets = resolve_lora_targets(targets, rank)
     host_embeddings = host_embeddings or stream_embeddings
+    ckpt_layers = layers if checkpoint_layers is None else checkpoint_layers
+    if type(ckpt_layers) is not int or not 0 <= ckpt_layers <= layers:
+        raise ValueError("Use 0 to depth checkpoint layers")
     if host_embeddings and config["tie_word_embeddings"]:
         raise ValueError("Host embeddings require an untied head")
     if host_checkpoints and layers < 3:
         raise ValueError("Offload requires at least three blocks")
+    if host_checkpoints and ckpt_layers < layers:
+        raise ValueError("Host checkpoints require checkpointing all layers")
     if async_checkpoints and not host_checkpoints:
         raise ValueError("Use --host-checkpoints with --async-checkpoints")
     if type(host_layers) is not int or (host_layers and not 3 <= host_layers <= layers):
         raise ValueError("Use 3 to depth host layers, or zero to keep codes on the GPU")
+    if host_layers and ckpt_layers < layers:
+        raise ValueError("Host layers require checkpointing all layers")
     rows = batch * length
     kv_width = kv_heads * (width // heads)
     projections = layers * width * (2 * width + 2 * kv_width + 3 * hidden)
@@ -99,7 +105,7 @@ def plan(config, batch, length, rank, *, targets=None, host_embeddings=False, ho
     # probe allocations and the CUDA context are outside this model.
     parts = dict(nf4=projections // 2 + projections // 64 * 2, tables=2 * tables * vocab * width,
                  optimizer_and_adapters=trainable * (20 if accumulate_steps > 1 else 16),
-                 expanded=2 * expansion, checkpoints=2 * (2 if host_checkpoints else layers) * rows * width,
+                 expanded=2 * expansion, checkpoints=2 * (2 if host_checkpoints else ckpt_layers) * rows * width,
                  workspaces=rows * (8 * hidden + 28 * width + 8 * rank * len(resolved_targets)),
                  output=4 * vocab + 2 * rows * width if shared else 4 * tile + 2 * max(rows * width, tile))
     if "o_proj" in resolved_targets:
@@ -112,6 +118,14 @@ def plan(config, batch, length, rank, *, targets=None, host_embeddings=False, ho
         parts["workspaces"] += 4 * rows * width
     if config["model_type"] == "qwen3":
         parts["query_key_norm"] = 8 * rows * (width + kv_width)
+    if ckpt_layers < layers:
+        kept_layer_bytes = (
+            rows * (4 * hidden + 18 * width + 4 * kv_width + 4 * heads + 4 * rank * len(resolved_targets))
+            + (4 * rows * width if "o_proj" in resolved_targets else 0)
+            + (4 * rows * width if mlp_in_lora else 0)
+            + (4 * rows * (width + kv_width) if config["model_type"] == "qwen3" else 0)
+        )
+        parts["kept_activations"] = (layers - ckpt_layers) * kept_layer_bytes
     cache_size = parts["nf4"] + 80
     layer_bytes = projections // (2 * layers)
     if host_layers:
@@ -145,13 +159,14 @@ def _within_budgets(candidate, vram_bytes, ram_bytes):
 
 
 def _build_recommended(candidate, batch, length, rank, *, host_embeddings, stream_embeddings,
-                       host_checkpoints, async_checkpoints, host_layers):
+                       host_checkpoints, async_checkpoints, host_layers, checkpoint_layers):
     return dict(
         nf4=True,
         bf16=True,
         flash=True,
-        checkpoint_blocks=True,
-        activation_storage="bf16-host" if host_checkpoints else "bf16",
+        checkpoint_blocks=checkpoint_layers > 0,
+        checkpoint_layers=checkpoint_layers,
+        activation_storage="bf16-host" if host_checkpoints else ("bf16" if checkpoint_layers > 0 else "gpu"),
         host_checkpoints=host_checkpoints,
         async_checkpoints=async_checkpoints,
         host_embeddings=host_embeddings,
@@ -198,27 +213,36 @@ def auto_fit(config, batch, length, rank, *, targets=None, accumulate_steps=1, r
         ram_bytes = host_memory[0] if host_memory is not None else None
     if vram_bytes <= 0 or (ram_bytes is not None and ram_bytes <= 0):
         raise ValueError("Memory budgets must be positive")
+    layers = config["num_hidden_layers"]
     options = _candidate_options(config)
     chosen = None
     chosen_flags = None
+    chosen_ckpt_layers = layers
     for flags in options:
         host_emb, stream_emb, host_ckpt, async_ckpt, host_layers = flags
-        candidate = plan(
-            config, batch, length, rank, targets=targets,
-            host_embeddings=host_emb, stream_embeddings=stream_emb,
-            host_checkpoints=host_ckpt, async_checkpoints=async_ckpt,
-            host_layers=host_layers, accumulate_steps=accumulate_steps, reserve_mib=reserve_mib,
-        )
-        if _within_budgets(candidate, vram_bytes, ram_bytes):
-            chosen = candidate
-            chosen_flags = flags
+        ckpt_range = (layers,) if host_ckpt else range(layers + 1)
+        for ckpt_layers in ckpt_range:
+            candidate = plan(
+                config, batch, length, rank, targets=targets,
+                host_embeddings=host_emb, stream_embeddings=stream_emb,
+                host_checkpoints=host_ckpt, async_checkpoints=async_ckpt,
+                host_layers=host_layers, checkpoint_layers=ckpt_layers,
+                accumulate_steps=accumulate_steps, reserve_mib=reserve_mib,
+            )
+            if _within_budgets(candidate, vram_bytes, ram_bytes):
+                chosen = candidate
+                chosen_flags = flags
+                chosen_ckpt_layers = ckpt_layers
+                break
+        if chosen is not None:
             break
     if chosen is not None:
         host_emb, stream_emb, host_ckpt, async_ckpt, host_layers = chosen_flags
         recommended = _build_recommended(
             chosen, batch, length, rank,
             host_embeddings=host_emb, stream_embeddings=stream_emb,
-            host_checkpoints=host_ckpt, async_checkpoints=async_ckpt, host_layers=host_layers,
+            host_checkpoints=host_ckpt, async_checkpoints=async_ckpt,
+            host_layers=host_layers, checkpoint_layers=chosen_ckpt_layers,
         )
         return dict(chosen, fits=True, vram_budget_bytes=vram_bytes, ram_budget_bytes=ram_bytes,
                     recommended=recommended, advice=None)
@@ -228,7 +252,8 @@ def auto_fit(config, batch, length, rank, *, targets=None, accumulate_steps=1, r
         config, batch, length, rank, targets=targets,
         host_embeddings=host_emb, stream_embeddings=stream_emb,
         host_checkpoints=host_ckpt, async_checkpoints=async_ckpt,
-        host_layers=host_layers, accumulate_steps=accumulate_steps, reserve_mib=reserve_mib,
+        host_layers=host_layers, checkpoint_layers=layers,
+        accumulate_steps=accumulate_steps, reserve_mib=reserve_mib,
     )
     suggested_length = None
     probe = length // 2
@@ -237,7 +262,8 @@ def auto_fit(config, batch, length, rank, *, targets=None, accumulate_steps=1, r
             config, batch, probe, rank, targets=targets,
             host_embeddings=host_emb, stream_embeddings=stream_emb,
             host_checkpoints=host_ckpt, async_checkpoints=async_ckpt,
-            host_layers=host_layers, accumulate_steps=accumulate_steps, reserve_mib=reserve_mib,
+            host_layers=host_layers, checkpoint_layers=layers,
+            accumulate_steps=accumulate_steps, reserve_mib=reserve_mib,
         )
         if _within_budgets(probe_plan, vram_bytes, ram_bytes):
             suggested_length = probe
@@ -253,7 +279,8 @@ def auto_fit(config, batch, length, rank, *, targets=None, accumulate_steps=1, r
     recommended = _build_recommended(
         fallback, batch, length, rank,
         host_embeddings=host_emb, stream_embeddings=stream_emb,
-        host_checkpoints=host_ckpt, async_checkpoints=async_ckpt, host_layers=host_layers,
+        host_checkpoints=host_ckpt, async_checkpoints=async_ckpt,
+        host_layers=host_layers, checkpoint_layers=layers,
     )
     return dict(fallback, fits=False, vram_budget_bytes=vram_bytes, ram_budget_bytes=ram_bytes,
                 recommended=recommended, advice=advice)

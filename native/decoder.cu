@@ -607,6 +607,8 @@ struct Decoder {
     }
     Buffer<float> carry, logit_grad;
     bool bf16, flash, checkpoint, qkv_bias, qk_norm;
+    int checkpoint_layers = -1;
+    bool building_checkpoint = false;
     Tuning tuning;
     Selector sdpa;
     Buffer<float> base, trainable, derivative, m, v, loss, scale, rope;
@@ -654,7 +656,7 @@ struct Decoder {
         // Transient outputs have no backward readers. During checkpoint
         // replay the incoming gradient still lives in carry, outside grads.
         float* g = grads.take(rows * width);
-        auto& storage = checkpoint ? recomputed : values;
+        auto& storage = building_checkpoint ? recomputed : values;
         return {transient ? g : storage.take(rows * width), g, width};
     }
 
@@ -665,9 +667,10 @@ struct Decoder {
         // the down projection nor the final residual feeds its backward pass.
         const size_t end = fused_mlp ? replay_end : forward.size();
         require(end>begin && end<=forward.size(), "Invalid block replay range");
+        const bool layer_ckpt = building_checkpoint;
         float* saved = out.x;
         const size_t stride = size_t(rows)*h*(compact ? sizeof(BF) : sizeof(float));
-        if (checkpoint) {
+        if (layer_ckpt) {
             // Keep the residual, reuse the other activations. The decoder has
             // no stochastic layers and no weights change until backward ends.
             if (!fused_mlp) {
@@ -710,7 +713,7 @@ struct Decoder {
                 auto input=reinterpret_cast<unsigned char*>(boundaries.p)+((layer-1)%2)*stride;
                 check(cudaMemcpyAsync(input,host+(layer-1)*stride,stride,cudaMemcpyHostToDevice,stream));
             }
-            if (checkpoint) for (size_t j=begin; j<end; ++j) forward[j]();
+            if (layer_ckpt) for (size_t j=begin; j<end; ++j) forward[j]();
             if (out.g!=carry.p)
                 check(cudaMemcpyAsync(out.g,carry.p,rows*h*sizeof(float),cudaMemcpyDeviceToDevice,stream));
         });
@@ -927,7 +930,7 @@ struct Decoder {
         // The forward MLP product uses only the first half of mlp_grad
         // (BF16). Its FP32 derivative dies before gate/up writes dNorm.
         Tensor y{};
-        if (pack_mlp && checkpoint && transient && ff>=2*h) {
+        if (pack_mlp && building_checkpoint && transient && ff>=2*h) {
             auto tail=mlp_grad+size_t(rows)*(ff-h);
             y=Tensor{tail,tail,h};
         } else y=tmp(h,transient);
@@ -953,7 +956,7 @@ struct Decoder {
         if (flash && bf16) {
             // Forward packs each distinct KV head only once. Backward expands
             // only in scratch storage shared by all decoder layers.
-            auto& storage = checkpoint ? recomputed : values;
+            auto& storage = building_checkpoint ? recomputed : values;
             y.low = reinterpret_cast<BF*>(storage.take(size_t(rows)*groups*d/2));
             int saved_heads=sdpa.plan && sdpa.plan->compact_kv ? groups : heads;
             y.g = grads.take(size_t(rows)*saved_heads*d/(sdpa.plan ? 2 : 1));
@@ -1104,13 +1107,14 @@ struct Decoder {
         // replaces it. Compact mode stages the projection in the still
         // unused post-attention norm gradient.
         Tensor output{nullptr,carry.p,h};
-        if (!checkpoint) output.x=values.take(rows*h);
+        const bool layer_ckpt = building_checkpoint;
+        if (!layer_ckpt) output.x=values.take(rows*h);
         else if (compact) {
             output.x=input.g;
             output.low=reinterpret_cast<BF*>(boundaries.p)+size_t(host ? layer%2 : layer)*rows*h;
         } else output.x=boundaries.p+size_t(host ? layer%2 : layer)*rows*h;
         int n=rows*ff;
-        auto pair=reinterpret_cast<BF*>(checkpoint ? pair_space.p : values.take(n));
+        auto pair=reinterpret_cast<BF*>(layer_ckpt ? pair_space.p : values.take(n));
         tuning_input=pair;
         // Attention derivatives and the MLP product have disjoint lifetimes.
         float* grad=mlp_grad;
@@ -1156,7 +1160,7 @@ struct Decoder {
         backward.emplace_back([=] {
             if (has_down) {
                 gated_pair_f32<<<blocks(n),threads,0,stream>>>(pair,grad,ff,n);
-                if (checkpoint) gemm(true,false,rank,rows,ff,down_A.x,grad,down_a.x);
+                if (layer_ckpt) gemm(true,false,rank,rows,ff,down_A.x,grad,down_a.x);
                 gemm(false,true,rank,h,rows,down_a.x,output.g,down_B.g,false,1,lora_scale);
                 gemm(false,false,rank,rows,h,down_B.x,output.g,down_a.g,false,1,lora_scale);
                 gemm(false,true,ff,rank,rows,grad,down_a.g,down_A.g);
@@ -1218,7 +1222,9 @@ struct Decoder {
         bf16=shape[9]!=0; flash=shape[10]!=0;
         const bool tied = shape[11]!=0;
         tied_head = tied;
-        checkpoint = shape[12]!=0;
+        if (checkpoint_layers < 0) checkpoint_layers = shape[12] ? depth : 0;
+        require(checkpoint_layers >= 0 && checkpoint_layers <= depth, "Invalid checkpoint_layers");
+        checkpoint = checkpoint_layers > 0;
         require(shape[13]>=0 && shape[13]<=2,"Invalid attention projection layout");
         qkv_bias = shape[13]==1;
         qk_norm = shape[13]==2;
@@ -1251,8 +1257,8 @@ struct Decoder {
                 size_t total=size_t(depth)*h*(2*h+2*kv*d+3*ff);
                 require(total<=frozen,"NF4 projection count exceeds base");
                 layer_bytes=total/2/depth;
-                require(!host_layers || (host_layers>=3 && host_layers<=depth && checkpoint && (shape[18]<=2 || stream_table)),
-                        "Use 3 to depth host layers with checkpointed NF4");
+                require(!host_layers || (host_layers>=3 && host_layers<=depth && checkpoint_layers==depth && (shape[18]<=2 || stream_table)),
+                        "Use 3 to depth host layers with all layers checkpointed in NF4");
                 if (host_layers) {
                     weights_copy.init();
                     check(cudaMallocHost(&host_codes,size_t(host_layers)*layer_bytes));
@@ -1321,8 +1327,8 @@ struct Decoder {
         compact=shape[16]==2 || shape[16]==3;
         require(shape[16]>=0 && shape[16]<=3 && (!compact || (checkpoint && fused_mlp)),
                 "Invalid checkpoint storage for this decoder");
-        require(!offload || (checkpoint && fused_mlp && depth>2),
-                "Host checkpoints require BF16 Flash LoRA and at least three blocks");
+        require(!offload || (checkpoint_layers==depth && fused_mlp && depth>2),
+                "Host checkpoints require BF16 Flash LoRA, at least three blocks, and all layers checkpointed");
         require(!host_layers || four_bit,"Host layers require NF4");
         require(!async_checkpoints || offload,"Async copies need host checkpoints");
         if (async_checkpoints) residual_copy.init();
@@ -1335,7 +1341,7 @@ struct Decoder {
                 size_t scratch=sdpa.scratch ? sdpa.scratch->capacity : 0;
                 sdpa.scratch.reset();
                 pair_space.reserve(std::max(size_t(rows)*ff,(scratch+3)/4));
-                boundaries.reserve(size_t(rows)*h*(offload ? 2 : depth)/(compact ? 2 : 1));
+                boundaries.reserve(size_t(rows)*h*(offload ? 2 : checkpoint_layers)/(compact ? 2 : 1));
                 if (offload) {
                     host_bytes=size_t(depth-(async_checkpoints ? 2 : 1))*rows*h*(compact ? sizeof(BF) : sizeof(float));
                     check(cudaMallocHost(&host,host_bytes));
@@ -1365,12 +1371,14 @@ struct Decoder {
         });
         auto x = input;
         for (int i=0;i<depth;++i) {
+            building_checkpoint = i < checkpoint_layers;
             if (i<host_layers) forward.emplace_back([=] {enter_layer(i,1);});
             size_t begin=forward.size();
             x=plus(attention(norm(x)),x);
             const bool mlp_in_lora=has_lora(4)||has_lora(5);
             x=boundary(plus(mlp(norm(x,rank!=0 && !mlp_in_lora,fused_mlp && !mlp_in_lora),i),x),begin,i,depth);
         }
+        building_checkpoint = false;
         final_hidden=norm(x,rank!=0);
         head_weight=tied ? table : param(vocab,h,false,false,true);
         require(!four_bit || (packed_count==absmax.capacity*64 && dense_count==frozen16.capacity),
@@ -1815,9 +1823,10 @@ API const char* lm_embedding_source(void* handle,const char* path,int64_t offset
     });
 }
 API int lm_embedding_window_rows() { return 2*Decoder::gather_rows; }
-API const char* lm_create_v10(void** out,const int* shape,size_t frozen,int train,const float* rotary,
+API const char* lm_create_v11(void** out,const int* shape,size_t frozen,int train,const float* rotary,
                            float eps,float lr,float wd,int graph,int start,void* library,
-                           int host_layers,int async_copy,int target_mask,float lora_scale,int packed) {
+                           int host_layers,int async_copy,int target_mask,float lora_scale,
+                           int packed,int checkpoint_layers) {
     return guarded([&] {
         auto e=std::make_unique<Decoder>();
         e->host_layers=host_layers;
@@ -1825,9 +1834,16 @@ API const char* lm_create_v10(void** out,const int* shape,size_t frozen,int trai
         e->target_mask=target_mask;
         e->lora_scale=lora_scale;
         e->packed_seq=packed!=0;
+        e->checkpoint_layers=checkpoint_layers;
         e->init(shape,frozen,train,rotary,eps,lr,wd,graph,start,library);
         *out=e.release();
     });
+}
+API const char* lm_create_v10(void** out,const int* shape,size_t frozen,int train,const float* rotary,
+                           float eps,float lr,float wd,int graph,int start,void* library,
+                           int host_layers,int async_copy,int target_mask,float lora_scale,int packed) {
+    return lm_create_v11(out,shape,frozen,train,rotary,eps,lr,wd,graph,start,library,
+                         host_layers,async_copy,target_mask,lora_scale,packed,-1);
 }
 API const char* lm_create_v9(void** out,const int* shape,size_t frozen,int train,const float* rotary,
                           float eps,float lr,float wd,int graph,int start,void* library,

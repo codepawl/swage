@@ -257,6 +257,9 @@ def _lib():
     if hasattr(lib, "lm_create_v10"):
         lib.lm_create_v10.argtypes = lib.lm_create_v7.argtypes + [i, i, i, f, i]
         lib.lm_create_v10.restype = ct.c_char_p
+    if hasattr(lib, "lm_create_v11"):
+        lib.lm_create_v11.argtypes = lib.lm_create_v7.argtypes + [i, i, i, f, i, i]
+        lib.lm_create_v11.restype = ct.c_char_p
     lib.lm_sdpa.argtypes = [p, i, ct.POINTER(i), ct.POINTER(f), ct.POINTER(f),
                            ct.POINTER(ct.c_size_t), ct.POINTER(ct.c_size_t)]
     lib.lm_sdpa.restype = ct.c_char_p
@@ -354,7 +357,7 @@ def attention_budget(mib, dims, nf4, checkpoint):
 class Decoder:
     def __init__(self, config, batch, length, *, rank=0, alpha=None, targets=None, base=None, lr=1e-4, wd=0.01,
                  graph=True, seed=42, step=0, adapter=None, bf16=False, flash=False, checkpoint_blocks=False,
-                 backend="auto", workspace_mib=None, activation_storage="gpu", kernel_cache=None, nf4=False,
+                 checkpoint_layers=None, backend="auto", workspace_mib=None, activation_storage="gpu", kernel_cache=None, nf4=False,
                  host_embeddings=False, stream_embeddings=False, experimental_gate=0, nf4_cache=None, _source=None,
                  host_layers=0, async_checkpoints=False, packed=False):
         if packed and backend in ("cudnn", "cutlass"):
@@ -368,6 +371,14 @@ class Decoder:
             raise ValueError("Vendor attention requires BF16 and FlashAttention")
         mode = BACKENDS.index(backend) if bf16 and flash else 0
         self._dims = shape(config, batch, length, rank)
+        depth = self._dims[-1]
+        resolved_ckpt = (depth if checkpoint_blocks else 0) if checkpoint_layers is None else checkpoint_layers
+        if type(resolved_ckpt) is not int or not 0 <= resolved_ckpt <= depth:
+            raise ValueError("Use 0 to depth checkpoint layers")
+        if activation_storage in ("host", "bf16-host") and resolved_ckpt != depth:
+            raise ValueError("Host checkpoints require checkpointing all layers")
+        self.checkpoint_layers = resolved_ckpt
+        checkpoint_blocks = resolved_ckpt > 0
         self.targets = resolve_lora_targets(targets, rank)
         self.alpha = resolve_lora_alpha(alpha, rank)
         target_mask = lora_target_mask(self.targets)
@@ -386,8 +397,8 @@ class Decoder:
         if host_embeddings and (not nf4 or config["tie_word_embeddings"]):
             raise ValueError("Host embeddings require NF4 and an untied head")
         if type(host_layers) is not int or (host_layers and not (
-                3 <= host_layers <= self._dims[-1] and nf4 and checkpoint_blocks and not experimental_gate)):
-            raise ValueError("Use 3 to depth host layers with checkpointed NF4 and the standard gate")
+                3 <= host_layers <= self._dims[-1] and nf4 and resolved_ckpt == depth and not experimental_gate)):
+            raise ValueError("Use 3 to depth host layers with all layers checkpointed in NF4 and the standard gate")
         if async_checkpoints and activation_storage not in ("host", "bf16-host"):
             raise ValueError("Async copies require host or bf16-host checkpoints")
         quant_mode = 2 if host_embeddings else int(self.nf4)
@@ -446,13 +457,19 @@ class Decoder:
             cache_key.append(target_mask)
         if self.packed:
             cache_key.append(1024)
+        if 0 < resolved_ckpt < depth:
+            cache_key.extend([2048, resolved_ckpt])
         self._cache = KernelCache(kernel_cache, list(identity), cache_key, graph,
                                   [vendor, runtime[0].cudnnGetVersion() if runtime else 0], self._lib._name)
         layout = np.append(layout, np.asarray([self._cache.attention, quant_mode], np.int32))
         self.projection_hits = 0
         custom_lora = bool(rank and (target_mask != 5 or lora_scale != 1.))
         create, extra = self._lib.lm_create_v7, ()
-        if hasattr(self._lib, "lm_create_v10"):
+        if hasattr(self._lib, "lm_create_v11"):
+            create, extra = self._lib.lm_create_v11, (host_layers, int(async_checkpoints), target_mask, lora_scale, int(self.packed), resolved_ckpt)
+        elif 0 < resolved_ckpt < depth:
+            raise RuntimeError("Rebuild the native library for selective checkpointing")
+        elif hasattr(self._lib, "lm_create_v10"):
             create, extra = self._lib.lm_create_v10, (host_layers, int(async_checkpoints), target_mask, lora_scale, int(self.packed))
         elif self.packed:
             raise RuntimeError("Rebuild the native library for sequence packing")

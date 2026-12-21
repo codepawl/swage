@@ -48,7 +48,7 @@ Check that the JSON output reports `"ok": true`, `"step": 1`, `"torch_imported":
 
 ## Native 4-bit QLoRA
 
-Use `--fit` to pick the fastest NF4 configuration that fits your free VRAM and RAM. You can pass either a local directory or a HuggingFace repo ID.
+Use `--fit` to pick the fastest NF4 configuration that fits your free VRAM and RAM. When free VRAM headroom exists, `--fit` automatically lowers `checkpoint_layers` to skip recompute on later layers. You can pass either a local directory or a HuggingFace repo ID.
 
 1. Inspect the memory plan. For a repo ID, `plan` fetches only `config.json`.
 
@@ -117,6 +117,7 @@ Pass these flags to either `plan` or `train` when you want exact control instead
 | `--stream-embeddings` | Read BF16 input embedding rows directly from the safetensors shard |
 | `--host-layers N` | Keep the first `N` frozen NF4 blocks in pinned RAM and prefetch two slots ahead |
 | `--vram-gb G` / `--ram-gb G` | Override auto-detected budgets for `--fit` |
+| `--checkpoint-layers N` | Checkpoint only the first `N` layers and keep activations for the rest |
 | `--no-tune` | Disable automatic cuBLASLt kernel profiling when using `--fit` |
 | `--pack` | Pack multiple sequences per row with block-diagonal FlashAttention and RoPE reset |
 | `--target-tokens-per-step N` | Accumulate microbatches until reaching at least `N` supervised tokens per step |

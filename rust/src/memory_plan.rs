@@ -16,6 +16,7 @@ pub struct RecommendedFlags {
     pub bf16: bool,
     pub flash: bool,
     pub checkpoint_blocks: bool,
+    pub checkpoint_layers: usize,
     pub activation_storage: String,
     pub host_checkpoints: bool,
     pub async_checkpoints: bool,
@@ -67,6 +68,7 @@ pub struct PlanOptions<'a> {
     pub host_layers: usize,
     pub stream_embeddings: bool,
     pub async_checkpoints: bool,
+    pub checkpoint_layers: Option<usize>,
     pub accumulate_steps: usize,
     pub reserve_mib: i64,
 }
@@ -124,17 +126,27 @@ pub fn plan(
     }
     let resolved_targets = resolve_lora_targets(opts.targets, rank)?;
     let host_embeddings = opts.host_embeddings || opts.stream_embeddings;
+    let ckpt_layers = opts.checkpoint_layers.unwrap_or(layers);
+    if ckpt_layers > layers {
+        bail!("Use 0 to depth checkpoint layers");
+    }
     if host_embeddings && config.tie_word_embeddings {
         bail!("Host embeddings require an untied head");
     }
     if opts.host_checkpoints && layers < 3 {
         bail!("Offload requires at least three blocks");
     }
+    if opts.host_checkpoints && ckpt_layers < layers {
+        bail!("Host checkpoints require checkpointing all layers");
+    }
     if opts.async_checkpoints && !opts.host_checkpoints {
         bail!("Use --host-checkpoints with --async-checkpoints");
     }
     if opts.host_layers != 0 && !(3..=layers).contains(&opts.host_layers) {
         bail!("Use 3 to depth host layers, or zero to keep codes on the GPU");
+    }
+    if opts.host_layers != 0 && ckpt_layers < layers {
+        bail!("Host layers require checkpointing all layers");
     }
     let rows = (batch * length) as u64;
     let w = width as u64;
@@ -195,7 +207,14 @@ pub fn plan(
     } else {
         4 * tile + 2 * (rows * w).max(tile)
     };
-    let checkpoints = 2 * if opts.host_checkpoints { 2 } else { layer_count } * rows * w;
+    let checkpoints = 2
+        * if opts.host_checkpoints {
+            2
+        } else {
+            ckpt_layers as u64
+        }
+        * rows
+        * w;
     let opt_bytes = trainable * if opts.accumulate_steps > 1 { 20 } else { 16 };
 
     let mut parts = BTreeMap::new();
@@ -208,6 +227,23 @@ pub fn plan(
     parts.insert("output".to_string(), output_bytes);
     if config.model_type == "qwen3" {
         parts.insert("query_key_norm".to_string(), 8 * rows * (w + kv_width));
+    }
+    if ckpt_layers < layers {
+        let mut kept_layer_bytes = rows
+            * (4 * h + 18 * w + 4 * kv_width + 4 * heads as u64 + 4 * rank_u64 * resolved_targets.len() as u64);
+        if has_target("o_proj") {
+            kept_layer_bytes += 4 * rows * w;
+        }
+        if mlp_in_lora {
+            kept_layer_bytes += 4 * rows * w;
+        }
+        if config.model_type == "qwen3" {
+            kept_layer_bytes += 4 * rows * (w + kv_width);
+        }
+        parts.insert(
+            "kept_activations".to_string(),
+            (layers - ckpt_layers) as u64 * kept_layer_bytes,
+        );
     }
 
     let pinned = if opts.host_checkpoints {
@@ -373,16 +409,20 @@ fn build_recommended(
     length: usize,
     rank: usize,
     flags: CandidateFlags,
+    checkpoint_layers: usize,
 ) -> RecommendedFlags {
     RecommendedFlags {
         nf4: true,
         bf16: true,
         flash: true,
-        checkpoint_blocks: true,
+        checkpoint_blocks: checkpoint_layers > 0,
+        checkpoint_layers,
         activation_storage: if flags.host_ckpt {
             "bf16-host".into()
-        } else {
+        } else if checkpoint_layers > 0 {
             "bf16".into()
+        } else {
+            "gpu".into()
         },
         host_checkpoints: flags.host_ckpt,
         async_checkpoints: flags.async_ckpt,
@@ -420,34 +460,40 @@ pub fn auto_fit(
     if vram == 0 || ram == Some(0) {
         bail!("Memory budgets must be positive");
     }
+    let layers = config.num_hidden_layers;
     let options = candidate_options(config);
     for flags in &options {
-        let candidate = plan(
-            config,
-            batch,
-            length,
-            rank,
-            &PlanOptions {
-                targets,
-                host_embeddings: flags.host_emb,
-                host_checkpoints: flags.host_ckpt,
-                host_layers: flags.host_layers,
-                stream_embeddings: flags.stream_emb,
-                async_checkpoints: flags.async_ckpt,
-                accumulate_steps,
-                reserve_mib,
-            },
-        )?;
-        if within_budgets(&candidate, vram, ram) {
-            let recommended = build_recommended(&candidate, batch, length, rank, *flags);
-            return Ok(FitReport {
-                plan: candidate,
-                fits: true,
-                vram_budget_bytes: vram,
-                ram_budget_bytes: ram,
-                recommended,
-                advice: None,
-            });
+        let start = if flags.host_ckpt { layers } else { 0 };
+        for ckpt_layers in start..=layers {
+            let candidate = plan(
+                config,
+                batch,
+                length,
+                rank,
+                &PlanOptions {
+                    targets,
+                    host_embeddings: flags.host_emb,
+                    host_checkpoints: flags.host_ckpt,
+                    host_layers: flags.host_layers,
+                    stream_embeddings: flags.stream_emb,
+                    async_checkpoints: flags.async_ckpt,
+                    checkpoint_layers: Some(ckpt_layers),
+                    accumulate_steps,
+                    reserve_mib,
+                },
+            )?;
+            if within_budgets(&candidate, vram, ram) {
+                let recommended =
+                    build_recommended(&candidate, batch, length, rank, *flags, ckpt_layers);
+                return Ok(FitReport {
+                    plan: candidate,
+                    fits: true,
+                    vram_budget_bytes: vram,
+                    ram_budget_bytes: ram,
+                    recommended,
+                    advice: None,
+                });
+            }
         }
     }
     let fallback_flags = *options.last().unwrap();
@@ -463,6 +509,7 @@ pub fn auto_fit(
             host_layers: fallback_flags.host_layers,
             stream_embeddings: fallback_flags.stream_emb,
             async_checkpoints: fallback_flags.async_ckpt,
+            checkpoint_layers: Some(layers),
             accumulate_steps,
             reserve_mib,
         },
@@ -482,6 +529,7 @@ pub fn auto_fit(
                 host_layers: fallback_flags.host_layers,
                 stream_embeddings: fallback_flags.stream_emb,
                 async_checkpoints: fallback_flags.async_ckpt,
+                checkpoint_layers: Some(layers),
                 accumulate_steps,
                 reserve_mib,
             },
@@ -507,7 +555,7 @@ pub fn auto_fit(
             vram as f64 / 1e9
         )
     };
-    let recommended = build_recommended(&fallback, batch, length, rank, fallback_flags);
+    let recommended = build_recommended(&fallback, batch, length, rank, fallback_flags, layers);
     Ok(FitReport {
         plan: fallback,
         fits: false,
@@ -581,5 +629,45 @@ mod tests {
         .unwrap();
         assert!(!report.fits);
         assert!(report.advice.unwrap().contains("does not fit"));
+    }
+
+    #[test]
+    fn auto_fit_uses_selective_checkpointing_when_headroom_exists() {
+        let config = qwen2_7b();
+        let roomy = auto_fit(
+            &config,
+            1,
+            4096,
+            4,
+            Some("all"),
+            1,
+            512,
+            Some(24_000_000_000),
+            Some(32_000_000_000),
+            None,
+        )
+        .unwrap();
+        assert!(roomy.fits);
+        assert!(roomy.recommended.checkpoint_layers < config.num_hidden_layers);
+        assert!(roomy.plan.budget_bytes <= 24_000_000_000);
+
+        let err = plan(
+            &config,
+            1,
+            4096,
+            4,
+            &PlanOptions {
+                targets: Some("all"),
+                host_embeddings: false,
+                host_checkpoints: true,
+                host_layers: 0,
+                stream_embeddings: false,
+                async_checkpoints: false,
+                checkpoint_layers: Some(14),
+                accumulate_steps: 1,
+                reserve_mib: 512,
+            },
+        );
+        assert!(err.is_err());
     }
 }

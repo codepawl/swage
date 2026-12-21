@@ -274,6 +274,17 @@ def fit(a):
         if repo_id and not a.base_id:
             a.base_id = repo_id
     cfg = read_config(a.base)
+    depth = cfg["num_hidden_layers"]
+    if a.checkpoint_layers is not None:
+        if not 0 <= a.checkpoint_layers <= depth:
+            raise ValueError("Use 0 to depth checkpoint layers")
+        if (a.host_checkpoints or a.activation_storage in ("host", "bf16-host")) and a.checkpoint_layers < depth:
+            raise ValueError("Host checkpoints require checkpointing all layers")
+        if a.host_layers and a.checkpoint_layers < depth:
+            raise ValueError("Host layers require checkpointing all layers")
+        a.checkpoint_blocks = a.checkpoint_layers > 0
+        if a.checkpoint_layers == 0 and a.activation_storage == "bf16":
+            a.activation_storage = "gpu"
     if a.fit:
         vram_bytes = int(a.vram_gb * 1e9) if a.vram_gb is not None else None
         ram_bytes = int(a.ram_gb * 1e9) if a.ram_gb is not None else None
@@ -284,12 +295,17 @@ def fit(a):
         if not fit_plan["fits"]:
             raise ValueError(fit_plan["advice"])
         recommended = fit_plan["recommended"]
-        a.activation_storage = recommended["activation_storage"]
-        a.host_checkpoints = recommended["host_checkpoints"]
+        if a.checkpoint_layers is None:
+            a.checkpoint_layers = recommended["checkpoint_layers"]
+            a.checkpoint_blocks = recommended["checkpoint_blocks"]
+            a.activation_storage = recommended["activation_storage"]
+        elif recommended["host_checkpoints"] and a.checkpoint_layers == depth:
+            a.activation_storage = recommended["activation_storage"]
+        a.host_checkpoints = a.host_checkpoints or (recommended["host_checkpoints"] and a.checkpoint_layers == depth)
         a.host_embeddings = a.host_embeddings or recommended["host_embeddings"]
         a.stream_embeddings = a.stream_embeddings or recommended["stream_embeddings"]
-        a.async_checkpoints = a.async_checkpoints or recommended["async_checkpoints"]
-        if not a.host_layers:
+        a.async_checkpoints = a.async_checkpoints or (recommended["async_checkpoints"] and a.checkpoint_layers == depth)
+        if not a.host_layers and a.checkpoint_layers == depth:
             a.host_layers = recommended["host_layers"]
         print(json.dumps(dict(
             fit_plan=recommended,
@@ -297,6 +313,7 @@ def fit(a):
             budget_bytes=fit_plan["budget_bytes"],
             total_host_bytes=fit_plan["total_host_bytes"],
         )), flush=True)
+    effective_ckpt = (depth if a.checkpoint_blocks else 0) if a.checkpoint_layers is None else a.checkpoint_layers
     dims = shape(cfg, a.batch, a.length, a.rank)
     targets = resolve_lora_targets(a.targets, a.rank)
     alpha = resolve_lora_alpha(a.alpha, a.rank)
@@ -358,6 +375,8 @@ def fit(a):
         sig.update(backend=a.backend, workspace_mib=workspace)
     if a.checkpoint_blocks:
         sig["checkpoint_blocks"] = True
+    if 0 < effective_ckpt < depth:
+        sig["checkpoint_layers"] = effective_ckpt
     # Host and GPU keep identical precision, so either can resume the other.
     if a.activation_storage in ("bf16", "bf16-host"):
         sig["activation_storage"] = "bf16"
@@ -424,7 +443,7 @@ def fit(a):
                  stream_embeddings=a.stream_embeddings,
                  host_layers=a.host_layers, async_checkpoints=a.async_checkpoints,
                  experimental_gate=a.experimental_gate, checkpoint_blocks=a.checkpoint_blocks,
-                 backend=a.backend, workspace_mib=workspace,
+                 checkpoint_layers=effective_ckpt, backend=a.backend, workspace_mib=workspace,
                  activation_storage=a.activation_storage, kernel_cache=a.kernel_cache,
                  nf4_cache=a.nf4_cache, _source=source, packed=a.pack) as engine:
         if source:
@@ -471,6 +490,8 @@ def fit(a):
                 row["lora_alpha"] = int(alpha) if alpha.is_integer() else alpha
             if a.pack:
                 row["pack"] = True
+            if 0 < effective_ckpt < depth:
+                row["checkpoint_layers"] = effective_ckpt
             if a.target_tokens_per_step > 0:
                 row["target_tokens_per_step"] = a.target_tokens_per_step
                 row["lr"] = rate_at(a, engine.step)
@@ -529,6 +550,8 @@ def parser():
                    help="Block residuals for BF16 Flash LoRA. gpu/host use FP32. bf16/bf16-host use BF16.")
     p.add_argument("--checkpoint-blocks", action="store_true",
                    help="Recompute each block during backward to save activation memory")
+    p.add_argument("--checkpoint-layers", type=int, default=None,
+                   help="Checkpoint only the first N layers and keep activations for the rest")
     p.add_argument("--pack", action="store_true",
                    help="Pack multiple sequences per row with block-diagonal attention and RoPE reset")
     p.add_argument("--no-graph", action="store_true")

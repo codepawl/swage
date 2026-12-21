@@ -237,7 +237,7 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
     let mut host_layers = args.host_layers;
     let mut async_checkpoints = args.async_checkpoints;
     let checkpoint_blocks;
-    let activation_storage;
+    let activation_storage: String;
 
     if args.fit {
         nf4 = true;
@@ -273,8 +273,13 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
             );
         }
         let rec = &plan_info.recommended;
-        checkpoint_blocks = rec.checkpoint_blocks;
-        activation_storage = rec.activation_storage.clone();
+        // Inference never runs backward, so keep all blocks checkpointed to avoid allocating training activations.
+        checkpoint_blocks = true;
+        activation_storage = if rec.host_checkpoints {
+            "bf16-host".into()
+        } else {
+            "bf16".into()
+        };
         host_embeddings = host_embeddings || rec.host_embeddings;
         stream_embeddings = stream_embeddings || rec.stream_embeddings;
         if host_layers == 0 {
