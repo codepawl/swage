@@ -1,1 +1,1 @@
-include build.ps1 requirements-lm.txt engine.cu decoder.cu *.cuh sdpa.h
+include build.ps1 build.sh requirements-lm.txt engine.cu decoder.cu *.cuh sdpa.h

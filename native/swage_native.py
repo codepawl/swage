@@ -21,7 +21,35 @@ def _library():
         with os.add_dll_directory(str(cuda / "x64" if (cuda / "x64").exists() else cuda)):
             lib = ct.CDLL(str(path / "swage_native.dll"))
     else:
-        lib = ct.CDLL(str(path / "libswage_native.so"))
+        library_path = path / "libswage_native.so"
+        try:
+            lib = ct.CDLL(str(library_path))
+        except OSError as initial_error:
+            candidates = [
+                Path(os.environ[var]) / "lib64"
+                for var in ("CUDA_HOME", "CUDA_PATH")
+                if os.environ.get(var)
+            ]
+            candidates.append(Path("/usr/local/cuda/lib64"))
+            loaded = False
+            for candidate in candidates:
+                if not candidate.is_dir():
+                    continue
+                for soname in ("libcudart.so", "libcublas.so", "libcublasLt.so"):
+                    shared_lib = candidate / soname
+                    if shared_lib.exists():
+                        ct.CDLL(str(shared_lib), mode=ct.RTLD_GLOBAL)
+                try:
+                    lib = ct.CDLL(str(library_path))
+                    loaded = True
+                    break
+                except OSError:
+                    continue
+            if not loaded:
+                raise OSError(
+                    f"{initial_error}. Ensure the CUDA runtime libraries (libcudart, libcublas, libcublasLt) "
+                    "are on LD_LIBRARY_PATH or set CUDA_HOME."
+                ) from initial_error
     p, i, f = ct.c_void_p, ct.c_int, ct.c_float
     lib.sw_create.argtypes = [ct.POINTER(p), p, i, i, i, p, i, f, f, i, i, i]
     lib.sw_epoch.argtypes = [p, p, p, i, p]

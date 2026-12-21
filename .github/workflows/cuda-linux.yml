@@ -1,0 +1,55 @@
+name: Linux CUDA build and CPU checks
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "native/**"
+      - ".github/workflows/cuda-linux.yml"
+  pull_request:
+    paths:
+      - "native/**"
+      - ".github/workflows/cuda-linux.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  linux-cuda-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      UV_PYTHON: "3.13"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
+        with:
+          enable-cache: false
+      - name: Install CUDA Toolkit
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nvidia-cuda-toolkit
+          nvcc --version
+      - name: Build shared library and inspect ABI symbols
+        run: |
+          bash native/build.sh --arch sm_86
+          nm -D build/native/libswage_native.so | grep -E ' (sw_create|lm_create_v9)$'
+      - name: Build and smoke-test swage-cuda wheel without PyTorch
+        run: |
+          SWAGE_CUDA_ARCH=sm_86 uv build --wheel native/ --out-dir dist-cuda
+          uv venv --python 3.13 .venv-cuda
+          uv pip install --python .venv-cuda/bin/python dist-cuda/*.whl
+          .venv-cuda/bin/python -c "import swage_cuda, sys; assert 'torch' not in sys.modules"
+          mkdir -p /tmp/tiny-model
+          cat > /tmp/tiny-model/config.json << 'EOF'
+          {"model_type":"llama","tie_word_embeddings":true,"hidden_act":"silu","hidden_size":128,"num_attention_heads":2,"num_key_value_heads":1,"intermediate_size":256,"num_hidden_layers":3,"vocab_size":64,"rms_norm_eps":1e-5,"max_position_embeddings":64}
+          EOF
+          .venv-cuda/bin/swage-cuda plan /tmp/tiny-model --length 32 --rank 4 --targets all
+      - name: Run CPU-only native unit tests
+        run: |
+          uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest discover -s native -p "test_build_config.py" -v
+          uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest discover -s native -p "test_paired_nf4.py" -v
+          uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest discover -s native -p "test_report_nf4.py" -v
+          uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest discover -s native -p "test_weight_source.py" -v
+          PYTHONPATH=native uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest test_lora_targets.TargetConfigTests -v
