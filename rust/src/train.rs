@@ -6,9 +6,6 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
-use rand::seq::SliceRandom;
-use rand::SeedableRng;
-use rand_chacha::ChaCha8Rng;
 use serde_json::{json, Value};
 use tokenizers::Tokenizer;
 
@@ -58,11 +55,11 @@ pub struct TrainArgs {
     pub checkpoint_layers: Option<usize>,
     pub pack: bool,
     pub dpo: bool,
-    pub beta: f32,
+    pub beta: f64,
     pub no_graph: bool,
     pub accumulate_steps: usize,
     pub target_tokens_per_step: usize,
-    pub max_grad_norm: f32,
+    pub max_grad_norm: f64,
     pub warmup_steps: usize,
     pub decay_steps: usize,
     pub checkpoint_every: usize,
@@ -71,8 +68,8 @@ pub struct TrainArgs {
     pub length: usize,
     pub batch: usize,
     pub seed: u64,
-    pub lr: f32,
-    pub wd: f32,
+    pub lr: f64,
+    pub wd: f64,
     pub lib_override: Option<PathBuf>,
 }
 
@@ -189,7 +186,7 @@ fn evaluate_dpo(
     pairs: &[DpoPair],
     refs: &[(f64, f64)],
     length: usize,
-    beta: f32,
+    beta: f64,
 ) -> Result<(f64, f64, f64)> {
     let mut loss_sum = 0.0;
     let mut acc_sum = 0.0;
@@ -198,7 +195,7 @@ fn evaluate_dpo(
         let (chosen, rejected) = pad_dpo_pair(pair, length);
         let pol_w = decoder.logprob(&chosen.0, &chosen.1, true)?;
         let pol_l = decoder.logprob(&rejected.0, &rejected.1, true)?;
-        let margin = f64::from(beta) * ((pol_w - ref_w) - (pol_l - ref_l));
+        let margin = beta * ((pol_w - ref_w) - (pol_l - ref_l));
         let neg_margin = -margin;
         let pair_loss = if neg_margin > 0.0 {
             neg_margin + (-neg_margin).exp().ln_1p()
@@ -499,15 +496,56 @@ fn evaluate_epoch(
     Ok(total_loss / (total_count as f64))
 }
 
-pub fn rate_at(lr: f32, warmup_steps: usize, decay_steps: usize, step: usize) -> f32 {
+/// Deterministic SplitMix64 Fisher-Yates order shared byte-for-byte with Python.
+pub fn epoch_order(seed: u64, epoch: usize, length: usize) -> Vec<usize> {
+    let mut state = seed ^ (epoch as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut order: Vec<usize> = (0..length).collect();
+    for i in (1..length).rev() {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let j = (z % ((i + 1) as u64)) as usize;
+        order.swap(i, j);
+    }
+    order
+}
+
+pub fn rate_at(lr: f64, warmup_steps: usize, decay_steps: usize, step: usize) -> f64 {
     if step <= warmup_steps && warmup_steps > 0 {
-        return lr * (step as f32) / (warmup_steps as f32);
+        return lr * (step as f64) / (warmup_steps as f64);
     }
     if decay_steps > 0 {
         let fraction = (((step.saturating_sub(warmup_steps)) as f64) / (decay_steps as f64)).min(1.0);
-        return (f64::from(lr) * (1.0 - 0.9 * fraction)) as f32;
+        return lr * (1.0 - 0.9 * fraction);
     }
     lr
+}
+
+fn signatures_match(saved: &BTreeMap<String, Value>, expected: &BTreeMap<String, Value>) -> bool {
+    if saved == expected {
+        return true;
+    }
+    if saved.len() != expected.len() {
+        return false;
+    }
+    saved.iter().all(|(key, saved_value)| {
+        let Some(expected_value) = expected.get(key) else {
+            return false;
+        };
+        if saved_value == expected_value {
+            return true;
+        }
+        if matches!(key.as_str(), "lr" | "wd" | "beta" | "max_grad_norm") {
+            if let (Some(saved_float), Some(expected_float)) =
+                (saved_value.as_f64(), expected_value.as_f64())
+            {
+                return (saved_float as f32) == (expected_float as f32);
+            }
+        }
+        false
+    })
 }
 
 #[derive(Clone)]
@@ -719,6 +757,7 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
             args.rank,
             args.targets.as_deref(),
             planner_accumulate,
+            args.dpo,
             512,
             vram_bytes,
             ram_bytes,
@@ -956,7 +995,7 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
             signature_map.insert("workspace_mib".into(), json!(workspace));
             signature = canonical_json_string(&signature_map)?;
         }
-        if canonical_json_string(&saved_map)? != signature {
+        if !signatures_match(&saved_map, &signature_map) {
             bail!("Inputs or settings changed since checkpoint");
         }
         step = meta
@@ -1053,8 +1092,8 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         } else {
             Some(base_path.as_path())
         },
-        lr: args.lr,
-        wd: args.wd,
+        lr: args.lr as f32,
+        wd: args.wd as f32,
         graph: !args.no_graph,
         seed: args.seed,
         step,
@@ -1153,11 +1192,7 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
                 (0usize, 0.0f64, 0usize, 0.0f64, 0.0f64)
             };
         for epoch_index in (history.len() + 1)..=args.epochs {
-            let mut order: Vec<usize> = (0..dpo_train.len()).collect();
-            let mut shuffle_rng = ChaCha8Rng::seed_from_u64(
-                args.seed ^ (epoch_index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
-            );
-            order.shuffle(&mut shuffle_rng);
+            let order = epoch_order(args.seed, epoch_index, dpo_train.len());
             while dpo_pos < order.len() {
                 let end = (dpo_pos + args.accumulate_steps).min(order.len());
                 let slice = &order[dpo_pos..end];
@@ -1171,9 +1206,9 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
                 let stats = decoder.update_dpo_group(
                     &group_pairs,
                     &group_refs,
-                    args.beta,
-                    Some(rate),
-                    args.max_grad_norm,
+                    args.beta as f32,
+                    Some(rate as f32),
+                    args.max_grad_norm as f32,
                 )?;
                 let group_size = slice.len();
                 dpo_pairs += group_size;
@@ -1330,9 +1365,7 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         });
 
     for epoch_index in (history.len() + 1)..=args.epochs {
-        let mut order: Vec<usize> = (0..train_len).collect();
-        let mut shuffle_rng = ChaCha8Rng::seed_from_u64(args.seed ^ (epoch_index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        order.shuffle(&mut shuffle_rng);
+        let order = epoch_order(args.seed, epoch_index, train_len);
 
         let mut position = progress.position;
         let mut loss_sum = progress.loss_sum;
@@ -1370,7 +1403,7 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
                     let first = &group[0];
                     decoder.run_packed(&first.0, &first.1, &first.2, &first.3, true)?
                 } else {
-                    decoder.update_packed(&group, Some(rate), args.max_grad_norm)?
+                    decoder.update_packed(&group, Some(rate as f32), args.max_grad_norm as f32)?
                 };
                 (step_loss, group.len())
             } else {
@@ -1397,7 +1430,7 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
                 {
                     decoder.run(&group[0].0, &group[0].1, true)?
                 } else {
-                    decoder.update(&group, Some(rate), args.max_grad_norm)?
+                    decoder.update(&group, Some(rate as f32), args.max_grad_norm as f32)?
                 };
                 (step_loss, group.len())
             };
@@ -1638,5 +1671,36 @@ mod tests {
         let err = read_dpo_records(&data_path, &tokenizer, 2, 3).unwrap_err();
         assert!(err.to_string().contains("--length 4"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn epoch_order_matches_known_vectors() {
+        assert_eq!(epoch_order(42, 1, 10), vec![2, 3, 9, 7, 5, 8, 6, 4, 0, 1]);
+        assert_eq!(epoch_order(42, 2, 10), vec![0, 8, 1, 6, 4, 3, 5, 9, 2, 7]);
+        assert!(epoch_order(42, 1, 0).is_empty());
+        assert_eq!(epoch_order(42, 1, 1), vec![0]);
+    }
+
+    #[test]
+    fn signatures_match_accepts_legacy_f32_rounding() {
+        let mut expected = BTreeMap::new();
+        expected.insert("lr".into(), json!(0.01_f64));
+        expected.insert("wd".into(), json!(0.01_f64));
+        expected.insert("beta".into(), json!(0.1_f64));
+        expected.insert("rank".into(), json!(4));
+
+        let mut legacy = expected.clone();
+        legacy.insert("lr".into(), json!(f64::from(0.01_f32)));
+        legacy.insert("wd".into(), json!(f64::from(0.01_f32)));
+        legacy.insert("beta".into(), json!(f64::from(0.1_f32)));
+        assert!(signatures_match(&legacy, &expected));
+
+        let mut changed_lr = expected.clone();
+        changed_lr.insert("lr".into(), json!(0.02_f64));
+        assert!(!signatures_match(&changed_lr, &expected));
+
+        let mut changed_beta = expected.clone();
+        changed_beta.insert("beta".into(), json!(0.2_f64));
+        assert!(!signatures_match(&changed_beta, &expected));
     }
 }

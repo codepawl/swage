@@ -267,6 +267,22 @@ def epoch(model, rows, order, train, packed=False):
     return total / count
 
 
+def epoch_order(seed, epoch, length):
+    """Deterministic SplitMix64 Fisher-Yates order shared byte-for-byte with Rust."""
+    mask = 0xFFFFFFFFFFFFFFFF
+    state = ((int(seed) & mask) ^ ((int(epoch) * 0x9E3779B97F4A7C15) & mask)) & mask
+    order = list(range(length))
+    for i in range(length - 1, 0, -1):
+        state = (state + 0x9E3779B97F4A7C15) & mask
+        z = state
+        z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & mask
+        z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & mask
+        z = (z ^ (z >> 31)) & mask
+        j = z % (i + 1)
+        order[i], order[j] = order[j], order[i]
+    return order
+
+
 def rate_at(args, step):
     """Linear warmup followed by optional linear decay to a tenth of the peak."""
     if step <= args.warmup_steps:
@@ -413,7 +429,7 @@ def fit(a):
         ram_bytes = int(a.ram_gb * 1e9) if a.ram_gb is not None else None
         planner_accumulate = max(2, a.accumulate_steps) if a.target_tokens_per_step else a.accumulate_steps
         fit_plan = auto_fit(cfg, a.batch, a.length, a.rank, targets=a.targets,
-                            accumulate_steps=planner_accumulate,
+                            accumulate_steps=planner_accumulate, dpo=a.dpo,
                             vram_bytes=vram_bytes, ram_bytes=ram_bytes)
         if not fit_plan["fits"]:
             raise ValueError(fit_plan["advice"])
@@ -642,7 +658,7 @@ def fit(a):
                                   initial_valid_reward_acc=init_acc, initial_valid_margin=init_margin)), flush=True)
             best = min((r["valid_loss"] for r in history), default=math.inf)
             for i in range(len(history) + 1, a.epochs + 1):
-                order = np.random.default_rng([a.seed, i]).permutation(len(train))
+                order = epoch_order(a.seed, i, len(train))
                 result = train_dpo_epoch(
                     engine, train, train_refs, order, a, progress,
                     lambda current: checkpoint(path, engine, signature, history, current),
@@ -692,7 +708,7 @@ def fit(a):
         print(json.dumps(dict(step=step, trainable=engine.count, initial_valid_loss=before)), flush=True)
         best = min((r["valid_loss"] for r in history), default=math.inf)
         for i in range(len(history) + 1, a.epochs + 1):
-            order = np.random.default_rng([a.seed, i]).permutation(len(train))
+            order = epoch_order(a.seed, i, len(train))
             loss = train_epoch(engine, train, order, a, progress,
                                lambda current: checkpoint(path, engine, signature, history, current))
             if loss is None:

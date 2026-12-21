@@ -71,6 +71,7 @@ pub struct PlanOptions<'a> {
     pub async_checkpoints: bool,
     pub checkpoint_layers: Option<usize>,
     pub accumulate_steps: usize,
+    pub dpo: bool,
     pub reserve_mib: i64,
 }
 
@@ -124,6 +125,9 @@ pub fn plan(
         || opts.accumulate_steps < 1
     {
         bail!("Use BF16 Flash LoRA dimensions, positive rank and accumulation, and nonnegative reserve");
+    }
+    if opts.dpo && batch != 1 {
+        bail!("--dpo requires --batch 1 (use --accumulate-steps for larger groups)");
     }
     let resolved_targets = resolve_lora_targets(opts.targets, rank)?;
     let host_embeddings = opts.host_embeddings || opts.stream_embeddings;
@@ -216,7 +220,10 @@ pub fn plan(
         }
         * rows
         * w;
-    let opt_bytes = trainable * if opts.accumulate_steps > 1 { 20 } else { 16 };
+    let bytes_per_trainable = 16u64
+        + if opts.accumulate_steps > 1 { 4 } else { 0 }
+        + if opts.dpo { 4 } else { 0 };
+    let opt_bytes = trainable * bytes_per_trainable;
 
     let mut parts = BTreeMap::new();
     parts.insert("nf4".to_string(), nf4);
@@ -272,9 +279,10 @@ pub fn plan(
         resolved_targets.join(", ")
     };
 
+    let dpo_suffix = if opts.dpo { ", DPO gradient buffer" } else { "" };
     Ok(PlanReport {
         assumptions: format!(
-            "NF4-64 {label} LoRA, BF16 block checkpoints, default attention workspace"
+            "NF4-64 {label} LoRA, BF16 block checkpoints, default attention workspace{dpo_suffix}"
         ),
         targets: resolved_targets,
         components_bytes: parts,
@@ -446,6 +454,7 @@ pub fn auto_fit(
     rank: usize,
     targets: Option<&str>,
     accumulate_steps: usize,
+    dpo: bool,
     reserve_mib: i64,
     vram_bytes: Option<u64>,
     ram_bytes: Option<u64>,
@@ -482,6 +491,7 @@ pub fn auto_fit(
                     async_checkpoints: flags.async_ckpt,
                     checkpoint_layers: Some(ckpt_layers),
                     accumulate_steps,
+                    dpo,
                     reserve_mib,
                 },
             )?;
@@ -516,6 +526,7 @@ pub fn auto_fit(
                     async_checkpoints: flags.async_ckpt,
                     checkpoint_layers: Some(layers),
                     accumulate_steps,
+                    dpo,
                     reserve_mib,
                 },
             )?;
@@ -552,6 +563,7 @@ pub fn auto_fit(
             async_checkpoints: fallback_flags.async_ckpt,
             checkpoint_layers: Some(layers),
             accumulate_steps,
+            dpo,
             reserve_mib,
         },
     )?;
@@ -572,6 +584,7 @@ pub fn auto_fit(
                 async_checkpoints: fallback_flags.async_ckpt,
                 checkpoint_layers: Some(layers),
                 accumulate_steps,
+                dpo,
                 reserve_mib,
             },
         )?;
@@ -639,6 +652,7 @@ mod tests {
             4,
             Some("all"),
             1,
+            false,
             512,
             Some(12_000_000_000),
             Some(32_000_000_000),
@@ -662,6 +676,7 @@ mod tests {
             4,
             Some("all"),
             1,
+            false,
             512,
             Some(1_000_000_000),
             Some(32_000_000_000),
@@ -682,6 +697,7 @@ mod tests {
             4,
             Some("all"),
             1,
+            false,
             512,
             Some(24_000_000_000),
             Some(32_000_000_000),
@@ -703,6 +719,7 @@ mod tests {
             4,
             Some("all"),
             1,
+            false,
             512,
             Some(12_000_000_000),
             Some(32_000_000_000),
@@ -721,6 +738,7 @@ mod tests {
             4,
             Some("all"),
             1,
+            false,
             512,
             Some(12_000_000_000),
             Some(32_000_000_000),
@@ -749,9 +767,59 @@ mod tests {
                 async_checkpoints: false,
                 checkpoint_layers: Some(14),
                 accumulate_steps: 1,
+                dpo: false,
                 reserve_mib: 512,
             },
         );
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn auto_fit_accounts_for_dpo_gradient_buffer() {
+        let config = qwen2_7b();
+        let make_opts = |accumulate_steps, dpo| PlanOptions {
+            targets: Some("all"),
+            host_embeddings: false,
+            host_checkpoints: false,
+            host_layers: 0,
+            stream_embeddings: false,
+            async_checkpoints: false,
+            checkpoint_layers: None,
+            accumulate_steps,
+            dpo,
+            reserve_mib: 512,
+        };
+        let sft = plan(&config, 1, 8192, 16, &make_opts(1, false)).unwrap();
+        let dpo_one = plan(&config, 1, 8192, 16, &make_opts(1, true)).unwrap();
+        let dpo_two = plan(&config, 1, 8192, 16, &make_opts(2, true)).unwrap();
+        assert_eq!(
+            dpo_one.components_bytes["optimizer_and_adapters"]
+                - sft.components_bytes["optimizer_and_adapters"],
+            4 * sft.trainable
+        );
+        assert_eq!(
+            dpo_two.components_bytes["optimizer_and_adapters"]
+                - sft.components_bytes["optimizer_and_adapters"],
+            8 * sft.trainable
+        );
+        assert!(dpo_one.assumptions.contains("DPO gradient buffer"));
+        assert!(plan(&config, 2, 8192, 16, &make_opts(1, true)).is_err());
+
+        let fit_dpo = auto_fit(
+            &config,
+            1,
+            8192,
+            16,
+            Some("all"),
+            1,
+            true,
+            512,
+            Some(12_000_000_000),
+            Some(32_000_000_000),
+            None,
+        )
+        .unwrap();
+        assert!(fit_dpo.fits);
+        assert!(fit_dpo.plan.budget_bytes <= 12_000_000_000);
     }
 }

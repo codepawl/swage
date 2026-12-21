@@ -95,6 +95,7 @@ def main():
     estimate.add_argument("--checkpoint-layers", type=int, default=None,
                           help="Checkpoint only the first N layers and keep activations for the rest")
     estimate.add_argument("--accumulate-steps", type=int, default=1)
+    estimate.add_argument("--dpo", action="store_true", help="Include DPO gradient buffer in memory estimate")
     estimate.add_argument("--reserve-mib", type=int, default=512)
     options = vars(command.parse_args(args))
     try:
@@ -122,7 +123,8 @@ def main():
                 report = auto_fit(
                     config, options["batch"], options["length"], options["rank"],
                     targets=options["targets"], accumulate_steps=options["accumulate_steps"],
-                    reserve_mib=options["reserve_mib"], vram_bytes=vram_bytes, ram_bytes=ram_bytes,
+                    dpo=options["dpo"], reserve_mib=options["reserve_mib"],
+                    vram_bytes=vram_bytes, ram_bytes=ram_bytes,
                 )
             else:
                 report = plan(config, **options)

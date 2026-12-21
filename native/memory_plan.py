@@ -68,10 +68,13 @@ def detect_gpu_memory():
 
 
 def plan(config, batch, length, rank, *, targets=None, host_embeddings=False, host_checkpoints=False, host_layers=0,
-         stream_embeddings=False, async_checkpoints=False, checkpoint_layers=None, accumulate_steps=1, reserve_mib=512):
+         stream_embeddings=False, async_checkpoints=False, checkpoint_layers=None, accumulate_steps=1, dpo=False,
+         reserve_mib=512):
     _, _, width, heads, kv_heads, hidden, vocab, _, layers = shape(config, batch, length, rank)
     if rank <= 0 or width % 64 or width // heads not in (64, 128) or reserve_mib < 0 or accumulate_steps < 1:
         raise ValueError("Use BF16 Flash LoRA dimensions, positive rank and accumulation, and nonnegative reserve")
+    if dpo and batch != 1:
+        raise ValueError("--dpo requires --batch 1 (use --accumulate-steps for larger groups)")
     resolved_targets = resolve_lora_targets(targets, rank)
     host_embeddings = host_embeddings or stream_embeddings
     ckpt_layers = layers if checkpoint_layers is None else checkpoint_layers
@@ -103,8 +106,9 @@ def plan(config, batch, length, rank, *, targets=None, host_embeddings=False, ho
     mlp_in_lora = "gate_proj" in resolved_targets or "up_proj" in resolved_targets
     # Approximate intermediate activations for BF16 checkpoints. Arena rounding,
     # probe allocations and the CUDA context are outside this model.
+    bytes_per_trainable = 16 + (4 if accumulate_steps > 1 else 0) + (4 if dpo else 0)
     parts = dict(nf4=projections // 2 + projections // 64 * 2, tables=2 * tables * vocab * width,
-                 optimizer_and_adapters=trainable * (20 if accumulate_steps > 1 else 16),
+                 optimizer_and_adapters=trainable * bytes_per_trainable,
                  expanded=2 * expansion, checkpoints=2 * (2 if host_checkpoints else ckpt_layers) * rows * width,
                  workspaces=rows * (8 * hidden + 28 * width + 8 * rank * len(resolved_targets)),
                  output=4 * vocab + 2 * rows * width if shared else 4 * tile + 2 * max(rows * width, tile))
@@ -137,7 +141,8 @@ def plan(config, batch, length, rank, *, targets=None, host_embeddings=False, ho
     total_host_bytes = pinned_host_bytes + resident_host_embedding
     estimated = sum(parts.values())
     label = "Q/V" if resolved_targets == DEFAULT_LORA_TARGETS else ", ".join(resolved_targets)
-    return dict(assumptions=f"NF4-64 {label} LoRA, BF16 block checkpoints, default attention workspace",
+    dpo_suffix = ", DPO gradient buffer" if dpo else ""
+    return dict(assumptions=f"NF4-64 {label} LoRA, BF16 block checkpoints, default attention workspace{dpo_suffix}",
                 targets=list(resolved_targets),
                 components_bytes=parts, estimated_bytes=estimated, reserve_mib=reserve_mib,
                 budget_bytes=estimated + reserve_mib * 2**20,
@@ -201,7 +206,7 @@ def _candidate_options(config):
     return options
 
 
-def auto_fit(config, batch, length, rank, *, targets=None, accumulate_steps=1, reserve_mib=512,
+def auto_fit(config, batch, length, rank, *, targets=None, accumulate_steps=1, dpo=False, reserve_mib=512,
              vram_bytes=None, ram_bytes=None):
     """Select the fastest NF4 offload configuration that fits VRAM and RAM budgets."""
     if vram_bytes is None:
@@ -229,7 +234,7 @@ def auto_fit(config, batch, length, rank, *, targets=None, accumulate_steps=1, r
                 host_embeddings=host_emb, stream_embeddings=stream_emb,
                 host_checkpoints=host_ckpt, async_checkpoints=async_ckpt,
                 host_layers=host_layers, checkpoint_layers=ckpt_layers,
-                accumulate_steps=accumulate_steps, reserve_mib=reserve_mib,
+                accumulate_steps=accumulate_steps, dpo=dpo, reserve_mib=reserve_mib,
             )
             if _within_budgets(candidate, vram_bytes, ram_bytes):
                 if chosen is None or ckpt_layers < chosen_ckpt_layers:
@@ -247,7 +252,7 @@ def auto_fit(config, batch, length, rank, *, targets=None, accumulate_steps=1, r
                 host_embeddings=host_emb, stream_embeddings=stream_emb,
                 host_checkpoints=host_ckpt, async_checkpoints=async_ckpt,
                 host_layers=host_layers, checkpoint_layers=layers,
-                accumulate_steps=accumulate_steps, reserve_mib=reserve_mib,
+                accumulate_steps=accumulate_steps, dpo=dpo, reserve_mib=reserve_mib,
             )
             if _within_budgets(candidate, vram_bytes, ram_bytes):
                 chosen = candidate
@@ -271,7 +276,7 @@ def auto_fit(config, batch, length, rank, *, targets=None, accumulate_steps=1, r
         host_embeddings=host_emb, stream_embeddings=stream_emb,
         host_checkpoints=host_ckpt, async_checkpoints=async_ckpt,
         host_layers=host_layers, checkpoint_layers=layers,
-        accumulate_steps=accumulate_steps, reserve_mib=reserve_mib,
+        accumulate_steps=accumulate_steps, dpo=dpo, reserve_mib=reserve_mib,
     )
     suggested_length = None
     probe = length // 2
@@ -281,7 +286,7 @@ def auto_fit(config, batch, length, rank, *, targets=None, accumulate_steps=1, r
             host_embeddings=host_emb, stream_embeddings=stream_emb,
             host_checkpoints=host_ckpt, async_checkpoints=async_ckpt,
             host_layers=host_layers, checkpoint_layers=layers,
-            accumulate_steps=accumulate_steps, reserve_mib=reserve_mib,
+            accumulate_steps=accumulate_steps, dpo=dpo, reserve_mib=reserve_mib,
         )
         if _within_budgets(probe_plan, vram_bytes, ram_bytes):
             suggested_length = probe

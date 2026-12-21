@@ -259,6 +259,7 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
             rank,
             target_arg.as_deref(),
             1,
+            false,
             512,
             vram_bytes,
             ram_bytes,

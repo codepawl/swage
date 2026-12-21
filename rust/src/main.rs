@@ -92,6 +92,8 @@ struct PlanCmd {
     checkpoint_layers: Option<usize>,
     #[arg(long, default_value_t = 1)]
     accumulate_steps: usize,
+    #[arg(long)]
+    dpo: bool,
     #[arg(long, default_value_t = 512)]
     reserve_mib: i64,
 }
@@ -165,7 +167,7 @@ struct TrainCmd {
     #[arg(long)]
     dpo: bool,
     #[arg(long, default_value_t = 0.1)]
-    beta: f32,
+    beta: f64,
     #[arg(long)]
     no_graph: bool,
     #[arg(long, default_value_t = 1)]
@@ -173,7 +175,7 @@ struct TrainCmd {
     #[arg(long, default_value_t = 0)]
     target_tokens_per_step: usize,
     #[arg(long, default_value_t = 0.0)]
-    max_grad_norm: f32,
+    max_grad_norm: f64,
     #[arg(long, default_value_t = 0)]
     warmup_steps: usize,
     #[arg(long, default_value_t = 0)]
@@ -191,9 +193,9 @@ struct TrainCmd {
     #[arg(long, default_value_t = 42)]
     seed: u64,
     #[arg(long, default_value_t = 1e-5)]
-    lr: f32,
+    lr: f64,
     #[arg(long, default_value_t = 0.01)]
-    wd: f32,
+    wd: f64,
 }
 
 #[derive(Args)]
@@ -348,6 +350,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                     cmd.rank,
                     cmd.targets.as_deref(),
                     cmd.accumulate_steps,
+                    cmd.dpo,
                     cmd.reserve_mib,
                     vram_bytes,
                     ram_bytes,
@@ -369,6 +372,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                         async_checkpoints: cmd.async_checkpoints,
                         checkpoint_layers: cmd.checkpoint_layers,
                         accumulate_steps: cmd.accumulate_steps,
+                        dpo: cmd.dpo,
                         reserve_mib: cmd.reserve_mib,
                     },
                 )?;

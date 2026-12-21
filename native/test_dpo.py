@@ -10,8 +10,9 @@ import unittest
 import numpy as np
 
 from decoder import Decoder, read_config
+from memory_plan import auto_fit, plan
 from test_lora_targets import FLASH_CONFIG, make_tiny_dataset
-from train_lm import dpo_records, fit, parser
+from train_lm import dpo_records, epoch_order, fit, parser
 
 
 def make_dpo_dataset(root, repeat=1):
@@ -83,6 +84,42 @@ class DpoConfigTests(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(ValueError, message):
                     fit(parser().parse_args(common + extra))
+
+    def test_memory_plan_and_auto_fit_dpo_overhead(self):
+        qwen_7b = dict(
+            model_type="qwen2", tie_word_embeddings=False, hidden_act="silu",
+            hidden_size=3584, num_attention_heads=28, num_key_value_heads=4,
+            intermediate_size=18944, num_hidden_layers=28, vocab_size=152064,
+            rms_norm_eps=1e-6, max_position_embeddings=32768,
+        )
+        sft = plan(qwen_7b, 1, 8192, 16, targets="all", accumulate_steps=1, dpo=False)
+        dpo_one = plan(qwen_7b, 1, 8192, 16, targets="all", accumulate_steps=1, dpo=True)
+        dpo_two = plan(qwen_7b, 1, 8192, 16, targets="all", accumulate_steps=2, dpo=True)
+        self.assertEqual(
+            dpo_one["components_bytes"]["optimizer_and_adapters"]
+            - sft["components_bytes"]["optimizer_and_adapters"],
+            4 * sft["trainable"],
+        )
+        self.assertEqual(
+            dpo_two["components_bytes"]["optimizer_and_adapters"]
+            - sft["components_bytes"]["optimizer_and_adapters"],
+            8 * sft["trainable"],
+        )
+        self.assertIn("DPO gradient buffer", dpo_one["assumptions"])
+        with self.assertRaisesRegex(ValueError, "--batch 1"):
+            plan(qwen_7b, 2, 8192, 16, targets="all", dpo=True)
+        fit_dpo = auto_fit(
+            qwen_7b, 1, 8192, 16, targets="all", accumulate_steps=1, dpo=True,
+            vram_bytes=12 * 10**9, ram_bytes=32 * 10**9,
+        )
+        self.assertTrue(fit_dpo["fits"])
+        self.assertLessEqual(fit_dpo["budget_bytes"], 12 * 10**9)
+
+    def test_epoch_order_cross_language_vectors(self):
+        self.assertEqual(epoch_order(42, 1, 10), [2, 3, 9, 7, 5, 8, 6, 4, 0, 1])
+        self.assertEqual(epoch_order(42, 2, 10), [0, 8, 1, 6, 4, 3, 5, 9, 2, 7])
+        self.assertEqual(epoch_order(42, 1, 0), [])
+        self.assertEqual(epoch_order(42, 1, 1), [0])
 
 
 class DpoGpuTests(unittest.TestCase):
@@ -193,6 +230,26 @@ class DpoGpuTests(unittest.TestCase):
             last = first
             for _ in range(10):
                 last = model.update_dpo_group([pair_a, pair_b], refs, beta=0.1, max_grad_norm=1.0)
+            self.assertLess(last["loss"], first["loss"])
+            self.assertGreater(last["margin"], 0.0)
+            self.assertEqual(last["accuracy"], 1.0)
+
+    def test_dpo_single_pair_inplace_gradient_with_graph(self):
+        config = dict(FLASH_CONFIG, num_hidden_layers=2)
+        pair_a = (
+            (np.array([[1, 2, 3, 4, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], np.int32),
+             np.array([[-100, -100, 4, 5, 2] + [-100] * 11], np.int32)),
+            (np.array([[1, 2, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], np.int32),
+             np.array([[-100, -100, 7, 8, 2] + [-100] * 11], np.int32)),
+        )
+        with Decoder(config, 1, 16, rank=4, targets="all", seed=17,
+                     nf4=True, bf16=True, flash=True, checkpoint_blocks=True,
+                     backend="native", lr=0.01, graph=True) as model:
+            ref_pair = (model.logprob(*pair_a[0], use_lora=False), model.logprob(*pair_a[1], use_lora=False))
+            first = model.update_dpo_group([pair_a], [ref_pair], beta=0.1, max_grad_norm=1.0)
+            last = first
+            for _ in range(8):
+                last = model.update_dpo_group([pair_a], [ref_pair], beta=0.1, max_grad_norm=1.0)
             self.assertLess(last["loss"], first["loss"])
             self.assertGreater(last["margin"], 0.0)
             self.assertEqual(last["accuracy"], 1.0)

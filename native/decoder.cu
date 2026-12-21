@@ -1856,9 +1856,12 @@ struct Decoder {
             require(std::isfinite(ref_chosen[k]) && std::isfinite(ref_rejected[k]),
                     "Nonfinite reference logprob");
         }
-        accumulated.reserve(train_count);
         dpo_chosen_grad.reserve(train_count);
-        check(cudaMemsetAsync(accumulated.p, 0, size_t(train_count) * sizeof(float), stream));
+        if (count > 1) {
+            accumulated.reserve(train_count);
+            check(cudaMemsetAsync(accumulated.p, 0, size_t(train_count) * sizeof(float), stream));
+        }
+        float* final_grad = count > 1 ? accumulated.p : dpo_chosen_grad.p;
         std::vector<float> host_losses(rows);
         double loss_sum = 0.0, rw_sum = 0.0, rl_sum = 0.0, margin_sum = 0.0, acc_sum = 0.0;
         const bool previous_lora = lora_enabled;
@@ -1894,8 +1897,13 @@ struct Decoder {
                     : std::exp(neg_margin) / (1.0 + std::exp(neg_margin));
                 const float coeff_w = float((double(beta) * sigma_neg) / double(count));
                 const float coeff_l = -coeff_w;
-                check(cublasSaxpy(blas, train_count, &coeff_w, dpo_chosen_grad.p, 1, accumulated.p, 1));
-                check(cublasSaxpy(blas, train_count, &coeff_l, derivative.p, 1, accumulated.p, 1));
+                if (count == 1) {
+                    check(cublasSscal(blas, train_count, &coeff_w, dpo_chosen_grad.p, 1));
+                    check(cublasSaxpy(blas, train_count, &coeff_l, derivative.p, 1, dpo_chosen_grad.p, 1));
+                } else {
+                    check(cublasSaxpy(blas, train_count, &coeff_w, dpo_chosen_grad.p, 1, accumulated.p, 1));
+                    check(cublasSaxpy(blas, train_count, &coeff_l, derivative.p, 1, accumulated.p, 1));
+                }
                 loss_sum += pair_loss;
                 rw_sum += r_w;
                 rl_sum += r_l;
@@ -1909,16 +1917,16 @@ struct Decoder {
         lora_enabled = previous_lora;
         *out_norm = 0.f;
         if (clip > 0.f) {
-            check(cublasSnrm2(blas, train_count, accumulated.p, 1, out_norm));
+            check(cublasSnrm2(blas, train_count, final_grad, 1, out_norm));
             require(std::isfinite(*out_norm), "Nonfinite DPO gradient norm");
             if (*out_norm > clip) {
                 const float factor = clip / *out_norm;
-                check(cublasSscal(blas, train_count, &factor, accumulated.p, 1));
+                check(cublasSscal(blas, train_count, &factor, final_grad, 1));
             }
         }
         group_step<<<1, 1, 0, stream>>>(step.p, scale.p, rate);
         adamw<<<blocks(train_count), threads, 0, stream>>>(
-            trainable.p, accumulated.p, m.p, v.p, 0, train_count, scale.p, rate, wd);
+            trainable.p, final_grad, m.p, v.p, 0, train_count, scale.p, rate, wd);
         check(cudaGetLastError());
         check(cudaStreamSynchronize(stream));
         ++updates;
