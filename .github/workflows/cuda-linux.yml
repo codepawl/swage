@@ -49,6 +49,7 @@ jobs:
       - name: Run CPU-only native unit tests
         run: |
           uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest discover -s native -p "test_build_config.py" -v
+          uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest discover -s native -p "test_hub.py" -v
           uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest discover -s native -p "test_paired_nf4.py" -v
           uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest discover -s native -p "test_report_nf4.py" -v
           uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest discover -s native -p "test_weight_source.py" -v

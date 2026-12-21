@@ -17,12 +17,14 @@ if __package__:
     from .decoder import (ACTIVATION_STORAGE, BACKENDS, DEFAULT_LORA_TARGETS, Decoder, attention_budget,
                          read_config, resolve_lora_alpha, resolve_lora_targets, shape,
                          validate_gate, validate_storage)
+    from .hub import resolve_model
     from .weight_source import WeightSource, fingerprints
 else:
     from kernel_cache import default_directory
     from decoder import (ACTIVATION_STORAGE, BACKENDS, DEFAULT_LORA_TARGETS, Decoder, attention_budget,
                          read_config, resolve_lora_alpha, resolve_lora_targets, shape,
                          validate_gate, validate_storage)
+    from hub import resolve_model
     from weight_source import WeightSource, fingerprints
 
 
@@ -155,6 +157,11 @@ def fit(a):
         raise ValueError("A vendor backend requires --bf16 --flash")
     if a.scratch and a.rank:
         raise ValueError("Training from scratch requires full updates")
+    if not a.scratch:
+        resolved_base, repo_id, _ = resolve_model(a.base, revision=a.revision, cache_dir=a.cache_dir)
+        a.base = resolved_base
+        if repo_id and not a.base_id:
+            a.base_id = repo_id
     cfg = read_config(a.base)
     dims = shape(cfg, a.batch, a.length, a.rank)
     targets = resolve_lora_targets(a.targets, a.rank)
@@ -318,6 +325,8 @@ def parser():
     p.add_argument("--alpha", type=float, help="LoRA scaling alpha (defaults to rank)")
     p.add_argument("--targets", help="Comma-separated LoRA targets or preset (qv, attn, mlp, all)")
     p.add_argument("--base-id", help="Base identifier for the exported adapter metadata")
+    p.add_argument("--revision", help="HuggingFace revision or commit SHA when base is a repo ID")
+    p.add_argument("--cache-dir", type=Path, help="Model cache directory for HuggingFace downloads")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--bf16", action="store_true", help="BF16 matrix products with FP32 accumulation")
     cache = p.add_mutually_exclusive_group()

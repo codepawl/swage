@@ -2,11 +2,13 @@
 import argparse
 import ctypes as ct
 import json
+from pathlib import Path
 import sys
 
 import numpy as np
 
-from .decoder import Decoder, _lib, _check, read_config
+from .decoder import Decoder, _lib, _check
+from .hub import download_model, fetch_config
 from .memory_plan import plan
 from .train_lm import fit, parser
 
@@ -41,9 +43,16 @@ def main():
     command = argparse.ArgumentParser(description=__doc__)
     commands = command.add_subparsers(dest="action", required=True)
     commands.add_parser("doctor", help="Run one NF4 update and print a JSON report")
-    commands.add_parser("train", help="Train a local decoder. See swage-cuda train --help")
-    estimate = commands.add_parser("plan", help="Estimate NF4 memory for a local model config")
+    download = commands.add_parser("download", help="Download and cache a HuggingFace safetensors model")
+    download.add_argument("repo_id", help="HuggingFace repo ID such as Qwen/Qwen2.5-7B")
+    download.add_argument("--revision", default="main", help="Branch, tag, or commit SHA")
+    download.add_argument("--cache-dir", type=Path, help="Override the model cache directory")
+    download.add_argument("--output", type=Path, help="Download directly into this directory")
+    commands.add_parser("train", help="Train a local decoder or HuggingFace repo ID. See swage-cuda train --help")
+    estimate = commands.add_parser("plan", help="Estimate NF4 memory for a local model config or HuggingFace repo ID")
     estimate.add_argument("base")
+    estimate.add_argument("--revision", help="HuggingFace revision or commit SHA when base is a repo ID")
+    estimate.add_argument("--cache-dir", type=Path, help="Override the model cache directory")
     estimate.add_argument("--batch", type=int, default=1)
     estimate.add_argument("--length", type=int, default=2048)
     estimate.add_argument("--rank", type=int, default=4)
@@ -57,10 +66,17 @@ def main():
     estimate.add_argument("--reserve-mib", type=int, default=512)
     options = vars(command.parse_args(args))
     try:
-        if options.pop("action") == "doctor":
+        action = options.pop("action")
+        if action == "doctor":
             report = doctor()
+        elif action == "download":
+            result = download_model(**options)
+            report = dict(ok=True, **result)
         else:
-            report = plan(read_config(options.pop("base")), **options)
+            revision = options.pop("revision")
+            cache_dir = options.pop("cache_dir")
+            config = fetch_config(options.pop("base"), revision=revision, cache_dir=cache_dir)
+            report = plan(config, **options)
         print(json.dumps(report, allow_nan=False))
     except (OSError, ValueError, RuntimeError, KeyError, FloatingPointError) as error:
         print(json.dumps(dict(ok=False, error=str(error))), file=sys.stderr)
