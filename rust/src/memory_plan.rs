@@ -17,6 +17,7 @@ pub struct RecommendedFlags {
     pub flash: bool,
     pub checkpoint_blocks: bool,
     pub checkpoint_layers: usize,
+    pub kept_layers: usize,
     pub activation_storage: String,
     pub host_checkpoints: bool,
     pub async_checkpoints: bool,
@@ -408,6 +409,7 @@ fn build_recommended(
     batch: usize,
     length: usize,
     rank: usize,
+    layers: usize,
     flags: CandidateFlags,
     checkpoint_layers: usize,
 ) -> RecommendedFlags {
@@ -417,6 +419,7 @@ fn build_recommended(
         flash: true,
         checkpoint_blocks: checkpoint_layers > 0,
         checkpoint_layers,
+        kept_layers: layers - checkpoint_layers,
         activation_storage: if flags.host_ckpt {
             "bf16-host".into()
         } else if checkpoint_layers > 0 {
@@ -462,9 +465,9 @@ pub fn auto_fit(
     }
     let layers = config.num_hidden_layers;
     let options = candidate_options(config);
-    for flags in &options {
-        let start = if flags.host_ckpt { layers } else { 0 };
-        for ckpt_layers in start..=layers {
+    let mut best: Option<(PlanReport, CandidateFlags, usize)> = None;
+    for flags in options.iter().filter(|item| !item.host_ckpt) {
+        for ckpt_layers in 0..=layers {
             let candidate = plan(
                 config,
                 batch,
@@ -483,18 +486,56 @@ pub fn auto_fit(
                 },
             )?;
             if within_budgets(&candidate, vram, ram) {
-                let recommended =
-                    build_recommended(&candidate, batch, length, rank, *flags, ckpt_layers);
-                return Ok(FitReport {
-                    plan: candidate,
-                    fits: true,
-                    vram_budget_bytes: vram,
-                    ram_budget_bytes: ram,
-                    recommended,
-                    advice: None,
-                });
+                let is_better = best
+                    .as_ref()
+                    .map(|(_, _, best_ckpt)| ckpt_layers < *best_ckpt)
+                    .unwrap_or(true);
+                if is_better {
+                    best = Some((candidate, *flags, ckpt_layers));
+                }
+                break;
             }
         }
+        if matches!(best.as_ref(), Some((_, _, 0))) {
+            break;
+        }
+    }
+    if best.is_none() {
+        for flags in options.iter().filter(|item| item.host_ckpt) {
+            let candidate = plan(
+                config,
+                batch,
+                length,
+                rank,
+                &PlanOptions {
+                    targets,
+                    host_embeddings: flags.host_emb,
+                    host_checkpoints: flags.host_ckpt,
+                    host_layers: flags.host_layers,
+                    stream_embeddings: flags.stream_emb,
+                    async_checkpoints: flags.async_ckpt,
+                    checkpoint_layers: Some(layers),
+                    accumulate_steps,
+                    reserve_mib,
+                },
+            )?;
+            if within_budgets(&candidate, vram, ram) {
+                best = Some((candidate, *flags, layers));
+                break;
+            }
+        }
+    }
+    if let Some((candidate, flags, ckpt_layers)) = best {
+        let recommended =
+            build_recommended(&candidate, batch, length, rank, layers, flags, ckpt_layers);
+        return Ok(FitReport {
+            plan: candidate,
+            fits: true,
+            vram_budget_bytes: vram,
+            ram_budget_bytes: ram,
+            recommended,
+            advice: None,
+        });
     }
     let fallback_flags = *options.last().unwrap();
     let fallback = plan(
@@ -555,7 +596,7 @@ pub fn auto_fit(
             vram as f64 / 1e9
         )
     };
-    let recommended = build_recommended(&fallback, batch, length, rank, fallback_flags, layers);
+    let recommended = build_recommended(&fallback, batch, length, rank, layers, fallback_flags, layers);
     Ok(FitReport {
         plan: fallback,
         fits: false,
@@ -649,7 +690,50 @@ mod tests {
         .unwrap();
         assert!(roomy.fits);
         assert!(roomy.recommended.checkpoint_layers < config.num_hidden_layers);
+        assert_eq!(
+            roomy.recommended.kept_layers,
+            config.num_hidden_layers - roomy.recommended.checkpoint_layers
+        );
         assert!(roomy.plan.budget_bytes <= 24_000_000_000);
+
+        let mid_4k = auto_fit(
+            &config,
+            1,
+            4096,
+            4,
+            Some("all"),
+            1,
+            512,
+            Some(12_000_000_000),
+            Some(32_000_000_000),
+            None,
+        )
+        .unwrap();
+        assert!(mid_4k.fits);
+        assert!(mid_4k.recommended.host_embeddings);
+        assert_eq!(mid_4k.recommended.kept_layers, 6);
+        assert_eq!(mid_4k.recommended.checkpoint_layers, 22);
+
+        let tight_8k = auto_fit(
+            &config,
+            1,
+            8192,
+            4,
+            Some("all"),
+            1,
+            512,
+            Some(12_000_000_000),
+            Some(32_000_000_000),
+            None,
+        )
+        .unwrap();
+        assert!(tight_8k.fits);
+        assert!(!tight_8k.recommended.host_embeddings);
+        assert_eq!(tight_8k.recommended.kept_layers, 1);
+        assert_eq!(
+            tight_8k.recommended.kept_layers,
+            config.num_hidden_layers - tight_8k.recommended.checkpoint_layers
+        );
 
         let err = plan(
             &config,

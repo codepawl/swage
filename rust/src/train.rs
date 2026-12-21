@@ -576,14 +576,17 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
                 args.checkpoint_layers = Some(rec.checkpoint_layers);
                 args.checkpoint_blocks = rec.checkpoint_blocks;
                 args.activation_storage = rec.activation_storage.clone();
+                args.host_checkpoints = rec.host_checkpoints;
             }
             Some(layers) if rec.host_checkpoints && layers == depth => {
                 args.activation_storage = rec.activation_storage.clone();
+                args.host_checkpoints = true;
             }
-            Some(_) => {}
+            Some(layers) => {
+                args.host_checkpoints = args.host_checkpoints && layers == depth;
+            }
         }
         let full_ckpt = args.checkpoint_layers == Some(depth);
-        args.host_checkpoints = args.host_checkpoints || (rec.host_checkpoints && full_ckpt);
         args.host_embeddings = args.host_embeddings || rec.host_embeddings;
         args.stream_embeddings = args.stream_embeddings || rec.stream_embeddings;
         args.async_checkpoints = args.async_checkpoints || (rec.async_checkpoints && full_ckpt);
@@ -599,6 +602,36 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
                 "total_host_bytes": fit_report.plan.total_host_bytes,
             })
         );
+        let applied_ckpt = args.checkpoint_layers.unwrap_or(depth);
+        let fit_kept_layers = depth - applied_ckpt;
+        let estimated_gb = fit_report.plan.estimated_bytes as f64 / 1e9;
+        let vram_limit_gb = fit_report.vram_budget_bytes as f64 / 1e9;
+        let mut offload_tags = Vec::new();
+        if args.stream_embeddings {
+            offload_tags.push("stream-embeddings".to_string());
+        } else if args.host_embeddings {
+            offload_tags.push("host-embeddings".to_string());
+        }
+        if args.host_checkpoints {
+            offload_tags.push("host-checkpoints".to_string());
+        }
+        if args.host_layers > 0 {
+            offload_tags.push(format!("{} host layers", args.host_layers));
+        }
+        let tag_suffix = if offload_tags.is_empty() {
+            String::new()
+        } else {
+            format!(", {}", offload_tags.join(", "))
+        };
+        if fit_kept_layers > 0 {
+            eprintln!(
+                "[fit] {fit_kept_layers}/{depth} layers cached in VRAM ({applied_ckpt} checkpointed) to skip backward recompute ({estimated_gb:.2}/{vram_limit_gb:.2} GB VRAM{tag_suffix})."
+            );
+        } else {
+            eprintln!(
+                "[fit] All {depth} layers checkpointed to fit {vram_limit_gb:.2} GB VRAM ({estimated_gb:.2} GB est.{tag_suffix})."
+            );
+        }
     }
 
     let effective_ckpt = args

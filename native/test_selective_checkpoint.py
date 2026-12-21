@@ -63,12 +63,32 @@ class SelectiveCheckpointConfigTests(unittest.TestCase):
         self.assertFalse(roomy["recommended"]["host_checkpoints"])
         self.assertEqual(roomy["recommended"]["host_layers"], 0)
         self.assertLess(roomy["recommended"]["checkpoint_layers"], 28)
+        self.assertEqual(roomy["recommended"]["kept_layers"], 28 - roomy["recommended"]["checkpoint_layers"])
         self.assertLessEqual(roomy["budget_bytes"], 24 * 10**9)
+
+        mid_4k = auto_fit(QWEN_7B_CONFIG, 1, 4096, 4, targets="all", vram_bytes=12 * 10**9, ram_bytes=32 * 10**9)
+        self.assertTrue(mid_4k["fits"])
+        self.assertTrue(mid_4k["recommended"]["host_embeddings"])
+        self.assertEqual(mid_4k["recommended"]["kept_layers"], 6)
+        self.assertEqual(mid_4k["recommended"]["checkpoint_layers"], 22)
+
+        mid_8k = auto_fit(QWEN_7B_CONFIG, 1, 8192, 4, targets="all", vram_bytes=12 * 10**9, ram_bytes=32 * 10**9)
+        self.assertTrue(mid_8k["fits"])
+        self.assertFalse(mid_8k["recommended"]["host_embeddings"])
+        self.assertEqual(mid_8k["recommended"]["kept_layers"], 1)
+        self.assertEqual(mid_8k["recommended"]["kept_layers"], 28 - mid_8k["recommended"]["checkpoint_layers"])
+
+        roomy_qv = auto_fit(QWEN_7B_CONFIG, 1, 4096, 4, targets="qv", vram_bytes=24 * 10**9, ram_bytes=32 * 10**9)
+        self.assertTrue(roomy_qv["fits"])
+        self.assertFalse(roomy_qv["recommended"]["host_embeddings"])
+        self.assertEqual(roomy_qv["recommended"]["checkpoint_layers"], 0)
+        self.assertEqual(roomy_qv["recommended"]["kept_layers"], 28)
 
         tight = auto_fit(QWEN_7B_CONFIG, 1, 8192, 4, targets="all", vram_bytes=6 * 10**9, ram_bytes=4 * 10**9)
         self.assertTrue(tight["fits"])
         self.assertTrue(tight["recommended"]["host_checkpoints"])
         self.assertEqual(tight["recommended"]["checkpoint_layers"], 28)
+        self.assertEqual(tight["recommended"]["kept_layers"], 0)
 
     def test_invalid_checkpoint_layers_rejected(self):
         for bad in (-1, 29, True):

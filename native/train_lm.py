@@ -299,9 +299,12 @@ def fit(a):
             a.checkpoint_layers = recommended["checkpoint_layers"]
             a.checkpoint_blocks = recommended["checkpoint_blocks"]
             a.activation_storage = recommended["activation_storage"]
+            a.host_checkpoints = recommended["host_checkpoints"]
         elif recommended["host_checkpoints"] and a.checkpoint_layers == depth:
             a.activation_storage = recommended["activation_storage"]
-        a.host_checkpoints = a.host_checkpoints or (recommended["host_checkpoints"] and a.checkpoint_layers == depth)
+            a.host_checkpoints = True
+        else:
+            a.host_checkpoints = a.host_checkpoints and a.checkpoint_layers == depth
         a.host_embeddings = a.host_embeddings or recommended["host_embeddings"]
         a.stream_embeddings = a.stream_embeddings or recommended["stream_embeddings"]
         a.async_checkpoints = a.async_checkpoints or (recommended["async_checkpoints"] and a.checkpoint_layers == depth)
@@ -313,6 +316,34 @@ def fit(a):
             budget_bytes=fit_plan["budget_bytes"],
             total_host_bytes=fit_plan["total_host_bytes"],
         )), flush=True)
+        fit_kept_layers = depth - a.checkpoint_layers
+        estimated_gb = fit_plan["estimated_bytes"] / 1e9
+        vram_limit_gb = fit_plan["vram_budget_bytes"] / 1e9
+        offload_tags = []
+        if a.stream_embeddings:
+            offload_tags.append("stream-embeddings")
+        elif a.host_embeddings:
+            offload_tags.append("host-embeddings")
+        if a.host_checkpoints:
+            offload_tags.append("host-checkpoints")
+        if a.host_layers:
+            offload_tags.append(f"{a.host_layers} host layers")
+        tag_suffix = f", {', '.join(offload_tags)}" if offload_tags else ""
+        if fit_kept_layers > 0:
+            print(
+                f"[fit] {fit_kept_layers}/{depth} layers cached in VRAM "
+                f"({a.checkpoint_layers} checkpointed) to skip backward recompute "
+                f"({estimated_gb:.2f}/{vram_limit_gb:.2f} GB VRAM{tag_suffix}).",
+                file=sys.stderr,
+                flush=True,
+            )
+        else:
+            print(
+                f"[fit] All {depth} layers checkpointed to fit "
+                f"{vram_limit_gb:.2f} GB VRAM ({estimated_gb:.2f} GB est.{tag_suffix}).",
+                file=sys.stderr,
+                flush=True,
+            )
     effective_ckpt = (depth if a.checkpoint_blocks else 0) if a.checkpoint_layers is None else a.checkpoint_layers
     dims = shape(cfg, a.batch, a.length, a.rank)
     targets = resolve_lora_targets(a.targets, a.rank)

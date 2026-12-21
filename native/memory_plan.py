@@ -158,7 +158,7 @@ def _within_budgets(candidate, vram_bytes, ram_bytes):
     return True
 
 
-def _build_recommended(candidate, batch, length, rank, *, host_embeddings, stream_embeddings,
+def _build_recommended(candidate, batch, length, rank, *, layers, host_embeddings, stream_embeddings,
                        host_checkpoints, async_checkpoints, host_layers, checkpoint_layers):
     return dict(
         nf4=True,
@@ -166,6 +166,7 @@ def _build_recommended(candidate, batch, length, rank, *, host_embeddings, strea
         flash=True,
         checkpoint_blocks=checkpoint_layers > 0,
         checkpoint_layers=checkpoint_layers,
+        kept_layers=layers - checkpoint_layers,
         activation_storage="bf16-host" if host_checkpoints else ("bf16" if checkpoint_layers > 0 else "gpu"),
         host_checkpoints=host_checkpoints,
         async_checkpoints=async_checkpoints,
@@ -215,13 +216,14 @@ def auto_fit(config, batch, length, rank, *, targets=None, accumulate_steps=1, r
         raise ValueError("Memory budgets must be positive")
     layers = config["num_hidden_layers"]
     options = _candidate_options(config)
+    gpu_ckpt_options = [item for item in options if not item[2]]
+    host_ckpt_options = [item for item in options if item[2]]
     chosen = None
     chosen_flags = None
     chosen_ckpt_layers = layers
-    for flags in options:
+    for flags in gpu_ckpt_options:
         host_emb, stream_emb, host_ckpt, async_ckpt, host_layers = flags
-        ckpt_range = (layers,) if host_ckpt else range(layers + 1)
-        for ckpt_layers in ckpt_range:
+        for ckpt_layers in range(layers + 1):
             candidate = plan(
                 config, batch, length, rank, targets=targets,
                 host_embeddings=host_emb, stream_embeddings=stream_emb,
@@ -230,17 +232,33 @@ def auto_fit(config, batch, length, rank, *, targets=None, accumulate_steps=1, r
                 accumulate_steps=accumulate_steps, reserve_mib=reserve_mib,
             )
             if _within_budgets(candidate, vram_bytes, ram_bytes):
+                if chosen is None or ckpt_layers < chosen_ckpt_layers:
+                    chosen = candidate
+                    chosen_flags = flags
+                    chosen_ckpt_layers = ckpt_layers
+                break
+        if chosen is not None and chosen_ckpt_layers == 0:
+            break
+    if chosen is None:
+        for flags in host_ckpt_options:
+            host_emb, stream_emb, host_ckpt, async_ckpt, host_layers = flags
+            candidate = plan(
+                config, batch, length, rank, targets=targets,
+                host_embeddings=host_emb, stream_embeddings=stream_emb,
+                host_checkpoints=host_ckpt, async_checkpoints=async_ckpt,
+                host_layers=host_layers, checkpoint_layers=layers,
+                accumulate_steps=accumulate_steps, reserve_mib=reserve_mib,
+            )
+            if _within_budgets(candidate, vram_bytes, ram_bytes):
                 chosen = candidate
                 chosen_flags = flags
-                chosen_ckpt_layers = ckpt_layers
+                chosen_ckpt_layers = layers
                 break
-        if chosen is not None:
-            break
     if chosen is not None:
         host_emb, stream_emb, host_ckpt, async_ckpt, host_layers = chosen_flags
         recommended = _build_recommended(
             chosen, batch, length, rank,
-            host_embeddings=host_emb, stream_embeddings=stream_emb,
+            layers=layers, host_embeddings=host_emb, stream_embeddings=stream_emb,
             host_checkpoints=host_ckpt, async_checkpoints=async_ckpt,
             host_layers=host_layers, checkpoint_layers=chosen_ckpt_layers,
         )
@@ -278,7 +296,7 @@ def auto_fit(config, batch, length, rank, *, targets=None, accumulate_steps=1, r
                   "Reduce --batch, --length, or --rank.")
     recommended = _build_recommended(
         fallback, batch, length, rank,
-        host_embeddings=host_emb, stream_embeddings=stream_emb,
+        layers=layers, host_embeddings=host_emb, stream_embeddings=stream_emb,
         host_checkpoints=host_ckpt, async_checkpoints=async_ckpt,
         host_layers=host_layers, checkpoint_layers=layers,
     )
