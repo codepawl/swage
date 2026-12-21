@@ -112,6 +112,40 @@ swage train Qwen/Qwen2.5-7B data/dpo_train.jsonl data/dpo_valid.jsonl runs/qwen-
 
 `--dpo` requires `--batch 1`, positive `--rank`, and a pretrained base. It does not combine with `--pack` or `--target-tokens-per-step`. Metrics report `train_loss`, `train_reward_acc`, `train_margin`, `valid_loss`, `valid_reward_acc`, and `valid_margin`.
 
+## Streaming DiLoCo over LAN or Tailscale
+
+Connect multiple machines without NVLink or InfiniBand using `swage coordinator` (or `swage-cuda coordinator`) and `--diloco`. The coordinator runs pure CPU HTTP/1.1 with Outer Nesterov Momentum, so it can live on a laptop, Mac, or VPS. Workers and coordinators in Rust and Python share the exact same wire protocol, so you can mix them freely.
+
+Start the coordinator:
+
+```sh
+swage coordinator --bind 0.0.0.0:7842 --workers 2 --fragments 4 \
+  --outer-lr 0.7 --outer-momentum 0.9
+```
+
+Start each worker pointing at the coordinator LAN or Tailscale address (each worker automatically gets a disjoint data shard):
+
+```sh
+swage train Qwen/Qwen2.5-7B data/train.jsonl data/valid.jsonl runs/node-0 \
+  --rank 16 --targets all --length 4096 --lr 0.0001 --fit \
+  --diloco http://100.76.186.78:7842 --diloco-sync-every 50 --diloco-fragments 4
+```
+
+Key flags:
+
+| Flag | Effect |
+| --- | --- |
+| `--diloco-sync-every N` | Full LoRA synchronization cycle length in local optimizer steps (default `50`) |
+| `--diloco-fragments P` | Split trainable LoRA weights into `P` staggered fragments (default `4`) |
+| `--diloco-alpha A` | Blend weight when applying overlapped global fragment updates (default `0.5`) |
+| `--diloco-quant bf16\|fp32` | Wire precision (`bf16` cuts bandwidth 2x, default `bf16`) |
+| `--diloco-no-overlap` | Block steps until sync completes (useful for benchmarking) |
+| `--diloco-token` / `SWAGE_DILOCO_TOKEN` | Optional shared secret header (`X-Swage-Token`) |
+| `--shard-index` / `--shard-count` | Override automatic coordinator shard assignment |
+| `--quorum Q` / `--staleness-decay D` | Coordinator options for synchronous quorum rounds or staleness weighting |
+
+`--diloco` supports SFT, packed SFT, and `--dpo`. Workers must use matching model dimensions, `length`, `batch`, `rank`, `targets`, and `alpha` (verified via SHA-256 fingerprint). Combining `--diloco` with `--resume` is not supported yet.
+
 ### LoRA targets and scaling
 
 Use `--targets` to choose which linear layers receive adapters. The default is `qv` (`q_proj,v_proj`) with `--alpha` equal to `--rank`.

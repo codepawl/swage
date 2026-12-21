@@ -69,6 +69,7 @@ See [native/LLM.md](native/LLM.md) for checkpoint resume, manual offload flags, 
 - Automatic `--fit` planning, async checkpoint offload, streamed embeddings, RAM-prefetched frozen NF4 layers, and automatic cuBLASLt `--tune` (`--no-tune` opt-out).
 - Optional `--pack` SFT sequence packing with block-diagonal FlashAttention, RoPE position resets, and `--target-tokens-per-step` dynamic accumulation.
 - Single-GPU `--dpo` alignment (`--beta`, `prompt`/`chosen`/`rejected` JSONL) reusing one frozen base model as the reference.
+- Streaming DiLoCo (`swage coordinator` and `--diloco`) for asynchronous multi-machine training over LAN or Tailscale with BF16 fragment transfers and background I/O overlap.
 - Native KV-cache `generate` with fused `nf4::gemv` decode and live token streaming.
 - Direct HuggingFace Hub safetensors download and caching with HTTP `Range` resume and LFS SHA-256 verification.
 - Mid-epoch stop and resume with token-weighted gradient accumulation, gradient clipping, warmup, and linear decay.
@@ -82,7 +83,7 @@ uv pip install "git+https://github.com/codepawl/swage.git#subdirectory=native"
 swage-cuda doctor
 ```
 
-`swage-cuda` exposes the same `doctor`, `download`, `plan`, `train`, and `generate` commands as the `swage` Rust binary.
+`swage-cuda` exposes the same `doctor`, `download`, `plan`, `train`, `coordinator`, and `generate` commands as the `swage` Rust binary.
 
 ## Platforms
 
@@ -93,7 +94,7 @@ swage-cuda doctor
 | macOS Apple Silicon (`swage-train`) | CPU and MPS tabular training, head fine-tuning, restart, and prediction on an M5 |
 | Ubuntu x64 and ARM64 (`swage-train`) | CPU training, checkpoint restart, export, and prediction |
 
-This alpha uses one GPU per training run. Multi-GPU training and inference serving are outside the current preview.
+This alpha uses one GPU per worker process. Use `swage coordinator` and `--diloco` to connect multiple machines (such as RTX PCs over LAN or Tailscale) asynchronously. Inference serving is outside the current preview.
 
 ## Verify from a checkout
 

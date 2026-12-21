@@ -1148,6 +1148,53 @@ impl Decoder {
         Ok(buffer)
     }
 
+    pub fn read_trainable_slice(&self, offset: usize, count: usize) -> Result<Vec<f32>> {
+        let func = self
+            .library
+            .lm_trainable_slice
+            .context("Rebuild the native library for Streaming DiLoCo trainable slices")?;
+        if count == 0 || offset.checked_add(count).map_or(true, |end| end > self.trainable_count) {
+            bail!("Invalid trainable slice bounds");
+        }
+        let mut buffer = vec![0.0f32; count];
+        unsafe {
+            check_status(func(
+                self.handle,
+                offset as i32,
+                buffer.as_mut_ptr(),
+                count as i32,
+                1,
+            ))?;
+        }
+        validate_all_finite(&buffer, "trainable slice")?;
+        Ok(buffer)
+    }
+
+    pub fn write_trainable_slice(&self, offset: usize, values: &[f32]) -> Result<()> {
+        let func = self
+            .library
+            .lm_trainable_slice
+            .context("Rebuild the native library for Streaming DiLoCo trainable slices")?;
+        if values.is_empty()
+            || offset
+                .checked_add(values.len())
+                .map_or(true, |end| end > self.trainable_count)
+        {
+            bail!("Invalid trainable slice bounds");
+        }
+        validate_all_finite(values, "trainable slice")?;
+        unsafe {
+            check_status(func(
+                self.handle,
+                offset as i32,
+                values.as_ptr() as *mut f32,
+                values.len() as i32,
+                0,
+            ))?;
+        }
+        Ok(())
+    }
+
     pub fn tune(&mut self) -> Result<i32> {
         let mut rows = vec![0i32; 16 * 4];
         for (index, row) in self.kernel_cache.projections.iter().take(16).enumerate() {

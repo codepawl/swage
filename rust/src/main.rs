@@ -3,6 +3,7 @@
 mod cache;
 mod config;
 mod decoder;
+mod diloco;
 mod ffi;
 mod generate;
 mod hub;
@@ -19,6 +20,7 @@ use serde_json::json;
 use crate::cache::default_kernel_cache_dir;
 use crate::config::parse_config;
 use crate::decoder::{Decoder, DecoderOptions};
+use crate::diloco::{resolve_token, serve_coordinator, CoordinatorConfig};
 use crate::ffi::NativeLib;
 use crate::generate::{generate_text, GenerateArgs};
 use crate::hub::{download_model, fetch_config_value};
@@ -53,6 +55,8 @@ enum Commands {
     Plan(PlanCmd),
     /// Train a local decoder or HuggingFace repo ID
     Train(TrainCmd),
+    /// Run a Streaming DiLoCo coordinator over LAN or Tailscale
+    Coordinator(CoordinatorCmd),
     /// Generate text from a base model or LoRA adapter without PyTorch
     Generate(GenerateCmd),
 }
@@ -96,6 +100,26 @@ struct PlanCmd {
     dpo: bool,
     #[arg(long, default_value_t = 512)]
     reserve_mib: i64,
+}
+
+#[derive(Args)]
+struct CoordinatorCmd {
+    #[arg(long, default_value = "127.0.0.1:7842")]
+    bind: String,
+    #[arg(long, default_value_t = 1)]
+    workers: usize,
+    #[arg(long, default_value_t = 4)]
+    fragments: usize,
+    #[arg(long, default_value_t = 0.7)]
+    outer_lr: f64,
+    #[arg(long, default_value_t = 0.9)]
+    outer_momentum: f64,
+    #[arg(long, default_value_t = 1)]
+    quorum: usize,
+    #[arg(long, default_value_t = 0.0)]
+    staleness_decay: f64,
+    #[arg(long)]
+    token: Option<String>,
 }
 
 #[derive(Args)]
@@ -168,6 +192,24 @@ struct TrainCmd {
     dpo: bool,
     #[arg(long, default_value_t = 0.1)]
     beta: f64,
+    #[arg(long)]
+    diloco: Option<String>,
+    #[arg(long, default_value_t = 50)]
+    diloco_sync_every: usize,
+    #[arg(long, default_value_t = 4)]
+    diloco_fragments: usize,
+    #[arg(long, default_value_t = 0.5)]
+    diloco_alpha: f64,
+    #[arg(long, default_value = "bf16")]
+    diloco_quant: String,
+    #[arg(long)]
+    diloco_no_overlap: bool,
+    #[arg(long)]
+    diloco_token: Option<String>,
+    #[arg(long, default_value_t = -1, allow_hyphen_values = true)]
+    shard_index: i64,
+    #[arg(long, default_value_t = 0)]
+    shard_count: usize,
     #[arg(long)]
     no_graph: bool,
     #[arg(long, default_value_t = 1)]
@@ -421,6 +463,15 @@ fn dispatch(cli: Cli) -> Result<()> {
                 pack: cmd.pack,
                 dpo: cmd.dpo,
                 beta: cmd.beta,
+                diloco: cmd.diloco,
+                diloco_sync_every: cmd.diloco_sync_every,
+                diloco_fragments: cmd.diloco_fragments,
+                diloco_alpha: cmd.diloco_alpha,
+                diloco_quant: cmd.diloco_quant,
+                diloco_no_overlap: cmd.diloco_no_overlap,
+                diloco_token: cmd.diloco_token,
+                shard_index: cmd.shard_index,
+                shard_count: cmd.shard_count,
                 no_graph: cmd.no_graph,
                 accumulate_steps: cmd.accumulate_steps,
                 target_tokens_per_step: cmd.target_tokens_per_step,
@@ -437,6 +488,21 @@ fn dispatch(cli: Cli) -> Result<()> {
                 wd: cmd.wd,
                 lib_override,
             })?;
+        }
+        Commands::Coordinator(cmd) => {
+            serve_coordinator(
+                &cmd.bind,
+                CoordinatorConfig {
+                    expected_workers: cmd.workers,
+                    fragments: cmd.fragments,
+                    outer_lr: cmd.outer_lr,
+                    outer_momentum: cmd.outer_momentum,
+                    quorum: cmd.quorum,
+                    staleness_decay: cmd.staleness_decay,
+                    token: resolve_token(cmd.token.as_deref()),
+                    quiet: false,
+                },
+            )?;
         }
         Commands::Generate(cmd) => {
             let report = generate_text(GenerateArgs {

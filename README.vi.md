@@ -69,6 +69,7 @@ Xem [native/LLM.md](native/LLM.md) cho dừng/tiếp tục giữa epoch, cờ b�
 - Tự căn `--fit`, offload checkpoint bất đồng bộ, stream embedding, nạp trước lớp NF4 đóng băng từ RAM và tự bật `--tune` (`--no-tune` để tắt).
 - Hỗ trợ `--pack` đóng gói nhiều mẫu ngắn với block-diagonal FlashAttention, reset vị trí RoPE và `--target-tokens-per-step` tự gom theo ngân sách token.
 - Hỗ trợ `--dpo` trên 1 GPU (`--beta`, JSONL `prompt`/`chosen`/`rejected`) dùng lại đúng 1 bản trọng số NF4 làm reference model.
+- Streaming DiLoCo (`swage coordinator` và `--diloco`) giúp nhiều máy qua LAN hoặc Tailscale train bất đồng bộ bằng mảnh LoRA BF16 chạy nền chồng lấp với bước GPU.
 - Lệnh `generate` có KV-cache, fused `nf4::gemv` khi decode và live streaming.
 - Tải và cache safetensors trực tiếp từ HuggingFace Hub với resume HTTP `Range` và kiểm tra SHA-256 LFS.
 - Dừng và tiếp tục giữa epoch với tích lũy gradient theo số token có nhãn, giới hạn chuẩn gradient, warmup và giảm tuyến tính.
@@ -82,7 +83,7 @@ uv pip install "git+https://github.com/codepawl/swage.git#subdirectory=native"
 swage-cuda doctor
 ```
 
-`swage-cuda` có cùng bộ lệnh `doctor`, `download`, `plan`, `train` và `generate` với binary Rust `swage`.
+`swage-cuda` có cùng bộ lệnh `doctor`, `download`, `plan`, `train`, `coordinator` và `generate` với binary Rust `swage`.
 
 ## Thiết bị đã kiểm thử
 
@@ -93,7 +94,7 @@ swage-cuda doctor
 | macOS Apple Silicon (`swage-train`) | Huấn luyện bảng trên CPU và MPS, fine-tune head, khôi phục và dự đoán trên M5 |
 | Ubuntu x64 và ARM64 (`swage-train`) | Huấn luyện CPU, khôi phục checkpoint, xuất và dự đoán |
 
-Bản alpha này dùng một GPU cho mỗi lượt huấn luyện.
+Mỗi tiến trình worker dùng một GPU. Dùng `swage coordinator` và `--diloco` để nối nhiều máy qua LAN hoặc Tailscale bất đồng bộ.
 
 ## Build và kiểm chứng từ checkout
 

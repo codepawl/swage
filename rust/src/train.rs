@@ -17,6 +17,7 @@ use crate::config::{
 use crate::decoder::{
     read_safetensors_metadata, restore_checkpoint, save_checkpoint, Decoder, DecoderOptions,
 };
+use crate::diloco::{model_fingerprint, resolve_token, DilocoWorker};
 use crate::hub::resolve_model;
 use crate::memory_plan::auto_fit;
 
@@ -56,6 +57,15 @@ pub struct TrainArgs {
     pub pack: bool,
     pub dpo: bool,
     pub beta: f64,
+    pub diloco: Option<String>,
+    pub diloco_sync_every: usize,
+    pub diloco_fragments: usize,
+    pub diloco_alpha: f64,
+    pub diloco_quant: String,
+    pub diloco_no_overlap: bool,
+    pub diloco_token: Option<String>,
+    pub shard_index: i64,
+    pub shard_count: usize,
     pub no_graph: bool,
     pub accumulate_steps: usize,
     pub target_tokens_per_step: usize,
@@ -644,6 +654,26 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
     if args.target_tokens_per_step > 0 && args.accumulate_steps != 1 {
         bail!("Use either --target-tokens-per-step or --accumulate-steps, not both.");
     }
+    if args.diloco.is_some() {
+        if args.resume {
+            bail!("--diloco cannot be combined with --resume yet");
+        }
+        if args.diloco_sync_every == 0 {
+            bail!("--diloco-sync-every must be positive");
+        }
+        if args.diloco_fragments == 0 {
+            bail!("--diloco-fragments must be positive");
+        }
+        if !args.diloco_alpha.is_finite() || args.diloco_alpha <= 0.0 || args.diloco_alpha > 1.0 {
+            bail!("--diloco-alpha must lie in (0, 1]");
+        }
+        if !matches!(args.diloco_quant.as_str(), "bf16" | "fp32") {
+            bail!("--diloco-quant must be bf16 or fp32");
+        }
+    }
+    if args.shard_count > 0 && (args.shard_index < 0 || args.shard_index as usize >= args.shard_count) {
+        bail!("--shard-index must satisfy 0 <= shard_index < shard_count");
+    }
     if args.dpo {
         if args.rank == 0 || args.scratch {
             bail!("--dpo requires a pretrained base and a positive --rank");
@@ -1152,6 +1182,61 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
             })
         );
     }
+    let mut diloco_worker: Option<DilocoWorker> = None;
+    let mut shard_index: usize = if args.shard_index >= 0 {
+        args.shard_index as usize
+    } else {
+        0
+    };
+    let mut shard_count: usize = if args.shard_count > 0 {
+        args.shard_count
+    } else {
+        1
+    };
+    if let Some(ref url) = args.diloco {
+        let mut worker = DilocoWorker::new(
+            url,
+            args.diloco_sync_every,
+            args.diloco_fragments,
+            args.diloco_alpha,
+            &args.diloco_quant,
+            !args.diloco_no_overlap,
+            resolve_token(args.diloco_token.as_deref()),
+        )?;
+        let dims_slice = [
+            dims.batch,
+            dims.length,
+            dims.hidden,
+            dims.heads,
+            dims.kv_heads,
+            dims.intermediate,
+            dims.vocab,
+            dims.rank,
+            dims.layers,
+        ];
+        let fingerprint = model_fingerprint(&dims_slice, &targets, alpha);
+        let (auto_shard_index, auto_shard_count) = worker.register(&decoder, &fingerprint)?;
+        if args.shard_count == 0 {
+            shard_count = auto_shard_count;
+            shard_index = if args.shard_index < 0 {
+                auto_shard_index
+            } else {
+                (args.shard_index as usize) % shard_count
+            };
+        }
+        if train_len < shard_count {
+            bail!("Training dataset ({train_len} rows) is smaller than shard_count ({shard_count})");
+        }
+        eprintln!(
+            "[diloco] Connected worker {} to {url}: shard {shard_index}/{shard_count}, fragments={}, sync_every={}, quant={}, overlap={}.",
+            worker.worker_id(),
+            worker.fragments(),
+            args.diloco_sync_every,
+            args.diloco_quant,
+            if !args.diloco_no_overlap { "on" } else { "off" },
+        );
+        diloco_worker = Some(worker);
+    }
     if args.dpo {
         let ref_started = Instant::now();
         let train_refs = compute_dpo_references(&decoder, &dpo_train, args.length)?;
@@ -1192,7 +1277,14 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
                 (0usize, 0.0f64, 0usize, 0.0f64, 0.0f64)
             };
         for epoch_index in (history.len() + 1)..=args.epochs {
-            let order = epoch_order(args.seed, epoch_index, dpo_train.len());
+            let mut order = epoch_order(args.seed, epoch_index, dpo_train.len());
+            if shard_count > 1 {
+                order = order
+                    .into_iter()
+                    .skip(shard_index)
+                    .step_by(shard_count)
+                    .collect();
+            }
             while dpo_pos < order.len() {
                 let end = (dpo_pos + args.accumulate_steps).min(order.len());
                 let slice = &order[dpo_pos..end];
@@ -1210,6 +1302,9 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
                     Some(rate as f32),
                     args.max_grad_norm as f32,
                 )?;
+                if let Some(ref mut worker) = diloco_worker {
+                    worker.after_step(&decoder, decoder.step)?;
+                }
                 let group_size = slice.len();
                 dpo_pairs += group_size;
                 dpo_loss_sum += stats.loss * (group_size as f64);
@@ -1255,6 +1350,10 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
             let train_loss = dpo_loss_sum / (dpo_pairs as f64);
             let train_acc = dpo_acc_sum / (dpo_pairs as f64);
             let train_margin = dpo_margin_sum / (dpo_pairs as f64);
+            let diloco_summary = match diloco_worker.as_mut() {
+                Some(worker) => Some(worker.flush(&decoder, decoder.step)?),
+                None => None,
+            };
             dpo_pos = 0;
             dpo_loss_sum = 0.0;
             dpo_pairs = 0;
@@ -1316,6 +1415,9 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
                 if effective_ckpt > 0 && effective_ckpt < depth {
                     object.insert("checkpoint_layers".into(), json!(effective_ckpt));
                 }
+                if let Some(summary) = diloco_summary {
+                    object.insert("diloco".into(), summary);
+                }
                 if let Some(ref attention) = decoder.attention {
                     object.insert("attention".into(), json!(attention));
                     object.insert("activation_storage".into(), json!(args.activation_storage));
@@ -1365,7 +1467,15 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         });
 
     for epoch_index in (history.len() + 1)..=args.epochs {
-        let order = epoch_order(args.seed, epoch_index, train_len);
+        let mut order = epoch_order(args.seed, epoch_index, train_len);
+        if shard_count > 1 {
+            order = order
+                .into_iter()
+                .skip(shard_index)
+                .step_by(shard_count)
+                .collect();
+        }
+        let epoch_total = order.len();
 
         let mut position = progress.position;
         let mut loss_sum = progress.loss_sum;
@@ -1434,11 +1544,14 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
                 };
                 (step_loss, group.len())
             };
+            if let Some(ref mut worker) = diloco_worker {
+                worker.after_step(&decoder, decoder.step)?;
+            }
             updates_in_epoch += 1;
             labelled += group_supervised;
             loss_sum += (group_supervised as f64) * loss;
-            position = (position + group_count * args.batch).min(train_len);
-            if position < train_len {
+            position = (position + group_count * args.batch).min(epoch_total);
+            if position < epoch_total {
                 let stopping = args.stop_after > 0 && decoder.step == args.stop_after;
                 let periodic =
                     args.checkpoint_every > 0 && decoder.step % args.checkpoint_every == 0;
@@ -1485,6 +1598,10 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         if stopped_early {
             return Ok(());
         }
+        let diloco_summary = match diloco_worker.as_mut() {
+            Some(worker) => Some(worker.flush(&decoder, decoder.step)?),
+            None => None,
+        };
         progress = EpochProgress {
             position: 0,
             loss_sum: 0.0,
@@ -1558,6 +1675,9 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
                     json!(rate_at(args.lr, args.warmup_steps, args.decay_steps, decoder.step)),
                 );
                 object.insert("grad_norm".into(), json!(decoder.last_grad_norm));
+            }
+            if let Some(summary) = diloco_summary {
+                object.insert("diloco".into(), summary);
             }
             if let Some(ref attention) = decoder.attention {
                 object.insert("attention".into(), json!(attention));

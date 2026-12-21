@@ -18,6 +18,7 @@ if __package__:
     from .decoder import (ACTIVATION_STORAGE, BACKENDS, DEFAULT_LORA_TARGETS, Decoder, attention_budget,
                          read_config, resolve_lora_alpha, resolve_lora_targets, shape,
                          validate_gate, validate_storage)
+    from .diloco import DilocoWorker, model_fingerprint, resolve_token
     from .hub import resolve_model
     from .memory_plan import auto_fit
     from .weight_source import WeightSource, fingerprints
@@ -26,6 +27,7 @@ else:
     from decoder import (ACTIVATION_STORAGE, BACKENDS, DEFAULT_LORA_TARGETS, Decoder, attention_budget,
                          read_config, resolve_lora_alpha, resolve_lora_targets, shape,
                          validate_gate, validate_storage)
+    from diloco import DilocoWorker, model_fingerprint, resolve_token
     from hub import resolve_model
     from memory_plan import auto_fit
     from weight_source import WeightSource, fingerprints
@@ -147,7 +149,7 @@ def evaluate_dpo(engine, pairs, ref_logprobs, length, beta):
     return loss_sum / total, acc_sum / total, margin_sum / total
 
 
-def train_dpo_epoch(engine, pairs, ref_logprobs, order, args, progress, save):
+def train_dpo_epoch(engine, pairs, ref_logprobs, order, args, progress, save, worker=None):
     position = progress["position"]
     loss_sum = progress["loss_sum"]
     seen_pairs = progress["pairs"]
@@ -161,6 +163,8 @@ def train_dpo_epoch(engine, pairs, ref_logprobs, order, args, progress, save):
         stats = engine.update_dpo_group(
             group_pairs, group_refs, beta=args.beta, lr=rate, max_grad_norm=args.max_grad_norm,
         )
+        if worker is not None:
+            worker.after_step(engine, engine.step)
         group_size = len(indices)
         seen_pairs += group_size
         loss_sum += stats["loss"] * group_size
@@ -293,7 +297,7 @@ def rate_at(args, step):
     return args.lr
 
 
-def train_epoch(engine, rows, order, args, progress, save):
+def train_epoch(engine, rows, order, args, progress, save, worker=None):
     position = progress["position"]
     loss_sum = progress["loss_sum"]
     labelled = progress["labelled"]
@@ -324,6 +328,8 @@ def train_epoch(engine, rows, order, args, progress, save):
                 loss = engine.run(*group[0])
         else:
             loss = engine.update(group, lr=rate, max_grad_norm=args.max_grad_norm)
+        if worker is not None:
+            worker.after_step(engine, engine.step)
         updates_in_epoch += 1
         labelled += count
         loss_sum += count * loss
@@ -369,6 +375,19 @@ def fit(a):
         raise ValueError("Use positive accumulation and nonnegative finite optimizer controls")
     if a.target_tokens_per_step > 0 and a.accumulate_steps != 1:
         raise ValueError("Use either --target-tokens-per-step or --accumulate-steps, not both.")
+    if a.diloco:
+        if a.resume:
+            raise ValueError("--diloco cannot be combined with --resume yet")
+        if a.diloco_sync_every < 1:
+            raise ValueError("--diloco-sync-every must be positive")
+        if a.diloco_fragments < 1:
+            raise ValueError("--diloco-fragments must be positive")
+        if not (math.isfinite(a.diloco_alpha) and 0.0 < a.diloco_alpha <= 1.0):
+            raise ValueError("--diloco-alpha must lie in (0, 1]")
+    if a.shard_count < 0:
+        raise ValueError("--shard-count must be nonnegative")
+    if a.shard_count > 0 and not 0 <= a.shard_index < a.shard_count:
+        raise ValueError("--shard-index must satisfy 0 <= shard_index < shard_count")
     if a.dpo:
         if a.rank <= 0 or a.scratch:
             raise ValueError("--dpo requires a pretrained base and a positive --rank")
@@ -643,55 +662,148 @@ def fit(a):
             started = perf_counter()
             plans = engine.tune()
             print(json.dumps(dict(selected_plans=plans, tuning_seconds=perf_counter()-started, profile=engine.profile)), flush=True)
-        if a.dpo:
-            ref_started = perf_counter()
-            train_refs = compute_dpo_references(engine, train, a.length)
-            valid_refs = compute_dpo_references(engine, valid, a.length)
+        diloco_worker = None
+        shard_index = a.shard_index if a.shard_index >= 0 else 0
+        shard_count = a.shard_count if a.shard_count > 0 else 1
+        if a.diloco:
+            diloco_worker = DilocoWorker(
+                url=a.diloco,
+                sync_every=a.diloco_sync_every,
+                fragments=a.diloco_fragments,
+                alpha=a.diloco_alpha,
+                quant=a.diloco_quant,
+                overlap=not a.diloco_no_overlap,
+                token=resolve_token(a.diloco_token),
+            )
+            fingerprint = model_fingerprint(dims, targets, alpha)
+            auto_shard_index, auto_shard_count = diloco_worker.register(engine, fingerprint)
+            if a.shard_count == 0:
+                shard_count = auto_shard_count
+                shard_index = auto_shard_index if a.shard_index < 0 else a.shard_index % shard_count
+            if len(train) < shard_count:
+                diloco_worker.close()
+                raise ValueError(f"Training dataset ({len(train)} rows) is smaller than shard_count ({shard_count})")
             print(
-                f"[dpo] Computed reference log-probs for {len(train)} train / {len(valid)} valid pairs "
-                f"in {perf_counter()-ref_started:.2f}s (0 extra base VRAM).",
+                f"[diloco] Connected worker {diloco_worker.worker_id} to {diloco_worker.url}: "
+                f"shard {shard_index}/{shard_count}, fragments={diloco_worker.fragments}, "
+                f"sync_every={a.diloco_sync_every}, quant={a.diloco_quant}, "
+                f"overlap={'on' if diloco_worker.overlap else 'off'}.",
                 file=sys.stderr,
                 flush=True,
             )
-            init_loss, init_acc, init_margin = evaluate_dpo(engine, valid, valid_refs, a.length, a.beta)
-            print(json.dumps(dict(step=step, trainable=engine.count, initial_valid_loss=init_loss,
-                                  initial_valid_reward_acc=init_acc, initial_valid_margin=init_margin)), flush=True)
+        try:
+            if a.dpo:
+                ref_started = perf_counter()
+                train_refs = compute_dpo_references(engine, train, a.length)
+                valid_refs = compute_dpo_references(engine, valid, a.length)
+                print(
+                    f"[dpo] Computed reference log-probs for {len(train)} train / {len(valid)} valid pairs "
+                    f"in {perf_counter()-ref_started:.2f}s (0 extra base VRAM).",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                init_loss, init_acc, init_margin = evaluate_dpo(engine, valid, valid_refs, a.length, a.beta)
+                print(json.dumps(dict(step=step, trainable=engine.count, initial_valid_loss=init_loss,
+                                      initial_valid_reward_acc=init_acc, initial_valid_margin=init_margin)), flush=True)
+                best = min((r["valid_loss"] for r in history), default=math.inf)
+                for i in range(len(history) + 1, a.epochs + 1):
+                    order = epoch_order(a.seed, i, len(train))
+                    if shard_count > 1:
+                        order = order[shard_index::shard_count]
+                    result = train_dpo_epoch(
+                        engine, train, train_refs, order, a, progress,
+                        lambda current: checkpoint(path, engine, signature, history, current),
+                        worker=diloco_worker,
+                    )
+                    if result is None:
+                        return
+                    train_loss, train_acc, train_margin = result
+                    diloco_summary = diloco_worker.flush(engine, engine.step) if diloco_worker is not None else None
+                    progress = fresh
+                    valid_loss, valid_acc, valid_margin = evaluate_dpo(engine, valid, valid_refs, a.length, a.beta)
+                    if valid_loss < best:
+                        engine.export(a.output / "best", cfg, a.base_id or a.base.name)
+                        best = valid_loss
+                    row = dict(
+                        epoch=i, step=engine.step, dpo=True, beta=a.beta,
+                        train_loss=train_loss, train_reward_acc=train_acc, train_margin=train_margin,
+                        valid_loss=valid_loss, valid_reward_acc=valid_acc, valid_margin=valid_margin,
+                        best_loss=best,
+                    )
+                    if "accumulate_steps" in sig:
+                        row.update(lr=rate_at(a, engine.step), grad_norm=engine.last_grad_norm,
+                                   accumulate_steps=a.accumulate_steps)
+                    if a.nf4:
+                        row.update(nf4=True, nf4_count=engine.nf4_count, host_embeddings=a.host_embeddings,
+                                   stream_embeddings=a.stream_embeddings, host_layers=a.host_layers,
+                                   async_checkpoints=a.async_checkpoints)
+                    if a.bf16 or a.flash:
+                        row.update(bf16=a.bf16, flash=a.flash, tune=a.tune)
+                    if custom_targets:
+                        row["lora_targets"] = list(targets)
+                    if custom_alpha:
+                        row["lora_alpha"] = int(alpha) if alpha.is_integer() else alpha
+                    if 0 < effective_ckpt < depth:
+                        row["checkpoint_layers"] = effective_ckpt
+                    if diloco_summary is not None:
+                        row["diloco"] = diloco_summary
+                    if engine.attention:
+                        row.update(attention=engine.attention, activation_storage=a.activation_storage,
+                                   buffer_bytes=engine.buffer_bytes, profile=engine.profile)
+                    history.append(row)
+                    checkpoint(path, engine, signature, history)
+                    metrics_temp = a.output / "metrics.tmp"
+                    metrics_temp.write_text(json.dumps(history, indent=2), encoding="utf8")
+                    metrics_temp.replace(a.output / "metrics.json")
+                    print(json.dumps(row), flush=True)
+                    if engine.step == a.stop_after:
+                        return
+                return
+            before = epoch(engine, valid, range(len(valid)), False, packed=a.pack)
+            print(json.dumps(dict(step=step, trainable=engine.count, initial_valid_loss=before)), flush=True)
             best = min((r["valid_loss"] for r in history), default=math.inf)
             for i in range(len(history) + 1, a.epochs + 1):
                 order = epoch_order(a.seed, i, len(train))
-                result = train_dpo_epoch(
-                    engine, train, train_refs, order, a, progress,
-                    lambda current: checkpoint(path, engine, signature, history, current),
-                )
-                if result is None:
+                if shard_count > 1:
+                    order = order[shard_index::shard_count]
+                loss = train_epoch(engine, train, order, a, progress,
+                                   lambda current: checkpoint(path, engine, signature, history, current),
+                                   worker=diloco_worker)
+                if loss is None:
                     return
-                train_loss, train_acc, train_margin = result
+                diloco_summary = diloco_worker.flush(engine, engine.step) if diloco_worker is not None else None
                 progress = fresh
-                valid_loss, valid_acc, valid_margin = evaluate_dpo(engine, valid, valid_refs, a.length, a.beta)
+                valid_loss = epoch(engine, valid, range(len(valid)), False, packed=a.pack)
                 if valid_loss < best:
                     engine.export(a.output / "best", cfg, a.base_id or a.base.name)
+                    if not a.rank:
+                        shutil.copyfile(a.base / "tokenizer.json", a.output / "best/tokenizer.json")
                     best = valid_loss
-                row = dict(
-                    epoch=i, step=engine.step, dpo=True, beta=a.beta,
-                    train_loss=train_loss, train_reward_acc=train_acc, train_margin=train_margin,
-                    valid_loss=valid_loss, valid_reward_acc=valid_acc, valid_margin=valid_margin,
-                    best_loss=best,
-                )
+                row = dict(epoch=i, step=engine.step, train_loss=loss, valid_loss=valid_loss, best_loss=best)
                 if "accumulate_steps" in sig:
                     row.update(lr=rate_at(a, engine.step), grad_norm=engine.last_grad_norm,
                                accumulate_steps=a.accumulate_steps)
                 if a.nf4:
-                    row.update(nf4=True, nf4_count=engine.nf4_count, host_embeddings=a.host_embeddings,
-                               stream_embeddings=a.stream_embeddings, host_layers=a.host_layers,
-                               async_checkpoints=a.async_checkpoints)
+                    row.update(nf4=True, nf4_count=engine.nf4_count, host_embeddings=a.host_embeddings, stream_embeddings=a.stream_embeddings,
+                               host_layers=a.host_layers, async_checkpoints=a.async_checkpoints)
+                    if a.experimental_gate:
+                        row["experimental_gate"] = a.experimental_gate
                 if a.bf16 or a.flash:
                     row.update(bf16=a.bf16, flash=a.flash, tune=a.tune)
                 if custom_targets:
                     row["lora_targets"] = list(targets)
                 if custom_alpha:
                     row["lora_alpha"] = int(alpha) if alpha.is_integer() else alpha
+                if a.pack:
+                    row["pack"] = True
                 if 0 < effective_ckpt < depth:
                     row["checkpoint_layers"] = effective_ckpt
+                if a.target_tokens_per_step > 0:
+                    row["target_tokens_per_step"] = a.target_tokens_per_step
+                    row["lr"] = rate_at(a, engine.step)
+                    row["grad_norm"] = engine.last_grad_norm
+                if diloco_summary is not None:
+                    row["diloco"] = diloco_summary
                 if engine.attention:
                     row.update(attention=engine.attention, activation_storage=a.activation_storage,
                                buffer_bytes=engine.buffer_bytes, profile=engine.profile)
@@ -703,57 +815,9 @@ def fit(a):
                 print(json.dumps(row), flush=True)
                 if engine.step == a.stop_after:
                     return
-            return
-        before = epoch(engine, valid, range(len(valid)), False, packed=a.pack)
-        print(json.dumps(dict(step=step, trainable=engine.count, initial_valid_loss=before)), flush=True)
-        best = min((r["valid_loss"] for r in history), default=math.inf)
-        for i in range(len(history) + 1, a.epochs + 1):
-            order = epoch_order(a.seed, i, len(train))
-            loss = train_epoch(engine, train, order, a, progress,
-                               lambda current: checkpoint(path, engine, signature, history, current))
-            if loss is None:
-                return
-            progress = fresh
-            val = epoch(engine, valid, range(len(valid)), False, packed=a.pack)
-            if val < best:
-                engine.export(a.output / "best", cfg, a.base_id or a.base.name)
-                if not a.rank:
-                    shutil.copyfile(a.base / "tokenizer.json", a.output / "best/tokenizer.json")
-                best = val
-            row = dict(epoch=i, step=engine.step, train_loss=loss, valid_loss=val, best_loss=best)
-            if "accumulate_steps" in sig:
-                row.update(lr=rate_at(a, engine.step), grad_norm=engine.last_grad_norm,
-                           accumulate_steps=a.accumulate_steps)
-            if a.nf4:
-                row.update(nf4=True, nf4_count=engine.nf4_count, host_embeddings=a.host_embeddings, stream_embeddings=a.stream_embeddings,
-                           host_layers=a.host_layers, async_checkpoints=a.async_checkpoints)
-                if a.experimental_gate:
-                    row["experimental_gate"] = a.experimental_gate
-            if a.bf16 or a.flash:
-                row.update(bf16=a.bf16, flash=a.flash, tune=a.tune)
-            if custom_targets:
-                row["lora_targets"] = list(targets)
-            if custom_alpha:
-                row["lora_alpha"] = int(alpha) if alpha.is_integer() else alpha
-            if a.pack:
-                row["pack"] = True
-            if 0 < effective_ckpt < depth:
-                row["checkpoint_layers"] = effective_ckpt
-            if a.target_tokens_per_step > 0:
-                row["target_tokens_per_step"] = a.target_tokens_per_step
-                row["lr"] = rate_at(a, engine.step)
-                row["grad_norm"] = engine.last_grad_norm
-            if engine.attention:
-                row.update(attention=engine.attention, activation_storage=a.activation_storage,
-                           buffer_bytes=engine.buffer_bytes, profile=engine.profile)
-            history.append(row)
-            checkpoint(path, engine, signature, history)
-            tmp = a.output / "metrics.tmp"
-            tmp.write_text(json.dumps(history, indent=2), encoding="utf8")
-            tmp.replace(a.output / "metrics.json")
-            print(json.dumps(row), flush=True)
-            if engine.step == a.stop_after:
-                return
+        finally:
+            if diloco_worker is not None:
+                diloco_worker.close()
 
 
 def parser():
@@ -805,6 +869,22 @@ def parser():
                    help="Train LoRA with DPO on prompt/chosen/rejected JSONL using one base model")
     p.add_argument("--beta", type=float, default=0.1,
                    help="DPO KL penalty coefficient (default 0.1)")
+    p.add_argument("--diloco", help="Streaming DiLoCo coordinator URL (e.g. http://100.76.186.78:7842)")
+    p.add_argument("--diloco-sync-every", type=int, default=50,
+                   help="Full LoRA synchronization cycle length in local optimizer steps")
+    p.add_argument("--diloco-fragments", type=int, default=4,
+                   help="Number of staggered fragments per Streaming DiLoCo cycle")
+    p.add_argument("--diloco-alpha", type=float, default=0.5,
+                   help="Blend weight when applying overlapped global fragment updates")
+    p.add_argument("--diloco-quant", choices=("bf16", "fp32"), default="bf16",
+                   help="Wire precision for Streaming DiLoCo fragment transfers")
+    p.add_argument("--diloco-no-overlap", action="store_true",
+                   help="Block training step until fragment sync finishes (for benchmarking)")
+    p.add_argument("--diloco-token", help="Optional auth token for coordinator (or set SWAGE_DILOCO_TOKEN)")
+    p.add_argument("--shard-index", type=int, default=-1,
+                   help="Explicit worker shard index (default: auto-assigned by coordinator)")
+    p.add_argument("--shard-count", type=int, default=0,
+                   help="Explicit total shard count (default: auto-assigned by coordinator)")
     p.add_argument("--no-graph", action="store_true")
     p.add_argument("--accumulate-steps", type=int, default=1, help="Microbatches per optimizer update")
     p.add_argument("--target-tokens-per-step", type=int, default=0,

@@ -2312,4 +2312,21 @@ API const char* lm_dpo_group(void* handle,const int* chosen_data,const int* reje
             chosen_data,rejected_data,ref_chosen,ref_rejected,count,beta,rate,clip,out_metrics,out_norm);
     });
 }
+API const char* lm_trainable_slice(void* handle,int offset,float* data,int count,int read) {
+    return guarded([&] {
+        auto& e=*static_cast<Decoder*>(handle);
+        require(data && offset>=0 && count>0 && offset<=e.train_count-count,
+                "Invalid trainable slice");
+        if (!read) {
+            for (int i=0; i<count; ++i)
+                require(std::isfinite(data[i]),"Nonfinite trainable weight");
+        }
+        check(cudaMemcpyAsync(read ? data : e.trainable.p+offset,
+                              read ? e.trainable.p+offset : data,
+                              size_t(count)*sizeof(float),
+                              read ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice,
+                              e.stream));
+        check(cudaStreamSynchronize(e.stream));
+    });
+}
 API void lm_close(void* handle) { delete static_cast<Decoder*>(handle); }

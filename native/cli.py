@@ -8,6 +8,7 @@ import sys
 import numpy as np
 
 from .decoder import Decoder, _lib, _check
+from .diloco import serve_coordinator
 from .generate import generate_text
 from .hub import download_model, fetch_config
 from .memory_plan import auto_fit, plan
@@ -50,6 +51,15 @@ def main():
     download.add_argument("--cache-dir", type=Path, help="Override the model cache directory")
     download.add_argument("--output", type=Path, help="Download directly into this directory")
     commands.add_parser("train", help="Train a local decoder or HuggingFace repo ID. See swage-cuda train --help")
+    coord = commands.add_parser("coordinator", help="Run a Streaming DiLoCo coordinator over LAN or Tailscale")
+    coord.add_argument("--bind", default="127.0.0.1:7842", help="host:port address to listen on")
+    coord.add_argument("--workers", type=int, default=1, help="Expected worker count for auto data sharding")
+    coord.add_argument("--fragments", type=int, default=4, help="Number of LoRA fragments for staggered streaming sync")
+    coord.add_argument("--outer-lr", type=float, default=0.7, help="Outer Nesterov learning rate")
+    coord.add_argument("--outer-momentum", type=float, default=0.9, help="Outer Nesterov momentum coefficient")
+    coord.add_argument("--quorum", type=int, default=1, help="Workers aggregated per fragment round (1 = fully async)")
+    coord.add_argument("--staleness-decay", type=float, default=0.0, help="Staleness weight decay factor")
+    coord.add_argument("--token", help="Optional shared auth token (or set SWAGE_DILOCO_TOKEN)")
     gen = commands.add_parser("generate", help="Generate text from a base model or LoRA adapter without PyTorch")
     gen.add_argument("base", help="Local model directory or HuggingFace repo ID")
     gen.add_argument("prompt", help="Input prompt text")
@@ -102,6 +112,18 @@ def main():
         action = options.pop("action")
         if action == "doctor":
             report = doctor()
+        elif action == "coordinator":
+            serve_coordinator(
+                bind=options["bind"],
+                expected_workers=options["workers"],
+                fragments=options["fragments"],
+                outer_lr=options["outer_lr"],
+                outer_momentum=options["outer_momentum"],
+                quorum=options["quorum"],
+                staleness_decay=options["staleness_decay"],
+                token=options["token"],
+            )
+            return 0
         elif action == "download":
             result = download_model(**options)
             report = dict(ok=True, **result)

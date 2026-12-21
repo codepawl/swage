@@ -228,6 +228,8 @@ pub type FnLmGroupV1 = unsafe extern "C" fn(
 ) -> *const c_char;
 pub type FnLmLogitsAt =
     unsafe extern "C" fn(*mut c_void, *const i32, i32, *mut f32) -> *const c_char;
+pub type FnLmTrainableSlice =
+    unsafe extern "C" fn(*mut c_void, i32, *mut f32, i32, i32) -> *const c_char;
 pub type FnLmPrefill =
     unsafe extern "C" fn(*mut c_void, *const i32, i32, *mut f32) -> *const c_char;
 pub type FnLmDecodeStep =
@@ -544,6 +546,7 @@ pub struct NativeLib {
     pub lm_decode_step: Option<FnLmDecodeStep>,
     pub lm_logprob: Option<FnLmLogprob>,
     pub lm_dpo_group: Option<FnLmDpoGroup>,
+    pub lm_trainable_slice: Option<FnLmTrainableSlice>,
     pub lm_close: FnLmClose,
 }
 
@@ -606,6 +609,7 @@ impl NativeLib {
                 lm_decode_step: load_opt!(library, "lm_decode_step", FnLmDecodeStep),
                 lm_logprob: load_opt!(library, "lm_logprob", FnLmLogprob),
                 lm_dpo_group: load_opt!(library, "lm_dpo_group", FnLmDpoGroup),
+                lm_trainable_slice: load_opt!(library, "lm_trainable_slice", FnLmTrainableSlice),
                 lm_close: load_req!(library, "lm_close", FnLmClose),
                 path,
                 _library: library,

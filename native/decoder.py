@@ -310,6 +310,9 @@ def _lib():
             i, f, f, f, ct.POINTER(ct.c_double), ct.POINTER(f),
         ]
         lib.lm_dpo_group.restype = ct.c_char_p
+    if hasattr(lib, "lm_trainable_slice"):
+        lib.lm_trainable_slice.argtypes = [p, i, p, i, i]
+        lib.lm_trainable_slice.restype = ct.c_char_p
     lib.lm_tune_v2.argtypes = [p, p, i, ct.POINTER(i), ct.POINTER(i), ct.POINTER(i)]
     for fn in (lib.lm_identity, lib.lm_tune_v2, lib.lm_check_base, lib.lm_scores):
         fn.restype = ct.c_char_p
@@ -842,6 +845,31 @@ class Decoder:
             accuracy=float(metrics[4]),
             grad_norm=self.last_grad_norm,
         )
+
+    def read_trainable_slice(self, offset=0, count=None):
+        """Copy a contiguous FP32 slice of the flat trainable vector from GPU to host."""
+        if not hasattr(self._lib, "lm_trainable_slice"):
+            raise RuntimeError("Rebuild the native library for Streaming DiLoCo trainable slices")
+        if count is None:
+            count = self.count - offset
+        if type(offset) is not int or type(count) is not int or offset < 0 or count <= 0 or offset + count > self.count:
+            raise ValueError("Invalid trainable slice bounds")
+        output = np.empty(count, dtype=np.float32)
+        _check(self._lib.lm_trainable_slice(self._handle(), offset, output.ctypes.data, count, 1))
+        if not np.isfinite(output).all():
+            raise FloatingPointError("Nonfinite trainable weight slice")
+        return output
+
+    def write_trainable_slice(self, values, offset=0):
+        """Write a contiguous finite FP32 slice into the flat trainable vector on GPU."""
+        if not hasattr(self._lib, "lm_trainable_slice"):
+            raise RuntimeError("Rebuild the native library for Streaming DiLoCo trainable slices")
+        array = np.ascontiguousarray(values, dtype=np.float32)
+        if array.ndim != 1 or array.size == 0 or type(offset) is not int or offset < 0 or offset + array.size > self.count:
+            raise ValueError("Invalid trainable slice shape or bounds")
+        if not np.isfinite(array).all():
+            raise ValueError("Nonfinite trainable weight slice")
+        _check(self._lib.lm_trainable_slice(self._handle(), offset, array.ctypes.data, int(array.size), 0))
 
     def logits_at(self, tokens, position):
         """Run one forward pass and return FP32 logits for a single position."""
