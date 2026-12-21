@@ -95,7 +95,8 @@ __global__ void rms_head(const In* x, const float* w, Out* y, float* dx,
     if (head_idx >= count) return;
     const int lane = threadIdx.x & 31;
     const int row = head_idx * d;
-    float s = 0.f, dot = 0.f;
+    float s = 0.f;
+    [[maybe_unused]] float dot = 0.f;
     for (int j = lane; j < d; j += 32) {
         float a = float(x[row + j]);
         s += a * a;
@@ -1548,8 +1549,14 @@ struct Decoder {
         auto w = param.tensor;
         if (w.codes) {
             if (m == 1 && (in_dim % 64) == 0) {
-                nf4::gemv<<<(out_dim + 15) / 16, 128, 0, stream>>>(
-                    reinterpret_cast<const unsigned*>(w.codes), w.absmax, in, out, out_dim, in_dim);
+                const unsigned* packed_codes = reinterpret_cast<const unsigned*>(w.codes);
+                if (out_dim > 1024) {
+                    nf4::gemv<8, true><<<(out_dim + 31) / 32, 128, 0, stream>>>(
+                        packed_codes, w.absmax, in, out, out_dim, in_dim);
+                } else {
+                    nf4::gemv<4, false><<<(out_dim + 15) / 16, 128, 0, stream>>>(
+                        packed_codes, w.absmax, in, out, out_dim, in_dim);
+                }
                 return;
             }
             BF* weights = materialize(w, out_dim * in_dim);
