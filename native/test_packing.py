@@ -257,6 +257,64 @@ class PackingGpuTests(unittest.TestCase):
             self.assertTrue(metrics[0]["pack"])
             self.assertEqual(metrics[0]["step"], 2)
 
+    def test_target_tokens_per_step_resume_and_validation(self):
+        with tempfile.TemporaryDirectory(prefix="swage-token-budget-") as temp_name:
+            root = Path(temp_name)
+            base_dir = root / "base"
+            base_dir.mkdir()
+            vocab = {"<eos>": 0}
+            for index in range(1, 64):
+                vocab[f"t{index}"] = index
+            tokenizer = Tokenizer(models.WordLevel(vocab=vocab, unk_token="t1"))
+            tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
+            tokenizer.decoder = decoders.Sequence([])
+            tokenizer.save(str(base_dir / "tokenizer.json"))
+            with Decoder(BASE_CONFIG_64, 1, 32, seed=9) as model:
+                model.export(base_dir, BASE_CONFIG_64, "tiny-budget")
+            train_path = root / "train.jsonl"
+            valid_path = root / "valid.jsonl"
+            train_lines = [
+                json.dumps({"text": "t2 t3 t4 t5 t6 t7"}),
+                json.dumps({"text": "t8 t9 t10 t11 t12 t13"}),
+                json.dumps({"text": "t14 t15 t16 t17 t18 t19"}),
+                json.dumps({"text": "t20 t21 t22 t23 t24 t25"}),
+            ]
+            train_path.write_text("\n".join(train_lines), encoding="utf8")
+            valid_path.write_text(json.dumps({"text": "t2 t3 t4 t5"}), encoding="utf8")
+
+            # Mutual exclusion with --accumulate-steps != 1
+            with self.assertRaises(ValueError):
+                fit(parser().parse_args([
+                    str(base_dir), str(train_path), str(valid_path), str(root / "bad"),
+                    "--rank", "4", "--accumulate-steps", "2", "--target-tokens-per-step", "10",
+                ]))
+
+            # Actionable oversized prompt/completion hint naming exact token length
+            oversized = root / "oversized.jsonl"
+            oversized.write_text(json.dumps({"prompt": "t2 t3 t4 t5", "completion": "t6 t7 t8 t9"}), encoding="utf8")
+            with self.assertRaises(ValueError) as ctx:
+                fit(parser().parse_args([
+                    str(base_dir), str(oversized), str(valid_path), str(root / "bad_len"),
+                    "--rank", "4", "--length", "6",
+                ]))
+            self.assertIn("--length 8", str(ctx.exception))
+
+            # Unpacked dynamic token budget with mid-epoch pause/resume
+            out_dir = root / "budget_run"
+            args = [
+                str(base_dir), str(train_path), str(valid_path), str(out_dir),
+                "--rank", "4", "--alpha", "8", "--targets", "all", "--nf4",
+                "--backend", "native", "--length", "16", "--batch", "1",
+                "--target-tokens-per-step", "12", "--epochs", "1", "--lr", "0.001", "--no-kernel-cache",
+            ]
+            with redirect_stdout(io.StringIO()):
+                fit(parser().parse_args(args + ["--checkpoint-every", "1", "--stop-after", "1"]))
+            with redirect_stdout(io.StringIO()):
+                fit(parser().parse_args(args + ["--resume"]))
+            metrics = json.loads((out_dir / "metrics.json").read_text(encoding="utf8"))
+            self.assertEqual(metrics[0]["target_tokens_per_step"], 12)
+            self.assertEqual(metrics[0]["step"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

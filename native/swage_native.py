@@ -17,9 +17,27 @@ def _library():
     directory = Path(__file__).resolve().parent
     path = directory if __package__ == "swage_cuda" else directory.parent / "build" / "native"
     if sys.platform == "win32":
-        cuda = Path(os.environ["CUDA_PATH"]) / "bin"
-        with os.add_dll_directory(str(cuda / "x64" if (cuda / "x64").exists() else cuda)):
-            lib = ct.CDLL(str(path / "swage_native.dll"))
+        library_file = path / "swage_native.dll"
+        if not library_file.is_file():
+            raise OSError(
+                f"Native CUDA library not found at {library_file}. "
+                "Place swage_native.dll beside the package or rebuild with native/build.ps1."
+            )
+        cuda_root = os.environ.get("CUDA_PATH")
+        if not cuda_root:
+            raise OSError(
+                "CUDA_PATH is not set. Install the NVIDIA CUDA Toolkit (or set CUDA_PATH) "
+                "and confirm your GPU driver is up to date."
+            )
+        cuda = Path(cuda_root) / "bin"
+        try:
+            with os.add_dll_directory(str(cuda / "x64" if (cuda / "x64").exists() else cuda)):
+                lib = ct.CDLL(str(library_file))
+        except OSError as error:
+            raise OSError(
+                f"Failed to load {library_file}: {error}. "
+                "Verify CUDA_PATH points to a matching CUDA Toolkit and rebuild with native/build.ps1 if needed."
+            ) from error
     else:
         library_path = path / "libswage_native.so"
         try:

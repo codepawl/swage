@@ -160,6 +160,8 @@ struct TrainCmd {
     no_graph: bool,
     #[arg(long, default_value_t = 1)]
     accumulate_steps: usize,
+    #[arg(long, default_value_t = 0)]
+    target_tokens_per_step: usize,
     #[arg(long, default_value_t = 0.0)]
     max_grad_norm: f32,
     #[arg(long, default_value_t = 0)]
@@ -400,6 +402,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 pack: cmd.pack,
                 no_graph: cmd.no_graph,
                 accumulate_steps: cmd.accumulate_steps,
+                target_tokens_per_step: cmd.target_tokens_per_step,
                 max_grad_norm: cmd.max_grad_norm,
                 warmup_steps: cmd.warmup_steps,
                 decay_steps: cmd.decay_steps,

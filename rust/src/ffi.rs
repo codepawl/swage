@@ -268,7 +268,12 @@ fn load_platform_library(path: &Path) -> Result<Library> {
     unsafe {
         libloading::os::windows::Library::load_with_flags(path, flags)
             .map(Library::from)
-            .with_context(|| format!("Failed to load {}", path.display()))
+            .with_context(|| {
+                format!(
+                    "Failed to load {}. Place {LIB_FILENAME} beside swage.exe, verify CUDA_PATH points to a matching CUDA Toolkit, and confirm your NVIDIA driver is installed.",
+                    path.display()
+                )
+            })
     }
 }
 
@@ -361,7 +366,7 @@ pub fn discover_library(explicit: Option<&Path>) -> Result<PathBuf> {
         }
     }
     bail!(
-        "Could not locate {LIB_FILENAME}. Pass --lib or set SWAGE_NATIVE_LIB. Checked {} locations.",
+        "Could not locate {LIB_FILENAME}. Place {LIB_FILENAME} next to the swage executable, pass --lib <path>, set SWAGE_NATIVE_LIB, or build with native/build.ps1 (Windows) / native/build.sh (Linux). Checked {} locations.",
         searched.len()
     );
 }

@@ -90,8 +90,17 @@ def generate_text(base, prompt, *, adapter=None, revision=None, cache_dir=None,
         raise ValueError("Prompt tokenized to zero tokens")
     max_position = config["max_position_embeddings"]
     total_length = length if length is not None else min(max_position, max(len(prompt_ids) + max_new_tokens, 32))
+    if len(prompt_ids) >= max_position:
+        raise ValueError(
+            f"Prompt length {len(prompt_ids)} exceeds model max_position_embeddings ({max_position}). "
+            "Shorten the prompt."
+        )
     if len(prompt_ids) >= total_length:
-        raise ValueError(f"Prompt length {len(prompt_ids)} must be less than context length {total_length}")
+        suggested = min(max_position, len(prompt_ids) + max_new_tokens)
+        raise ValueError(
+            f"Prompt length {len(prompt_ids)} must be less than context length {total_length}. "
+            f"Pass --length {suggested} or shorten the prompt."
+        )
     if adapter is not None:
         adapter_weights, rank, alpha, targets = load_adapter_metadata(adapter)
     else:

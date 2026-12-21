@@ -47,8 +47,14 @@ def records(path, tokenizer, eos, length):
             elif set(row) == {"prompt", "completion"} and all(isinstance(s, str) for s in row.values()):
                 prompt, answer = [tokenizer.encode(row[k], add_special_tokens=False).ids
                                   for k in ("prompt", "completion")]
-                if not prompt or not answer or len(prompt) + len(answer) > length:
-                    raise ValueError(f"Empty or oversized pair at line {line}. Check --length.")
+                if not prompt or not answer:
+                    raise ValueError(f"Empty prompt or completion at line {line}.")
+                pair_length = len(prompt) + len(answer)
+                if pair_length > length:
+                    raise ValueError(
+                        f"Oversized prompt/completion pair at line {line} ({pair_length} tokens > --length {length}). "
+                        f"Pass --length {pair_length} or larger."
+                    )
                 ids, start = prompt + answer, len(prompt) - 1
             else:
                 raise ValueError(f"Expected text or prompt and completion at {path.name}:{line}")
@@ -163,11 +169,26 @@ def train_epoch(engine, rows, order, args, progress, save):
     position = progress["position"]
     loss_sum = progress["loss_sum"]
     labelled = progress["labelled"]
+    updates_in_epoch = progress.get("updates_in_epoch", 0)
     iterator = batches(rows, args.batch, args.length, order[position:], packed=args.pack)
-    while group := list(islice(iterator, args.accumulate_steps)):
-        count = sum(int(np.count_nonzero(item[1] != -100)) for item in group)
+    while True:
+        if args.target_tokens_per_step > 0:
+            group = []
+            count = 0
+            for item in iterator:
+                group.append(item)
+                count += int(np.count_nonzero(item[1] != -100))
+                if count >= args.target_tokens_per_step:
+                    break
+            if not group:
+                break
+        else:
+            group = list(islice(iterator, args.accumulate_steps))
+            if not group:
+                break
+            count = sum(int(np.count_nonzero(item[1] != -100)) for item in group)
         rate = rate_at(args, engine.step + 1)
-        if args.accumulate_steps == 1 and not args.max_grad_norm and rate == args.lr:
+        if args.target_tokens_per_step == 0 and args.accumulate_steps == 1 and not args.max_grad_norm and rate == args.lr:
             if args.pack:
                 inputs, labels, positions, documents = group[0]
                 loss = engine.run(inputs, labels, positions=positions, documents=documents)
@@ -175,13 +196,17 @@ def train_epoch(engine, rows, order, args, progress, save):
                 loss = engine.run(*group[0])
         else:
             loss = engine.update(group, lr=rate, max_grad_norm=args.max_grad_norm)
+        updates_in_epoch += 1
         labelled += count
         loss_sum += count * loss
         position = min(len(rows), position + len(group)*args.batch)
         if position < len(rows):
             stopping = engine.step == args.stop_after
             if stopping or (args.checkpoint_every and engine.step % args.checkpoint_every == 0):
-                save(dict(position=position, loss_sum=loss_sum, labelled=labelled))
+                save_state = dict(position=position, loss_sum=loss_sum, labelled=labelled)
+                if args.target_tokens_per_step > 0:
+                    save_state["updates_in_epoch"] = updates_in_epoch
+                save(save_state)
                 print(json.dumps(dict(step=engine.step, epoch_rows=position, labelled_tokens=labelled,
                                       lr=rate, grad_norm=engine.last_grad_norm, stopped=stopping)), flush=True)
             if stopping:
@@ -210,9 +235,12 @@ def restore(path, engine):
 
 
 def fit(a):
-    if (a.accumulate_steps < 1 or min(a.warmup_steps, a.decay_steps, a.checkpoint_every, a.stop_after) < 0
+    if (a.accumulate_steps < 1 or min(a.warmup_steps, a.decay_steps, a.checkpoint_every, a.stop_after,
+                                      a.target_tokens_per_step) < 0
             or not math.isfinite(a.max_grad_norm) or a.max_grad_norm < 0):
         raise ValueError("Use positive accumulation and nonnegative finite optimizer controls")
+    if a.target_tokens_per_step > 0 and a.accumulate_steps != 1:
+        raise ValueError("Use either --target-tokens-per-step or --accumulate-steps, not both.")
     if a.host_checkpoints:
         a.checkpoint_blocks = True
         a.activation_storage = "bf16-host"
@@ -247,8 +275,9 @@ def fit(a):
     if a.fit:
         vram_bytes = int(a.vram_gb * 1e9) if a.vram_gb is not None else None
         ram_bytes = int(a.ram_gb * 1e9) if a.ram_gb is not None else None
+        planner_accumulate = max(2, a.accumulate_steps) if a.target_tokens_per_step else a.accumulate_steps
         fit_plan = auto_fit(cfg, a.batch, a.length, a.rank, targets=a.targets,
-                            accumulate_steps=a.accumulate_steps,
+                            accumulate_steps=planner_accumulate,
                             vram_bytes=vram_bytes, ram_bytes=ram_bytes)
         if not fit_plan["fits"]:
             raise ValueError(fit_plan["advice"])
@@ -291,6 +320,16 @@ def fit(a):
         train, pack_stats = pack_records(train, a.length)
         valid, valid_pack_stats = pack_records(valid, a.length)
         print(json.dumps(dict(train_packing=pack_stats, valid_packing=valid_pack_stats)), flush=True)
+        if a.target_tokens_per_step == 0 and pack_stats["pack_ratio"] >= 2.0:
+            ratio = pack_stats["pack_ratio"]
+            print(
+                f"[hint] --pack reduced steps/epoch by {ratio:.1f}x "
+                f"({pack_stats['unpacked_rows']} -> {pack_stats['packed_rows']} rows). "
+                f"Pass --target-tokens-per-step {a.length} to keep batch token budget fixed, "
+                f"or consider scaling --lr by ~{math.sqrt(ratio):.1f}x.",
+                file=sys.stderr,
+                flush=True,
+            )
     elif len(train) >= 4:
         average_length = sum(len(item[0]) for item in train) / len(train)
         if average_length <= 0.6 * a.length:
@@ -329,6 +368,8 @@ def fit(a):
         sig["lora_alpha"] = int(alpha) if alpha.is_integer() else alpha
     if a.pack:
         sig["pack"] = True
+    if a.target_tokens_per_step > 0:
+        sig["target_tokens_per_step"] = a.target_tokens_per_step
     signature = json.dumps(sig, sort_keys=True)
     path = a.output / "last.safetensors"
     step, history = 0, []
@@ -356,11 +397,20 @@ def fit(a):
                 position = progress["position"]
                 group_rows = a.batch * a.accumulate_steps
                 completed = history[-1]["step"] if history else 0
-                if (type(position) is not int or not 0 < position < len(train) or position % group_rows
-                        or completed + position // group_rows != step
-                        or type(progress["labelled"]) is not int or not 0 < progress["labelled"] <= position*a.length
-                        or not math.isfinite(progress["loss_sum"])):
-                    raise ValueError("Invalid checkpoint progress. Resume a complete saved update.")
+                if a.target_tokens_per_step > 0:
+                    updates_in_epoch = progress.get("updates_in_epoch")
+                    if (type(position) is not int or not 0 < position < len(train) or position % a.batch
+                            or type(updates_in_epoch) is not int or updates_in_epoch < 1
+                            or completed + updates_in_epoch != step
+                            or type(progress["labelled"]) is not int or not 0 < progress["labelled"] <= position*a.length
+                            or not math.isfinite(progress["loss_sum"])):
+                        raise ValueError("Invalid checkpoint progress. Resume a complete saved update.")
+                else:
+                    if (type(position) is not int or not 0 < position < len(train) or position % group_rows
+                            or completed + position // group_rows != step
+                            or type(progress["labelled"]) is not int or not 0 < progress["labelled"] <= position*a.length
+                            or not math.isfinite(progress["loss_sum"])):
+                        raise ValueError("Invalid checkpoint progress. Resume a complete saved update.")
             if a.epochs <= len(history):
                 raise ValueError("Increase total epochs to resume")
     else:
@@ -419,6 +469,10 @@ def fit(a):
                 row["lora_alpha"] = int(alpha) if alpha.is_integer() else alpha
             if a.pack:
                 row["pack"] = True
+            if a.target_tokens_per_step > 0:
+                row["target_tokens_per_step"] = a.target_tokens_per_step
+                row["lr"] = rate_at(a, engine.step)
+                row["grad_norm"] = engine.last_grad_norm
             if engine.attention:
                 row.update(attention=engine.attention, activation_storage=a.activation_storage,
                            buffer_bytes=engine.buffer_bytes, profile=engine.profile)
@@ -475,6 +529,8 @@ def parser():
                    help="Pack multiple sequences per row with block-diagonal attention and RoPE reset")
     p.add_argument("--no-graph", action="store_true")
     p.add_argument("--accumulate-steps", type=int, default=1, help="Microbatches per optimizer update")
+    p.add_argument("--target-tokens-per-step", type=int, default=0,
+                   help="Accumulate microbatches until reaching at least N supervised tokens per update")
     p.add_argument("--max-grad-norm", type=float, default=0., help="Clip the global gradient norm after accumulation")
     p.add_argument("--warmup-steps", type=int, default=0, help="Increase learning rate over these optimizer steps")
     p.add_argument("--decay-steps", type=int, default=0, help="After warmup, decay linearly to 10 percent of peak")

@@ -57,6 +57,7 @@ pub struct TrainArgs {
     pub pack: bool,
     pub no_graph: bool,
     pub accumulate_steps: usize,
+    pub target_tokens_per_step: usize,
     pub max_grad_norm: f32,
     pub warmup_steps: usize,
     pub decay_steps: usize,
@@ -130,11 +131,14 @@ pub fn read_records(
                 .iter()
                 .map(|id| *id as i32)
                 .collect();
-            if prompt_ids.is_empty()
-                || answer_ids.is_empty()
-                || prompt_ids.len() + answer_ids.len() > length
-            {
-                bail!("Empty or oversized pair at line {line_number}. Check --length.");
+            if prompt_ids.is_empty() || answer_ids.is_empty() {
+                bail!("Empty prompt or completion at line {line_number}.");
+            }
+            let pair_length = prompt_ids.len() + answer_ids.len();
+            if pair_length > length {
+                bail!(
+                    "Oversized prompt/completion pair at line {line_number} ({pair_length} tokens > --length {length}). Pass --length {pair_length} or larger."
+                );
             }
             let prefix = prompt_ids.len() - 1;
             let mut combined = prompt_ids;
@@ -368,6 +372,7 @@ struct EpochProgress {
     position: usize,
     loss_sum: f64,
     labelled: usize,
+    updates_in_epoch: usize,
 }
 
 fn canonical_json_string(map: &BTreeMap<String, Value>) -> Result<String> {
@@ -433,6 +438,9 @@ fn build_signature(
     if args.pack {
         signature.insert("pack".into(), json!(true));
     }
+    if args.target_tokens_per_step > 0 {
+        signature.insert("target_tokens_per_step".into(), json!(args.target_tokens_per_step));
+    }
     signature
 }
 
@@ -442,6 +450,9 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         || args.max_grad_norm < 0.0
     {
         bail!("Use positive accumulation and nonnegative finite optimizer controls");
+    }
+    if args.target_tokens_per_step > 0 && args.accumulate_steps != 1 {
+        bail!("Use either --target-tokens-per-step or --accumulate-steps, not both.");
     }
     if args.host_checkpoints {
         args.checkpoint_blocks = true;
@@ -506,13 +517,18 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
     if args.fit {
         let vram_bytes = args.vram_gb.map(|value| (value * 1e9) as u64);
         let ram_bytes = args.ram_gb.map(|value| (value * 1e9) as u64);
+        let planner_accumulate = if args.target_tokens_per_step > 0 {
+            args.accumulate_steps.max(2)
+        } else {
+            args.accumulate_steps
+        };
         let fit_report = auto_fit(
             &config,
             args.batch,
             args.length,
             args.rank,
             args.targets.as_deref(),
-            args.accumulate_steps,
+            planner_accumulate,
             512,
             vram_bytes,
             ram_bytes,
@@ -591,6 +607,16 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
                 "valid_packing": valid_stats,
             })
         );
+        if args.target_tokens_per_step == 0 && train_stats.pack_ratio >= 2.0 {
+            eprintln!(
+                "[hint] --pack reduced steps/epoch by {:.1}x ({} -> {} rows). Pass --target-tokens-per-step {} to keep batch token budget fixed, or consider scaling --lr by ~{:.1}x.",
+                train_stats.pack_ratio,
+                train_stats.unpacked_rows,
+                train_stats.packed_rows,
+                args.length,
+                train_stats.pack_ratio.sqrt(),
+            );
+        }
         (Some(pt), Some(pv))
     } else {
         if train_rows.len() >= 4 {
@@ -641,6 +667,7 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         position: 0,
         loss_sum: 0.0,
         labelled: 0,
+        updates_in_epoch: 0,
     };
 
     if args.resume {
@@ -691,20 +718,37 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
                 .and_then(|entry| entry.get("step"))
                 .and_then(Value::as_u64)
                 .unwrap_or(0) as usize;
-            if position == 0
-                || position >= train_len
-                || position % group_rows != 0
-                || completed + position / group_rows != step
-                || labelled == 0
-                || labelled > position * args.length
-                || !loss_sum.is_finite()
-            {
+            let updates_in_epoch = parsed
+                .get("updates_in_epoch")
+                .and_then(Value::as_u64)
+                .map(|value| value as usize);
+            let valid_progress = if args.target_tokens_per_step > 0 {
+                let count = updates_in_epoch.unwrap_or(0);
+                position > 0
+                    && position < train_len
+                    && position % args.batch == 0
+                    && count >= 1
+                    && completed + count == step
+                    && labelled > 0
+                    && labelled <= position * args.length
+                    && loss_sum.is_finite()
+            } else {
+                position > 0
+                    && position < train_len
+                    && position % group_rows == 0
+                    && completed + position / group_rows == step
+                    && labelled > 0
+                    && labelled <= position * args.length
+                    && loss_sum.is_finite()
+            };
+            if !valid_progress {
                 bail!("Invalid checkpoint progress. Resume a complete saved update.");
             }
             progress = EpochProgress {
                 position,
                 loss_sum,
                 labelled,
+                updates_in_epoch: updates_in_epoch.unwrap_or(0),
             };
         }
         if args.epochs <= history.len() {
@@ -822,23 +866,36 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         let mut position = progress.position;
         let mut loss_sum = progress.loss_sum;
         let mut labelled = progress.labelled;
+        let mut updates_in_epoch = progress.updates_in_epoch;
         let mut stopped_early = false;
 
         while position < order.len() {
             let rate = rate_at(args.lr, args.warmup_steps, args.decay_steps, decoder.step + 1);
             let mut group_supervised = 0usize;
             let mut cursor = position;
+            let target_budget = args.target_tokens_per_step;
             let (loss, group_count) = if let Some(ref rows) = packed_train {
-                let mut group = Vec::with_capacity(args.accumulate_steps);
-                while group.len() < args.accumulate_steps && cursor < order.len() {
+                let mut group = Vec::new();
+                while cursor < order.len() {
                     let end = (cursor + args.batch).min(order.len());
                     let (inputs, labels, positions, documents, count) =
                         build_packed_batch(rows, &order[cursor..end], args.batch, args.length);
                     group_supervised += count;
                     group.push((inputs, labels, positions, documents));
                     cursor = end;
+                    if target_budget > 0 {
+                        if group_supervised >= target_budget {
+                            break;
+                        }
+                    } else if group.len() >= args.accumulate_steps {
+                        break;
+                    }
                 }
-                let step_loss = if args.accumulate_steps == 1 && args.max_grad_norm == 0.0 && rate == args.lr {
+                let step_loss = if target_budget == 0
+                    && args.accumulate_steps == 1
+                    && args.max_grad_norm == 0.0
+                    && rate == args.lr
+                {
                     let first = &group[0];
                     decoder.run_packed(&first.0, &first.1, &first.2, &first.3, true)?
                 } else {
@@ -846,22 +903,34 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
                 };
                 (step_loss, group.len())
             } else {
-                let mut group = Vec::with_capacity(args.accumulate_steps);
-                while group.len() < args.accumulate_steps && cursor < order.len() {
+                let mut group = Vec::new();
+                while cursor < order.len() {
                     let end = (cursor + args.batch).min(order.len());
                     let (inputs, labels, count) =
                         build_batch(&train_rows, &order[cursor..end], args.batch, args.length);
                     group_supervised += count;
                     group.push((inputs, labels));
                     cursor = end;
+                    if target_budget > 0 {
+                        if group_supervised >= target_budget {
+                            break;
+                        }
+                    } else if group.len() >= args.accumulate_steps {
+                        break;
+                    }
                 }
-                let step_loss = if args.accumulate_steps == 1 && args.max_grad_norm == 0.0 && rate == args.lr {
+                let step_loss = if target_budget == 0
+                    && args.accumulate_steps == 1
+                    && args.max_grad_norm == 0.0
+                    && rate == args.lr
+                {
                     decoder.run(&group[0].0, &group[0].1, true)?
                 } else {
                     decoder.update(&group, Some(rate), args.max_grad_norm)?
                 };
                 (step_loss, group.len())
             };
+            updates_in_epoch += 1;
             labelled += group_supervised;
             loss_sum += (group_supervised as f64) * loss;
             position = (position + group_count * args.batch).min(train_len);
@@ -870,11 +939,20 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
                 let periodic =
                     args.checkpoint_every > 0 && decoder.step % args.checkpoint_every == 0;
                 if stopping || periodic {
-                    let current_progress = json!({
-                        "position": position,
-                        "loss_sum": loss_sum,
-                        "labelled": labelled,
-                    });
+                    let current_progress = if target_budget > 0 {
+                        json!({
+                            "position": position,
+                            "loss_sum": loss_sum,
+                            "labelled": labelled,
+                            "updates_in_epoch": updates_in_epoch,
+                        })
+                    } else {
+                        json!({
+                            "position": position,
+                            "loss_sum": loss_sum,
+                            "labelled": labelled,
+                        })
+                    };
                     save_checkpoint(
                         &checkpoint_path,
                         &decoder,
@@ -907,6 +985,7 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
             position: 0,
             loss_sum: 0.0,
             labelled: 0,
+            updates_in_epoch: 0,
         };
         let train_loss = loss_sum / (labelled as f64);
         let valid_loss = if let Some(ref rows) = packed_valid {
@@ -965,6 +1044,14 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
             if args.pack {
                 object.insert("pack".into(), json!(true));
             }
+            if args.target_tokens_per_step > 0 {
+                object.insert("target_tokens_per_step".into(), json!(args.target_tokens_per_step));
+                object.insert(
+                    "lr".into(),
+                    json!(rate_at(args.lr, args.warmup_steps, args.decay_steps, decoder.step)),
+                );
+                object.insert("grad_norm".into(), json!(decoder.last_grad_norm));
+            }
             if let Some(ref attention) = decoder.attention {
                 object.insert("attention".into(), json!(attention));
                 object.insert("activation_storage".into(), json!(args.activation_storage));
@@ -1020,5 +1107,27 @@ mod tests {
         assert_eq!(positions, vec![0, 1, 2, 3, 0, 1, 0, 0]);
         assert_eq!(documents, vec![0, 0, 0, 0, 1, 1, 2, 2]);
         assert_eq!(supervised, 6);
+    }
+
+    #[test]
+    fn dynamic_token_budget_groups_until_target() {
+        let counts = [6usize, 5, 7, 4, 3];
+        let budget = 10usize;
+        let mut cursor = 0usize;
+        let mut groups = Vec::new();
+        while cursor < counts.len() {
+            let mut sum = 0usize;
+            let mut items = 0usize;
+            while cursor < counts.len() {
+                sum += counts[cursor];
+                items += 1;
+                cursor += 1;
+                if sum >= budget {
+                    break;
+                }
+            }
+            groups.push((items, sum));
+        }
+        assert_eq!(groups, vec![(2, 11), (2, 11), (1, 3)]);
     }
 }

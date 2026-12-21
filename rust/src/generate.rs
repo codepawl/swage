@@ -203,9 +203,19 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
     let total_length = args
         .length
         .unwrap_or_else(|| config.max_position_embeddings.min((prompt_ids.len() + args.max_new_tokens).max(32)));
-    if prompt_ids.len() >= total_length {
+    if prompt_ids.len() >= config.max_position_embeddings {
         bail!(
-            "Prompt length {} must be less than context length {total_length}",
+            "Prompt length {} exceeds model max_position_embeddings ({}). Shorten the prompt.",
+            prompt_ids.len(),
+            config.max_position_embeddings
+        );
+    }
+    if prompt_ids.len() >= total_length {
+        let suggested = config
+            .max_position_embeddings
+            .min(prompt_ids.len() + args.max_new_tokens);
+        bail!(
+            "Prompt length {} must be less than context length {total_length}. Pass --length {suggested} or shorten the prompt.",
             prompt_ids.len()
         );
     }
