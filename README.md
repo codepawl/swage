@@ -2,7 +2,7 @@
 
 **Train and fine-tune language models on everyday hardware.**
 
-swage is an open-source training framework focused on low memory, predictable speed, and reproducible evaluation. Its primary trainer, `swage-cuda`, fine-tunes Llama, Qwen2, and Qwen3-1.7B on NVIDIA GPUs with zero PyTorch dependency.
+swage is an open-source training framework focused on low memory, predictable speed, and reproducible evaluation. Its primary CLI, `swage`, is a standalone Rust binary with a native CUDA backend (`swage_native.dll` or `libswage_native.so`). It fine-tunes Llama, Qwen2, and Qwen3-1.7B on NVIDIA GPUs with zero Python and zero PyTorch at runtime.
 
 [Benchmarks](SWAGE-BENCH.md) | [CLI guide](native/LLM.md) | [Platforms](#platforms) | [Tiếng Việt](README.vi.md)
 
@@ -17,65 +17,102 @@ Qwen2.5-7B on one RTX 3060 12 GB, NF4-64, rank 4 Q/V LoRA, 256 batch-one updates
 | 37, 43 | `swage-cuda` | 491.1 | 4,487.5 | 5.921 | 3.857 | 1.9148 |
 | 37, 43 | Unsloth | 464.5 | 4,776.5 | 10.321 | 3.247 | 1.9151 |
 
-These runs used the Windows `-Vendor` build with cuDNN attention and streamed embeddings. The standard wheel builds native FlashAttention only. Full numbers, shared GPU memory readings, slow steps, and caveats live in [SWAGE-BENCH.md](SWAGE-BENCH.md#paired-8k-qlora-across-210m-tokens).
+These runs used the Windows `-Vendor` build with cuDNN attention and streamed embeddings. The standard release library builds native FlashAttention only. Full numbers, shared GPU memory readings, slow steps, and caveats live in [SWAGE-BENCH.md](SWAGE-BENCH.md#paired-8k-qlora-across-210m-tokens).
 
-## Five-minute quick start (`swage-cuda`)
+## Five-minute quick start (`swage` binary)
 
-Requires Python 3.11+, a local CUDA Toolkit (`nvcc` and cuBLAS), and Visual Studio x64 C++ tools on Windows.
+Requires an NVIDIA GPU driver (Ampere or newer, `sm_80` / `sm_86` / `sm_89`) and the CUDA runtime (`cublas` and `cublasLt`). No Python or PyTorch install is required.
 
-1. Install `swage-cuda` without PyTorch. The installer detects your GPU architecture automatically.
+Release bundles (`swage-windows-x64.zip` and `swage-linux-x64.tar.gz` with `SHA256SUMS.txt`) are built by the `Release zero-Python binaries` GitHub workflow on `v*` tags. To build from a checkout instead, see [Verify from a checkout](#verify-from-a-checkout).
 
-   ```sh
-   uv pip install "git+https://github.com/codepawl/swage.git#subdirectory=native"
-   ```
+1. Extract the release archive and keep `swage` next to `swage_native.dll` or `libswage_native.so`.
 
-2. Run one NF4 update to verify CUDA and confirm PyTorch is not imported.
+2. Run one NF4 update to verify CUDA and confirm neither Python nor PyTorch is loaded.
 
    ```sh
-   swage-cuda doctor
+   swage doctor
    ```
+
+   It prints JSON with `"ok": true`, `"torch_imported": false`, and `"python_runtime": false`.
 
 3. Check the memory plan for a HuggingFace repo ID. Only `config.json` is downloaded.
 
    ```sh
-   swage-cuda plan Qwen/Qwen2.5-7B --length 8192 --rank 4 --targets all --fit
+   swage plan Qwen/Qwen2.5-7B --length 8192 --rank 4 --targets all --fit
    ```
 
-4. Fine-tune all seven attention and MLP projections with automatic VRAM/RAM fitting.
+4. Fine-tune all seven attention and MLP projections with automatic VRAM/RAM fitting and cuBLASLt tuning.
 
    ```sh
-   swage-cuda train Qwen/Qwen2.5-7B data/train.jsonl data/valid.jsonl runs/qwen-all \
+   swage train Qwen/Qwen2.5-7B data/train.jsonl data/valid.jsonl runs/qwen-all \
      --rank 4 --alpha 8 --targets all --length 8192 --lr 0.0001 --fit
    ```
 
-5. Smoke-test the exported PEFT adapter directly with native CUDA.
+   For short SFT chat or instruction rows, add `--pack --target-tokens-per-step 8192`. Pass `--no-tune` to skip automatic cuBLASLt profiling under `--fit`.
+
+5. Generate text from the exported PEFT adapter with KV-cache and fused NF4 GEMV decode.
 
    ```sh
-   swage-cuda generate Qwen/Qwen2.5-7B "Summarize this note:" \
+   swage generate Qwen/Qwen2.5-7B "Summarize this note:" \
      --adapter runs/qwen-all/best --max-new-tokens 64 --fit
    ```
 
-See [native/LLM.md](native/LLM.md) for checkpoint resume, manual offload flags, HuggingFace caching, and JSONL formatting. See [native/BENCHMARKS.md](native/BENCHMARKS.md) to reproduce the engine comparisons.
+   Output streams token by token. Pass `--json` to print timing metrics including `prefill_seconds`, `decode_seconds`, and `decode_tokens_per_second`.
 
-### What `swage-cuda` includes
+See [native/LLM.md](native/LLM.md) for checkpoint resume, manual offload flags, sequence packing, HuggingFace caching, and JSONL formatting. See [native/BENCHMARKS.md](native/BENCHMARKS.md) to reproduce the engine comparisons.
 
-- Native 4-bit QLoRA (NF4-64) with BF16 compute, exact BF16 scales, and zero PyTorch runtime.
+### What `swage` includes
+
+- Single Rust binary (`swage`, ~7.5 MB) linked to `swage_native.dll` or `libswage_native.so` with zero Python and zero PyTorch runtime.
+- Native 4-bit QLoRA (NF4-64) with BF16 compute and exact BF16 scales.
 - Configurable LoRA targets (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`, or presets `qv`, `attn`, `mlp`, `all`) and `--alpha`.
-- Automatic `--fit` planning plus async checkpoint offload, streamed embeddings, and RAM-prefetched frozen NF4 layers.
+- Automatic `--fit` planning, async checkpoint offload, streamed embeddings, RAM-prefetched frozen NF4 layers, and automatic cuBLASLt `--tune` (`--no-tune` opt-out).
+- Optional `--pack` SFT sequence packing with block-diagonal FlashAttention, RoPE position resets, and `--target-tokens-per-step` dynamic accumulation.
+- Native KV-cache `generate` with fused `nf4::gemv` decode and live token streaming.
 - Direct HuggingFace Hub safetensors download and caching with HTTP `Range` resume and LFS SHA-256 verification.
-- Mid-epoch stop/resume with token-weighted gradient accumulation, gradient clipping, warmup, and linear decay.
-- Native `generate` command for quick greedy or sampled prompt checks (no KV cache yet).
+- Mid-epoch stop and resume with token-weighted gradient accumulation, gradient clipping, warmup, and linear decay.
+
+## Python wheel (`swage-cuda`)
+
+If you prefer a Python CLI without PyTorch, install `swage-cuda`. It requires Python 3.11+, a local CUDA Toolkit (`nvcc` and cuBLAS), and Visual Studio x64 C++ tools on Windows.
+
+```sh
+uv pip install "git+https://github.com/codepawl/swage.git#subdirectory=native"
+swage-cuda doctor
+```
+
+`swage-cuda` exposes the same `doctor`, `download`, `plan`, `train`, and `generate` commands as the `swage` Rust binary.
 
 ## Platforms
 
 | Platform | Verified scope |
 | --- | --- |
-| Windows x64 (`swage-cuda`) | RTX 3060 12 GB, CUDA 13.5, Qwen2.5-7B 4K/8K QLoRA, Qwen2.5-14B short run, Qwen3-1.7B parity |
-| Linux x64 (`swage-cuda`) | `native/build.sh` and Ubuntu 24.04 CPU/build CI added. End-to-end GPU testing is pending |
+| Windows x64 (`swage` / `swage-cuda`) | RTX 3060 12 GB, CUDA 13.5, Qwen2.5-7B 4K/8K QLoRA, Qwen2.5-14B short run, Qwen3-1.7B parity |
+| Linux x64 (`swage` / `swage-cuda`) | `native/build.sh` and Ubuntu 24.04 CPU/build CI passing. End-to-end GPU testing is pending |
 | macOS Apple Silicon (`swage-train`) | CPU and MPS tabular training, head fine-tuning, restart, and prediction on an M5 |
 | Ubuntu x64 and ARM64 (`swage-train`) | CPU training, checkpoint restart, export, and prediction |
 
 This alpha uses one GPU per training run. Multi-GPU training and inference serving are outside the current preview.
+
+## Verify from a checkout
+
+Build the CUDA shared library and Rust binary:
+
+```sh
+pwsh -NoProfile -File native/build.ps1 -Arch sm_86 -Vendor
+cargo build --release --manifest-path rust/Cargo.toml
+```
+
+On Linux, build with `bash native/build.sh --arch sm_80,sm_86,sm_89,compute_89` before `cargo build --release`.
+
+Run the Rust and native CUDA test suites (GPU required for kernel tests):
+
+```sh
+cargo test --manifest-path rust/Cargo.toml
+uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt --with setuptools python -m unittest discover -s native -v
+```
+
+Run the PyTorch trainer tests with `pip install .` and `python -m unittest discover -s tests`.
 
 ## PyTorch trainer (`swage-train`)
 
@@ -106,14 +143,3 @@ print(result["best_epoch"], trainer.evaluate(TensorDataset(x[256:], y[256:])))
 ```
 
 `swage-train` also includes `Loop` and `Replay` for fixed-shape CUDA graphs, plus `restore_step`/`save_step` checkpoints. It runs CSV recipes (`swage train train.json`) and PEFT/Transformers training via `swage-train[nlp]`.
-
-## Verify from a checkout
-
-Run the native CUDA suite (GPU required for kernel tests):
-
-```sh
-pwsh -NoProfile -File native/build.ps1 -Arch sm_86 -Vendor
-uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt --with setuptools python -m unittest discover -s native -v
-```
-
-Run the PyTorch trainer tests with `pip install .` and `python -m unittest discover -s tests`.

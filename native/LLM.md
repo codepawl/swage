@@ -1,8 +1,8 @@
-# Train and test language models with swage-cuda
+# Train and test language models with `swage` and `swage-cuda`
 
-Use `swage-cuda` to fine-tune Llama, Qwen2, and Qwen3-1.7B models on NVIDIA GPUs without PyTorch. It downloads safetensors checkpoints directly, plans memory for your GPU and RAM, trains LoRA or 4-bit QLoRA adapters, and runs greedy or sampled prompt checks.
+Use the standalone Rust `swage` binary (or the Python `swage-cuda` CLI) to fine-tune Llama, Qwen2, and Qwen3-1.7B models on NVIDIA GPUs without PyTorch. It downloads safetensors checkpoints directly, plans memory for your GPU and RAM, trains LoRA or 4-bit QLoRA adapters, and runs KV-cached prompt generation.
 
-[Install](#install-swage-cuda) | [QLoRA](#native-4-bit-qlora) | [Resume](#stop-and-resume-inside-an-epoch) | [Benchmarks](../SWAGE-BENCH.md) | [Reproduce](BENCHMARKS.md)
+[Install](#install-swage-and-swage-cuda) | [QLoRA](#native-4-bit-qlora) | [Packing](#sequence-packing) | [Resume](#stop-and-resume-inside-an-epoch) | [Benchmarks](../SWAGE-BENCH.md) | [Reproduce](BENCHMARKS.md)
 
 ## Requirements
 
@@ -15,30 +15,36 @@ The current preview runs on one NVIDIA GPU per training run.
 
 Sliding-window attention, scaled RoPE, Qwen3.5, GGUF, prequantized checkpoints, and distributed training are outside this preview.
 
-## Install swage-cuda
+## Install `swage` and `swage-cuda`
 
-Use Python 3.11 or later and a local CUDA Toolkit with `nvcc` and cuBLAS. On Windows, install Visual Studio x64 C++ tools, Git, and PowerShell 7.
+For the zero-Python `swage` binary, download the platform bundle from GitHub Releases (`swage-windows-x64.zip` or `swage-linux-x64.tar.gz`) and keep `swage` next to `swage_native.dll` or `libswage_native.so`. To build the Rust binary from source after building the CUDA library:
+
+```sh
+cargo build --release --manifest-path rust/Cargo.toml
+```
+
+For the Python `swage-cuda` CLI, use Python 3.11 or later and a local CUDA Toolkit with `nvcc` and cuBLAS. On Windows, install Visual Studio x64 C++ tools, Git, and PowerShell 7.
 
 ```sh
 uv pip install "git+https://github.com/codepawl/swage.git#subdirectory=native"
 ```
 
-The installer detects your GPU architecture via `nvidia-smi` when `SWAGE_CUDA_ARCH` is unset. Set `SWAGE_CUDA_ARCH=sm_86` (or `sm_80,sm_89` on Linux) to target specific GPUs. Set `CUDA_PATH` on Windows or `CUDA_HOME` on Linux if `nvcc` is outside `PATH`.
+The installer detects your GPU architecture via `nvidia-smi` when `SWAGE_CUDA_ARCH` is unset. Set `SWAGE_CUDA_ARCH=sm_86` (or `sm_80,sm_86,sm_89,compute_89` for multi-arch with PTX fallback) to target specific GPUs. Set `CUDA_PATH` on Windows or `CUDA_HOME` on Linux if `nvcc` is outside `PATH`.
 
 To build from a checkout instead:
 
-- Windows: `pwsh -NoProfile -File native/build.ps1 -Arch sm_86` (add `-Vendor` for cuDNN and CUTLASS attention).
-- Linux: `bash native/build.sh --arch sm_86`.
+- Windows: `pwsh -NoProfile -File native/build.ps1 -Arch sm_86` (add `-Vendor` for cuDNN and CUTLASS attention, accepts comma-separated `sm_XX` and `compute_XX`).
+- Linux: `bash native/build.sh --arch sm_86` (accepts comma-separated `sm_XX` and `compute_XX`).
 
-The standard wheel includes native FlashAttention only. The published 8K RTX 3060 benchmarks used the Windows `-Vendor` build with cuDNN attention.
+The standard wheel and release bundles include native FlashAttention only. The published 8K RTX 3060 benchmarks used the Windows `-Vendor` build with cuDNN attention.
 
 Verify the installation with `doctor`:
 
 ```sh
-swage-cuda doctor
+swage doctor
 ```
 
-Check that the JSON output reports `"ok": true`, `"step": 1`, and `"torch_imported": false`.
+Check that the JSON output reports `"ok": true`, `"step": 1`, `"torch_imported": false`, and `"python_runtime": false` (with `swage`).
 
 ## Native 4-bit QLoRA
 
@@ -61,14 +67,30 @@ Use `--fit` to pick the fastest NF4 configuration that fits your free VRAM and R
 
    `train` downloads and caches only safetensors weights when given a repo ID. Set `HF_TOKEN` for gated models, `HF_HUB_OFFLINE=1` for cached offline runs, or `--cache-dir` to choose a custom cache folder.
 
+   Pass `--no-tune` if you want to skip automatic cuBLASLt profiling under `--fit` (or to resume an older `--fit` checkpoint saved before auto-tuning became default).
+
 3. Test the trained adapter directly without PyTorch.
 
    ```sh
-   swage-cuda generate Qwen/Qwen2.5-7B "Summarize this note:" \
+   swage generate Qwen/Qwen2.5-7B "Summarize this note:" \
      --adapter runs/qwen-all/best --max-new-tokens 64 --fit
    ```
 
-   Pass `--temperature 0.7 --top-k 40 --top-p 0.95` for sampling. Pass `--json` to inspect token count, speed, and `"torch_imported": false`. Current generation has no KV cache and recomputes the prefix on each step.
+   Output streams token by token and uses KV-cache prefill plus fused `nf4::gemv` single-token decode. Pass `--temperature 0.7 --top-k 40 --top-p 0.95` for sampling. Pass `--json` to inspect `prefill_seconds`, `decode_seconds`, `decode_tokens_per_second`, `kv_cache`, and `"torch_imported": false`.
+
+## Sequence packing
+
+Pass `--pack` to pack multiple short SFT sequences into one fixed-length row using deterministic Best-Fit Decreasing. It resets RoPE positions per document, isolates attention with block-diagonal tile skipping in native FlashAttention, and stays OFF by default.
+
+```sh
+swage train Qwen/Qwen2.5-7B data/train.jsonl data/valid.jsonl runs/qwen-packed \
+  --rank 4 --alpha 8 --targets all --length 8192 --lr 0.0001 \
+  --fit --pack --target-tokens-per-step 8192
+```
+
+Use `--target-tokens-per-step N` to accumulate microbatches until reaching at least `N` supervised tokens per optimizer step. Do not combine `--target-tokens-per-step` with `--accumulate-steps` greater than 1. When `--pack` is off and rows average `<= 0.6 * length`, `swage` prints a hint on stderr suggesting `--pack`.
+
+`--pack` requires the `native` or `auto` attention backend (it rejects `--backend cudnn` and `--backend cutlass`). Checkpoints record `pack: true` and `target_tokens_per_step` in the signature so resume stays strict.
 
 ### LoRA targets and scaling
 
@@ -95,6 +117,9 @@ Pass these flags to either `plan` or `train` when you want exact control instead
 | `--stream-embeddings` | Read BF16 input embedding rows directly from the safetensors shard |
 | `--host-layers N` | Keep the first `N` frozen NF4 blocks in pinned RAM and prefetch two slots ahead |
 | `--vram-gb G` / `--ram-gb G` | Override auto-detected budgets for `--fit` |
+| `--no-tune` | Disable automatic cuBLASLt kernel profiling when using `--fit` |
+| `--pack` | Pack multiple sequences per row with block-diagonal FlashAttention and RoPE reset |
+| `--target-tokens-per-step N` | Accumulate microbatches until reaching at least `N` supervised tokens per step |
 | `--nf4-cache PATH` | Reuse packed NF4 projections from a private local directory |
 
 ## Pre-download a model

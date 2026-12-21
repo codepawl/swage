@@ -144,6 +144,8 @@ struct TrainCmd {
     no_kernel_cache: bool,
     #[arg(long)]
     tune: bool,
+    #[arg(long, conflicts_with = "tune")]
+    no_tune: bool,
     #[arg(long)]
     flash: bool,
     #[arg(long, default_value = "auto")]
@@ -394,6 +396,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 bf16: cmd.bf16,
                 kernel_cache,
                 tune: cmd.tune,
+                no_tune: cmd.no_tune,
                 flash: cmd.flash,
                 backend: cmd.backend,
                 workspace_mib: cmd.workspace_mib,

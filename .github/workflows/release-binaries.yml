@@ -1,0 +1,121 @@
+name: Release zero-Python binaries
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux-x64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install CUDA Toolkit
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nvidia-cuda-toolkit
+          nvcc --version
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+      - name: Build multi-arch CUDA library and inspect ABI symbols
+        run: |
+          bash native/build.sh --arch sm_80,sm_86,sm_89,compute_89
+          nm -D build/native/libswage_native.so | grep -E ' (sw_create|lm_create_v9|lm_create_v10|lm_batch_packed|lm_group_packed|lm_logits_at|lm_prefill|lm_decode_step|lm_gpu_memory)$'
+      - name: Build Rust release binary
+        run: cargo build --release --manifest-path rust/Cargo.toml
+      - name: Package and smoke-test Linux bundle without Python
+        run: |
+          stage_dir="dist-stage/swage-linux-x64"
+          mkdir -p "${stage_dir}" dist-release /tmp/tiny-model
+          cp rust/target/release/swage "${stage_dir}/swage"
+          cp build/native/libswage_native.so "${stage_dir}/libswage_native.so"
+          cp README.md README.vi.md LICENSE "${stage_dir}/"
+          cat > /tmp/tiny-model/config.json << 'EOF'
+          {"model_type":"llama","tie_word_embeddings":true,"hidden_act":"silu","hidden_size":128,"num_attention_heads":2,"num_key_value_heads":1,"intermediate_size":256,"num_hidden_layers":3,"vocab_size":64,"rms_norm_eps":1e-5,"max_position_embeddings":64}
+          EOF
+          env PATH=/usr/bin:/bin "./${stage_dir}/swage" plan /tmp/tiny-model --length 32 --rank 4 --targets all --fit --vram-gb 12 --ram-gb 32
+          tar -C dist-stage -czf dist-release/swage-linux-x64.tar.gz swage-linux-x64
+      - name: Upload Linux bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: swage-linux-x64
+          path: dist-release/swage-linux-x64.tar.gz
+          retention-days: 1
+
+  build-windows-x64:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install CUDA Toolkit
+        uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d
+        with:
+          cuda: "12.8.0"
+          method: "local"
+          sub-packages: '["nvcc", "crt", "cudart", "cublas", "cublas_dev", "nvvm", "thrust"]'
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Build multi-arch CUDA DLL
+        shell: pwsh
+        run: |
+          nvcc --version
+          pwsh -NoProfile -File native/build.ps1 -Arch sm_80,sm_86,sm_89,compute_89
+      - name: Build Rust release binary
+        shell: pwsh
+        run: cargo build --release --manifest-path rust/Cargo.toml
+      - name: Package and smoke-test Windows bundle on minimal PATH
+        shell: pwsh
+        run: |
+          $stage = "dist-stage/swage-windows-x64"
+          New-Item -Force -ItemType Directory -Path $stage, "dist-release", "$env:TEMP/tiny-model" | Out-Null
+          Copy-Item rust/target/release/swage.exe "$stage/swage.exe"
+          Copy-Item build/native/swage_native.dll "$stage/swage_native.dll"
+          Copy-Item README.md, README.vi.md, LICENSE "$stage/"
+          '{"model_type":"llama","tie_word_embeddings":true,"hidden_act":"silu","hidden_size":128,"num_attention_heads":2,"num_key_value_heads":1,"intermediate_size":256,"num_hidden_layers":3,"vocab_size":64,"rms_norm_eps":1e-5,"max_position_embeddings":64}' | Set-Content -Encoding utf8 "$env:TEMP/tiny-model/config.json"
+          $oldPath = $env:PATH
+          try {
+            $env:PATH = "C:\Windows\System32;C:\Windows"
+            & "./$stage/swage.exe" plan "$env:TEMP/tiny-model" --length 32 --rank 4 --targets all --fit --vram-gb 12 --ram-gb 32
+          } finally {
+            $env:PATH = $oldPath
+          }
+          Compress-Archive -Path $stage -DestinationPath "dist-release/swage-windows-x64.zip" -Force
+      - name: Upload Windows bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: swage-windows-x64
+          path: dist-release/swage-windows-x64.zip
+          retention-days: 1
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-linux-x64, build-windows-x64]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate checksums and create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd release-assets
+          sha256sum swage-linux-x64.tar.gz swage-windows-x64.zip > SHA256SUMS.txt
+          gh release create "${GITHUB_REF_NAME}" \
+            swage-linux-x64.tar.gz \
+            swage-windows-x64.zip \
+            SHA256SUMS.txt \
+            --generate-notes

@@ -49,16 +49,20 @@ gencode_flags=()
 IFS=',' read -ra arch_items <<< "${arch_list}"
 for raw_arch in "${arch_items[@]}"; do
   arch="${raw_arch// /}"
-  if [[ ! "${arch}" =~ ^sm_[0-9]+[a-z]?$ ]]; then
-    echo "Invalid CUDA architecture '${arch}'. Expected values like sm_86." >&2
+  if [[ "${arch}" =~ ^sm_([0-9]+[a-z]?)$ ]]; then
+    suffix="${BASH_REMATCH[1]}"
+    gencode_flags+=(-gencode "arch=compute_${suffix},code=sm_${suffix}")
+  elif [[ "${arch}" =~ ^compute_([0-9]+[a-z]?)$ ]]; then
+    suffix="${BASH_REMATCH[1]}"
+    gencode_flags+=(-gencode "arch=compute_${suffix},code=compute_${suffix}")
+  else
+    echo "Invalid CUDA architecture '${arch}'. Expected values like sm_86 or compute_89." >&2
     exit 2
   fi
-  suffix="${arch#sm_}"
-  gencode_flags+=(-gencode "arch=compute_${suffix},code=${arch}")
 done
 
 cuda_root="$(cd "$(dirname "${nvcc_bin}")/.." && pwd)"
-link_flags=()
+link_flags=("-Xlinker" "-rpath=\$ORIGIN")
 for relative_lib in "lib64" "lib/x86_64-linux-gnu"; do
   if [[ -d "${cuda_root}/${relative_lib}" ]]; then
     link_flags+=("-L${cuda_root}/${relative_lib}" "-Xlinker" "-rpath=${cuda_root}/${relative_lib}")

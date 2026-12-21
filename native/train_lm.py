@@ -248,6 +248,8 @@ def fit(a):
         if a.scratch or a.rank <= 0:
             raise ValueError("--fit requires a pretrained base and a positive --rank")
         a.nf4 = a.bf16 = a.flash = a.checkpoint_blocks = True
+        if not a.no_tune:
+            a.tune = True
     if a.stream_embeddings:
         a.host_embeddings = True
     if a.host_embeddings and not a.nf4:
@@ -516,7 +518,9 @@ def parser():
                        help="Local attention and GEMM tuning directory for BF16 LoRA")
     cache.add_argument("--no-kernel-cache", dest="kernel_cache", action="store_const", const=None,
                        help="Profile from scratch without reading or writing tuning hints")
-    p.add_argument("--tune", action="store_true", help="Profile cuBLASLt kernels once before BF16 LoRA")
+    tune_group = p.add_mutually_exclusive_group()
+    tune_group.add_argument("--tune", action="store_true", help="Profile cuBLASLt kernels once before BF16 LoRA (auto-enabled by --fit)")
+    tune_group.add_argument("--no-tune", action="store_true", help="Skip cuBLASLt kernel tuning when using --fit")
     p.add_argument("--flash", action="store_true", help="Tiled causal attention for head dimension 64 or BF16 with dimension 128")
     p.add_argument("--backend", choices=BACKENDS, default="auto",
                    help="BF16 Flash training backend. Auto profiles the installed kernels")

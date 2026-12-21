@@ -49,6 +49,7 @@ pub struct TrainArgs {
     pub bf16: bool,
     pub kernel_cache: Option<PathBuf>,
     pub tune: bool,
+    pub no_tune: bool,
     pub flash: bool,
     pub backend: String,
     pub workspace_mib: Option<i32>,
@@ -466,6 +467,9 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         args.bf16 = true;
         args.flash = true;
         args.checkpoint_blocks = true;
+        if !args.no_tune {
+            args.tune = true;
+        }
     }
     if args.stream_embeddings {
         args.host_embeddings = true;
