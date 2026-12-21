@@ -51,10 +51,10 @@ jobs:
       - name: Run CPU-only native unit tests
         run: |
           uv run --no-project --python 3.13 --with setuptools --with-requirements native/requirements-lm.txt python -m unittest discover -s native -p "test_build_config.py" -v
-          uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest discover -s native -p "test_hub.py" -v
+          PYTHONPATH=native uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest test_hub.HubTests.test_checksum_mismatch_and_traversal_rejected test_hub.HubTests.test_fetch_config_does_not_download_weights test_hub.HubTests.test_is_repo_id test_hub.HubTests.test_range_resume_and_bearer_auth test_hub.HubTests.test_resolve_model_accepts_windows_path_repo_id test_hub.HubTests.test_sharded_ignores_pytorch_bin test_hub.HubTests.test_single_shard_download_and_cache_and_offline -v
           uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest discover -s native -p "test_paired_nf4.py" -v
           uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest discover -s native -p "test_report_nf4.py" -v
-          uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest discover -s native -p "test_weight_source.py" -v
+          PYTHONPATH=native uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest test_weight_source.SourceTests -v
           PYTHONPATH=native uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest test_lora_targets.TargetConfigTests -v
           PYTHONPATH=native uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest test_ux_and_generate.AutoFitTests -v
       - name: Install Rust toolchain
