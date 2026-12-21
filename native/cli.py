@@ -8,8 +8,9 @@ import sys
 import numpy as np
 
 from .decoder import Decoder, _lib, _check
+from .generate import generate_text
 from .hub import download_model, fetch_config
-from .memory_plan import plan
+from .memory_plan import auto_fit, plan
 from .train_lm import fit, parser
 
 
@@ -49,6 +50,32 @@ def main():
     download.add_argument("--cache-dir", type=Path, help="Override the model cache directory")
     download.add_argument("--output", type=Path, help="Download directly into this directory")
     commands.add_parser("train", help="Train a local decoder or HuggingFace repo ID. See swage-cuda train --help")
+    gen = commands.add_parser("generate", help="Generate text from a base model or LoRA adapter without PyTorch")
+    gen.add_argument("base", help="Local model directory or HuggingFace repo ID")
+    gen.add_argument("prompt", help="Input prompt text")
+    gen.add_argument("--adapter", type=Path, help="Optional LoRA adapter directory or safetensors file")
+    gen.add_argument("--revision", help="HuggingFace revision or commit SHA when base is a repo ID")
+    gen.add_argument("--cache-dir", type=Path, help="Override the model cache directory")
+    gen.add_argument("--max-new-tokens", type=int, default=64)
+    gen.add_argument("--length", type=int, help="Fixed context length for inference")
+    gen.add_argument("--temperature", type=float, default=0.0)
+    gen.add_argument("--top-k", type=int, default=40)
+    gen.add_argument("--top-p", type=float, default=0.95)
+    gen.add_argument("--seed", type=int, default=42)
+    gen.add_argument("--nf4", action="store_true")
+    gen.add_argument("--bf16", action="store_true")
+    gen.add_argument("--flash", action="store_true")
+    gen.add_argument("--fit", action="store_true", help="Automatically choose NF4 offload flags for available VRAM and RAM")
+    gen.add_argument("--vram-gb", type=float, help="Override detected free VRAM budget in decimal GB for --fit")
+    gen.add_argument("--ram-gb", type=float, help="Override detected free RAM budget in decimal GB for --fit")
+    gen.add_argument("--host-embeddings", action="store_true")
+    gen.add_argument("--stream-embeddings", action="store_true")
+    gen.add_argument("--host-layers", type=int, default=0)
+    gen.add_argument("--host-checkpoints", action="store_true")
+    gen.add_argument("--async-checkpoints", action="store_true")
+    gen.add_argument("--backend", default="auto")
+    gen.add_argument("--no-stop-on-eos", dest="stop_on_eos", action="store_false")
+    gen.add_argument("--json", dest="as_json", action="store_true", help="Print full JSON result instead of text")
     estimate = commands.add_parser("plan", help="Estimate NF4 memory for a local model config or HuggingFace repo ID")
     estimate.add_argument("base")
     estimate.add_argument("--revision", help="HuggingFace revision or commit SHA when base is a repo ID")
@@ -57,6 +84,9 @@ def main():
     estimate.add_argument("--length", type=int, default=2048)
     estimate.add_argument("--rank", type=int, default=4)
     estimate.add_argument("--targets", help="Comma-separated LoRA targets or preset (qv, attn, mlp, all)")
+    estimate.add_argument("--fit", action="store_true", help="Automatically select offload flags for available VRAM and RAM")
+    estimate.add_argument("--vram-gb", type=float, help="Override detected free VRAM budget in decimal GB for --fit")
+    estimate.add_argument("--ram-gb", type=float, help="Override detected free RAM budget in decimal GB for --fit")
     estimate.add_argument("--host-layers", type=int, default=0, help="Prefetch NF4 codes from RAM for the first N blocks")
     estimate.add_argument("--async-checkpoints", action="store_true", help="Overlap host checkpoint copies with compute")
     estimate.add_argument("--host-embeddings", action="store_true")
@@ -72,11 +102,29 @@ def main():
         elif action == "download":
             result = download_model(**options)
             report = dict(ok=True, **result)
+        elif action == "generate":
+            as_json = options.pop("as_json")
+            report = generate_text(**options)
+            if not as_json:
+                print(report["completion"])
+                return 0
         else:
             revision = options.pop("revision")
             cache_dir = options.pop("cache_dir")
+            use_fit = options.pop("fit")
+            vram_gb = options.pop("vram_gb")
+            ram_gb = options.pop("ram_gb")
             config = fetch_config(options.pop("base"), revision=revision, cache_dir=cache_dir)
-            report = plan(config, **options)
+            if use_fit:
+                vram_bytes = int(vram_gb * 1e9) if vram_gb is not None else None
+                ram_bytes = int(ram_gb * 1e9) if ram_gb is not None else None
+                report = auto_fit(
+                    config, options["batch"], options["length"], options["rank"],
+                    targets=options["targets"], accumulate_steps=options["accumulate_steps"],
+                    reserve_mib=options["reserve_mib"], vram_bytes=vram_bytes, ram_bytes=ram_bytes,
+                )
+            else:
+                report = plan(config, **options)
         print(json.dumps(report, allow_nan=False))
     except (OSError, ValueError, RuntimeError, KeyError, FloatingPointError) as error:
         print(json.dumps(dict(ok=False, error=str(error))), file=sys.stderr)

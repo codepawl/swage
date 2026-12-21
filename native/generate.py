@@ -1,0 +1,172 @@
+"""Run greedy or sampled autoregressive generation with native CUDA and no PyTorch."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+from time import perf_counter
+
+import numpy as np
+from tokenizers import Tokenizer
+
+if __package__:
+    from .decoder import Decoder, read_config
+    from .hub import resolve_model
+    from .memory_plan import auto_fit
+else:
+    from decoder import Decoder, read_config
+    from hub import resolve_model
+    from memory_plan import auto_fit
+
+
+def sample_next_token(logits, *, temperature=0.0, top_k=0, top_p=1.0, rng=None):
+    """Select the next token ID from 1D logits using greedy, top-k, or top-p sampling."""
+    if temperature < 0 or top_k < 0 or not 0.0 < top_p <= 1.0:
+        raise ValueError("Use nonnegative temperature/top_k and 0 < top_p <= 1")
+    scores = np.asarray(logits, dtype=np.float64)
+    if scores.ndim != 1 or scores.size == 0 or not np.isfinite(scores).all():
+        raise ValueError("Expected finite 1D logits")
+    if temperature == 0.0:
+        return int(np.argmax(scores))
+    scaled = scores / temperature
+    indices = np.arange(scores.size)
+    if 0 < top_k < scores.size:
+        top_indices = np.argpartition(scaled, -top_k)[-top_k:]
+        indices = top_indices
+        scaled = scaled[top_indices]
+    shifted = scaled - np.max(scaled)
+    weights = np.exp(shifted)
+    probabilities = weights / np.sum(weights)
+    if top_p < 1.0:
+        order = np.argsort(probabilities)[::-1]
+        sorted_probs = probabilities[order]
+        cumulative = np.cumsum(sorted_probs)
+        cutoff = int(np.searchsorted(cumulative, top_p, side="left")) + 1
+        cutoff = min(max(cutoff, 1), order.size)
+        kept = order[:cutoff]
+        indices = indices[kept]
+        probabilities = probabilities[kept]
+        probabilities = probabilities / np.sum(probabilities)
+    generator = rng if rng is not None else np.random.default_rng()
+    return int(generator.choice(indices, p=probabilities))
+
+
+def load_adapter_metadata(adapter_path):
+    """Return (weights_path, rank, alpha, target_modules) for a PEFT LoRA adapter."""
+    target = Path(adapter_path)
+    if target.is_dir():
+        config_path = target / "adapter_config.json"
+        weights_path = target / "adapter_model.safetensors"
+    else:
+        config_path = target.parent / "adapter_config.json"
+        weights_path = target
+    if not weights_path.is_file():
+        raise FileNotFoundError(f"Adapter weights not found: {weights_path}")
+    if not config_path.is_file():
+        raise FileNotFoundError(f"Adapter config not found: {config_path}")
+    metadata = json.loads(config_path.read_text(encoding="utf8"))
+    rank = metadata["r"]
+    alpha = metadata.get("lora_alpha", rank)
+    targets = metadata.get("target_modules", ["q_proj", "v_proj"])
+    return weights_path, rank, alpha, targets
+
+
+def generate_text(base, prompt, *, adapter=None, revision=None, cache_dir=None,
+                  max_new_tokens=64, length=None, temperature=0.0, top_k=40, top_p=0.95,
+                  seed=42, nf4=False, bf16=False, flash=False, fit=False, vram_gb=None, ram_gb=None,
+                  host_embeddings=False, stream_embeddings=False, host_layers=0,
+                  host_checkpoints=False, async_checkpoints=False, backend="auto", stop_on_eos=True):
+    """Generate text from a local or HuggingFace model without PyTorch.
+
+    Re-runs the prefix on each step because KV caching is not implemented yet.
+    """
+    if max_new_tokens < 1:
+        raise ValueError("max_new_tokens must be positive")
+    resolved_base, _, _ = resolve_model(base, revision=revision, cache_dir=cache_dir)
+    config = read_config(resolved_base)
+    tokenizer = Tokenizer.from_file(str(resolved_base / "tokenizer.json"))
+    tokenizer.no_truncation()
+    tokenizer.no_padding()
+    prompt_ids = tokenizer.encode(prompt, add_special_tokens=False).ids
+    if not prompt_ids:
+        raise ValueError("Prompt tokenized to zero tokens")
+    max_position = config["max_position_embeddings"]
+    total_length = length if length is not None else min(max_position, max(len(prompt_ids) + max_new_tokens, 32))
+    if len(prompt_ids) >= total_length:
+        raise ValueError(f"Prompt length {len(prompt_ids)} must be less than context length {total_length}")
+    if adapter is not None:
+        adapter_weights, rank, alpha, targets = load_adapter_metadata(adapter)
+    else:
+        adapter_weights, rank, alpha, targets = None, 0, None, None
+    if fit:
+        nf4 = bf16 = flash = True
+        if rank == 0:
+            # Zero-initialized lora_B leaves base model logits unchanged.
+            rank, alpha, targets = 1, 1.0, ("q_proj",)
+        vram_bytes = int(vram_gb * 1e9) if vram_gb is not None else None
+        ram_bytes = int(ram_gb * 1e9) if ram_gb is not None else None
+        plan_info = auto_fit(config, 1, total_length, rank, targets=targets,
+                             vram_bytes=vram_bytes, ram_bytes=ram_bytes)
+        if not plan_info["fits"]:
+            raise ValueError(plan_info["advice"])
+        recommended = plan_info["recommended"]
+        checkpoint_blocks = recommended["checkpoint_blocks"]
+        activation_storage = recommended["activation_storage"]
+        host_embeddings = host_embeddings or recommended["host_embeddings"]
+        stream_embeddings = stream_embeddings or recommended["stream_embeddings"]
+        host_layers = host_layers or recommended["host_layers"]
+        async_checkpoints = async_checkpoints or recommended["async_checkpoints"]
+    else:
+        if nf4:
+            bf16 = flash = True
+            if rank == 0:
+                rank, alpha, targets = 1, 1.0, ("q_proj",)
+        checkpoint_blocks = bool(nf4 or host_checkpoints)
+        if host_checkpoints:
+            activation_storage = "bf16-host"
+        elif bf16 and flash and rank and checkpoint_blocks:
+            activation_storage = "bf16"
+        else:
+            activation_storage = "gpu"
+    limit = min(max_new_tokens, total_length - len(prompt_ids))
+    eos_token = config.get("eos_token_id")
+    generator = np.random.default_rng(seed)
+    token_ids = list(prompt_ids)
+    generated = []
+    stop_reason = "length"
+    with Decoder(config, 1, total_length, base=resolved_base, rank=rank, alpha=alpha, targets=targets,
+                 adapter=adapter_weights, bf16=bf16, flash=flash, nf4=nf4,
+                 checkpoint_blocks=checkpoint_blocks, activation_storage=activation_storage,
+                 host_embeddings=host_embeddings, stream_embeddings=stream_embeddings,
+                 host_layers=host_layers, async_checkpoints=async_checkpoints,
+                 backend=backend, graph=False) as engine:
+        started = perf_counter()
+        for _ in range(limit):
+            token_array = np.zeros((1, total_length), dtype=np.int32)
+            token_array[0, :len(token_ids)] = token_ids
+            step_logits = engine.logits_at(token_array, len(token_ids) - 1)
+            next_token = sample_next_token(
+                step_logits, temperature=temperature, top_k=top_k, top_p=top_p, rng=generator,
+            )
+            if stop_on_eos and isinstance(eos_token, int) and next_token == eos_token:
+                stop_reason = "eos"
+                break
+            token_ids.append(next_token)
+            generated.append(next_token)
+        elapsed = perf_counter() - started
+    completion = tokenizer.decode(generated, skip_special_tokens=True)
+    full_text = tokenizer.decode(token_ids, skip_special_tokens=True)
+    return dict(
+        ok=True,
+        base=str(base),
+        adapter=str(adapter) if adapter is not None else None,
+        prompt=prompt,
+        completion=completion,
+        text=full_text,
+        prompt_tokens=len(prompt_ids),
+        generated_tokens=len(generated),
+        stop_reason=stop_reason,
+        seconds=elapsed,
+        tokens_per_second=(len(generated) / elapsed if elapsed > 0 else 0.0),
+        torch_imported="torch" in sys.modules,
+    )

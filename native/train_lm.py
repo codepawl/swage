@@ -18,6 +18,7 @@ if __package__:
                          read_config, resolve_lora_alpha, resolve_lora_targets, shape,
                          validate_gate, validate_storage)
     from .hub import resolve_model
+    from .memory_plan import auto_fit
     from .weight_source import WeightSource, fingerprints
 else:
     from kernel_cache import default_directory
@@ -25,6 +26,7 @@ else:
                          read_config, resolve_lora_alpha, resolve_lora_targets, shape,
                          validate_gate, validate_storage)
     from hub import resolve_model
+    from memory_plan import auto_fit
     from weight_source import WeightSource, fingerprints
 
 
@@ -139,6 +141,13 @@ def fit(a):
     if (a.accumulate_steps < 1 or min(a.warmup_steps, a.decay_steps, a.checkpoint_every, a.stop_after) < 0
             or not math.isfinite(a.max_grad_norm) or a.max_grad_norm < 0):
         raise ValueError("Use positive accumulation and nonnegative finite optimizer controls")
+    if a.host_checkpoints:
+        a.checkpoint_blocks = True
+        a.activation_storage = "bf16-host"
+    if a.fit:
+        if a.scratch or a.rank <= 0:
+            raise ValueError("--fit requires a pretrained base and a positive --rank")
+        a.nf4 = a.bf16 = a.flash = a.checkpoint_blocks = True
     if a.stream_embeddings:
         a.host_embeddings = True
     if a.host_embeddings and not a.nf4:
@@ -163,6 +172,28 @@ def fit(a):
         if repo_id and not a.base_id:
             a.base_id = repo_id
     cfg = read_config(a.base)
+    if a.fit:
+        vram_bytes = int(a.vram_gb * 1e9) if a.vram_gb is not None else None
+        ram_bytes = int(a.ram_gb * 1e9) if a.ram_gb is not None else None
+        fit_plan = auto_fit(cfg, a.batch, a.length, a.rank, targets=a.targets,
+                            accumulate_steps=a.accumulate_steps,
+                            vram_bytes=vram_bytes, ram_bytes=ram_bytes)
+        if not fit_plan["fits"]:
+            raise ValueError(fit_plan["advice"])
+        recommended = fit_plan["recommended"]
+        a.activation_storage = recommended["activation_storage"]
+        a.host_checkpoints = recommended["host_checkpoints"]
+        a.host_embeddings = a.host_embeddings or recommended["host_embeddings"]
+        a.stream_embeddings = a.stream_embeddings or recommended["stream_embeddings"]
+        a.async_checkpoints = a.async_checkpoints or recommended["async_checkpoints"]
+        if not a.host_layers:
+            a.host_layers = recommended["host_layers"]
+        print(json.dumps(dict(
+            fit_plan=recommended,
+            estimated_bytes=fit_plan["estimated_bytes"],
+            budget_bytes=fit_plan["budget_bytes"],
+            total_host_bytes=fit_plan["total_host_bytes"],
+        )), flush=True)
     dims = shape(cfg, a.batch, a.length, a.rank)
     targets = resolve_lora_targets(a.targets, a.rank)
     alpha = resolve_lora_alpha(a.alpha, a.rank)
@@ -314,6 +345,10 @@ def parser():
         p.add_argument(name, type=Path)
     p.add_argument("--scratch", action="store_true", help="Initialize all parameters from the seed")
     p.add_argument("--host-layers", type=int, default=0, help="Prefetch NF4 codes from RAM for the first N blocks")
+    p.add_argument("--host-checkpoints", action="store_true", help="Shorthand for --checkpoint-blocks --activation-storage bf16-host")
+    p.add_argument("--fit", action="store_true", help="Automatically choose NF4 offload flags for available VRAM and RAM")
+    p.add_argument("--vram-gb", type=float, help="Override detected free VRAM budget in decimal GB for --fit")
+    p.add_argument("--ram-gb", type=float, help="Override detected free RAM budget in decimal GB for --fit")
     p.add_argument("--async-checkpoints", action="store_true", help="Overlap host checkpoint copies with compute")
     p.add_argument("--stream-embeddings", action="store_true", help="Read requested input rows from the BF16 shard")
     p.add_argument("--host-embeddings", action="store_true", help="Keep untied NF4 input embeddings in host RAM")

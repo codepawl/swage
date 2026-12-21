@@ -1,8 +1,70 @@
-"""Estimate checkpointed NF4 LoRA allocations without loading weights or CUDA."""
+"""Estimate checkpointed NF4 LoRA allocations and auto-fit to device memory."""
+import ctypes
+import os
+from pathlib import Path
+import subprocess
+
 if __package__:
-    from .decoder import DEFAULT_LORA_TARGETS, resolve_lora_targets, shape
+    from .decoder import DEFAULT_LORA_TARGETS, gpu_memory_bytes, resolve_lora_targets, shape
 else:
-    from decoder import DEFAULT_LORA_TARGETS, resolve_lora_targets, shape
+    from decoder import DEFAULT_LORA_TARGETS, gpu_memory_bytes, resolve_lora_targets, shape
+
+
+def detect_system_memory():
+    """Return (available_bytes, total_bytes) for host RAM using only stdlib, or None."""
+    try:
+        if os.name == "nt":
+            class MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("length", ctypes.c_ulong),
+                    ("memory_load", ctypes.c_ulong),
+                    ("total_phys", ctypes.c_ulonglong),
+                    ("avail_phys", ctypes.c_ulonglong),
+                    ("total_page_file", ctypes.c_ulonglong),
+                    ("avail_page_file", ctypes.c_ulonglong),
+                    ("total_virtual", ctypes.c_ulonglong),
+                    ("avail_virtual", ctypes.c_ulonglong),
+                    ("avail_extended_virtual", ctypes.c_ulonglong),
+                ]
+
+            status = MemoryStatusEx()
+            status.length = ctypes.sizeof(MemoryStatusEx)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return None
+            return int(status.avail_phys), int(status.total_phys)
+        meminfo = Path("/proc/meminfo")
+        if meminfo.is_file():
+            values = {}
+            for line in meminfo.read_text(encoding="utf8").splitlines():
+                if ":" in line:
+                    key, rest = line.split(":", 1)
+                    parts = rest.strip().split()
+                    if parts and parts[0].isdigit():
+                        values[key] = int(parts[0]) * 1024
+            if "MemAvailable" in values and "MemTotal" in values:
+                return values["MemAvailable"], values["MemTotal"]
+    except (OSError, ValueError, AttributeError):
+        return None
+    return None
+
+
+def detect_gpu_memory():
+    """Return (free_bytes, total_bytes) for GPU VRAM via CUDA or nvidia-smi, or None."""
+    direct = gpu_memory_bytes()
+    if direct is not None:
+        return direct
+    try:
+        output = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.free,memory.total", "--format=csv,noheader,nounits"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        )
+        first_line = output.strip().splitlines()[0]
+        free_mib, total_mib = (int(item.strip()) for item in first_line.split(",", 1))
+        return free_mib * (2**20), total_mib * (2**20)
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return None
 
 
 def plan(config, batch, length, rank, *, targets=None, host_embeddings=False, host_checkpoints=False, host_layers=0,
@@ -23,48 +85,175 @@ def plan(config, batch, length, rank, *, targets=None, host_embeddings=False, ho
         raise ValueError("Use 3 to depth host layers, or zero to keep codes on the GPU")
     rows = batch * length
     kv_width = kv_heads * (width // heads)
-    projections = layers * width * (2*width + 2*kv_width + 3*hidden)
+    projections = layers * width * (2 * width + 2 * kv_width + 3 * hidden)
     sizes = dict(q_proj=(width, width), k_proj=(kv_width, width), v_proj=(kv_width, width),
                  o_proj=(width, width), gate_proj=(hidden, width), up_proj=(hidden, width),
                  down_proj=(width, hidden))
     trainable = layers * rank * sum(out + inp for name, (out, inp) in sizes.items() if name in resolved_targets)
     tables = 1 if config["tie_word_embeddings"] or host_embeddings else 2
     tile = min(rows, 256) * vocab
-    expansion = width * max(width, 2*hidden)
-    shared = (rows > 256 or (vocab >= width and tile % 128 == 0)) and 3*tile <= expansion
+    expansion = width * max(width, 2 * hidden)
+    shared = (rows > 256 or (vocab >= width and tile % 128 == 0)) and 3 * tile <= expansion
     mlp_in_lora = "gate_proj" in resolved_targets or "up_proj" in resolved_targets
     # Approximate intermediate activations for BF16 checkpoints. Arena rounding,
     # probe allocations and the CUDA context are outside this model.
-    parts = dict(nf4=projections//2 + projections//64*2, tables=2*tables*vocab*width,
-                 optimizer_and_adapters=trainable*(20 if accumulate_steps > 1 else 16),
-                 expanded=2*expansion, checkpoints=2*(2 if host_checkpoints else layers)*rows*width,
-                 workspaces=rows*(8*hidden + 28*width + 8*rank*len(resolved_targets)),
-                 output=4*vocab+2*rows*width if shared else 4*tile+2*max(rows*width, tile))
+    parts = dict(nf4=projections // 2 + projections // 64 * 2, tables=2 * tables * vocab * width,
+                 optimizer_and_adapters=trainable * (20 if accumulate_steps > 1 else 16),
+                 expanded=2 * expansion, checkpoints=2 * (2 if host_checkpoints else layers) * rows * width,
+                 workspaces=rows * (8 * hidden + 28 * width + 8 * rank * len(resolved_targets)),
+                 output=4 * vocab + 2 * rows * width if shared else 4 * tile + 2 * max(rows * width, tile))
     if "o_proj" in resolved_targets:
-        parts["workspaces"] += 4*rows*width
+        parts["workspaces"] += 4 * rows * width
     if host_embeddings:
-        parts["workspaces"] -= 2*rows*width
-    if hidden >= 2*width and not mlp_in_lora:
-        parts["workspaces"] -= 4*rows*width
+        parts["workspaces"] -= 2 * rows * width
+    if hidden >= 2 * width and not mlp_in_lora:
+        parts["workspaces"] -= 4 * rows * width
     if mlp_in_lora:
-        parts["workspaces"] += 4*rows*width
+        parts["workspaces"] += 4 * rows * width
     if config["model_type"] == "qwen3":
-        parts["query_key_norm"] = 8*rows*(width+kv_width)
+        parts["query_key_norm"] = 8 * rows * (width + kv_width)
     cache_size = parts["nf4"] + 80
-    layer_bytes = projections // (2*layers)
+    layer_bytes = projections // (2 * layers)
     if host_layers:
-        parts["nf4"] -= (host_layers-2) * layer_bytes
-    pinned = 2*(layers-1-int(async_checkpoints))*rows*width if host_checkpoints else 0
-    staging = 2*min(512, rows)*width if host_embeddings else 0
+        parts["nf4"] -= (host_layers - 2) * layer_bytes
+    pinned = 2 * (layers - 1 - int(async_checkpoints)) * rows * width if host_checkpoints else 0
+    staging = 2 * min(512, rows) * width if host_embeddings else 0
+    resident_host_embedding = 2 * vocab * width if host_embeddings and not stream_embeddings else 0
+    pinned_host_bytes = pinned + host_layers * layer_bytes + staging
+    total_host_bytes = pinned_host_bytes + resident_host_embedding
     estimated = sum(parts.values())
     label = "Q/V" if resolved_targets == DEFAULT_LORA_TARGETS else ", ".join(resolved_targets)
     return dict(assumptions=f"NF4-64 {label} LoRA, BF16 block checkpoints, default attention workspace",
                 targets=list(resolved_targets),
                 components_bytes=parts, estimated_bytes=estimated, reserve_mib=reserve_mib,
-                budget_bytes=estimated + reserve_mib*2**20,
-                pinned_host_bytes=pinned + host_layers*layer_bytes + staging, pinned_embedding_bytes=staging,
-                pinned_checkpoint_bytes=pinned, pinned_code_bytes=host_layers*layer_bytes,
-                host_embedding_bytes=staging + (2*vocab*width if host_embeddings and not stream_embeddings else 0),
-                embedding_file_bytes=2*vocab*width if stream_embeddings else 0,
+                budget_bytes=estimated + reserve_mib * 2**20,
+                pinned_host_bytes=pinned_host_bytes, pinned_embedding_bytes=staging,
+                pinned_checkpoint_bytes=pinned, pinned_code_bytes=host_layers * layer_bytes,
+                host_embedding_bytes=staging + resident_host_embedding,
+                total_host_bytes=total_host_bytes,
+                embedding_file_bytes=2 * vocab * width if stream_embeddings else 0,
                 cache_file_bytes=cache_size, trainable=trainable,
                 excludes=["allocator rounding", "CUDA context", "kernel probes", "other applications"])
+
+
+def _within_budgets(candidate, vram_bytes, ram_bytes):
+    if candidate["budget_bytes"] > vram_bytes:
+        return False
+    if ram_bytes is not None and candidate["total_host_bytes"] > ram_bytes:
+        return False
+    return True
+
+
+def _build_recommended(candidate, batch, length, rank, *, host_embeddings, stream_embeddings,
+                       host_checkpoints, async_checkpoints, host_layers):
+    return dict(
+        nf4=True,
+        bf16=True,
+        flash=True,
+        checkpoint_blocks=True,
+        activation_storage="bf16-host" if host_checkpoints else "bf16",
+        host_checkpoints=host_checkpoints,
+        async_checkpoints=async_checkpoints,
+        host_embeddings=host_embeddings,
+        stream_embeddings=stream_embeddings,
+        host_layers=host_layers,
+        targets=candidate["targets"],
+        rank=rank,
+        batch=batch,
+        length=length,
+    )
+
+
+def _candidate_options(config):
+    layers = config["num_hidden_layers"]
+    untied = not config["tie_word_embeddings"]
+    options = [(False, False, False, False, 0)]
+    if untied:
+        options.append((True, False, False, False, 0))
+        options.append((True, True, False, False, 0))
+    if layers >= 3:
+        options.append((False, False, True, True, 0))
+        if untied:
+            options.append((True, False, True, True, 0))
+            options.append((True, True, True, True, 0))
+        for host_layers in range(3, layers + 1):
+            if untied:
+                options.append((True, False, True, True, host_layers))
+                options.append((True, True, True, True, host_layers))
+            else:
+                options.append((False, False, True, True, host_layers))
+    return options
+
+
+def auto_fit(config, batch, length, rank, *, targets=None, accumulate_steps=1, reserve_mib=512,
+             vram_bytes=None, ram_bytes=None):
+    """Select the fastest NF4 offload configuration that fits VRAM and RAM budgets."""
+    if vram_bytes is None:
+        gpu_memory = detect_gpu_memory()
+        if gpu_memory is None:
+            raise RuntimeError("Could not detect GPU memory. Pass --vram-gb explicitly.")
+        vram_bytes = gpu_memory[0]
+    if ram_bytes is None:
+        host_memory = detect_system_memory()
+        ram_bytes = host_memory[0] if host_memory is not None else None
+    if vram_bytes <= 0 or (ram_bytes is not None and ram_bytes <= 0):
+        raise ValueError("Memory budgets must be positive")
+    options = _candidate_options(config)
+    chosen = None
+    chosen_flags = None
+    for flags in options:
+        host_emb, stream_emb, host_ckpt, async_ckpt, host_layers = flags
+        candidate = plan(
+            config, batch, length, rank, targets=targets,
+            host_embeddings=host_emb, stream_embeddings=stream_emb,
+            host_checkpoints=host_ckpt, async_checkpoints=async_ckpt,
+            host_layers=host_layers, accumulate_steps=accumulate_steps, reserve_mib=reserve_mib,
+        )
+        if _within_budgets(candidate, vram_bytes, ram_bytes):
+            chosen = candidate
+            chosen_flags = flags
+            break
+    if chosen is not None:
+        host_emb, stream_emb, host_ckpt, async_ckpt, host_layers = chosen_flags
+        recommended = _build_recommended(
+            chosen, batch, length, rank,
+            host_embeddings=host_emb, stream_embeddings=stream_emb,
+            host_checkpoints=host_ckpt, async_checkpoints=async_ckpt, host_layers=host_layers,
+        )
+        return dict(chosen, fits=True, vram_budget_bytes=vram_bytes, ram_budget_bytes=ram_bytes,
+                    recommended=recommended, advice=None)
+    fallback_flags = options[-1]
+    host_emb, stream_emb, host_ckpt, async_ckpt, host_layers = fallback_flags
+    fallback = plan(
+        config, batch, length, rank, targets=targets,
+        host_embeddings=host_emb, stream_embeddings=stream_emb,
+        host_checkpoints=host_ckpt, async_checkpoints=async_ckpt,
+        host_layers=host_layers, accumulate_steps=accumulate_steps, reserve_mib=reserve_mib,
+    )
+    suggested_length = None
+    probe = length // 2
+    while probe >= 128:
+        probe_plan = plan(
+            config, batch, probe, rank, targets=targets,
+            host_embeddings=host_emb, stream_embeddings=stream_emb,
+            host_checkpoints=host_ckpt, async_checkpoints=async_ckpt,
+            host_layers=host_layers, accumulate_steps=accumulate_steps, reserve_mib=reserve_mib,
+        )
+        if _within_budgets(probe_plan, vram_bytes, ram_bytes):
+            suggested_length = probe
+            break
+        probe //= 2
+    if suggested_length is not None:
+        advice = (f"Configuration does not fit {vram_bytes / 1e9:.2f} GB VRAM. "
+                  f"Try --length {suggested_length} or reduce --batch.")
+    else:
+        advice = (f"Configuration does not fit {vram_bytes / 1e9:.2f} GB VRAM"
+                  f"{'' if ram_bytes is None else f' and {ram_bytes / 1e9:.2f} GB RAM'}. "
+                  "Reduce --batch, --length, or --rank.")
+    recommended = _build_recommended(
+        fallback, batch, length, rank,
+        host_embeddings=host_emb, stream_embeddings=stream_emb,
+        host_checkpoints=host_ckpt, async_checkpoints=async_ckpt, host_layers=host_layers,
+    )
+    return dict(fallback, fits=False, vram_budget_bytes=vram_bytes, ram_budget_bytes=ram_bytes,
+                recommended=recommended, advice=advice)

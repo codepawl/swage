@@ -1271,6 +1271,54 @@ struct Decoder {
         check(status);
     }
 
+    void gather_input_rows(const int* input) {
+        std::ifstream file;
+        if (stream_table) {
+            require(!table_path.empty() && std::filesystem::last_write_time(table_path)==table_time,
+                    "Embedding shard changed during training");
+            file.open(table_path,std::ios::binary);
+            require(bool(file),"Cannot reopen embedding shard");
+        }
+        // process() and logits_at() synchronize before returning. Only copies
+        // within this batch can still own a slot.
+        for (int start=0;start<rows;start+=gather_rows) {
+            int slot=(start/gather_rows)%2;
+            if (start>=2*gather_rows) check(cudaEventSynchronize(gathered[slot]));
+            auto dst=embedding_rows+size_t(slot)*gather_rows*h;
+            int count=std::min(rows-start,gather_rows);
+            for (int i=0;i<count;++i) {
+                auto output=dst+size_t(i)*h;
+                int token=input[start+i];
+                if (stream_table) read_rows(file,output,token,h*sizeof(BF));
+                else std::memcpy(output,host_table.data()+size_t(token)*h,h*sizeof(BF));
+            }
+            check(cudaMemcpyAsync(packed_input+size_t(start)*h,dst,size_t(count)*h*sizeof(BF),
+                                  cudaMemcpyHostToDevice,stream));
+            if (start+2*gather_rows<rows) check(cudaEventRecord(gathered[slot],stream));
+        }
+    }
+
+    void logits_at(const int* input, int position, float* out) {
+        require(input && out && position>=0 && position<rows, "Invalid logits position");
+        for (auto& p : params) require(p.loaded, "Missing parameter");
+        for (int i=0;i<rows;++i)
+            require(input[i]>=0 && input[i]<vocab, "Invalid token id");
+        check(cudaMemcpyAsync(tokens.p,input,size_t(rows)*sizeof(int),cudaMemcpyHostToDevice,stream));
+        if (packed_input) gather_input_rows(input);
+        training_step=false;
+        for (auto& f : forward) f();
+        if (compact_head()) {
+            mixed(true,false,vocab,1,h,head_weight.low,
+                  cast(final_hidden.x+size_t(position)*h,inputs().p,h),logits.x);
+            check(cudaMemcpyAsync(out,logits.x,size_t(vocab)*sizeof(float),cudaMemcpyDeviceToHost,stream));
+        } else {
+            check(cudaMemcpyAsync(out,logits.x+size_t(position)*vocab,size_t(vocab)*sizeof(float),
+                                  cudaMemcpyDeviceToHost,stream));
+        }
+        check(cudaGetLastError());
+        check(cudaStreamSynchronize(stream));
+    }
+
     void process(const int* input, bool training, float* losses, float* last, bool micro=false) {
         require(updates<INT_MAX && input[2*rows]>0, "Invalid step or target count");
         for (auto& p : params) require(p.loaded, "Missing parameter");
@@ -1279,32 +1327,7 @@ struct Decoder {
             require(x>=0 && x<vocab && (y==-100 || (y>=0 && y<vocab)), "Invalid token id");
         }
         check(cudaMemcpyAsync(tokens.p,input,(2*rows+1)*sizeof(int),cudaMemcpyHostToDevice,stream));
-        if (packed_input) {
-            std::ifstream file;
-            if (stream_table) {
-                require(!table_path.empty() && std::filesystem::last_write_time(table_path)==table_time,
-                        "Embedding shard changed during training");
-                file.open(table_path,std::ios::binary);
-                require(bool(file),"Cannot reopen embedding shard");
-            }
-            // process() synchronizes at return. Only copies within this batch
-            // can still own a slot. Embeddings are staged outside graph capture.
-            for (int start=0;start<rows;start+=gather_rows) {
-                int slot=(start/gather_rows)%2;
-                if (start>=2*gather_rows) check(cudaEventSynchronize(gathered[slot]));
-                auto dst=embedding_rows+size_t(slot)*gather_rows*h;
-                int count=std::min(rows-start,gather_rows);
-                for (int i=0;i<count;++i) {
-                    auto output=dst+size_t(i)*h;
-                    int token=input[start+i];
-                    if (stream_table) read_rows(file,output,token,h*sizeof(BF));
-                    else std::memcpy(output,host_table.data()+size_t(token)*h,h*sizeof(BF));
-                }
-                check(cudaMemcpyAsync(packed_input+size_t(start)*h,dst,size_t(count)*h*sizeof(BF),
-                                      cudaMemcpyHostToDevice,stream));
-                if (start+2*gather_rows<rows) check(cudaEventRecord(gathered[slot],stream));
-            }
-        }
+        if (packed_input) gather_input_rows(input);
         if (training && replay && updates && !trace) {
             auto& target=micro ? micro_graph : graph;
             if (!target) {
@@ -1540,6 +1563,17 @@ API const char* lm_check_base(void* handle) {
         check(cudaMemcpyAsync(&invalid,e.tokens.p,sizeof(int),cudaMemcpyDeviceToHost,e.stream));
         check(cudaStreamSynchronize(e.stream));
         require(!invalid,"Nonfinite BF16 base weights");
+    });
+}
+API const char* lm_gpu_memory(size_t* free_bytes,size_t* total_bytes) {
+    return guarded([&] {
+        require(free_bytes && total_bytes,"Invalid memory output pointers");
+        check(cudaMemGetInfo(free_bytes,total_bytes));
+    });
+}
+API const char* lm_logits_at(void* handle,const int* input,int position,float* output) {
+    return guarded([&] {
+        static_cast<Decoder*>(handle)->logits_at(input,position,output);
     });
 }
 API const char* lm_scores(void* handle,int start,int count,float* output) {

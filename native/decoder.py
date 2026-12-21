@@ -277,12 +277,31 @@ def _lib():
     lib.lm_identity.argtypes = [ct.POINTER(i)]
     lib.lm_check_base.argtypes = [p]
     lib.lm_scores.argtypes = [p, i, i, p]
+    if hasattr(lib, "lm_gpu_memory"):
+        lib.lm_gpu_memory.argtypes = [ct.POINTER(ct.c_size_t), ct.POINTER(ct.c_size_t)]
+        lib.lm_gpu_memory.restype = ct.c_char_p
+    if hasattr(lib, "lm_logits_at"):
+        lib.lm_logits_at.argtypes = [p, p, i, p]
+        lib.lm_logits_at.restype = ct.c_char_p
     lib.lm_tune_v2.argtypes = [p, p, i, ct.POINTER(i), ct.POINTER(i), ct.POINTER(i)]
     for fn in (lib.lm_identity, lib.lm_tune_v2, lib.lm_check_base, lib.lm_scores):
         fn.restype = ct.c_char_p
     lib.lm_close.argtypes = [p]
     lib.lm_close.restype = None
     return lib
+
+
+def gpu_memory_bytes():
+    """Return (free_bytes, total_bytes) for the current CUDA device, or None if unavailable."""
+    try:
+        library = _lib()
+        if not hasattr(library, "lm_gpu_memory"):
+            return None
+        free_bytes, total_bytes = ct.c_size_t(), ct.c_size_t()
+        _check(library.lm_gpu_memory(ct.byref(free_bytes), ct.byref(total_bytes)))
+        return int(free_bytes.value), int(total_bytes.value)
+    except (OSError, RuntimeError, AttributeError):
+        return None
 
 
 def validate_storage(storage, bf16, flash, rank, checkpoint, depth):
@@ -673,6 +692,26 @@ class Decoder:
         self.last_grad_norm = norm.value if max_grad_norm else None
         self.step += 1
         return float(losses.sum(dtype=np.float64) / total)
+
+    def logits_at(self, tokens, position):
+        """Run one forward pass and return FP32 logits for a single position."""
+        if not hasattr(self._lib, "lm_logits_at"):
+            raise RuntimeError("Rebuild the native library for single-position logits")
+        token_array = np.asarray(tokens)
+        if (token_array.shape != self.dims[:2] or token_array.dtype.kind not in "iu"
+                or token_array.min() < 0 or token_array.max() >= self._vocab):
+            raise ValueError("Invalid token IDs or batch shape")
+        if isinstance(position, bool) or not isinstance(position, (int, np.integer)):
+            raise ValueError("Position must be an integer")
+        index = int(position)
+        if not 0 <= index < self._rows:
+            raise ValueError("Position out of range")
+        packed = np.ascontiguousarray(token_array.ravel(), dtype=np.int32)
+        output = np.empty(self._vocab, dtype=np.float32)
+        _check(self._lib.lm_logits_at(self._handle(), packed.ctypes.data, index, output.ctypes.data))
+        if not np.isfinite(output).all():
+            raise FloatingPointError("Nonfinite logits")
+        return output
 
     def run(self, tokens, targets, *, train=True, last_logits=False, score_slice=None, trace=False):
         """A traced update runs eagerly and returns (loss, CUDA milliseconds by category)."""
