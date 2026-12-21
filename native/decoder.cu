@@ -88,26 +88,66 @@ __global__ void rms(const In* x, const float* w, Out* y, float* dx,
     }
 }
 
+template<bool Back, class Out, class In>
+__global__ void rms_head(const In* x, const float* w, Out* y, float* dx,
+                         float* dw, const float* dy, int count, int d, float eps) {
+    const int head_idx = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (head_idx >= count) return;
+    const int lane = threadIdx.x & 31;
+    const int row = head_idx * d;
+    float s = 0.f, dot = 0.f;
+    for (int j = lane; j < d; j += 32) {
+        float a = float(x[row + j]);
+        s += a * a;
+        if constexpr (Back) dot += dy[row + j] * w[j] * a;
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        s += __shfl_xor_sync(0xffffffff, s, offset);
+        if constexpr (Back) dot += __shfl_xor_sync(0xffffffff, dot, offset);
+    }
+    float inv = rsqrtf(eps + s / float(d));
+    if constexpr (Back) dot = dot * inv * inv / float(d);
+    for (int j = lane; j < d; j += 32) {
+        int i = row + j;
+        if constexpr (Back) {
+            dx[i] += inv * (dy[i] * w[j] - float(x[i]) * dot);
+            if (dw) atomicAdd(dw + j, dy[i] * float(x[i]) * inv);
+        } else {
+            y[i] = float(x[i]) * inv * w[j];
+        }
+    }
+}
+
 // Expand grouped keys/values during packing. Fold each group in the reverse pass.
 template<bool Back, class T>
 __global__ void layout(float* flat, T* packed, int count, int heads, int kv,
                        int time, int d, const float* rope, const int* pos_ids = nullptr) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
-    int j = i % d, t = i / d % time;
-    int b = i / (time * d * heads), head = i / (time * d) % heads;
+    int vec = i / d;
+    int j = i - vec * d;
+    int t = vec % time;
+    int hb = vec / time;
+    int head = hb % heads;
     int group = heads / kv;
+    if constexpr (Back) {
+        if (head % group != 0) return;
+    }
+    int b = hb / heads;
     int pos = ((b * time + t) * kv + head / group) * d + j;
-    int shift = j < d/2 ? d/2 : -d/2;
+    int half_d = d >> 1;
+    int shift = j < half_d ? half_d : -half_d;
     float c = 1, s = 0;
     if (rope) {
         int rt = pos_ids ? pos_ids[b * time + t] : t;
-        c = rope[rt*d + j % (d/2)];
-        s = rope[rt*d + j % (d/2) + d/2] * (shift > 0 ? -1.f : 1.f);
+        int j_half = j < half_d ? j : j - half_d;
+        c = rope[rt * d + j_half];
+        s = rope[rt * d + j_half + half_d] * (shift > 0 ? -1.f : 1.f);
     }
     if constexpr (!Back) {
         packed[i] = c * flat[pos] + s * flat[pos + shift];
-    } else if (head % group == 0) {
+    } else {
         float g = 0;
         for (int k = 0; k < group; ++k) {
             int idx = i + k * time * d;
@@ -990,12 +1030,12 @@ struct Decoder {
         auto weight=param(1,d,false,true);
         const int count=rows*groups;
         forward.emplace_back([=] {
-            rms<false><<<count,threads,0,stream>>>(raw.x,weight.x,flat,nullptr,nullptr,nullptr,d,eps);
+            rms_head<false><<<blocks(count * 32), threads, 0, stream>>>(raw.x, weight.x, flat, nullptr, nullptr, nullptr, count, d, eps);
         });
         backward.emplace_back([=] {
             if (weight.g) check(cudaMemsetAsync(weight.g,0,d*sizeof(float),stream));
             check(cudaMemsetAsync(raw.g,0,size_t(count)*d*sizeof(float),stream));
-            rms<true,float><<<count,threads,0,stream>>>(raw.x,weight.x,nullptr,raw.g,weight.g,flat,d,eps);
+            rms_head<true, float><<<blocks(count * 32), threads, 0, stream>>>(raw.x, weight.x, nullptr, raw.g, weight.g, flat, count, d, eps);
         });
         return {flat,flat,groups*d};
     }
@@ -1508,7 +1548,7 @@ struct Decoder {
         auto w = param.tensor;
         if (w.codes) {
             if (m == 1 && (in_dim % 64) == 0) {
-                nf4::gemv<<<blocks(out_dim * 32), threads, 0, stream>>>(
+                nf4::gemv<<<(out_dim + 15) / 16, 128, 0, stream>>>(
                     reinterpret_cast<const unsigned*>(w.codes), w.absmax, in, out, out_dim, in_dim);
                 return;
             }
@@ -1581,12 +1621,14 @@ struct Decoder {
             float* q_src = kv_q.p;
             if (qk_norm) {
                 const auto& q_norm_param = params.at(p_cursor++);
-                rms<false><<<m * heads, threads, 0, stream>>>(kv_q.p, q_norm_param.tensor.x, kv_q.p, nullptr, nullptr, nullptr, d, eps);
+                int q_count = m * heads;
+                rms_head<false><<<blocks(q_count * 32), threads, 0, stream>>>(kv_q.p, q_norm_param.tensor.x, kv_q.p, nullptr, nullptr, nullptr, q_count, d, eps);
             }
             infer_project(kv_norm.p, m, h, kv * d, 1, qkv_bias, kv_k_tmp.p, p_cursor);
             if (qk_norm) {
                 const auto& k_norm_param = params.at(p_cursor++);
-                rms<false><<<m * kv, threads, 0, stream>>>(kv_k_tmp.p, k_norm_param.tensor.x, kv_k_tmp.p, nullptr, nullptr, nullptr, d, eps);
+                int k_count = m * kv;
+                rms_head<false><<<blocks(k_count * 32), threads, 0, stream>>>(kv_k_tmp.p, k_norm_param.tensor.x, kv_k_tmp.p, nullptr, nullptr, nullptr, k_count, d, eps);
             }
             infer_project(kv_norm.p, m, h, kv * d, 2, qkv_bias, kv_v_tmp.p, p_cursor);
 

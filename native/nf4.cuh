@@ -57,33 +57,78 @@ __global__ void expand(const unsigned* codes,const B* scales,uint4* dst,int vect
 }
 
 // Fused NF4-64 matrix-vector multiply for single-token decode (rows x cols) * (cols).
-// One warp owns one output row and reads 4-bit codes directly into registers.
+// One warp owns 4 output rows and holds the 16-entry codebook in registers, issuing
+// vectorized uint4 code reads and float4 __ldg activation reads to saturate HBM.
+// Requires cols % 64 == 0 (enforced by caller) and 16-byte aligned codes/x pointers.
 __global__ void gemv(const unsigned* codes, const B* scales, const float* x,
                      float* out, int rows, int cols) {
+    constexpr int ROWS_PER_WARP = 4;
     const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    if (warp >= rows) return;
+    const int row_base = warp * ROWS_PER_WARP;
+    if (row_base >= rows) return;
     const int lane = threadIdx.x & 31;
-    const int vectors = cols >> 3;
+    const float level = levels[lane & 15];
+    const int vec4_count = cols >> 5;
     const int groups = cols >> 6;
-    const unsigned* row_codes = codes + size_t(warp) * vectors;
-    const B* row_scales = scales + size_t(warp) * groups;
-    float acc = 0.f;
-    for (int vec = lane; vec < vectors; vec += 32) {
-        const unsigned packed = row_codes[vec];
-        const float scale = __bfloat162float(row_scales[vec >> 3]);
-        const int base = vec << 3;
+    const uint4* codes4 = reinterpret_cast<const uint4*>(codes);
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+
+    float acc[ROWS_PER_WARP] = {0.f, 0.f, 0.f, 0.f};
+    for (int base_vec4 = 0; base_vec4 < vec4_count; base_vec4 += 32) {
+        const int v = base_vec4 + lane;
+        const bool active = v < vec4_count;
+        uint4 packed[ROWS_PER_WARP];
+        float scale[ROWS_PER_WARP];
         #pragma unroll
-        for (int pair = 0; pair < 4; ++pair) {
-            const unsigned byte = (packed >> (8 * pair)) & 0xFFu;
-            const float w0 = levels[byte >> 4] * scale;
-            const float w1 = levels[byte & 15u] * scale;
-            acc = fmaf(w0, x[base + 2 * pair], acc);
-            acc = fmaf(w1, x[base + 2 * pair + 1], acc);
+        for (int k = 0; k < ROWS_PER_WARP; ++k) {
+            const int row = row_base + k;
+            if (active && row < rows) {
+                packed[k] = codes4[size_t(row) * vec4_count + v];
+                scale[k] = __bfloat162float(scales[size_t(row) * groups + (v >> 1)]);
+            } else {
+                packed[k] = make_uint4(0u, 0u, 0u, 0u);
+                scale[k] = 0.f;
+            }
+        }
+        float dot[ROWS_PER_WARP] = {0.f, 0.f, 0.f, 0.f};
+        #pragma unroll
+        for (int word = 0; word < 4; ++word) {
+            const float4 x_lo = active ? __ldg(x4 + size_t(v) * 8 + word * 2) : make_float4(0.f, 0.f, 0.f, 0.f);
+            const float4 x_hi = active ? __ldg(x4 + size_t(v) * 8 + word * 2 + 1) : make_float4(0.f, 0.f, 0.f, 0.f);
+            #pragma unroll
+            for (int k = 0; k < ROWS_PER_WARP; ++k) {
+                const unsigned w = word == 0 ? packed[k].x : (word == 1 ? packed[k].y : (word == 2 ? packed[k].z : packed[k].w));
+                const float w0 = __shfl_sync(0xffffffff, level, (w >> 4) & 15u);
+                const float w1 = __shfl_sync(0xffffffff, level, w & 15u);
+                const float w2 = __shfl_sync(0xffffffff, level, (w >> 12) & 15u);
+                const float w3 = __shfl_sync(0xffffffff, level, (w >> 8) & 15u);
+                const float w4 = __shfl_sync(0xffffffff, level, (w >> 20) & 15u);
+                const float w5 = __shfl_sync(0xffffffff, level, (w >> 16) & 15u);
+                const float w6 = __shfl_sync(0xffffffff, level, (w >> 28) & 15u);
+                const float w7 = __shfl_sync(0xffffffff, level, (w >> 24) & 15u);
+                float local = fmaf(w0, x_lo.x, fmaf(w1, x_lo.y, fmaf(w2, x_lo.z, w3 * x_lo.w)));
+                local = fmaf(w4, x_hi.x, fmaf(w5, x_hi.y, fmaf(w6, x_hi.z, fmaf(w7, x_hi.w, local))));
+                dot[k] += local;
+            }
+        }
+        #pragma unroll
+        for (int k = 0; k < ROWS_PER_WARP; ++k) {
+            acc[k] = fmaf(dot[k], scale[k], acc[k]);
         }
     }
     #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1)
-        acc += __shfl_xor_sync(0xffffffff, acc, offset);
-    if (!lane) out[warp] = acc;
+    for (int k = 0; k < ROWS_PER_WARP; ++k) {
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            acc[k] += __shfl_xor_sync(0xffffffff, acc[k], offset);
+        }
+    }
+    if (!lane) {
+        #pragma unroll
+        for (int k = 0; k < ROWS_PER_WARP; ++k) {
+            const int row = row_base + k;
+            if (row < rows) out[row] = acc[k];
+        }
+    }
 }
 } // namespace nf4
