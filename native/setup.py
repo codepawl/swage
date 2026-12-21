@@ -12,7 +12,8 @@ from setuptools.command.build_py import build_py
 
 
 MODULES = {"__init__", "cli", "train_lm", "decoder", "swage_native", "kernel_cache",
-           "weight_source", "packed_cache", "memory_plan", "hub", "generate", "diloco"}
+           "weight_source", "packed_cache", "memory_plan", "hub", "generate", "diloco",
+           "chat_template"}
 ARCH_PATTERN = re.compile(r"sm_[0-9]+[a-z]?")
 
 

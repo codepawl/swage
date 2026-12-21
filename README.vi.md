@@ -70,7 +70,8 @@ Xem [native/LLM.md](native/LLM.md) cho dừng/tiếp tục giữa epoch, cờ b�
 - Hỗ trợ `--pack` đóng gói nhiều mẫu ngắn với block-diagonal FlashAttention, reset vị trí RoPE và `--target-tokens-per-step` tự gom theo ngân sách token.
 - Hỗ trợ `--dpo` trên 1 GPU (`--beta`, JSONL `prompt`/`chosen`/`rejected`) dùng lại đúng 1 bản trọng số NF4 làm reference model.
 - Streaming DiLoCo (`swage coordinator` và `--diloco`) giúp nhiều máy qua LAN hoặc Tailscale train bất đồng bộ bằng mảnh LoRA BF16 chạy nền chồng lấp với bước GPU.
-- Lệnh `generate` có KV-cache, fused `nf4::gemv` khi decode và live streaming.
+- Lệnh `generate` có KV-cache, fused `nf4::gemv` khi decode, live streaming và `--chat` / `--system`.
+- Tích hợp sẵn chat template (`chatml`, `llama3`, `llama2`, `plain`) cho dữ liệu `messages` JSONL ở cả SFT và DPO (chỉ tính loss lượt `assistant`, hỗ trợ mảng EOS của Llama 3.x).
 - Tải và cache safetensors trực tiếp từ HuggingFace Hub với resume HTTP `Range` và kiểm tra SHA-256 LFS.
 - Dừng và tiếp tục giữa epoch với tích lũy gradient theo số token có nhãn, giới hạn chuẩn gradient, warmup và giảm tuyến tính.
 

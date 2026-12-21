@@ -146,6 +146,29 @@ Key flags:
 
 `--diloco` supports SFT, packed SFT, and `--dpo`. Workers must use matching model dimensions, `length`, `batch`, `rank`, `targets`, and `alpha` (verified via SHA-256 fingerprint). Combining `--diloco` with `--resume` is not supported yet.
 
+## Chat templates (`messages` JSONL)
+
+`swage` and `swage-cuda` format multi-turn conversations directly with `--chat-template auto|chatml|llama3|llama2|plain` (default `auto`). Auto-detection checks `tokenizer_config.json` (downloaded automatically when available), special tokens in `tokenizer.json`, and `model_type` (`qwen2` / `qwen3` -> `chatml`, Llama 3.x -> `llama3`, `[INST]` -> `llama2`, fallback `plain`).
+
+For SFT, pass JSONL rows containing `messages` (only `assistant` turns and their turn-end tokens receive loss):
+
+```jsonl
+{"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello!"}]}
+```
+
+For DPO, pass `messages`, `chosen`, and `rejected` (or `prompt` as a message list):
+
+```jsonl
+{"messages":[{"role":"user","content":"Sky color?"}],"chosen":"Blue.","rejected":"Green."}
+```
+
+For inference, pass `--chat` and optional `--system` to wrap prompts in the detected template and stop on the turn-end token or any EOS ID (including Llama 3.x arrays such as `[128001, 128009]`):
+
+```sh
+swage generate Qwen/Qwen2.5-7B "Summarize this note." \
+  --adapter runs/qwen-chat/best --chat --system "Be brief." --fit
+```
+
 ### LoRA targets and scaling
 
 Use `--targets` to choose which linear layers receive adapters. The default is `qv` (`q_proj,v_proj`) with `--alpha` equal to `--rank`.

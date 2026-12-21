@@ -10,10 +10,14 @@ import numpy as np
 from tokenizers import Tokenizer
 
 if __package__:
+    from .chat_template import (CHAT_TEMPLATES, detect_chat_template, encode_chat_prompt,
+                                resolve_eos_tokens, turn_stop_token_id)
     from .decoder import Decoder, read_config
     from .hub import resolve_model
     from .memory_plan import auto_fit
 else:
+    from chat_template import (CHAT_TEMPLATES, detect_chat_template, encode_chat_prompt,
+                               resolve_eos_tokens, turn_stop_token_id)
     from decoder import Decoder, read_config
     from hub import resolve_model
     from memory_plan import auto_fit
@@ -76,16 +80,34 @@ def generate_text(base, prompt, *, adapter=None, revision=None, cache_dir=None,
                   seed=42, nf4=False, bf16=False, flash=False, fit=False, vram_gb=None, ram_gb=None,
                   host_embeddings=False, stream_embeddings=False, host_layers=0,
                   host_checkpoints=False, async_checkpoints=False, backend="auto",
-                  stop_on_eos=True, stream=False):
+                  stop_on_eos=True, stream=False, chat=False, system=None, chat_template="auto"):
     """Generate text from a local or HuggingFace model using native CUDA KV-cache and no PyTorch."""
     if max_new_tokens < 1:
         raise ValueError("max_new_tokens must be positive")
+    if chat_template not in CHAT_TEMPLATES:
+        raise ValueError(f"Unsupported chat template: {chat_template}")
     resolved_base, _, _ = resolve_model(base, revision=revision, cache_dir=cache_dir)
     config = read_config(resolved_base)
     tokenizer = Tokenizer.from_file(str(resolved_base / "tokenizer.json"))
     tokenizer.no_truncation()
     tokenizer.no_padding()
-    prompt_ids = tokenizer.encode(prompt, add_special_tokens=False).ids
+    eos_tokens = set()
+    if config.get("eos_token_id") is not None:
+        eos_tokens.update(resolve_eos_tokens(config))
+    primary_eos = next(iter(eos_tokens), 0)
+    use_chat = bool(chat or system is not None)
+    if use_chat:
+        resolved_template = detect_chat_template(resolved_base, config, tokenizer, chat_template)
+        messages = []
+        if system is not None:
+            messages.append({"role": "system", "content": system})
+        messages.append({"role": "user", "content": prompt})
+        prompt_ids = encode_chat_prompt(messages, tokenizer, primary_eos, resolved_template)
+        stop_token = turn_stop_token_id(resolved_template, tokenizer)
+        if stop_token is not None:
+            eos_tokens.add(stop_token)
+    else:
+        prompt_ids = tokenizer.encode(prompt, add_special_tokens=False).ids
     if not prompt_ids:
         raise ValueError("Prompt tokenized to zero tokens")
     max_position = config["max_position_embeddings"]
@@ -137,7 +159,6 @@ def generate_text(base, prompt, *, adapter=None, revision=None, cache_dir=None,
         else:
             activation_storage = "gpu"
     limit = min(max_new_tokens, total_length - len(prompt_ids))
-    eos_token = config.get("eos_token_id")
     generator = np.random.default_rng(seed)
     token_ids = list(prompt_ids)
     generated = []
@@ -158,7 +179,7 @@ def generate_text(base, prompt, *, adapter=None, revision=None, cache_dir=None,
             next_token = sample_next_token(
                 step_logits, temperature=temperature, top_k=top_k, top_p=top_p, rng=generator,
             )
-            if stop_on_eos and isinstance(eos_token, int) and next_token == eos_token:
+            if stop_on_eos and next_token in eos_tokens:
                 stop_reason = "eos"
                 break
             token_ids.append(next_token)

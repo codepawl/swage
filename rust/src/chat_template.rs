@@ -1,0 +1,512 @@
+//! Chat template detection, assistant-only loss masking, and DPO chat formatting.
+//!
+//! Mirrors `native/chat_template.py` token for token.
+
+use std::fs;
+use std::path::Path;
+
+use anyhow::{bail, Context, Result};
+use serde_json::Value;
+use tokenizers::Tokenizer;
+
+pub const CHAT_TEMPLATES: [&str; 5] = ["auto", "chatml", "llama3", "llama2", "plain"];
+
+fn read_template_hint(base_dir: Option<&Path>) -> String {
+    let Some(dir) = base_dir else {
+        return String::new();
+    };
+    let path = dir.join("tokenizer_config.json");
+    let Ok(raw_text) = fs::read_to_string(path) else {
+        return String::new();
+    };
+    let Ok(payload) = serde_json::from_str::<Value>(&raw_text) else {
+        return String::new();
+    };
+    match payload.get("chat_template") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| item.get("template").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => String::new(),
+    }
+}
+
+pub fn detect_chat_template(
+    base_dir: Option<&Path>,
+    model_type: &str,
+    tokenizer: &Tokenizer,
+    requested: &str,
+) -> Result<String> {
+    if !CHAT_TEMPLATES.contains(&requested) {
+        bail!(
+            "Unsupported chat template '{requested}'. Expected one of: {}.",
+            CHAT_TEMPLATES.join(", ")
+        );
+    }
+    if requested != "auto" {
+        return Ok(requested.to_string());
+    }
+    let template_text = read_template_hint(base_dir);
+    if (tokenizer.token_to_id("<|start_header_id|>").is_some()
+        && tokenizer.token_to_id("<|eot_id|>").is_some())
+        || template_text.contains("<|start_header_id|>")
+    {
+        return Ok("llama3".to_string());
+    }
+    if matches!(model_type, "qwen2" | "qwen3")
+        || (tokenizer.token_to_id("<|im_start|>").is_some()
+            && tokenizer.token_to_id("<|im_end|>").is_some())
+        || template_text.contains("<|im_start|>")
+    {
+        return Ok("chatml".to_string());
+    }
+    if template_text.contains("[/INST]") {
+        return Ok("llama2".to_string());
+    }
+    Ok("plain".to_string())
+}
+
+pub fn turn_stop_token_id(template_name: &str, tokenizer: &Tokenizer) -> Option<usize> {
+    match template_name {
+        "chatml" => tokenizer.token_to_id("<|im_end|>").map(|id| id as usize),
+        "llama3" => tokenizer.token_to_id("<|eot_id|>").map(|id| id as usize),
+        "llama2" => tokenizer.token_to_id("</s>").map(|id| id as usize),
+        _ => None,
+    }
+}
+
+pub fn validate_messages(
+    value: &Value,
+    require_assistant: bool,
+    line_number: usize,
+) -> Result<Vec<(String, String)>> {
+    let location = if line_number > 0 {
+        format!(" at line {line_number}")
+    } else {
+        String::new()
+    };
+    let Some(entries) = value.as_array() else {
+        bail!("Expected a non-empty messages list{location}");
+    };
+    if entries.is_empty() {
+        bail!("Expected a non-empty messages list{location}");
+    }
+    let mut parsed = Vec::with_capacity(entries.len());
+    let mut has_assistant = false;
+    for entry in entries {
+        let Some(object) = entry.as_object() else {
+            bail!("Expected message object{location}");
+        };
+        let role = object
+            .get("role")
+            .and_then(Value::as_str)
+            .with_context(|| format!("Expected role and string content{location}"))?;
+        let content = object
+            .get("content")
+            .and_then(Value::as_str)
+            .with_context(|| format!("Expected role and string content{location}"))?;
+        if !matches!(role, "system" | "user" | "assistant") {
+            bail!("Expected role in (system, user, assistant){location}");
+        }
+        if role == "assistant" {
+            if content.is_empty() {
+                bail!("Empty assistant message{location}");
+            }
+            has_assistant = true;
+        }
+        parsed.push((role.to_string(), content.to_string()));
+    }
+    if require_assistant && !has_assistant {
+        bail!("Expected at least one assistant message{location}");
+    }
+    Ok(parsed)
+}
+
+fn encode_piece(tokenizer: &Tokenizer, text: &str) -> Result<Vec<i32>> {
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let encoded = tokenizer
+        .encode(text, false)
+        .map_err(|err| anyhow::anyhow!("Tokenize error: {err}"))?;
+    Ok(encoded.get_ids().iter().map(|id| *id as i32).collect())
+}
+
+fn append_segment(
+    all_ids: &mut Vec<i32>,
+    supervised: &mut Vec<bool>,
+    segment: &[i32],
+    is_supervised: bool,
+) {
+    all_ids.extend_from_slice(segment);
+    supervised.extend(std::iter::repeat_n(is_supervised, segment.len()));
+}
+
+fn format_turns(
+    messages: &[(String, String)],
+    tokenizer: &Tokenizer,
+    eos: usize,
+    template_name: &str,
+    add_generation_prompt: bool,
+) -> Result<(Vec<i32>, Vec<bool>)> {
+    let mut all_ids = Vec::new();
+    let mut supervised = Vec::new();
+    match template_name {
+        "chatml" => {
+            let turn_end_id = tokenizer
+                .token_to_id("<|im_end|>")
+                .map(|id| id as i32)
+                .unwrap_or(eos as i32);
+            for (role, content) in messages {
+                let is_assistant = role == "assistant";
+                let header = encode_piece(tokenizer, &format!("<|im_start|>{role}\n"))?;
+                let body = encode_piece(tokenizer, content)?;
+                let newline = encode_piece(tokenizer, "\n")?;
+                append_segment(&mut all_ids, &mut supervised, &header, false);
+                append_segment(&mut all_ids, &mut supervised, &body, is_assistant);
+                append_segment(&mut all_ids, &mut supervised, &[turn_end_id], is_assistant);
+                append_segment(&mut all_ids, &mut supervised, &newline, false);
+            }
+            if add_generation_prompt {
+                let prompt = encode_piece(tokenizer, "<|im_start|>assistant\n")?;
+                append_segment(&mut all_ids, &mut supervised, &prompt, false);
+            }
+        }
+        "llama3" => {
+            if let Some(bos_id) = tokenizer.token_to_id("<|begin_of_text|>") {
+                append_segment(&mut all_ids, &mut supervised, &[bos_id as i32], false);
+            }
+            let turn_end_id = tokenizer
+                .token_to_id("<|eot_id|>")
+                .map(|id| id as i32)
+                .unwrap_or(eos as i32);
+            for (role, content) in messages {
+                let is_assistant = role == "assistant";
+                let header = encode_piece(
+                    tokenizer,
+                    &format!("<|start_header_id|>{role}<|end_header_id|>\n\n"),
+                )?;
+                let body = encode_piece(tokenizer, content)?;
+                append_segment(&mut all_ids, &mut supervised, &header, false);
+                append_segment(&mut all_ids, &mut supervised, &body, is_assistant);
+                append_segment(&mut all_ids, &mut supervised, &[turn_end_id], is_assistant);
+            }
+            if add_generation_prompt {
+                let prompt = encode_piece(
+                    tokenizer,
+                    "<|start_header_id|>assistant<|end_header_id|>\n\n",
+                )?;
+                append_segment(&mut all_ids, &mut supervised, &prompt, false);
+            }
+        }
+        "llama2" => {
+            let bos_id = tokenizer.token_to_id("<s>").map(|id| id as i32);
+            let turn_end_id = tokenizer
+                .token_to_id("</s>")
+                .map(|id| id as i32)
+                .unwrap_or(eos as i32);
+            let mut pending_system: Option<String> = None;
+            for (role, content) in messages {
+                match role.as_str() {
+                    "system" => {
+                        pending_system = Some(match pending_system.take() {
+                            Some(existing) => format!("{existing}\n{content}"),
+                            None => content.clone(),
+                        });
+                    }
+                    "user" => {
+                        if let Some(bos) = bos_id {
+                            append_segment(&mut all_ids, &mut supervised, &[bos], false);
+                        }
+                        let header_text = if let Some(system_text) = pending_system.take() {
+                            format!("[INST] <<SYS>>\n{system_text}\n<</SYS>>\n\n{content} [/INST] ")
+                        } else {
+                            format!("[INST] {content} [/INST] ")
+                        };
+                        let header = encode_piece(tokenizer, &header_text)?;
+                        append_segment(&mut all_ids, &mut supervised, &header, false);
+                    }
+                    _ => {
+                        let body = encode_piece(tokenizer, content)?;
+                        append_segment(&mut all_ids, &mut supervised, &body, true);
+                        append_segment(&mut all_ids, &mut supervised, &[turn_end_id], true);
+                    }
+                }
+            }
+        }
+        "plain" => {
+            for (role, content) in messages {
+                let label = match role.as_str() {
+                    "system" => "System",
+                    "user" => "User",
+                    _ => "Assistant",
+                };
+                let is_assistant = role == "assistant";
+                let header = encode_piece(tokenizer, &format!("{label}: "))?;
+                let body = encode_piece(tokenizer, content)?;
+                append_segment(&mut all_ids, &mut supervised, &header, false);
+                append_segment(&mut all_ids, &mut supervised, &body, is_assistant);
+                if is_assistant {
+                    append_segment(&mut all_ids, &mut supervised, &[eos as i32], true);
+                } else {
+                    let newline = encode_piece(tokenizer, "\n")?;
+                    append_segment(&mut all_ids, &mut supervised, &newline, false);
+                }
+            }
+            if add_generation_prompt {
+                let prompt = encode_piece(tokenizer, "Assistant: ")?;
+                append_segment(&mut all_ids, &mut supervised, &prompt, false);
+            }
+        }
+        other => bail!("Unsupported chat template: {other}"),
+    }
+    Ok((all_ids, supervised))
+}
+
+pub fn encode_chat_sft(
+    messages_value: &Value,
+    tokenizer: &Tokenizer,
+    eos: usize,
+    template_name: &str,
+    length: usize,
+    line_number: usize,
+) -> Result<(Vec<i32>, Vec<i32>)> {
+    let parsed = validate_messages(messages_value, true, line_number)?;
+    let (all_ids, supervised) = format_turns(&parsed, tokenizer, eos, template_name, false)?;
+    if all_ids.len() < 2 {
+        bail!("Empty chat conversation at line {line_number}");
+    }
+    let inputs = all_ids[..all_ids.len() - 1].to_vec();
+    let labels: Vec<i32> = (1..all_ids.len())
+        .map(|index| if supervised[index] { all_ids[index] } else { -100 })
+        .collect();
+    if inputs.len() > length {
+        bail!(
+            "Oversized chat conversation at line {line_number} ({} tokens > --length {length}). Pass --length {} or larger.",
+            inputs.len(),
+            inputs.len(),
+        );
+    }
+    if !labels.iter().any(|&label| label != -100) {
+        bail!("Chat conversation at line {line_number} has no supervised assistant tokens");
+    }
+    Ok((inputs, labels))
+}
+
+pub fn encode_chat_prompt(
+    messages_value: &Value,
+    tokenizer: &Tokenizer,
+    eos: usize,
+    template_name: &str,
+) -> Result<Vec<i32>> {
+    let parsed = validate_messages(messages_value, false, 0)?;
+    let (all_ids, _) = format_turns(&parsed, tokenizer, eos, template_name, true)?;
+    if all_ids.is_empty() {
+        bail!("Chat prompt tokenized to zero tokens");
+    }
+    Ok(all_ids)
+}
+
+fn extract_dpo_response_text(value: &Value, field_name: &str, line_number: usize) -> Result<String> {
+    if let Some(text) = value.as_str() {
+        if text.is_empty() {
+            bail!("Empty {field_name} at line {line_number}.");
+        }
+        return Ok(text.to_string());
+    }
+    if let Some(items) = value.as_array() {
+        if items.len() == 1 {
+            if let Some(object) = items[0].as_object() {
+                if object.get("role").and_then(Value::as_str) == Some("assistant") {
+                    if let Some(content) = object.get("content").and_then(Value::as_str) {
+                        if !content.is_empty() {
+                            return Ok(content.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    bail!(
+        "Expected non-empty string or single assistant message for {field_name} at line {line_number}."
+    )
+}
+
+pub fn encode_chat_dpo_pair(
+    prompt_messages: &Value,
+    chosen_value: &Value,
+    rejected_value: &Value,
+    tokenizer: &Tokenizer,
+    eos: usize,
+    template_name: &str,
+    length: usize,
+    line_number: usize,
+) -> Result<((Vec<i32>, Vec<i32>), (Vec<i32>, Vec<i32>))> {
+    let prompt_ids = encode_chat_prompt(prompt_messages, tokenizer, eos, template_name)?;
+    let chosen_text = extract_dpo_response_text(chosen_value, "chosen", line_number)?;
+    let rejected_text = extract_dpo_response_text(rejected_value, "rejected", line_number)?;
+    let turn_end_id = turn_stop_token_id(template_name, tokenizer).unwrap_or(eos) as i32;
+    let chosen_ids = encode_piece(tokenizer, &chosen_text)?;
+    let rejected_ids = encode_piece(tokenizer, &rejected_text)?;
+    if chosen_ids.is_empty() || rejected_ids.is_empty() {
+        bail!("Empty chosen or rejected at line {line_number}.");
+    }
+    let needed = (prompt_ids.len() + chosen_ids.len()).max(prompt_ids.len() + rejected_ids.len());
+    if needed > length {
+        bail!(
+            "Oversized DPO pair at line {line_number} ({needed} tokens > --length {length}). Pass --length {needed} or larger."
+        );
+    }
+    let prefix = prompt_ids.len() - 1;
+    let build_branch = |answer_ids: &[i32]| -> (Vec<i32>, Vec<i32>) {
+        let mut combined = prompt_ids.clone();
+        combined.extend_from_slice(answer_ids);
+        combined.push(turn_end_id);
+        let inputs = combined[..combined.len() - 1].to_vec();
+        let mut labels = combined[1..].to_vec();
+        for label in labels.iter_mut().take(prefix) {
+            *label = -100;
+        }
+        (inputs, labels)
+    };
+    Ok((build_branch(&chosen_ids), build_branch(&rejected_ids)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn make_word_tokenizer(extra_special: &[&str]) -> Tokenizer {
+        let mut vocab = serde_json::Map::new();
+        let mut next_id = 0usize;
+        for token in [
+            "<unk>", "<s>", "</s>", "System:", "User:", "Assistant:", "hi", "hello", "bye",
+            "ok", "yes", "no", "be", "brief", "[INST]", "[/INST]", "<<SYS>>", "<</SYS>>",
+        ] {
+            vocab.insert(token.to_string(), json!(next_id));
+            next_id += 1;
+        }
+        let mut added = Vec::new();
+        for token in extra_special {
+            vocab.insert((*token).to_string(), json!(next_id));
+            added.push(json!({
+                "id": next_id,
+                "content": token,
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": true,
+            }));
+            next_id += 1;
+        }
+        let spec = json!({
+            "version": "1.0",
+            "model": { "type": "WordLevel", "vocab": vocab, "unk_token": "<unk>" },
+            "pre_tokenizer": { "type": "Whitespace" },
+            "added_tokens": added,
+        });
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp_path = std::env::temp_dir().join(format!(
+            "swage-chat-tok-{}-{unique}.json",
+            std::process::id(),
+        ));
+        fs::write(&temp_path, serde_json::to_string(&spec).unwrap()).unwrap();
+        let tokenizer = Tokenizer::from_file(&temp_path).unwrap();
+        let _ = fs::remove_file(&temp_path);
+        tokenizer
+    }
+
+    #[test]
+    fn detect_chat_template_covers_all_families() {
+        let chatml_tok = make_word_tokenizer(&["<|im_start|>", "<|im_end|>"]);
+        let llama3_tok = make_word_tokenizer(&[
+            "<|begin_of_text|>",
+            "<|start_header_id|>",
+            "<|end_header_id|>",
+            "<|eot_id|>",
+        ]);
+        let plain_tok = make_word_tokenizer(&[]);
+        assert_eq!(detect_chat_template(None, "llama", &chatml_tok, "auto").unwrap(), "chatml");
+        assert_eq!(detect_chat_template(None, "qwen2", &plain_tok, "auto").unwrap(), "chatml");
+        assert_eq!(detect_chat_template(None, "llama", &llama3_tok, "auto").unwrap(), "llama3");
+        assert_eq!(detect_chat_template(None, "llama", &plain_tok, "auto").unwrap(), "plain");
+
+        let dir = std::env::temp_dir().join(format!("swage-llama2-cfg-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("tokenizer_config.json"),
+            serde_json::to_string(&json!({"chat_template": "[INST] {{ message }} [/INST]"})).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(detect_chat_template(Some(&dir), "llama", &plain_tok, "auto").unwrap(), "llama2");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiturn_sft_only_supervises_assistant_tokens_and_end_markers() {
+        let chatml_tok = make_word_tokenizer(&["<|im_start|>", "<|im_end|>"]);
+        let messages = json!([
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello"},
+            {"role": "user", "content": "bye"},
+            {"role": "assistant", "content": "ok"}
+        ]);
+        let im_end = chatml_tok.token_to_id("<|im_end|>").unwrap() as i32;
+        let hello_id = chatml_tok.token_to_id("hello").unwrap() as i32;
+        let ok_id = chatml_tok.token_to_id("ok").unwrap() as i32;
+        let (inputs, labels) = encode_chat_sft(&messages, &chatml_tok, 2, "chatml", 64, 1).unwrap();
+        assert_eq!(inputs.len(), labels.len());
+        let active: Vec<i32> = labels.iter().copied().filter(|&id| id != -100).collect();
+        assert_eq!(active, vec![hello_id, im_end, ok_id, im_end]);
+
+        let llama3_tok = make_word_tokenizer(&[
+            "<|begin_of_text|>",
+            "<|start_header_id|>",
+            "<|end_header_id|>",
+            "<|eot_id|>",
+        ]);
+        let eot_id = llama3_tok.token_to_id("<|eot_id|>").unwrap() as i32;
+        let (_, l3_labels) = encode_chat_sft(&messages, &llama3_tok, 2, "llama3", 64, 1).unwrap();
+        let l3_active: Vec<i32> = l3_labels.iter().copied().filter(|&id| id != -100).collect();
+        assert_eq!(l3_active, vec![hello_id, eot_id, ok_id, eot_id]);
+
+        let plain_tok = make_word_tokenizer(&[]);
+        let (_, l2_labels) = encode_chat_sft(&messages, &plain_tok, 2, "llama2", 64, 1).unwrap();
+        let l2_active: Vec<i32> = l2_labels.iter().copied().filter(|&id| id != -100).collect();
+        assert_eq!(l2_active, vec![hello_id, 2, ok_id, 2]);
+        let (_, pl_labels) = encode_chat_sft(&messages, &plain_tok, 2, "plain", 64, 1).unwrap();
+        let pl_active: Vec<i32> = pl_labels.iter().copied().filter(|&id| id != -100).collect();
+        assert_eq!(pl_active, vec![hello_id, 2, ok_id, 2]);
+    }
+
+    #[test]
+    fn chat_dpo_masks_prompt_and_supervises_response() {
+        let chatml_tok = make_word_tokenizer(&["<|im_start|>", "<|im_end|>"]);
+        let im_end = chatml_tok.token_to_id("<|im_end|>").unwrap() as i32;
+        let yes_id = chatml_tok.token_to_id("yes").unwrap() as i32;
+        let no_id = chatml_tok.token_to_id("no").unwrap() as i32;
+        let prompt = json!([{"role": "user", "content": "hi"}]);
+        let (chosen, rejected) = encode_chat_dpo_pair(
+            &prompt,
+            &json!("yes"),
+            &json!([{"role": "assistant", "content": "no"}]),
+            &chatml_tok,
+            2,
+            "chatml",
+            32,
+            1,
+        )
+        .unwrap();
+        let c_active: Vec<i32> = chosen.1.iter().copied().filter(|&id| id != -100).collect();
+        let r_active: Vec<i32> = rejected.1.iter().copied().filter(|&id| id != -100).collect();
+        assert_eq!(c_active, vec![yes_id, im_end]);
+        assert_eq!(r_active, vec![no_id, im_end]);
+        assert_eq!(turn_stop_token_id("chatml", &chatml_tok), Some(im_end as usize));
+    }
+}

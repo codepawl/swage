@@ -1,6 +1,7 @@
 //! Unified zero-Python CLI (`swage`) wrapping the native CUDA C ABI.
 
 mod cache;
+mod chat_template;
 mod config;
 mod decoder;
 mod diloco;
@@ -192,6 +193,8 @@ struct TrainCmd {
     dpo: bool,
     #[arg(long, default_value_t = 0.1)]
     beta: f64,
+    #[arg(long, default_value = "auto")]
+    chat_template: String,
     #[arg(long)]
     diloco: Option<String>,
     #[arg(long, default_value_t = 50)]
@@ -290,6 +293,12 @@ struct GenerateCmd {
     backend: String,
     #[arg(long)]
     no_stop_on_eos: bool,
+    #[arg(long)]
+    chat: bool,
+    #[arg(long)]
+    system: Option<String>,
+    #[arg(long, default_value = "auto")]
+    chat_template: String,
     #[arg(long)]
     json: bool,
 }
@@ -463,6 +472,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 pack: cmd.pack,
                 dpo: cmd.dpo,
                 beta: cmd.beta,
+                chat_template: cmd.chat_template,
                 diloco: cmd.diloco,
                 diloco_sync_every: cmd.diloco_sync_every,
                 diloco_fragments: cmd.diloco_fragments,
@@ -531,6 +541,9 @@ fn dispatch(cli: Cli) -> Result<()> {
                 backend: cmd.backend,
                 stop_on_eos: !cmd.no_stop_on_eos,
                 stream: !cmd.json,
+                chat: cmd.chat,
+                system: cmd.system,
+                chat_template: cmd.chat_template,
                 lib_override,
             })?;
             if cmd.json {

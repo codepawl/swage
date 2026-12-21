@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use tokenizers::Tokenizer;
 
 use crate::cache::{fingerprints, WeightSource};
+use crate::chat_template::{detect_chat_template, encode_chat_dpo_pair, encode_chat_sft};
 use crate::config::{
     attention_budget, is_default_targets, read_config, resolve_lora_alpha, resolve_lora_targets,
     shape, validate_storage,
@@ -57,6 +58,7 @@ pub struct TrainArgs {
     pub pack: bool,
     pub dpo: bool,
     pub beta: f64,
+    pub chat_template: String,
     pub diloco: Option<String>,
     pub diloco_sync_every: usize,
     pub diloco_fragments: usize,
@@ -85,11 +87,35 @@ pub struct TrainArgs {
 
 pub type DpoPair = ((Vec<i32>, Vec<i32>), (Vec<i32>, Vec<i32>));
 
+fn file_has_messages(path: &Path) -> Result<bool> {
+    let raw_content = fs::read_to_string(path)
+        .with_context(|| format!("Failed to read dataset {}", path.display()))?;
+    let content = raw_content.strip_prefix('\u{feff}').unwrap_or(&raw_content);
+    for raw_line in content.lines() {
+        if raw_line.trim().is_empty() {
+            continue;
+        }
+        let Ok(parsed) = serde_json::from_str::<Value>(raw_line) else {
+            continue;
+        };
+        if let Some(object) = parsed.as_object() {
+            if object.contains_key("messages") {
+                return Ok(true);
+            }
+            if object.get("prompt").is_some_and(Value::is_array) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub fn read_dpo_records(
     path: &Path,
     tokenizer: &Tokenizer,
     eos: usize,
     length: usize,
+    template_name: &str,
 ) -> Result<Vec<DpoPair>> {
     let raw_content = fs::read_to_string(path)
         .with_context(|| format!("Failed to read dataset {}", path.display()))?;
@@ -104,17 +130,51 @@ pub fn read_dpo_records(
             .with_context(|| format!("Invalid JSON at {}:{line_number}", path.display()))?;
         let Some(object) = parsed.as_object() else {
             bail!(
-                "Expected prompt, chosen, and rejected at {}:{line_number}",
+                "Expected an object at {}:{line_number}",
                 path.file_name().unwrap_or_default().to_string_lossy()
             );
         };
+        if object.len() == 3
+            && object.contains_key("messages")
+            && object.contains_key("chosen")
+            && object.contains_key("rejected")
+        {
+            pairs.push(encode_chat_dpo_pair(
+                &object["messages"],
+                &object["chosen"],
+                &object["rejected"],
+                tokenizer,
+                eos,
+                template_name,
+                length,
+                line_number,
+            )?);
+            continue;
+        }
+        if object.len() == 3
+            && object.get("prompt").is_some_and(Value::is_array)
+            && object.contains_key("chosen")
+            && object.contains_key("rejected")
+        {
+            pairs.push(encode_chat_dpo_pair(
+                &object["prompt"],
+                &object["chosen"],
+                &object["rejected"],
+                tokenizer,
+                eos,
+                template_name,
+                length,
+                line_number,
+            )?);
+            continue;
+        }
         if object.len() != 3
             || !object.contains_key("prompt")
             || !object.contains_key("chosen")
             || !object.contains_key("rejected")
         {
             bail!(
-                "Expected prompt, chosen, and rejected at {}:{line_number}",
+                "Expected prompt/chosen/rejected or messages/chosen/rejected at {}:{line_number}",
                 path.file_name().unwrap_or_default().to_string_lossy()
             );
         }
@@ -227,6 +287,7 @@ pub fn read_records(
     tokenizer: &Tokenizer,
     eos: usize,
     length: usize,
+    template_name: &str,
 ) -> Result<Vec<(Vec<i32>, Vec<i32>)>> {
     let raw_content = fs::read_to_string(path)
         .with_context(|| format!("Failed to read dataset {}", path.display()))?;
@@ -245,6 +306,17 @@ pub fn read_records(
                 path.file_name().unwrap_or_default().to_string_lossy()
             );
         };
+        if object.len() == 1 && object.contains_key("messages") {
+            rows.push(encode_chat_sft(
+                &object["messages"],
+                tokenizer,
+                eos,
+                template_name,
+                length,
+                line_number,
+            )?);
+            continue;
+        }
         let (mut token_ids, mask_prefix) = if object.len() == 1 && object.contains_key("text") {
             let text = object["text"]
                 .as_str()
@@ -886,9 +958,11 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         bail!("Flash attention requires head dimension 64 or BF16 with dimension 128");
     }
     let eos = config
-        .eos_token_id
-        .filter(|token| *token < config.vocab_size)
-        .context("Expected one EOS token ID")?;
+        .eos_token_ids
+        .first()
+        .copied()
+        .filter(|_| config.eos_token_ids.iter().all(|&token| token < config.vocab_size))
+        .context("Expected one EOS token ID or a non-empty list of EOS token IDs")?;
     let mut tokenizer = Tokenizer::from_file(base_path.join("tokenizer.json"))
         .map_err(|err| anyhow::anyhow!("Failed to load tokenizer.json: {err}"))?;
     let max_vocab_id = tokenizer.get_vocab(true).into_values().max().unwrap_or(0) as usize;
@@ -898,13 +972,20 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
     let _ = tokenizer.with_truncation(None);
     tokenizer.with_padding(None);
 
+    let resolved_template = detect_chat_template(
+        Some(&base_path),
+        &config.model_type,
+        &tokenizer,
+        &args.chat_template,
+    )?;
+    let used_chat = file_has_messages(&args.train)? || file_has_messages(&args.valid)?;
     if args.pack && matches!(args.backend.as_str(), "cudnn" | "cutlass") {
         bail!("--pack requires the native or auto attention backend");
     }
     let (dpo_train, dpo_valid) = if args.dpo {
         (
-            read_dpo_records(&args.train, &tokenizer, eos, args.length)?,
-            read_dpo_records(&args.valid, &tokenizer, eos, args.length)?,
+            read_dpo_records(&args.train, &tokenizer, eos, args.length, &resolved_template)?,
+            read_dpo_records(&args.valid, &tokenizer, eos, args.length, &resolved_template)?,
         )
     } else {
         (Vec::new(), Vec::new())
@@ -913,10 +994,17 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         (Vec::new(), Vec::new())
     } else {
         (
-            read_records(&args.train, &tokenizer, eos, args.length)?,
-            read_records(&args.valid, &tokenizer, eos, args.length)?,
+            read_records(&args.train, &tokenizer, eos, args.length, &resolved_template)?,
+            read_records(&args.valid, &tokenizer, eos, args.length, &resolved_template)?,
         )
     };
+    if used_chat {
+        let train_count = if args.dpo { dpo_train.len() } else { train_rows.len() };
+        let valid_count = if args.dpo { dpo_valid.len() } else { valid_rows.len() };
+        eprintln!(
+            "[chat] Formatted {train_count} train / {valid_count} valid conversations with template '{resolved_template}' (assistant-only loss masking)."
+        );
+    }
     let (packed_train, packed_valid) = if args.pack {
         let (pt, train_stats) = pack_records(&train_rows, args.length);
         let (pv, valid_stats) = pack_records(&valid_rows, args.length);
@@ -991,6 +1079,9 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         effective_ckpt,
         depth,
     );
+    if args.chat_template != "auto" || used_chat {
+        signature_map.insert("chat_template".into(), json!(resolved_template));
+    }
     let mut signature = canonical_json_string(&signature_map)?;
     let checkpoint_path = args.output.join("last.safetensors");
     let mut step = 0usize;
@@ -1783,12 +1874,12 @@ mod tests {
         )
         .unwrap();
         let tokenizer = Tokenizer::from_file(&tok_path).unwrap();
-        let pairs = read_dpo_records(&data_path, &tokenizer, 2, 16).unwrap();
+        let pairs = read_dpo_records(&data_path, &tokenizer, 2, 16, "plain").unwrap();
         assert_eq!(pairs.len(), 1);
         assert_eq!(pairs[0].0 .1[0], -100);
         assert_eq!(pairs[0].1 .1[0], -100);
         assert!(pairs[0].0 .1[1..].iter().all(|&label| label != -100));
-        let err = read_dpo_records(&data_path, &tokenizer, 2, 3).unwrap_err();
+        let err = read_dpo_records(&data_path, &tokenizer, 2, 3, "plain").unwrap_err();
         assert!(err.to_string().contains("--length 4"));
         let _ = fs::remove_dir_all(&dir);
     }

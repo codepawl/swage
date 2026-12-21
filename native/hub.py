@@ -313,6 +313,14 @@ def download_model(repo_id, *, revision="main", cache_dir=None, output=None, tok
         )
         downloaded_any = downloaded_any or changed
         file_sizes[metadata_name] = (target_dir / metadata_name).stat().st_size
+    if "tokenizer_config.json" in siblings:
+        info = siblings["tokenizer_config.json"]
+        changed = _download_file(
+            repo_id, commit, "tokenizer_config.json", target_dir / "tokenizer_config.json",
+            expected_size=info["size"], expected_sha256=info["sha256"], token=token,
+        )
+        downloaded_any = downloaded_any or changed
+        file_sizes["tokenizer_config.json"] = (target_dir / "tokenizer_config.json").stat().st_size
     if "model.safetensors.index.json" in siblings:
         index_info = siblings["model.safetensors.index.json"]
         index_path = target_dir / "model.safetensors.index.json"

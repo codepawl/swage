@@ -13,6 +13,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tokenizers::Tokenizer;
 
+use crate::chat_template::{detect_chat_template, encode_chat_prompt, turn_stop_token_id};
 use crate::config::read_config;
 use crate::decoder::{Decoder, DecoderOptions};
 use crate::hub::resolve_model;
@@ -45,6 +46,9 @@ pub struct GenerateArgs {
     pub backend: String,
     pub stop_on_eos: bool,
     pub stream: bool,
+    pub chat: bool,
+    pub system: Option<String>,
+    pub chat_template: String,
     pub lib_override: Option<PathBuf>,
 }
 
@@ -190,13 +194,36 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
         .map_err(|err| anyhow::anyhow!("Failed to load tokenizer.json: {err}"))?;
     let _ = tokenizer.with_truncation(None);
     tokenizer.with_padding(None);
-    let prompt_ids: Vec<i32> = tokenizer
-        .encode(args.prompt.as_str(), false)
-        .map_err(|err| anyhow::anyhow!("Tokenize error: {err}"))?
-        .get_ids()
-        .iter()
-        .map(|id| *id as i32)
-        .collect();
+    let mut stop_tokens: Vec<usize> = config.eos_token_ids.clone();
+    let primary_eos = config.eos_token_id.unwrap_or(0);
+    let use_chat = args.chat || args.system.is_some();
+    let prompt_ids: Vec<i32> = if use_chat {
+        let resolved_template = detect_chat_template(
+            Some(&resolved_base),
+            &config.raw["model_type"].as_str().unwrap_or("llama"),
+            &tokenizer,
+            &args.chat_template,
+        )?;
+        let mut messages = Vec::new();
+        if let Some(ref system_text) = args.system {
+            messages.push(serde_json::json!({"role": "system", "content": system_text}));
+        }
+        messages.push(serde_json::json!({"role": "user", "content": args.prompt}));
+        if let Some(turn_stop) = turn_stop_token_id(&resolved_template, &tokenizer) {
+            if !stop_tokens.contains(&turn_stop) {
+                stop_tokens.push(turn_stop);
+            }
+        }
+        encode_chat_prompt(&serde_json::Value::Array(messages), &tokenizer, primary_eos, &resolved_template)?
+    } else {
+        tokenizer
+            .encode(args.prompt.as_str(), false)
+            .map_err(|err| anyhow::anyhow!("Tokenize error: {err}"))?
+            .get_ids()
+            .iter()
+            .map(|id| *id as i32)
+            .collect()
+    };
     if prompt_ids.is_empty() {
         bail!("Prompt tokenized to zero tokens");
     }
@@ -354,7 +381,7 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
             args.top_p,
             &mut rng,
         )?;
-        if args.stop_on_eos && config.eos_token_id == Some(next_token) {
+        if args.stop_on_eos && stop_tokens.contains(&next_token) {
             stop_reason = "eos".into();
             break;
         }

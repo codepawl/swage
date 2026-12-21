@@ -15,6 +15,8 @@ from tokenizers import Tokenizer
 
 if __package__:
     from .kernel_cache import default_directory
+    from .chat_template import (CHAT_TEMPLATES, detect_chat_template, encode_chat_dpo_pair,
+                                encode_chat_sft, resolve_eos_tokens)
     from .decoder import (ACTIVATION_STORAGE, BACKENDS, DEFAULT_LORA_TARGETS, Decoder, attention_budget,
                          read_config, resolve_lora_alpha, resolve_lora_targets, shape,
                          validate_gate, validate_storage)
@@ -23,6 +25,8 @@ if __package__:
     from .memory_plan import auto_fit
     from .weight_source import WeightSource, fingerprints
 else:
+    from chat_template import (CHAT_TEMPLATES, detect_chat_template, encode_chat_dpo_pair,
+                               encode_chat_sft, resolve_eos_tokens)
     from kernel_cache import default_directory
     from decoder import (ACTIVATION_STORAGE, BACKENDS, DEFAULT_LORA_TARGETS, Decoder, attention_budget,
                          read_config, resolve_lora_alpha, resolve_lora_targets, shape,
@@ -33,20 +37,38 @@ else:
     from weight_source import WeightSource, fingerprints
 
 
-def records(path, tokenizer, eos, length):
+def _file_has_messages(path):
+    with path.open(encoding="utf-8-sig") as source_file:
+        for raw_line in source_file:
+            if not raw_line.strip():
+                continue
+            row = json.loads(raw_line)
+            if isinstance(row, dict) and "messages" in row:
+                return True
+            if isinstance(row, dict) and isinstance(row.get("prompt"), list):
+                return True
+    return False
+
+
+def records(path, tokenizer, eos, length, template_name="plain"):
     """Shift exactly once. The last input of a chunk predicts the next chunk's first token."""
     rows = []
     with path.open(encoding="utf-8-sig") as src:
         for line, raw in enumerate(src, 1):
+            if not raw.strip():
+                continue
             row = json.loads(raw)
             if not isinstance(row, dict):
                 raise ValueError(f"Expected an object at {path.name}:{line}")
+            if set(row) == {"messages"}:
+                rows.append(encode_chat_sft(row["messages"], tokenizer, eos, template_name, length, line))
+                continue
             if set(row) == {"text"} and isinstance(row["text"], str):
                 ids = tokenizer.encode(row["text"], add_special_tokens=False).ids
                 if not ids:
                     raise ValueError(f"Empty text at line {line}")
                 start = 0
-            elif set(row) == {"prompt", "completion"} and all(isinstance(s, str) for s in row.values()):
+            elif set(row) == {"prompt", "completion"} and all(isinstance(text, str) for text in row.values()):
                 prompt, answer = [tokenizer.encode(row[k], add_special_tokens=False).ids
                                   for k in ("prompt", "completion")]
                 if not prompt or not answer:
@@ -59,7 +81,7 @@ def records(path, tokenizer, eos, length):
                     )
                 ids, start = prompt + answer, len(prompt) - 1
             else:
-                raise ValueError(f"Expected text or prompt and completion at {path.name}:{line}")
+                raise ValueError(f"Expected text, prompt/completion, or messages at {path.name}:{line}")
             ids.append(eos)
             for begin in range(0, len(ids) - 1, length):
                 chunk = ids[begin:begin + length + 1]
@@ -71,16 +93,32 @@ def records(path, tokenizer, eos, length):
     return rows
 
 
-def dpo_records(path, tokenizer, eos, length):
-    """Parse {"prompt", "chosen", "rejected"} JSONL pairs and mask prompt tokens in both branches."""
+def dpo_records(path, tokenizer, eos, length, template_name="plain"):
+    """Parse DPO JSONL pairs (text prompt or chat messages) and mask prompt tokens."""
     pairs = []
     with path.open(encoding="utf-8-sig") as source_file:
         for line_number, raw_line in enumerate(source_file, 1):
             if not raw_line.strip():
                 continue
             row = json.loads(raw_line)
-            if not isinstance(row, dict) or set(row) != {"prompt", "chosen", "rejected"}:
-                raise ValueError(f"Expected prompt, chosen, and rejected at {path.name}:{line_number}")
+            if not isinstance(row, dict):
+                raise ValueError(f"Expected an object at {path.name}:{line_number}")
+            if set(row) == {"messages", "chosen", "rejected"}:
+                pairs.append(encode_chat_dpo_pair(
+                    row["messages"], row["chosen"], row["rejected"],
+                    tokenizer, eos, template_name, length, line_number,
+                ))
+                continue
+            if set(row) == {"prompt", "chosen", "rejected"} and isinstance(row["prompt"], list):
+                pairs.append(encode_chat_dpo_pair(
+                    row["prompt"], row["chosen"], row["rejected"],
+                    tokenizer, eos, template_name, length, line_number,
+                ))
+                continue
+            if set(row) != {"prompt", "chosen", "rejected"}:
+                raise ValueError(
+                    f"Expected prompt/chosen/rejected or messages/chosen/rejected at {path.name}:{line_number}"
+                )
             if not all(isinstance(row[key], str) for key in ("prompt", "chosen", "rejected")):
                 raise ValueError(f"Expected string prompt, chosen, and rejected at {path.name}:{line_number}")
             prompt_ids = tokenizer.encode(row["prompt"], add_special_tokens=False).ids
@@ -512,22 +550,35 @@ def fit(a):
     validate_storage(a.activation_storage, a.bf16, a.flash, a.rank, a.checkpoint_blocks, dims[-1])
     if a.flash and dims[2] // dims[3] not in ((64, 128) if a.bf16 else (64,)):
         raise ValueError("Flash attention requires head dimension 64 or BF16 with dimension 128")
-    eos = cfg["eos_token_id"]
-    if type(eos) is not int or not 0 <= eos < cfg["vocab_size"]:
-        raise ValueError("Expected one EOS token ID")
+    eos = resolve_eos_tokens(cfg)[0]
     tokenizer = Tokenizer.from_file(str(a.base / "tokenizer.json"))
     if max(tokenizer.get_vocab().values()) >= cfg["vocab_size"]:
         raise ValueError("Tokenizer emits IDs outside the model vocabulary")
     tokenizer.no_truncation()
     tokenizer.no_padding()
+    resolved_template = detect_chat_template(a.base, cfg, tokenizer, a.chat_template)
+    used_chat = _file_has_messages(a.train) or _file_has_messages(a.valid)
     if a.pack and a.backend in ("cudnn", "cutlass"):
         raise ValueError("--pack requires the native or auto attention backend")
     if a.dpo:
-        train, valid = [dpo_records(path_item, tokenizer, eos, a.length) for path_item in (a.train, a.valid)]
+        train, valid = [
+            dpo_records(path_item, tokenizer, eos, a.length, template_name=resolved_template)
+            for path_item in (a.train, a.valid)
+        ]
         pack_stats = None
     else:
-        train, valid = [records(p, tokenizer, eos, a.length) for p in (a.train, a.valid)]
+        train, valid = [
+            records(dataset_path, tokenizer, eos, a.length, template_name=resolved_template)
+            for dataset_path in (a.train, a.valid)
+        ]
         pack_stats = None
+    if used_chat:
+        print(
+            f"[chat] Formatted {len(train)} train / {len(valid)} valid conversations "
+            f"with template '{resolved_template}' (assistant-only loss masking).",
+            file=sys.stderr,
+            flush=True,
+        )
     if a.pack:
         train, pack_stats = pack_records(train, a.length)
         valid, valid_pack_stats = pack_records(valid, a.length)
@@ -587,6 +638,8 @@ def fit(a):
     if a.dpo:
         sig["dpo"] = True
         sig["beta"] = a.beta
+    if a.chat_template != "auto" or used_chat:
+        sig["chat_template"] = resolved_template
     signature = json.dumps(sig, sort_keys=True)
     path = a.output / "last.safetensors"
     step, history = 0, []
@@ -869,6 +922,8 @@ def parser():
                    help="Train LoRA with DPO on prompt/chosen/rejected JSONL using one base model")
     p.add_argument("--beta", type=float, default=0.1,
                    help="DPO KL penalty coefficient (default 0.1)")
+    p.add_argument("--chat-template", choices=CHAT_TEMPLATES, default="auto",
+                   help="Chat template for messages JSONL (auto, chatml, llama3, llama2, plain)")
     p.add_argument("--diloco", help="Streaming DiLoCo coordinator URL (e.g. http://100.76.186.78:7842)")
     p.add_argument("--diloco-sync-every", type=int, default=50,
                    help="Full LoRA synchronization cycle length in local optimizer steps")

@@ -60,6 +60,7 @@ jobs:
           PYTHONPATH=native uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest test_selective_checkpoint.SelectiveCheckpointConfigTests -v
           PYTHONPATH=native uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest test_dpo.DpoConfigTests -v
           PYTHONPATH=native uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest test_diloco.DilocoConfigTests -v
+          PYTHONPATH=native uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest test_chat_template.ChatTemplateConfigTests -v
           PYTHONPATH=native uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest test_ux_and_generate.AutoFitTests -v
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

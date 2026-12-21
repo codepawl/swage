@@ -85,6 +85,10 @@ def main():
     gen.add_argument("--async-checkpoints", action="store_true")
     gen.add_argument("--backend", default="auto")
     gen.add_argument("--no-stop-on-eos", dest="stop_on_eos", action="store_false")
+    gen.add_argument("--chat", action="store_true", help="Wrap prompt using the model chat template")
+    gen.add_argument("--system", help="Optional system prompt (implies --chat)")
+    gen.add_argument("--chat-template", default="auto",
+                     help="Chat template (auto, chatml, llama3, llama2, plain)")
     gen.add_argument("--json", dest="as_json", action="store_true", help="Print full JSON result instead of text")
     estimate = commands.add_parser("plan", help="Estimate NF4 memory for a local model config or HuggingFace repo ID")
     estimate.add_argument("base")

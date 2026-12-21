@@ -602,6 +602,23 @@ pub fn download_model(
         downloaded_any |= changed;
         file_sizes.insert(meta_name.to_string(), Some(fs::metadata(&dest)?.len()));
     }
+    if let Some(info) = siblings.get("tokenizer_config.json") {
+        let dest = target_dir.join("tokenizer_config.json");
+        let changed = download_file(
+            repo_id,
+            &commit,
+            "tokenizer_config.json",
+            &dest,
+            info.size,
+            info.sha256.as_deref(),
+            token,
+        )?;
+        downloaded_any |= changed;
+        file_sizes.insert(
+            "tokenizer_config.json".to_string(),
+            Some(fs::metadata(&dest)?.len()),
+        );
+    }
     let weight_names = if let Some(index_info) = siblings.get("model.safetensors.index.json") {
         let index_path = target_dir.join("model.safetensors.index.json");
         let changed = download_file(

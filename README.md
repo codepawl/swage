@@ -70,7 +70,8 @@ See [native/LLM.md](native/LLM.md) for checkpoint resume, manual offload flags, 
 - Optional `--pack` SFT sequence packing with block-diagonal FlashAttention, RoPE position resets, and `--target-tokens-per-step` dynamic accumulation.
 - Single-GPU `--dpo` alignment (`--beta`, `prompt`/`chosen`/`rejected` JSONL) reusing one frozen base model as the reference.
 - Streaming DiLoCo (`swage coordinator` and `--diloco`) for asynchronous multi-machine training over LAN or Tailscale with BF16 fragment transfers and background I/O overlap.
-- Native KV-cache `generate` with fused `nf4::gemv` decode and live token streaming.
+- Native KV-cache `generate` with fused `nf4::gemv` decode, live token streaming, and `--chat` / `--system` formatting.
+- Built-in chat templates (`chatml`, `llama3`, `llama2`, `plain`) for `messages` JSONL with assistant-only masking and Llama 3.x multi-EOS.
 - Direct HuggingFace Hub safetensors download and caching with HTTP `Range` resume and LFS SHA-256 verification.
 - Mid-epoch stop and resume with token-weighted gradient accumulation, gradient clipping, warmup, and linear decay.
 

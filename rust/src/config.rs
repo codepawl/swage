@@ -37,6 +37,7 @@ pub struct ModelConfig {
     pub rope_theta: f64,
     pub initializer_range: f32,
     pub eos_token_id: Option<usize>,
+    pub eos_token_ids: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,10 +170,27 @@ pub fn parse_config(raw: Value) -> Result<ModelConfig> {
         .get("initializer_range")
         .and_then(Value::as_f64)
         .unwrap_or(0.02) as f32;
-    let eos_token_id = match raw.get("eos_token_id") {
-        Some(Value::Number(num)) => num.as_u64().and_then(|v| usize::try_from(v).ok()),
-        _ => None,
+    let eos_token_ids: Vec<usize> = match raw.get("eos_token_id") {
+        Some(Value::Number(num)) => num
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .into_iter()
+            .collect(),
+        Some(Value::Array(items)) => {
+            let mut ids = Vec::new();
+            for item in items {
+                let Some(token_id) = item.as_u64().and_then(|v| usize::try_from(v).ok()) else {
+                    bail!("Expected integer EOS token IDs");
+                };
+                if !ids.contains(&token_id) {
+                    ids.push(token_id);
+                }
+            }
+            ids
+        }
+        _ => Vec::new(),
     };
+    let eos_token_id = eos_token_ids.first().copied();
     Ok(ModelConfig {
         raw,
         model_type,
@@ -188,6 +206,7 @@ pub fn parse_config(raw: Value) -> Result<ModelConfig> {
         rope_theta,
         initializer_range,
         eos_token_id,
+        eos_token_ids,
     })
 }
 
@@ -552,5 +571,44 @@ mod tests {
         assert_eq!(list.len(), 1 + 28 * 26 + 2);
         assert_eq!(list[0].name, "model.embed_tokens.weight");
         assert_eq!(list.last().unwrap().name, "lm_head.weight");
+    }
+
+    #[test]
+    fn parses_single_and_array_eos_token_ids() {
+        let single = parse_config(serde_json::json!({
+            "model_type": "llama",
+            "tie_word_embeddings": true,
+            "hidden_act": "silu",
+            "hidden_size": 128,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "intermediate_size": 256,
+            "num_hidden_layers": 2,
+            "vocab_size": 1000,
+            "rms_norm_eps": 1e-5,
+            "max_position_embeddings": 64,
+            "eos_token_id": 2
+        }))
+        .unwrap();
+        assert_eq!(single.eos_token_id, Some(2));
+        assert_eq!(single.eos_token_ids, vec![2]);
+
+        let array = parse_config(serde_json::json!({
+            "model_type": "llama",
+            "tie_word_embeddings": true,
+            "hidden_act": "silu",
+            "hidden_size": 128,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "intermediate_size": 256,
+            "num_hidden_layers": 2,
+            "vocab_size": 200000,
+            "rms_norm_eps": 1e-5,
+            "max_position_embeddings": 64,
+            "eos_token_id": [128001, 128009, 128001]
+        }))
+        .unwrap();
+        assert_eq!(array.eos_token_id, Some(128001));
+        assert_eq!(array.eos_token_ids, vec![128001, 128009]);
     }
 }
