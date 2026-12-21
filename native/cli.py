@@ -47,6 +47,7 @@ def main():
     estimate.add_argument("--batch", type=int, default=1)
     estimate.add_argument("--length", type=int, default=2048)
     estimate.add_argument("--rank", type=int, default=4)
+    estimate.add_argument("--targets", help="Comma-separated LoRA targets or preset (qv, attn, mlp, all)")
     estimate.add_argument("--host-layers", type=int, default=0, help="Prefetch NF4 codes from RAM for the first N blocks")
     estimate.add_argument("--async-checkpoints", action="store_true", help="Overlap host checkpoint copies with compute")
     estimate.add_argument("--host-embeddings", action="store_true")

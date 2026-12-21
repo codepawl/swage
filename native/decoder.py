@@ -48,9 +48,57 @@ def shape(config, batch, length, rank):
     return dims
 
 
-def specs(dims, tied=True, qkv_bias=False, qk_norm=False):
-    """Parameter order matches the CUDA builder. LoRA uses alpha equal to rank."""
+LORA_TARGETS = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+DEFAULT_LORA_TARGETS = ("q_proj", "v_proj")
+LORA_TARGET_PRESETS = {
+    "qv": ("q_proj", "v_proj"),
+    "attn": ("q_proj", "k_proj", "v_proj", "o_proj"),
+    "mlp": ("gate_proj", "up_proj", "down_proj"),
+    "all": LORA_TARGETS,
+}
+MLP_LORA_TARGETS = ("gate_proj", "up_proj", "down_proj")
+
+
+def resolve_lora_targets(targets, rank):
+    if not rank:
+        if targets:
+            raise ValueError("LoRA targets require a positive rank")
+        return ()
+    if targets is None:
+        return DEFAULT_LORA_TARGETS
+    if isinstance(targets, str):
+        raw = targets.strip()
+        if raw.lower() in LORA_TARGET_PRESETS:
+            return LORA_TARGET_PRESETS[raw.lower()]
+        items = [part.strip() for part in raw.split(",") if part.strip()]
+    else:
+        items = list(targets)
+    if not items or any(not isinstance(item, str) or item not in LORA_TARGETS for item in items):
+        allowed = ", ".join((*LORA_TARGET_PRESETS, *LORA_TARGETS))
+        raise ValueError(f"Unknown LoRA target. Choose from: {allowed}")
+    chosen = set(items)
+    return tuple(name for name in LORA_TARGETS if name in chosen)
+
+
+def lora_target_mask(targets):
+    return sum(1 << LORA_TARGETS.index(name) for name in targets)
+
+
+def resolve_lora_alpha(alpha, rank):
+    if not rank:
+        if alpha is not None:
+            raise ValueError("LoRA alpha requires a positive rank")
+        return 0.
+    value = float(rank if alpha is None else alpha)
+    if not math.isfinite(value) or value <= 0.:
+        raise ValueError("LoRA alpha must be finite and positive")
+    return value
+
+
+def specs(dims, tied=True, qkv_bias=False, qk_norm=False, targets=DEFAULT_LORA_TARGETS):
+    """Parameter order matches the CUDA builder."""
     _, _, h, heads, kv, ff, vocab, rank, depth = dims
+    chosen = set(targets) if rank else set()
     yield "model.embed_tokens.weight", (vocab, h)
     for i in range(depth):
         prefix = f"model.layers.{i}."
@@ -60,15 +108,18 @@ def specs(dims, tied=True, qkv_bias=False, qk_norm=False):
             yield proj + "weight", (out, h)
             if qkv_bias and name != "o":
                 yield proj + "bias", (out,)
-            if rank and name in ("q", "v"):
+            if rank and f"{name}_proj" in chosen:
                 yield proj + "lora_A.weight", (rank, h)
                 yield proj + "lora_B.weight", (out, rank)
             if qk_norm and name in ("q", "k"):
                 yield prefix + f"self_attn.{name}_norm.weight", (h//heads,)
         yield prefix + "post_attention_layernorm.weight", (h,)
-        yield prefix + "mlp.gate_proj.weight", (ff, h)
-        yield prefix + "mlp.up_proj.weight", (ff, h)
-        yield prefix + "mlp.down_proj.weight", (h, ff)
+        for name, out, inp in (("gate", ff, h), ("up", ff, h), ("down", h, ff)):
+            proj = prefix + f"mlp.{name}_proj."
+            yield proj + "weight", (out, inp)
+            if rank and f"{name}_proj" in chosen:
+                yield proj + "lora_A.weight", (rank, inp)
+                yield proj + "lora_B.weight", (out, rank)
     yield "model.norm.weight", (h,)
     if not tied:
         yield "lm_head.weight", (vocab, h)
@@ -200,6 +251,9 @@ def _lib():
     if hasattr(lib, "lm_create_v8"):
         lib.lm_create_v8.argtypes = lib.lm_create_v7.argtypes + [i, i]
         lib.lm_create_v8.restype = ct.c_char_p
+    if hasattr(lib, "lm_create_v9"):
+        lib.lm_create_v9.argtypes = lib.lm_create_v7.argtypes + [i, i, i, f]
+        lib.lm_create_v9.restype = ct.c_char_p
     lib.lm_sdpa.argtypes = [p, i, ct.POINTER(i), ct.POINTER(f), ct.POINTER(f),
                            ct.POINTER(ct.c_size_t), ct.POINTER(ct.c_size_t)]
     lib.lm_sdpa.restype = ct.c_char_p
@@ -240,11 +294,13 @@ def validate_storage(storage, bf16, flash, rank, checkpoint, depth):
         raise ValueError("Offload requires at least three blocks")
 
 
-def validate_gate(tile, nf4, host_embeddings, rows, width):
+def validate_gate(tile, nf4, host_embeddings, rows, width, targets=DEFAULT_LORA_TARGETS):
     if not tile:
         return
     if tile not in (64, 192) or not nf4 or host_embeddings or rows % tile or width % 32:
         raise ValueError("Experimental gate requires GPU NF4, aligned rows and FFN divisible by 32")
+    if any(name in MLP_LORA_TARGETS for name in targets):
+        raise ValueError("Experimental gate does not support MLP LoRA targets")
     if not hasattr(_lib(), "lm_fused_gate"):
         raise RuntimeError("Rebuild with -ExperimentalNF4 for the gate experiment")
 
@@ -262,7 +318,7 @@ def attention_budget(mib, dims, nf4, checkpoint):
 
 
 class Decoder:
-    def __init__(self, config, batch, length, *, rank=0, base=None, lr=1e-4, wd=0.01,
+    def __init__(self, config, batch, length, *, rank=0, alpha=None, targets=None, base=None, lr=1e-4, wd=0.01,
                  graph=True, seed=42, step=0, adapter=None, bf16=False, flash=False, checkpoint_blocks=False,
                  backend="auto", workspace_mib=None, activation_storage="gpu", kernel_cache=None, nf4=False,
                  host_embeddings=False, stream_embeddings=False, experimental_gate=0, nf4_cache=None, _source=None,
@@ -275,6 +331,10 @@ class Decoder:
             raise ValueError("Vendor attention requires BF16 and FlashAttention")
         mode = BACKENDS.index(backend) if bf16 and flash else 0
         self._dims = shape(config, batch, length, rank)
+        self.targets = resolve_lora_targets(targets, rank)
+        self.alpha = resolve_lora_alpha(alpha, rank)
+        target_mask = lora_target_mask(self.targets)
+        lora_scale = self.alpha / rank if rank else 1.
         workspace_mib = attention_budget(workspace_mib, self._dims, nf4, checkpoint_blocks)
         validate_storage(activation_storage, bf16, flash, rank, checkpoint_blocks, self._dims[-1])
         if flash and self._dims[2] // self._dims[3] not in ((64, 128) if bf16 else (64,)):
@@ -296,7 +356,7 @@ class Decoder:
         quant_mode = 2 if host_embeddings else int(self.nf4)
         if stream_embeddings:
             quant_mode = 5
-        validate_gate(experimental_gate, nf4, host_embeddings, batch * length, self._dims[5])
+        validate_gate(experimental_gate, nf4, host_embeddings, batch * length, self._dims[5], self.targets)
         if experimental_gate:
             quant_mode = 4 if experimental_gate == 192 else 3
         self._compact = bool(bf16 and rank)
@@ -308,7 +368,7 @@ class Decoder:
             raise ValueError("Dense tensor too large. Use BF16 LoRA with FlashAttention.")
         qkv_bias = config["model_type"] == "qwen2"
         qk_norm = config["model_type"] == "qwen3"
-        self._spec = dict(specs(self.dims, config["tie_word_embeddings"], qkv_bias, qk_norm))
+        self._spec = dict(specs(self.dims, config["tie_word_embeddings"], qkv_bias, qk_norm, self.targets))
         self._index = {k: i for i, k in enumerate(self._spec)}
         self.names = tuple(k for k in self._spec if not rank or ".lora_" in k)
         self.count = sum(math.prod(self._spec[k]) for k in self.names)
@@ -344,12 +404,20 @@ class Decoder:
         identity = (ct.c_int * 9)()
         if kernel_cache is not None:
             _check(self._lib.lm_identity(identity))
-        self._cache = KernelCache(kernel_cache, list(identity), layout.tolist() + [quant_mode, host_layers, int(async_checkpoints)], graph,
+        cache_key = layout.tolist() + [quant_mode, host_layers, int(async_checkpoints)]
+        if rank and target_mask != 5:
+            cache_key.append(target_mask)
+        self._cache = KernelCache(kernel_cache, list(identity), cache_key, graph,
                                   [vendor, runtime[0].cudnnGetVersion() if runtime else 0], self._lib._name)
         layout = np.append(layout, np.asarray([self._cache.attention, quant_mode], np.int32))
         self.projection_hits = 0
+        custom_lora = bool(rank and (target_mask != 5 or lora_scale != 1.))
         create, extra = self._lib.lm_create_v7, ()
-        if host_layers or async_checkpoints:
+        if hasattr(self._lib, "lm_create_v9"):
+            create, extra = self._lib.lm_create_v9, (host_layers, int(async_checkpoints), target_mask, lora_scale)
+        elif custom_lora:
+            raise RuntimeError("Rebuild the native library for custom LoRA targets or alpha")
+        elif host_layers or async_checkpoints:
             if not hasattr(self._lib, "lm_create_v8"):
                 raise RuntimeError("Rebuild the native library for asynchronous transfers")
             create, extra = self._lib.lm_create_v8, (host_layers, int(async_checkpoints))
@@ -654,9 +722,10 @@ class Decoder:
         output = Path(output)
         rank = self.dims[7]
         if rank:
+            alpha = int(self.alpha) if self.alpha.is_integer() else self.alpha
             meta = dict(peft_type="LORA", task_type="CAUSAL_LM", base_model_name_or_path=base_id,
-                        r=rank, lora_alpha=rank, lora_dropout=0., bias="none",
-                        target_modules=["q_proj", "v_proj"], inference_mode=True)
+                        r=rank, lora_alpha=alpha, lora_dropout=0., bias="none",
+                        target_modules=list(self.targets), inference_mode=True)
             prefix, filename, cfg = "base_model.model.", "adapter_model", "adapter_config"
         else:
             meta = dict(config, torch_dtype="float32")

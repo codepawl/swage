@@ -33,8 +33,11 @@ def verify(run, valid, base, length, batch, bf16=False):
     bf16 = bf16 or nf4
     if bf16 or best.get("bf16") or best.get("flash"):
         # Compare the exported artifact with both loaders in the same precision.
-        rank = json.loads((export / "adapter_config.json").read_text(encoding="utf8"))["r"] if adapter else 0
-        with Decoder(config, batch, length, base=source, rank=rank, bf16=bf16, nf4=nf4,
+        meta = json.loads((export / "adapter_config.json").read_text(encoding="utf8")) if adapter else {}
+        rank = meta.get("r", 0)
+        alpha = meta.get("lora_alpha") if adapter else None
+        targets = meta.get("target_modules") if adapter else None
+        with Decoder(config, batch, length, base=source, rank=rank, alpha=alpha, targets=targets, bf16=bf16, nf4=nf4,
                      experimental_gate=best.get("experimental_gate", 0),
                      host_embeddings=best.get("host_embeddings", False),
                      flash=bf16 and best.get("flash", False), checkpoint_blocks=bf16,

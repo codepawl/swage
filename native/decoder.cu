@@ -167,6 +167,29 @@ __global__ void gated_pair(const BF* pair, BF* out, const float* dy, int ff, int
     } else out[i] = __float2bfloat16(u*g*sig);
 }
 
+__global__ void add_pair_half(BF* pair, const float* delta, int ff, int n, int offset) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int j = i + (i / ff) * ff + offset;
+    pair[j] = __float2bfloat16(__bfloat162float(pair[j]) + delta[i]);
+}
+
+__global__ void extract_pair_half(const BF* pair, float* out, int ff, int n, int offset) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int j = i + (i / ff) * ff + offset;
+    out[i] = __bfloat162float(pair[j]);
+}
+
+__global__ void gated_pair_f32(const BF* pair, float* out, int ff, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int j = i + (i / ff) * ff;
+    float g = __bfloat162float(pair[j]), u = __bfloat162float(pair[j + ff]);
+    float sig = 1.f / (1.f + expf(-g));
+    out[i] = u * g * sig;
+}
+
 template<class In, class Out>
 __global__ void add(const float* projected, const In* skip, Out* dst, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -446,6 +469,9 @@ struct Decoder {
     std::vector<Param> params;
     std::vector<std::function<void()>> forward, backward;
     int rows, batch, time, h, heads, kv, d, ff, vocab, rank;
+    int target_mask = 5;
+    float lora_scale = 1.f;
+    bool has_lora(int bit) const { return rank && ((target_mask >> bit) & 1); }
     int train_count = 0, updates = 0, chunk = 0;
     size_t frozen_count = 0;
     bool replay;
@@ -586,15 +612,15 @@ struct Decoder {
 
     // Column-major view of contiguous row-major matrices.
     void gemm(bool ta, bool tb, int a, int b, int k, float* x, float* y,
-              float* z, bool accum=false, int count=1) {
+              float* z, bool accum=false, int count=1, float gemm_scale=1.f) {
         if (flash) mark(StepTrace::Adapter);
-        const float one = 1.f, beta = accum ? 1.f : 0.f;
+        const float beta = accum ? 1.f : 0.f;
         auto opx = ta ? CUBLAS_OP_T : CUBLAS_OP_N, opy = tb ? CUBLAS_OP_T : CUBLAS_OP_N;
         if (count == 1)
-            check(cublasSgemm(blas, opx, opy, a, b, k, &one, x, ta ? k : a,
+            check(cublasSgemm(blas, opx, opy, a, b, k, &gemm_scale, x, ta ? k : a,
                               y, tb ? b : k, &beta, z, a));
         else
-            check(cublasSgemmStridedBatched(blas, opx, opy, a, b, k, &one, x, ta ? k : a,
+            check(cublasSgemmStridedBatched(blas, opx, opy, a, b, k, &gemm_scale, x, ta ? k : a,
                   a*k, y, tb ? b : k, b*k, &beta, z, a, a*b, count));
         if (flash) mark(StepTrace::Other);
     }
@@ -669,7 +695,7 @@ struct Decoder {
         return dst;
     }
 
-    Tensor linear(Tensor x, Tensor w, bool accumulate=false, Tensor dst={}, bool add_output=false) {
+    Tensor linear(Tensor x, Tensor w, bool accumulate=false, Tensor dst={}, bool add_output=false, float gemm_scale=1.f) {
         Tensor y = dst.x ? dst : tmp(w.width);
         // Small trainable adapters stay FP32. All full-training matrices
         // retain FP32 master weights and reuse one BF16 conversion buffer.
@@ -690,11 +716,11 @@ struct Decoder {
             });
         } else {
             forward.emplace_back([=] {
-                gemm(true, false, w.width, rows, x.width, w.x, x.x, y.x, add_output);
+                gemm(true, false, w.width, rows, x.width, w.x, x.x, y.x, add_output, 1, gemm_scale);
             });
             backward.emplace_back([=] {
-                if (w.g) gemm(false, true, x.width, w.width, rows, x.x, y.g, w.g);
-                gemm(false, false, x.width, rows, w.width, w.x, y.g, x.g, accumulate);
+                if (w.g) gemm(false, true, x.width, w.width, rows, x.x, y.g, w.g, false, 1, gemm_scale);
+                gemm(false, false, x.width, rows, w.width, w.x, y.g, x.g, accumulate, 1, gemm_scale);
             });
         }
         return y;
@@ -737,10 +763,10 @@ struct Decoder {
             });
         }
         if (!lora) return y;
-        // Alpha equals rank. Use beta=1 for the FP32 B projection and
-        // feed its gradient directly to both branches without a copy.
+        // Scale the FP32 B projection by alpha / rank and add directly to
+        // the base projection so both branches share the output gradient.
         auto a = linear(x, param(rank, x.width, true), accumulate);
-        return linear(a, param(out, rank, true), false, y, true);
+        return linear(a, param(out, rank, true), false, y, true, lora_scale);
     }
 
     Tensor norm(Tensor x, bool transient=false, bool pack_mlp=false) {
@@ -818,13 +844,13 @@ struct Decoder {
         // Each projection is packed before the next starts. In reverse,
         // unpacking immediately precedes the corresponding projection VJP.
         auto flat = grads.take(rows*h);
-        auto q = pack(query_key(input,heads,true,flat),heads,true);
-        auto k = pack(query_key(input,kv,false,flat),kv,true);
-        auto val = pack(project(input,kv*d,true,false,qkv_bias,flat), kv, false);
+        auto q = pack(query_key(input,heads,has_lora(0),flat),heads,true);
+        auto k = pack(query_key(input,kv,has_lora(1),flat),kv,true);
+        auto val = pack(project(input,kv*d,has_lora(2),false,qkv_bias,flat), kv, false);
         auto p = tmp(flash ? heads : heads*time);
         // Vendor kernels consume and produce BF16 directly in the layout kernels.
         auto context = tmp(sdpa.plan ? h/2 : h,!flash);
-        auto y = rank ? Tensor{flat,flat,h} : tmp(h);
+        auto y = (rank && !has_lora(3)) ? Tensor{flat,flat,h} : tmp(h);
         int groups = batch * heads, n = rows*h;
         float factor = 1.f / std::sqrt(float(d));
         tile::Data data{q.low,k.low,val.low,context.x,p.x,p.g,q.g,k.g,val.g,
@@ -884,17 +910,38 @@ struct Decoder {
         // The output projection's skip gradient is live during MLP
         // backward. Keep it outside the reused first gradient chunk.
         if (mlp_grad && grads.next==1) grads.left=0;
-        return project(y,h);
+        return project(y,h,has_lora(3));
     }
 
     Tensor frozen_mlp(Tensor input, int layer) {
+        const bool has_gate = has_lora(4), has_up = has_lora(5), has_down = has_lora(6);
+        const bool mlp_in_lora = has_gate || has_up;
+        if (mlp_in_lora && mlp_grad) require(input.g != mlp_grad, "Aliased MLP input gradient");
         auto gate=param(ff,h);
         params.back().paired=true;
+        Tensor gate_A{}, gate_B{}, gate_a{};
+        if (has_gate) {
+            gate_A=param(rank,h,true);
+            gate_B=param(ff,rank,true);
+            gate_a=tmp(rank);
+        }
         auto up=param(ff,h);
         params.back().paired=true;
+        Tensor up_A{}, up_B{}, up_a{};
+        if (has_up) {
+            up_A=param(rank,h,true);
+            up_B=param(ff,rank,true);
+            up_a=tmp(rank);
+        }
         require(four_bit ? up.codes==gate.codes+size_t(ff)*h/2 : up.low==gate.low+size_t(ff)*h,
                 "Noncontiguous gate projections");
         auto down=param(h,ff);
+        Tensor down_A{}, down_B{}, down_a{};
+        if (has_down) {
+            down_A=param(rank,ff,true);
+            down_B=param(h,rank,true);
+            down_a=tmp(rank);
+        }
         // FP32 writes directly to the checkpoint. In compact mode the
         // skip kernel packs the projection result into the BF16 checkpoint.
         // The down projection consumes carry before the attention skip
@@ -915,7 +962,7 @@ struct Decoder {
         dy16.reserve(size_t(rows)*h);
         forward.emplace_back([=] {
             const float one=1,zero=0;
-            auto x=inputs().p;
+            auto x=mlp_in_lora ? cast(input.x,inputs().p,rows*h) : inputs().p;
 #ifdef SWAGE_EXPERIMENTAL_NF4
             if (fused_gate) gate_mm<false>(gate,x,pair);
             else
@@ -928,31 +975,70 @@ struct Decoder {
                     CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
                 mark(StepTrace::Other);
             }
+            if (has_gate) {
+                gemm(true,false,rank,rows,h,gate_A.x,input.x,gate_a.x);
+                gemm(true,false,ff,rows,rank,gate_B.x,gate_a.x,grad,false,1,lora_scale);
+                add_pair_half<<<blocks(n),threads,0,stream>>>(pair,grad,ff,n,0);
+            }
+            if (has_up) {
+                gemm(true,false,rank,rows,h,up_A.x,input.x,up_a.x);
+                gemm(true,false,ff,rows,rank,up_B.x,up_a.x,grad,false,1,lora_scale);
+                add_pair_half<<<blocks(n),threads,0,stream>>>(pair,grad,ff,n,ff);
+            }
         });
         replay_end=forward.size();
         forward.emplace_back([=] {
+            if (has_down) {
+                gated_pair_f32<<<blocks(n),threads,0,stream>>>(pair,grad,ff,n);
+                gemm(true,false,rank,rows,ff,down_A.x,grad,down_a.x);
+            }
             gated_pair<false><<<blocks(n),threads,0,stream>>>(pair,product,nullptr,ff,n);
             mixed(true,false,h,rows,ff,materialize(down,h*ff),product,output.x);
+            if (has_down)
+                gemm(true,false,h,rows,rank,down_B.x,down_a.x,output.x,true,1,lora_scale);
         });
         backward.emplace_back([=] {
-            mixed(false,false,ff,rows,h,materialize(down,h*ff,true),cast(output.g,dy16.p,rows*h),grad);
+            if (has_down) {
+                gated_pair_f32<<<blocks(n),threads,0,stream>>>(pair,grad,ff,n);
+                if (checkpoint) gemm(true,false,rank,rows,ff,down_A.x,grad,down_a.x);
+                gemm(false,true,rank,h,rows,down_a.x,output.g,down_B.g,false,1,lora_scale);
+                gemm(false,false,rank,rows,h,down_B.x,output.g,down_a.g,false,1,lora_scale);
+                gemm(false,true,ff,rank,rows,grad,down_a.g,down_A.g);
+                gemm(false,false,ff,rows,rank,down_A.x,down_a.g,grad,false);
+            }
+            mixed(false,false,ff,rows,h,materialize(down,h*ff,true),cast(output.g,dy16.p,rows*h),grad,has_down);
             // Each thread reads both values of its own pair before
             // replacing them with their two BF16 derivatives.
             gated_pair<true><<<blocks(n),threads,0,stream>>>(pair,pair,grad,ff,n);
+            if (has_up) {
+                extract_pair_half<<<blocks(n),threads,0,stream>>>(pair,grad,ff,n,ff);
+                gemm(false,true,rank,ff,rows,up_a.x,grad,up_B.g,false,1,lora_scale);
+                gemm(false,false,rank,rows,ff,up_B.x,grad,up_a.g,false,1,lora_scale);
+                gemm(false,true,h,rank,rows,input.x,up_a.g,up_A.g);
+                gemm(false,false,h,rows,rank,up_A.x,up_a.g,input.g,false);
+            }
+            if (has_gate) {
+                extract_pair_half<<<blocks(n),threads,0,stream>>>(pair,grad,ff,n,0);
+                gemm(false,true,rank,ff,rows,gate_a.x,grad,gate_B.g,false,1,lora_scale);
+                gemm(false,false,rank,rows,ff,gate_B.x,grad,gate_a.g,false,1,lora_scale);
+                gemm(false,true,h,rank,rows,input.x,gate_a.g,gate_A.g);
+                gemm(false,false,h,rows,rank,gate_A.x,gate_a.g,input.g,has_up);
+            }
 #ifdef SWAGE_EXPERIMENTAL_NF4
             if (fused_gate) {
                 gate_mm<true>(gate,pair,input.g);
                 return;
             }
 #endif
-            mixed(false,false,h,rows,2*ff,materialize(gate,2*ff*h,true),pair,input.g);
+            mixed(false,false,h,rows,2*ff,materialize(gate,2*ff*h,true),pair,input.g,mlp_in_lora);
         });
         return output;
     }
 
     Tensor mlp(Tensor input, int layer) {
         if (fused_mlp) return frozen_mlp(input,layer);
-        auto gate = project(input, ff,false,true), up = project(input, ff), product = tmp(ff,rank!=0);
+        auto gate = project(input, ff,has_lora(4),true), up = project(input, ff,has_lora(5),false);
+        auto product = tmp(ff,rank!=0 && !has_lora(6));
         int n = rows * ff;
         forward.emplace_back([=] {
             swiglu<false><<<blocks(n),threads,0,stream>>>(gate.x,up.x,product.x,nullptr,nullptr,nullptr,n);
@@ -960,7 +1046,7 @@ struct Decoder {
         backward.emplace_back([=] {
             swiglu<true><<<blocks(n),threads,0,stream>>>(gate.x,up.x,nullptr,gate.g,up.g,product.g,n);
         });
-        return project(product,h);
+        return project(product,h,has_lora(6));
     }
 
     void init(const int* shape, size_t frozen, int train, const float* rotary,
@@ -986,6 +1072,9 @@ struct Decoder {
         require(!flash || d==64 || (bf16 && d==128), "Unsupported Flash head dimension");
         require(!flash || int64_t(batch)*heads<=65535, "Too many Flash heads");
         require(lr>0 && wd>=0 && eps>0 && std::isfinite(eps+lr+wd), "Invalid optimizer or epsilon");
+        if (rank) require(target_mask>0 && (target_mask&~0x7f)==0 && std::isfinite(lora_scale) && lora_scale>0.f,
+                          "Invalid LoRA targets or alpha");
+        else require(target_mask==0, "LoRA targets require a positive rank");
         check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         check(cublasCreate(&blas));
         check(cublasSetStream(blas, stream));
@@ -1017,6 +1106,7 @@ struct Decoder {
 #ifdef SWAGE_EXPERIMENTAL_NF4
                 fused_gate=shape[18]==4 ? 192 : (shape[18]==3 ? 64 : 0);
                 if (fused_gate) {
+                    require(!(target_mask&0x70),"Experimental gate does not support MLP LoRA targets");
                     require(rows%fused_gate==0 && (2*ff)%64==0,"Fused gate needs aligned rows and projections");
                     widest=ff;
                 }
@@ -1105,7 +1195,8 @@ struct Decoder {
             if (i<host_layers) forward.emplace_back([=] {enter_layer(i,1);});
             size_t begin=forward.size();
             x=plus(attention(norm(x)),x);
-            x=boundary(plus(mlp(norm(x,rank!=0,fused_mlp),i),x),begin,i,depth);
+            const bool mlp_in_lora=has_lora(4)||has_lora(5);
+            x=boundary(plus(mlp(norm(x,rank!=0 && !mlp_in_lora,fused_mlp && !mlp_in_lora),i),x),begin,i,depth);
         }
         final_hidden=norm(x,rank!=0);
         head_weight=tied ? table : param(vocab,h,false,false,true);
@@ -1292,15 +1383,23 @@ API const char* lm_embedding_source(void* handle,const char* path,int64_t offset
     });
 }
 API int lm_embedding_window_rows() { return 2*Decoder::gather_rows; }
-API const char* lm_create_v8(void** out,const int* shape,size_t frozen,int train,const float* rotary,
-                          float eps,float lr,float wd,int graph,int start,void* library,int host_layers,int async_copy) {
+API const char* lm_create_v9(void** out,const int* shape,size_t frozen,int train,const float* rotary,
+                          float eps,float lr,float wd,int graph,int start,void* library,
+                          int host_layers,int async_copy,int target_mask,float lora_scale) {
     return guarded([&] {
         auto e=std::make_unique<Decoder>();
         e->host_layers=host_layers;
         e->async_checkpoints=async_copy!=0;
+        e->target_mask=target_mask;
+        e->lora_scale=lora_scale;
         e->init(shape,frozen,train,rotary,eps,lr,wd,graph,start,library);
         *out=e.release();
     });
+}
+API const char* lm_create_v8(void** out,const int* shape,size_t frozen,int train,const float* rotary,
+                          float eps,float lr,float wd,int graph,int start,void* library,int host_layers,int async_copy) {
+    return lm_create_v9(out,shape,frozen,train,rotary,eps,lr,wd,graph,start,library,
+                        host_layers,async_copy,shape[7] ? 5 : 0,1.f);
 }
 API const char* lm_create_v7(void** out,const int* shape,size_t frozen,int train,const float* rotary,
                           float eps,float lr,float wd,int graph,int start,void* library) {

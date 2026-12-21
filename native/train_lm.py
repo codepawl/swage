@@ -14,12 +14,14 @@ from tokenizers import Tokenizer
 
 if __package__:
     from .kernel_cache import default_directory
-    from .decoder import (ACTIVATION_STORAGE, BACKENDS, Decoder, attention_budget, read_config, shape,
+    from .decoder import (ACTIVATION_STORAGE, BACKENDS, DEFAULT_LORA_TARGETS, Decoder, attention_budget,
+                         read_config, resolve_lora_alpha, resolve_lora_targets, shape,
                          validate_gate, validate_storage)
     from .weight_source import WeightSource, fingerprints
 else:
     from kernel_cache import default_directory
-    from decoder import (ACTIVATION_STORAGE, BACKENDS, Decoder, attention_budget, read_config, shape,
+    from decoder import (ACTIVATION_STORAGE, BACKENDS, DEFAULT_LORA_TARGETS, Decoder, attention_budget,
+                         read_config, resolve_lora_alpha, resolve_lora_targets, shape,
                          validate_gate, validate_storage)
     from weight_source import WeightSource, fingerprints
 
@@ -155,7 +157,11 @@ def fit(a):
         raise ValueError("Training from scratch requires full updates")
     cfg = read_config(a.base)
     dims = shape(cfg, a.batch, a.length, a.rank)
-    validate_gate(a.experimental_gate, a.nf4, a.host_embeddings, a.batch * a.length, dims[5])
+    targets = resolve_lora_targets(a.targets, a.rank)
+    alpha = resolve_lora_alpha(a.alpha, a.rank)
+    custom_alpha = bool(a.rank and alpha != float(a.rank))
+    custom_targets = bool(a.rank and targets != DEFAULT_LORA_TARGETS)
+    validate_gate(a.experimental_gate, a.nf4, a.host_embeddings, a.batch * a.length, dims[5], targets)
     validate_storage(a.activation_storage, a.bf16, a.flash, a.rank, a.checkpoint_blocks, dims[-1])
     if a.flash and dims[2] // dims[3] not in ((64, 128) if a.bf16 else (64,)):
         raise ValueError("Flash attention requires head dimension 64 or BF16 with dimension 128")
@@ -190,6 +196,10 @@ def fit(a):
     if a.accumulate_steps != 1 or a.max_grad_norm or a.warmup_steps or a.decay_steps:
         sig.update(accumulate_steps=a.accumulate_steps, max_grad_norm=a.max_grad_norm,
                    warmup_steps=a.warmup_steps, decay_steps=a.decay_steps)
+    if custom_targets:
+        sig["lora_targets"] = list(targets)
+    if custom_alpha:
+        sig["lora_alpha"] = int(alpha) if alpha.is_integer() else alpha
     signature = json.dumps(sig, sort_keys=True)
     path = a.output / "last.safetensors"
     step, history = 0, []
@@ -227,6 +237,7 @@ def fit(a):
     else:
         a.output.mkdir(parents=True, exist_ok=False)
     with Decoder(cfg, a.batch, a.length, base=None if a.scratch else a.base, rank=a.rank,
+                 alpha=alpha if a.rank else None, targets=targets if a.rank else None,
                  lr=a.lr, wd=a.wd, graph=not a.no_graph, step=step, seed=a.seed,
                  bf16=a.bf16, flash=a.flash, nf4=a.nf4, host_embeddings=a.host_embeddings,
                  stream_embeddings=a.stream_embeddings,
@@ -273,6 +284,10 @@ def fit(a):
                     row["experimental_gate"] = a.experimental_gate
             if a.bf16 or a.flash:
                 row.update(bf16=a.bf16, flash=a.flash, tune=a.tune)
+            if custom_targets:
+                row["lora_targets"] = list(targets)
+            if custom_alpha:
+                row["lora_alpha"] = int(alpha) if alpha.is_integer() else alpha
             if engine.attention:
                 row.update(attention=engine.attention, activation_storage=a.activation_storage,
                            buffer_bytes=engine.buffer_bytes, profile=engine.profile)
@@ -299,7 +314,9 @@ def parser():
                    help="Opt in to fused NF4 gate/up tiles with an experimental build")
     p.add_argument("--nf4-cache", type=Path, help="Cache packed projections in a private local directory")
     p.add_argument("--nf4", action="store_true", help="Quantize frozen projections to NF4-64 and enable BF16 flash LoRA")
-    p.add_argument("--rank", type=int, default=0, help="Positive rank enables LoRA on Q and V")
+    p.add_argument("--rank", type=int, default=0, help="Positive rank enables LoRA")
+    p.add_argument("--alpha", type=float, help="LoRA scaling alpha (defaults to rank)")
+    p.add_argument("--targets", help="Comma-separated LoRA targets or preset (qv, attn, mlp, all)")
     p.add_argument("--base-id", help="Base identifier for the exported adapter metadata")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--bf16", action="store_true", help="BF16 matrix products with FP32 accumulation")
