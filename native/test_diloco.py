@@ -63,6 +63,21 @@ class DilocoConfigTests(unittest.TestCase):
             hits,
             [(2, 0), (4, 1), (6, 2), (8, 3), (10, 0), (12, 1), (14, 2), (16, 3)],
         )
+        round_robin_1 = [
+            (step, trigger_fragment(step, 1, 4))
+            for step in range(1, 7)
+            if trigger_fragment(step, 1, 4) is not None
+        ]
+        self.assertEqual(
+            round_robin_1,
+            [(1, 0), (2, 1), (3, 2), (4, 3), (5, 0), (6, 1)],
+        )
+        round_robin_2 = [
+            (step, trigger_fragment(step, 2, 4))
+            for step in range(1, 9)
+            if trigger_fragment(step, 2, 4) is not None
+        ]
+        self.assertEqual(round_robin_2, [(2, 0), (4, 1), (6, 2), (8, 3)])
 
     def test_fingerprint_matches_known_vector(self):
         digest = model_fingerprint([1, 16, 128, 2, 1, 256, 64, 4, 2], ["q_proj", "v_proj"], 4.0)

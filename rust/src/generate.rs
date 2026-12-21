@@ -145,10 +145,24 @@ pub fn sample_next_token(
 
 pub fn load_adapter_metadata(adapter_path: &Path) -> Result<(PathBuf, usize, f64, Vec<String>)> {
     let (config_path, weights_path) = if adapter_path.is_dir() {
-        (
-            adapter_path.join("adapter_config.json"),
-            adapter_path.join("adapter_model.safetensors"),
-        )
+        let direct_weights = adapter_path.join("adapter_model.safetensors");
+        let direct_config = adapter_path.join("adapter_config.json");
+        if direct_weights.is_file() {
+            (direct_config, direct_weights)
+        } else {
+            let best_dir = adapter_path.join("best");
+            let best_weights = best_dir.join("adapter_model.safetensors");
+            let best_config = best_dir.join("adapter_config.json");
+            if best_weights.is_file() {
+                (best_config, best_weights)
+            } else {
+                bail!(
+                    "Adapter weights not found: {} or {}",
+                    direct_weights.display(),
+                    best_weights.display()
+                );
+            }
+        }
     } else {
         let parent = adapter_path.parent().unwrap_or_else(|| Path::new("."));
         (parent.join("adapter_config.json"), adapter_path.to_path_buf())
@@ -456,5 +470,31 @@ mod tests {
         let sampled = sample_next_token(&logits, 0.8, 2, 0.9, &mut rng).unwrap();
         assert!(matches!(sampled, 1 | 3));
         assert!(sample_next_token(&logits, -1.0, 0, 1.0, &mut rng).is_err());
+    }
+
+    #[test]
+    fn load_adapter_metadata_resolves_best_subdir() {
+        let root = std::env::temp_dir().join(format!("swage-adapter-best-{}", std::process::id()));
+        let best = root.join("best");
+        fs::create_dir_all(&best).unwrap();
+        fs::write(best.join("adapter_model.safetensors"), b"stub").unwrap();
+        fs::write(
+            best.join("adapter_config.json"),
+            r#"{"r":16,"lora_alpha":32,"target_modules":["q_proj","v_proj"]}"#,
+        )
+        .unwrap();
+        let (weights, rank, alpha, targets) = load_adapter_metadata(&root).unwrap();
+        assert_eq!(weights, best.join("adapter_model.safetensors"));
+        assert_eq!(rank, 16);
+        assert_eq!(alpha, 32.0);
+        assert_eq!(targets, vec!["q_proj", "v_proj"]);
+        let _ = fs::remove_dir_all(&root);
+
+        let missing = std::env::temp_dir().join(format!("swage-adapter-missing-{}", std::process::id()));
+        fs::create_dir_all(&missing).unwrap();
+        let err = load_adapter_metadata(&missing).unwrap_err().to_string();
+        assert!(err.contains("adapter_model.safetensors"));
+        assert!(err.contains("best"));
+        let _ = fs::remove_dir_all(&missing);
     }
 }

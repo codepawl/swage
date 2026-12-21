@@ -59,8 +59,20 @@ def load_adapter_metadata(adapter_path):
     """Return (weights_path, rank, alpha, target_modules) for a PEFT LoRA adapter."""
     target = Path(adapter_path)
     if target.is_dir():
-        config_path = target / "adapter_config.json"
-        weights_path = target / "adapter_model.safetensors"
+        direct_weights = target / "adapter_model.safetensors"
+        direct_config = target / "adapter_config.json"
+        if direct_weights.is_file():
+            config_path, weights_path = direct_config, direct_weights
+        else:
+            best_dir = target / "best"
+            best_weights = best_dir / "adapter_model.safetensors"
+            best_config = best_dir / "adapter_config.json"
+            if best_weights.is_file():
+                config_path, weights_path = best_config, best_weights
+            else:
+                raise FileNotFoundError(
+                    f"Adapter weights not found: {direct_weights} or {best_weights}"
+                )
     else:
         config_path = target.parent / "adapter_config.json"
         weights_path = target

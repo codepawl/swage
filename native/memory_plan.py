@@ -48,11 +48,37 @@ def detect_system_memory():
     return None
 
 
-def detect_gpu_memory():
-    """Return (free_bytes, total_bytes) for GPU VRAM via CUDA or nvidia-smi, or None."""
-    direct = gpu_memory_bytes()
-    if direct is not None:
-        return direct
+def reconcile_gpu_memory(cuda_mem, smi_mem):
+    """Combine CUDA and nvidia-smi free/total readings, preferring the lower free value when totals agree."""
+    if cuda_mem is not None and smi_mem is not None:
+        cuda_free, cuda_total = cuda_mem
+        smi_free, smi_total = smi_mem
+        max_total = max(cuda_total, smi_total)
+        if max_total > 0 and abs(cuda_total - smi_total) * 20 <= max_total:
+            return min(cuda_free, smi_free), cuda_total
+        return cuda_free, cuda_total
+    return cuda_mem if cuda_mem is not None else smi_mem
+
+
+def _select_nvidia_smi_index():
+    raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if raw is None or not raw.strip():
+        return 0
+    first = raw.split(",", 1)[0].strip()
+    if not first:
+        return 0
+    try:
+        index = int(first)
+    except ValueError:
+        return None
+    return index if index >= 0 else None
+
+
+def nvidia_smi_gpu_memory():
+    """Return (free_bytes, total_bytes) from nvidia-smi for the active GPU index, or None."""
+    index = _select_nvidia_smi_index()
+    if index is None:
+        return None
     try:
         output = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=memory.free,memory.total", "--format=csv,noheader,nounits"],
@@ -60,11 +86,18 @@ def detect_gpu_memory():
             text=True,
             timeout=5,
         )
-        first_line = output.strip().splitlines()[0]
-        free_mib, total_mib = (int(item.strip()) for item in first_line.split(",", 1))
+        lines = [line.strip() for line in output.splitlines() if line.strip()]
+        if index >= len(lines):
+            return None
+        free_mib, total_mib = (int(item.strip()) for item in lines[index].split(",", 1))
         return free_mib * (2**20), total_mib * (2**20)
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
         return None
+
+
+def detect_gpu_memory():
+    """Return (free_bytes, total_bytes) for GPU VRAM via CUDA and nvidia-smi, or None."""
+    return reconcile_gpu_memory(gpu_memory_bytes(), nvidia_smi_gpu_memory())
 
 
 def plan(config, batch, length, rank, *, targets=None, host_embeddings=False, host_checkpoints=False, host_layers=0,

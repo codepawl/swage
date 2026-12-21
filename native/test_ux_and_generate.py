@@ -10,8 +10,8 @@ import unittest
 import numpy as np
 
 from decoder import Decoder, gpu_memory_bytes, read_config
-from generate import generate_text, sample_next_token
-from memory_plan import auto_fit, plan
+from generate import generate_text, load_adapter_metadata, sample_next_token
+from memory_plan import auto_fit, plan, reconcile_gpu_memory
 from test_lora_targets import FLASH_CONFIG, make_tiny_dataset
 from train_lm import fit, parser
 
@@ -73,6 +73,50 @@ class AutoFitTests(unittest.TestCase):
             sample_next_token(logits, temperature=-1.0)
         with self.assertRaises(ValueError):
             sample_next_token(logits, top_p=0.0)
+
+    def test_reconcile_gpu_memory_handles_wddm_linux_and_mismatches(self):
+        mib = 2**20
+        total = 12288 * mib
+        self.assertEqual(
+            reconcile_gpu_memory((11248 * mib, total), (10500 * mib, total)),
+            (10500 * mib, total),
+        )
+        self.assertEqual(
+            reconcile_gpu_memory((9000 * mib, total), (10500 * mib, total)),
+            (9000 * mib, total),
+        )
+        self.assertEqual(
+            reconcile_gpu_memory((11248 * mib, total), (20000 * mib, 24576 * mib)),
+            (11248 * mib, total),
+        )
+        self.assertEqual(
+            reconcile_gpu_memory((11248 * mib, total), None),
+            (11248 * mib, total),
+        )
+        self.assertEqual(
+            reconcile_gpu_memory(None, (10500 * mib, total)),
+            (10500 * mib, total),
+        )
+        self.assertIsNone(reconcile_gpu_memory(None, None))
+
+    def test_load_adapter_metadata_resolves_best_subdir(self):
+        with tempfile.TemporaryDirectory() as root:
+            best = Path(root) / "best"
+            best.mkdir()
+            (best / "adapter_model.safetensors").write_bytes(b"stub")
+            (best / "adapter_config.json").write_text(
+                json.dumps({"r": 16, "lora_alpha": 32, "target_modules": ["q_proj", "v_proj"]}),
+                encoding="utf8",
+            )
+            weights, rank, alpha, targets = load_adapter_metadata(root)
+            self.assertEqual(weights, best / "adapter_model.safetensors")
+            self.assertEqual(rank, 16)
+            self.assertEqual(alpha, 32)
+            self.assertEqual(targets, ["q_proj", "v_proj"])
+        with tempfile.TemporaryDirectory() as missing:
+            with self.assertRaises(FileNotFoundError) as ctx:
+                load_adapter_metadata(missing)
+            self.assertIn("best", str(ctx.exception))
 
 
 class GenerateAndFitGpuTests(unittest.TestCase):

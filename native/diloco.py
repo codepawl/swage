@@ -43,6 +43,10 @@ def trigger_fragment(step, sync_every, fragments):
     """Return the fragment index scheduled for synchronization on local step, or None."""
     if step < 1 or sync_every < 1 or fragments < 1:
         return None
+    if sync_every < fragments:
+        if step % sync_every != 0:
+            return None
+        return ((step // sync_every) - 1) % fragments
     cycle_position = ((step - 1) % sync_every) + 1
     for fragment_index in range(fragments):
         if ((fragment_index + 1) * sync_every) // fragments == cycle_position:
@@ -639,8 +643,7 @@ class DilocoWorker:
 
     def after_step(self, engine, local_step):
         self._harvest_ready(engine, local_step)
-        active_fragments = min(self.fragments, self.sync_every)
-        fragment_index = trigger_fragment(local_step, self.sync_every, active_fragments)
+        fragment_index = trigger_fragment(local_step, self.sync_every, self.fragments)
         if fragment_index is None:
             return
         while fragment_index in self.in_flight:

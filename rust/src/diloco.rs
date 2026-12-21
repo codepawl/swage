@@ -40,6 +40,12 @@ pub fn trigger_fragment(step: usize, sync_every: usize, fragments: usize) -> Opt
     if step == 0 || sync_every == 0 || fragments == 0 {
         return None;
     }
+    if sync_every < fragments {
+        if step % sync_every != 0 {
+            return None;
+        }
+        return Some(((step / sync_every) - 1) % fragments);
+    }
     let cycle_position = ((step - 1) % sync_every) + 1;
     (0..fragments).find(|&fragment_index| ((fragment_index + 1) * sync_every) / fragments == cycle_position)
 }
@@ -1105,8 +1111,7 @@ impl DilocoWorker {
 
     pub fn after_step(&mut self, decoder: &Decoder, local_step: usize) -> Result<()> {
         self.harvest_ready(decoder, local_step)?;
-        let active_fragments = self.fragments.min(self.sync_every);
-        let Some(fragment_index) = trigger_fragment(local_step, self.sync_every, active_fragments)
+        let Some(fragment_index) = trigger_fragment(local_step, self.sync_every, self.fragments)
         else {
             return Ok(());
         };
@@ -1213,6 +1218,17 @@ mod tests {
             hits,
             vec![(2, 0), (4, 1), (6, 2), (8, 3), (10, 0), (12, 1), (14, 2), (16, 3)]
         );
+        let round_robin_1: Vec<(usize, usize)> = (1..=6)
+            .filter_map(|step| trigger_fragment(step, 1, 4).map(|frag| (step, frag)))
+            .collect();
+        assert_eq!(
+            round_robin_1,
+            vec![(1, 0), (2, 1), (3, 2), (4, 3), (5, 0), (6, 1)]
+        );
+        let round_robin_2: Vec<(usize, usize)> = (1..=8)
+            .filter_map(|step| trigger_fragment(step, 2, 4).map(|frag| (step, frag)))
+            .collect();
+        assert_eq!(round_robin_2, vec![(2, 0), (4, 1), (6, 2), (8, 3)]);
         let fingerprint = model_fingerprint(
             &[1, 16, 128, 2, 1, 256, 64, 4, 2],
             &["q_proj".into(), "v_proj".into()],

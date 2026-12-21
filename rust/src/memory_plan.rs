@@ -79,12 +79,43 @@ pub fn detect_system_memory() -> Option<(u64, u64)> {
     system_memory_bytes()
 }
 
-pub fn detect_gpu_memory(lib_override: Option<&Path>) -> Option<(u64, u64)> {
-    if let Ok(lib) = NativeLib::load(lib_override) {
-        if let Some(mem) = lib.gpu_memory_bytes() {
-            return Some(mem);
+pub fn reconcile_gpu_memory(
+    cuda_mem: Option<(u64, u64)>,
+    smi_mem: Option<(u64, u64)>,
+) -> Option<(u64, u64)> {
+    match (cuda_mem, smi_mem) {
+        (Some((cuda_free, cuda_total)), Some((smi_free, smi_total))) => {
+            let max_total = cuda_total.max(smi_total);
+            let abs_diff = cuda_total.abs_diff(smi_total);
+            if max_total > 0 && abs_diff.saturating_mul(20) <= max_total {
+                Some((cuda_free.min(smi_free), cuda_total))
+            } else {
+                Some((cuda_free, cuda_total))
+            }
         }
+        (Some(cuda), None) => Some(cuda),
+        (None, Some(smi)) => Some(smi),
+        (None, None) => None,
     }
+}
+
+fn select_nvidia_smi_index() -> Option<usize> {
+    let raw = match std::env::var("CUDA_VISIBLE_DEVICES") {
+        Ok(value) => value.trim().to_string(),
+        Err(_) => return Some(0),
+    };
+    if raw.is_empty() {
+        return Some(0);
+    }
+    let first = raw.split(',').next()?.trim();
+    if first.is_empty() {
+        return Some(0);
+    }
+    first.parse::<usize>().ok()
+}
+
+pub fn nvidia_smi_gpu_memory() -> Option<(u64, u64)> {
+    let index = select_nvidia_smi_index()?;
     let output = Command::new("nvidia-smi")
         .args([
             "--query-gpu=memory.free,memory.total",
@@ -96,11 +127,19 @@ pub fn detect_gpu_memory(lib_override: Option<&Path>) -> Option<(u64, u64)> {
         return None;
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let first_line = stdout.lines().next()?.trim();
-    let (free_s, total_s) = first_line.split_once(',')?;
+    let line = stdout.lines().nth(index)?.trim();
+    let (free_s, total_s) = line.split_once(',')?;
     let free_mib: u64 = free_s.trim().parse().ok()?;
     let total_mib: u64 = total_s.trim().parse().ok()?;
     Some((free_mib << 20, total_mib << 20))
+}
+
+pub fn detect_gpu_memory(lib_override: Option<&Path>) -> Option<(u64, u64)> {
+    let cuda_mem = NativeLib::load(lib_override)
+        .ok()
+        .and_then(|lib| lib.gpu_memory_bytes());
+    let smi_mem = nvidia_smi_gpu_memory();
+    reconcile_gpu_memory(cuda_mem, smi_mem)
 }
 
 pub fn plan(
@@ -821,5 +860,32 @@ mod tests {
         .unwrap();
         assert!(fit_dpo.fits);
         assert!(fit_dpo.plan.budget_bytes <= 12_000_000_000);
+    }
+
+    #[test]
+    fn reconcile_gpu_memory_handles_wddm_linux_and_mismatches() {
+        let mib = 1u64 << 20;
+        let total = 12288 * mib;
+        assert_eq!(
+            reconcile_gpu_memory(Some((11248 * mib, total)), Some((10500 * mib, total))),
+            Some((10500 * mib, total))
+        );
+        assert_eq!(
+            reconcile_gpu_memory(Some((9000 * mib, total)), Some((10500 * mib, total))),
+            Some((9000 * mib, total))
+        );
+        assert_eq!(
+            reconcile_gpu_memory(Some((11248 * mib, total)), Some((20000 * mib, 24576 * mib))),
+            Some((11248 * mib, total))
+        );
+        assert_eq!(
+            reconcile_gpu_memory(Some((11248 * mib, total)), None),
+            Some((11248 * mib, total))
+        );
+        assert_eq!(
+            reconcile_gpu_memory(None, Some((10500 * mib, total))),
+            Some((10500 * mib, total))
+        );
+        assert_eq!(reconcile_gpu_memory(None, None), None);
     }
 }
