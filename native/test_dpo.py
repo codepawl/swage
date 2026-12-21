@@ -31,11 +31,33 @@ def make_dpo_dataset(root, repeat=1):
 
 
 class DpoConfigTests(unittest.TestCase):
+    def _make_cpu_fixture(self, root):
+        base_dir = Path(root) / "base"
+        base_dir.mkdir(parents=True, exist_ok=True)
+        vocab = {f"w{index}": index for index in range(16)}
+        (base_dir / "tokenizer.json").write_text(json.dumps({
+            "version": "1.0",
+            "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "w0"},
+            "pre_tokenizer": {"type": "Whitespace"},
+        }), encoding="utf8")
+        train_path = Path(root) / "dpo_train.jsonl"
+        valid_path = Path(root) / "dpo_valid.jsonl"
+        train_rows = [
+            {"prompt": "w1 w2", "chosen": " w3 w4", "rejected": " w5 w6"},
+            {"prompt": "w2 w3", "chosen": " w4 w5", "rejected": " w6 w7"},
+        ]
+        valid_rows = [
+            {"prompt": "w1 w2", "chosen": " w3 w4", "rejected": " w5 w6"},
+        ]
+        train_path.write_text("\n".join(json.dumps(item) for item in train_rows) + "\n", encoding="utf8")
+        valid_path.write_text("\n".join(json.dumps(item) for item in valid_rows) + "\n", encoding="utf8")
+        return base_dir, train_path, valid_path
+
     def test_dpo_records_masks_prompt_and_rejects_oversized(self):
         from tokenizers import Tokenizer
 
         with tempfile.TemporaryDirectory() as root:
-            base_dir, train_path, _ = make_dpo_dataset(root)
+            base_dir, train_path, _ = self._make_cpu_fixture(root)
             tokenizer = Tokenizer.from_file(str(base_dir / "tokenizer.json"))
             pairs = dpo_records(train_path, tokenizer, eos=2, length=16)
             self.assertEqual(len(pairs), 2)
@@ -49,7 +71,7 @@ class DpoConfigTests(unittest.TestCase):
 
     def test_dpo_cli_validation(self):
         with tempfile.TemporaryDirectory() as root:
-            base_dir, train_path, valid_path = make_dpo_dataset(root)
+            base_dir, train_path, valid_path = self._make_cpu_fixture(root)
             common = [str(base_dir), str(train_path), str(valid_path), str(Path(root) / "out"), "--dpo"]
             for extra, message in (
                 (["--scratch"], "positive --rank"),
