@@ -91,7 +91,7 @@ __global__ void rms(const In* x, const float* w, Out* y, float* dx,
 // Expand grouped keys/values during packing. Fold each group in the reverse pass.
 template<bool Back, class T>
 __global__ void layout(float* flat, T* packed, int count, int heads, int kv,
-                       int time, int d, const float* rope) {
+                       int time, int d, const float* rope, const int* pos_ids = nullptr) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     int j = i % d, t = i / d % time;
@@ -101,8 +101,9 @@ __global__ void layout(float* flat, T* packed, int count, int heads, int kv,
     int shift = j < d/2 ? d/2 : -d/2;
     float c = 1, s = 0;
     if (rope) {
-        c = rope[t*d + j % (d/2)];
-        s = rope[t*d + j % (d/2) + d/2] * (shift > 0 ? -1.f : 1.f);
+        int rt = pos_ids ? pos_ids[b * time + t] : t;
+        c = rope[rt*d + j % (d/2)];
+        s = rope[rt*d + j % (d/2) + d/2] * (shift > 0 ? -1.f : 1.f);
     }
     if constexpr (!Back) {
         packed[i] = c * flat[pos] + s * flat[pos + shift];
@@ -117,21 +118,31 @@ __global__ void layout(float* flat, T* packed, int count, int heads, int kv,
 }
 
 template<bool Back>
-__global__ void causal(float* prob, float* grad, int time, float scale) {
+__global__ void causal(float* prob, float* grad, int time, float scale,
+                       const int* doc_ids = nullptr, int heads_per_batch = 1) {
     int end = blockIdx.x % time;
+    int batch_index = blockIdx.x / (heads_per_batch * time);
+    const int* doc = doc_ids ? doc_ids + batch_index * time : nullptr;
+    int query_doc = doc ? doc[end] : 0;
     prob += blockIdx.x * time;
     float val = Back ? 0 : -FLT_MAX;
-    for (int j = threadIdx.x; j <= end; j += threads)
-        val = Back ? val + prob[j] * grad[blockIdx.x * time + j] : fmaxf(val, prob[j]);
+    for (int j = threadIdx.x; j <= end; j += threads) {
+        bool visible = !doc || doc[j] == query_doc;
+        if (visible)
+            val = Back ? val + prob[j] * grad[blockIdx.x * time + j] : fmaxf(val, prob[j]);
+    }
     if (Back) {
         float dot = reduce(val);
         grad += blockIdx.x * time;
-        for (int j = threadIdx.x; j < time; j += threads)
-            grad[j] = j <= end ? prob[j] * (grad[j] - dot) * scale : 0.f;
+        for (int j = threadIdx.x; j < time; j += threads) {
+            bool visible = j <= end && (!doc || doc[j] == query_doc);
+            grad[j] = visible ? prob[j] * (grad[j] - dot) * scale : 0.f;
+        }
     } else {
         float hi = reduce<true>(val), sum = 0;
         for (int j = threadIdx.x; j < time; j += threads) {
-            prob[j] = j <= end ? expf((prob[j] - hi) * scale) : 0.f;
+            bool visible = j <= end && (!doc || doc[j] == query_doc);
+            prob[j] = visible ? expf((prob[j] - hi) * scale) : 0.f;
             sum += prob[j];
         }
         float z = reduce(sum);
@@ -465,12 +476,13 @@ struct Decoder {
     Tuning tuning;
     Selector sdpa;
     Buffer<float> base, trainable, derivative, m, v, loss, scale, rope;
-    Buffer<int> tokens, step;
+    Buffer<int> tokens, step, pos_ids, doc_ids;
     std::vector<Param> params;
     std::vector<std::function<void()>> forward, backward;
     int rows, batch, time, h, heads, kv, d, ff, vocab, rank;
     int target_mask = 5;
     float lora_scale = 1.f;
+    bool packed_seq = false;
     bool has_lora(int bit) const { return rank && ((target_mask >> bit) & 1); }
     int train_count = 0, updates = 0, chunk = 0;
     size_t frozen_count = 0;
@@ -806,18 +818,19 @@ struct Decoder {
             y.g = grads.take(size_t(rows)*saved_heads*d/(sdpa.plan ? 2 : 1));
         } else y = tmp(h);
         int n = rows * h;
+        const int* rope_pos = rotate && packed_seq ? pos_ids.p : nullptr;
         forward.emplace_back([=] {
             if (y.low) {
                 int count=rows*groups*d;
-                layout<false><<<blocks(count),threads,0,stream>>>(x.x,y.low,count,groups,groups,time,d,rotate ? rope.p : nullptr);
-            } else layout<false><<<blocks(n),threads,0,stream>>>(x.x,y.x,n,heads,groups,time,d,rotate ? rope.p : nullptr);
+                layout<false><<<blocks(count),threads,0,stream>>>(x.x,y.low,count,groups,groups,time,d,rotate ? rope.p : nullptr,rope_pos);
+            } else layout<false><<<blocks(n),threads,0,stream>>>(x.x,y.x,n,heads,groups,time,d,rotate ? rope.p : nullptr,rope_pos);
         });
         backward.emplace_back([=] {
             if (sdpa.plan) {
                 int saved=sdpa.plan->compact_kv ? groups : heads;
                 int count=rows*saved*d;
-                layout<true><<<blocks(count),threads,0,stream>>>(x.g,(BF*)y.g,count,saved,groups,time,d,rotate ? rope.p : nullptr);
-            } else layout<true><<<blocks(n),threads,0,stream>>>(x.g,y.g,n,heads,groups,time,d,rotate ? rope.p : nullptr);
+                layout<true><<<blocks(count),threads,0,stream>>>(x.g,(BF*)y.g,count,saved,groups,time,d,rotate ? rope.p : nullptr,rope_pos);
+            } else layout<true><<<blocks(n),threads,0,stream>>>(x.g,y.g,n,heads,groups,time,d,rotate ? rope.p : nullptr,rope_pos);
         });
         return y;
     }
@@ -853,8 +866,10 @@ struct Decoder {
         auto y = (rank && !has_lora(3)) ? Tensor{flat,flat,h} : tmp(h);
         int groups = batch * heads, n = rows*h;
         float factor = 1.f / std::sqrt(float(d));
+        const int* attn_docs = packed_seq ? doc_ids.p : nullptr;
         tile::Data data{q.low,k.low,val.low,context.x,p.x,p.g,q.g,k.g,val.g,
-                        q.low && !sdpa.plan ? reinterpret_cast<BF*>(grads.take(n/2)) : nullptr,time,heads/kv,groups};
+                        q.low && !sdpa.plan ? reinterpret_cast<BF*>(grads.take(n/2)) : nullptr,time,heads/kv,groups,
+                        attn_docs,heads};
         swage::IO io{q.low,k.low,val.low,context.x,p.x,context.g,q.g,k.g,val.g,p.g};
         forward.emplace_back([=] {
             mark(StepTrace::Attention);
@@ -869,10 +884,10 @@ struct Decoder {
                 else tile::run<128>(data,stream);
             } else if (flash) {
                 flash_forward<<<blocks(rows*heads*32),threads,0,stream>>>(
-                    pair64(q.x),pair64(k.x),pair64(val.x),pair64(context.x),p.x,time,rows*heads);
+                    pair64(q.x),pair64(k.x),pair64(val.x),pair64(context.x),p.x,time,rows*heads,attn_docs,heads);
             } else {
                 gemm(true,false,time,time,d,k.x,q.x,p.x,false,groups);
-                causal<false><<<rows*heads,threads,0,stream>>>(p.x,nullptr,time,factor);
+                causal<false><<<rows*heads,threads,0,stream>>>(p.x,nullptr,time,factor,attn_docs,heads);
                 gemm(false,false,d,time,time,val.x,p.x,context.x,false,groups);
             }
             layout<true><<<blocks(n),threads,0,stream>>>(y.x,context.x,n,heads,heads,time,d,nullptr);
@@ -896,14 +911,14 @@ struct Decoder {
             if (flash) {
                 int grid = blocks(rows*heads*32);
                 flash_dq<<<grid,threads,0,stream>>>(pair64(q.x),pair64(k.x),pair64(val.x),
-                    pair64(context.x),pair64(context.g),p.x,p.g,pair64(q.g),time,rows*heads);
+                    pair64(context.x),pair64(context.g),p.x,p.g,pair64(q.g),time,rows*heads,attn_docs,heads);
                 flash_dkv<<<grid,threads,0,stream>>>(pair64(q.x),pair64(k.x),pair64(val.x),
-                    pair64(context.g),p.x,p.g,pair64(k.g),pair64(val.g),time,rows*heads);
+                    pair64(context.g),p.x,p.g,pair64(k.g),pair64(val.g),time,rows*heads,attn_docs,heads);
                 return;
             }
             gemm(false,true,d,time,time,context.g,p.x,val.g,false,groups);
             gemm(true,false,time,time,d,val.x,context.g,p.g,false,groups);
-            causal<true><<<rows*heads,threads,0,stream>>>(p.x,p.g,time,factor);
+            causal<true><<<rows*heads,threads,0,stream>>>(p.x,p.g,time,factor,attn_docs,heads);
             gemm(false,false,d,time,time,k.x,p.g,q.g,false,groups);
             gemm(false,true,d,time,time,q.x,p.g,k.g,false,groups);
         });
@@ -1133,15 +1148,31 @@ struct Decoder {
         check(cudaMemsetAsync(v.p,0,size_t(train)*sizeof(float),stream));
         tokens.reserve(2*rows+1); step.reserve(1); scale.reserve(2);
         loss.reserve(rows); rope.reserve(time*d);
+        if (packed_seq) {
+            pos_ids.reserve(rows);
+            doc_ids.reserve(rows);
+            std::vector<int> default_pos(rows), default_doc(rows, 0);
+            for (int b=0; b<batch; ++b)
+                for (int t=0; t<time; ++t) default_pos[b*time+t] = t;
+            check(cudaMemcpyAsync(pos_ids.p,default_pos.data(),size_t(rows)*sizeof(int),cudaMemcpyHostToDevice,stream));
+            check(cudaMemcpyAsync(doc_ids.p,default_doc.data(),size_t(rows)*sizeof(int),cudaMemcpyHostToDevice,stream));
+        }
         check(cudaMemcpyAsync(rope.p,rotary,time*d*sizeof(float),cudaMemcpyHostToDevice,stream));
         check(cudaMemcpyAsync(step.p,&start,sizeof(int),cudaMemcpyHostToDevice,stream));
         check(cudaStreamSynchronize(stream));
         if (shape[14]) {
             require(flash && bf16 && shape[15]>=0,"Auto SDPA requires BF16 Flash");
-            auto begin=Clock::now();
-            sdpa.choose({batch,heads,kv,time,d,stream},shape[14],library,size_t(shape[15])<<20,
-                        checkpoint,replay,shape[17]);
-            selection_s=std::chrono::duration<double>(Clock::now()-begin).count();
+            if (packed_seq) {
+                require(shape[14]==3,"Sequence packing requires the native or auto attention backend");
+                sdpa.selected=0;
+                sdpa.results[0].reason.clear();
+                sdpa.results[1].reason=sdpa.results[2].reason="sequence packing";
+            } else {
+                auto begin=Clock::now();
+                sdpa.choose({batch,heads,kv,time,d,stream},shape[14],library,size_t(shape[15])<<20,
+                            checkpoint,replay,shape[17]);
+                selection_s=std::chrono::duration<double>(Clock::now()-begin).count();
+            }
         }
         fused_mlp=bf16 && rank && flash && int64_t(rows)*ff*2<INT_MAX;
         const bool offload=shape[16]==1 || shape[16]==3;
@@ -1388,6 +1419,66 @@ struct Decoder {
         ++updates;
     }
 
+    void copy_packing(const int* positions, const int* documents) {
+        require(packed_seq && positions && documents, "Sequence packing is not enabled on this decoder");
+        for (int b=0; b<batch; ++b) {
+            int offset=b*time;
+            for (int t=0; t<time; ++t) {
+                int pos=positions[offset+t];
+                int doc=documents[offset+t];
+                require(pos>=0 && pos<time && doc>=0, "Invalid position or document id");
+                if (t>0) require(doc>=documents[offset+t-1], "Document ids must be nondecreasing within each row");
+            }
+        }
+        check(cudaMemcpyAsync(pos_ids.p,positions,size_t(rows)*sizeof(int),cudaMemcpyHostToDevice,stream));
+        check(cudaMemcpyAsync(doc_ids.p,documents,size_t(rows)*sizeof(int),cudaMemcpyHostToDevice,stream));
+    }
+    void process_packed(const int* input, bool training, float* losses, float* last, bool micro=false) {
+        require(input && losses, "Invalid packed batch pointers");
+        copy_packing(input+2*rows+1, input+3*rows+1);
+        process(input, training, losses, last, micro);
+    }
+    void update_group_packed(const int* data,int count,float rate,float clip,float* losses,float* norm) {
+        require(packed_seq && count>0 && std::isfinite(rate) && rate>0 && std::isfinite(clip) && clip>=0,
+                "Invalid packed optimizer group");
+        const size_t stride=size_t(4)*rows+1;
+        const int labels=data[2*rows];
+        int64_t total=0;
+        for (int item=0;item<count;++item) {
+            auto input=data+size_t(item)*stride;
+            require(input[2*rows]==labels,"Mismatched group denominator");
+            for (int i=0;i<rows;++i) total+=input[rows+i]!=-100;
+        }
+        require(total>0 && total==labels,"Invalid group label count");
+        if (count>1) accumulated.reserve(train_count);
+        float* gradient=count>1 ? accumulated.p : derivative.p;
+        const float one=1.f;
+        for (int item=0;item<count;++item) {
+            auto output=losses+size_t(item)*rows;
+            process_packed(data+size_t(item)*stride,true,output,nullptr,true);
+            for (int i=0;i<rows;++i) require(std::isfinite(output[i]),"Nonfinite microbatch loss");
+            if (item==0 && count>1)
+                check(cudaMemcpyAsync(gradient,derivative.p,size_t(train_count)*sizeof(float),
+                                      cudaMemcpyDeviceToDevice,stream));
+            else if (item>0)
+                check(cublasSaxpy(blas,train_count,&one,derivative.p,1,gradient,1));
+        }
+        if (clip>0) {
+            check(cublasSnrm2(blas,train_count,gradient,1,norm));
+            require(std::isfinite(*norm),"Nonfinite group gradient norm");
+            if (*norm>clip) {
+                const float factor=clip / *norm;
+                check(cublasSscal(blas,train_count,&factor,gradient,1));
+            }
+        }
+        group_step<<<1,1,0,stream>>>(step.p,scale.p,rate);
+        adamw<<<blocks(train_count),threads,0,stream>>>(trainable.p,gradient,m.p,v.p,
+            0,train_count,scale.p,rate,wd);
+        check(cudaGetLastError());
+        check(cudaStreamSynchronize(stream));
+        ++updates;
+    }
+
 };
 } // namespace
 
@@ -1406,18 +1497,25 @@ API const char* lm_embedding_source(void* handle,const char* path,int64_t offset
     });
 }
 API int lm_embedding_window_rows() { return 2*Decoder::gather_rows; }
-API const char* lm_create_v9(void** out,const int* shape,size_t frozen,int train,const float* rotary,
-                          float eps,float lr,float wd,int graph,int start,void* library,
-                          int host_layers,int async_copy,int target_mask,float lora_scale) {
+API const char* lm_create_v10(void** out,const int* shape,size_t frozen,int train,const float* rotary,
+                           float eps,float lr,float wd,int graph,int start,void* library,
+                           int host_layers,int async_copy,int target_mask,float lora_scale,int packed) {
     return guarded([&] {
         auto e=std::make_unique<Decoder>();
         e->host_layers=host_layers;
         e->async_checkpoints=async_copy!=0;
         e->target_mask=target_mask;
         e->lora_scale=lora_scale;
+        e->packed_seq=packed!=0;
         e->init(shape,frozen,train,rotary,eps,lr,wd,graph,start,library);
         *out=e.release();
     });
+}
+API const char* lm_create_v9(void** out,const int* shape,size_t frozen,int train,const float* rotary,
+                          float eps,float lr,float wd,int graph,int start,void* library,
+                          int host_layers,int async_copy,int target_mask,float lora_scale) {
+    return lm_create_v10(out,shape,frozen,train,rotary,eps,lr,wd,graph,start,library,
+                         host_layers,async_copy,target_mask,lora_scale,0);
 }
 API const char* lm_create_v8(void** out,const int* shape,size_t frozen,int train,const float* rotary,
                           float eps,float lr,float wd,int graph,int start,void* library,int host_layers,int async_copy) {
@@ -1585,11 +1683,20 @@ API const char* lm_scores(void* handle,int start,int count,float* output) {
         check(cudaStreamSynchronize(e.stream));
     });
 }
+API const char* lm_group_packed(void* handle,const int* data,int count,float rate,float clip,
+                                float* losses,float* norm) {
+    return guarded([&] {
+        static_cast<Decoder*>(handle)->update_group_packed(data,count,rate,clip,losses,norm);
+    });
+}
 API const char* lm_group_v1(void* handle,const int* data,int count,float rate,float clip,
                             float* losses,float* norm) {
     return guarded([&] {
         static_cast<Decoder*>(handle)->update_group(data,count,rate,clip,losses,norm);
     });
+}
+API const char* lm_batch_packed(void* handle,const int* input,int train,float* loss,float* last) {
+    return guarded([&] { static_cast<Decoder*>(handle)->process_packed(input,train,loss,last); });
 }
 API const char* lm_batch(void* handle,const int* input,int train,float* loss,float* last) {
     return guarded([&] { static_cast<Decoder*>(handle)->process(input,train,loss,last); });

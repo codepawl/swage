@@ -99,6 +99,7 @@ pub struct DecoderOptions<'a> {
     pub nf4_cache: Option<&'a Path>,
     pub host_layers: usize,
     pub async_checkpoints: bool,
+    pub packed: bool,
     pub lib_override: Option<&'a Path>,
 }
 
@@ -128,6 +129,7 @@ impl Default for DecoderOptions<'_> {
             nf4_cache: None,
             host_layers: 0,
             async_checkpoints: false,
+            packed: false,
             lib_override: None,
         }
     }
@@ -142,6 +144,7 @@ pub struct Decoder {
     pub nf4: bool,
     pub compact: bool,
     pub stream_embeddings: bool,
+    pub packed: bool,
     pub rows: usize,
     pub vocab: usize,
     pub specs: Vec<ParamSpec>,
@@ -283,6 +286,9 @@ impl Decoder {
     ) -> Result<Self> {
         if options.nf4_cache.is_some() && (!options.nf4 || options.base.is_none()) {
             bail!("The packed cache needs NF4 and a pretrained base");
+        }
+        if options.packed && matches!(options.backend, "cudnn" | "cutlass") {
+            bail!("Sequence packing requires the native or auto attention backend");
         }
         let chosen_backend = backend_index(options.backend)?;
         if matches!(options.backend, "cudnn" | "cutlass") && !(options.bf16 && options.flash) {
@@ -450,6 +456,9 @@ impl Decoder {
         if options.rank > 0 && target_mask != 5 {
             cache_key.push(target_mask);
         }
+        if options.packed {
+            cache_key.push(1024);
+        }
         let runtime_key = [
             usize::from(vendor),
             cudnn_pair.map(|(_, version)| version).unwrap_or(0),
@@ -471,7 +480,28 @@ impl Decoder {
         let custom_lora = options.rank > 0 && (target_mask != 5 || lora_scale != 1.0);
         let mut raw_handle: *mut c_void = std::ptr::null_mut();
         unsafe {
-            let status = if let Some(create_v9) = library.lm_create_v9 {
+            let status = if let Some(create_v10) = library.lm_create_v10 {
+                create_v10(
+                    &mut raw_handle,
+                    layout.as_ptr(),
+                    frozen_count,
+                    trainable_count as i32,
+                    rope.as_ptr(),
+                    config.rms_norm_eps,
+                    options.lr,
+                    options.wd,
+                    i32::from(options.graph),
+                    options.step as i32,
+                    cudnn_handle,
+                    options.host_layers as i32,
+                    i32::from(options.async_checkpoints),
+                    target_mask,
+                    lora_scale,
+                    i32::from(options.packed),
+                )
+            } else if options.packed {
+                bail!("Rebuild the native library for sequence packing");
+            } else if let Some(create_v9) = library.lm_create_v9 {
                 create_v9(
                     &mut raw_handle,
                     layout.as_ptr(),
@@ -537,6 +567,7 @@ impl Decoder {
             nf4: options.nf4,
             compact,
             stream_embeddings: options.stream_embeddings,
+            packed: options.packed,
             rows,
             vocab,
             specs: spec_list,
@@ -1113,6 +1144,126 @@ impl Decoder {
         packed.extend_from_slice(targets);
         packed.push(count as i32);
         Ok((packed, count))
+    }
+
+    fn pack_packed_batch(
+        &self,
+        tokens: &[i32],
+        targets: &[i32],
+        positions: &[i32],
+        documents: &[i32],
+    ) -> Result<(Vec<i32>, usize)> {
+        let (mut packed, count) = self.pack_batch(tokens, targets)?;
+        if positions.len() != self.rows || documents.len() != self.rows {
+            bail!("Invalid position or document ID shape");
+        }
+        let length_i32 = self.dims.length as i32;
+        for batch_index in 0..self.dims.batch {
+            let offset = batch_index * self.dims.length;
+            for step_index in 0..self.dims.length {
+                let pos = positions[offset + step_index];
+                let doc = documents[offset + step_index];
+                if pos < 0 || pos >= length_i32 || doc < 0 {
+                    bail!("Position or document ID out of range");
+                }
+                if step_index > 0 && doc < documents[offset + step_index - 1] {
+                    bail!("Document IDs must be nondecreasing within each row");
+                }
+            }
+        }
+        packed.extend_from_slice(positions);
+        packed.extend_from_slice(documents);
+        Ok((packed, count))
+    }
+
+    pub fn run_packed(
+        &mut self,
+        tokens: &[i32],
+        targets: &[i32],
+        positions: &[i32],
+        documents: &[i32],
+        train: bool,
+    ) -> Result<f64> {
+        if !self.packed {
+            bail!("Enable packed=true to call run_packed");
+        }
+        let batch_fn = self
+            .library
+            .lm_batch_packed
+            .context("Rebuild native library for sequence packing")?;
+        let (packed, count) = self.pack_packed_batch(tokens, targets, positions, documents)?;
+        unsafe {
+            check_status(batch_fn(
+                self.handle,
+                packed.as_ptr(),
+                i32::from(train),
+                self.loss_scratch.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ))?;
+        }
+        if train {
+            self.step += 1;
+        }
+        let total_loss: f64 = self.loss_scratch.iter().map(|entry| f64::from(*entry)).sum();
+        let mean_loss = total_loss / (count as f64);
+        if !mean_loss.is_finite() {
+            bail!("Nonfinite loss. Restore a checkpoint.");
+        }
+        Ok(mean_loss)
+    }
+
+    pub fn update_packed(
+        &mut self,
+        batches: &[(Vec<i32>, Vec<i32>, Vec<i32>, Vec<i32>)],
+        lr: Option<f32>,
+        max_grad_norm: f32,
+    ) -> Result<f64> {
+        if !self.packed {
+            bail!("Enable packed=true to call update_packed");
+        }
+        let rate = lr.unwrap_or(self.lr);
+        if !(rate > 0.0 && rate.is_finite() && max_grad_norm >= 0.0 && max_grad_norm.is_finite()) {
+            bail!("Use a positive learning rate and a nonnegative clipping limit");
+        }
+        let group_fn = self
+            .library
+            .lm_group_packed
+            .context("Rebuild native library for sequence packing")?;
+        let stride = 4 * self.rows + 1;
+        let mut packed = Vec::with_capacity(batches.len() * stride);
+        let mut total_supervised = 0usize;
+        for (tokens, targets, positions, documents) in batches {
+            let (row, count) = self.pack_packed_batch(tokens, targets, positions, documents)?;
+            total_supervised += count;
+            packed.extend_from_slice(&row);
+        }
+        if total_supervised == 0 || total_supervised >= (1usize << 31) {
+            bail!("Supply between 1 and 2147483647 supervised tokens");
+        }
+        for group_index in 0..batches.len() {
+            packed[group_index * stride + 2 * self.rows] = total_supervised as i32;
+        }
+        let mut losses = vec![0.0f32; batches.len() * self.rows];
+        let mut grad_norm = 0.0f32;
+        unsafe {
+            check_status(group_fn(
+                self.handle,
+                packed.as_ptr(),
+                batches.len() as i32,
+                rate,
+                max_grad_norm,
+                losses.as_mut_ptr(),
+                &mut grad_norm,
+            ))?;
+        }
+        self.last_grad_norm = if max_grad_norm > 0.0 {
+            Some(grad_norm)
+        } else {
+            None
+        };
+        self.step += 1;
+        let total_loss: f64 = losses.iter().map(|entry| f64::from(*entry)).sum();
+        Ok(total_loss / (total_supervised as f64))
     }
 
     pub fn run(&mut self, tokens: &[i32], targets: &[i32], train: bool) -> Result<f64> {

@@ -103,6 +103,8 @@ struct Data {
     float *out, *lse, *delta, *dq, *dk, *dv;
     B* dy;
     int t, group, heads;
+    const int* doc_ids;
+    int heads_per_batch;
 };
 
 // The head index is flattened over batch. GQA shares packed K and V
@@ -113,11 +115,13 @@ __global__ void forward(Data a) {
     int head = blockIdx.y, t = a.t, r = threadIdx.x%32/4, col = threadIdx.x%4*2;
     if (row>=t) return;
     int off = head*t, kv = head/a.group*t*D;
+    const int* doc = a.doc_ids ? a.doc_ids + (head/a.heads_per_batch)*t : nullptr;
     Frag q[D/16];
     read_tile<D>(q,a.q+off*D,row+r,t,col);
     float acc[D/8][4]{}, hi[2]={-FLT_MAX,-FLT_MAX}, z[2]{};
     constexpr float scale = 1.4426950408889634f * (D==64 ? 0.125f : 0.08838834764831845f);
     for (int start=0; start<=row; start+=16) {
+        if (doc && doc[min(start+15,t-1)] < doc[row]) continue;
         Score s=dot<D>(q,a.k+kv,start+r,t,col);
         #pragma unroll
         for (int i=0; i<2; ++i) {
@@ -127,7 +131,8 @@ __global__ void forward(Data a) {
             for (int j=0; j<4; ++j) {
                 float& v=s.x[j/2][2*i+j%2];
                 int key=start+col+j/2*8+j%2;
-                v = key<=query && key<t ? v*scale : -FLT_MAX;
+                bool visible = key<=query && key<t && (!doc || doc[key]==doc[min(query,t-1)]);
+                v = visible ? v*scale : -FLT_MAX;
                 top=fmaxf(top,v);
             }
             top=reduce4<true>(top);
@@ -187,12 +192,18 @@ __global__ void backward(Data a) {
     int head=blockIdx.y, t=a.t, r=threadIdx.x%32/4, col=threadIdx.x%4*2;
     if (row>=t) return;
     int off=head*t, kv=head/a.group*t*D;
+    const int* doc = a.doc_ids ? a.doc_ids + (head/a.heads_per_batch)*t : nullptr;
     [[maybe_unused]] Frag x[D/16], y[D/16];
     read_tile<D>(x,S==Q ? a.q+off*D : a.k+kv,row+r,t,col);
     if constexpr (S!=V) read_tile<D>(y,S==Q ? a.dy+off*D : a.v+kv,row+r,t,col);
     [[maybe_unused]] float grad[D/8][4]{}, dv[D/8][4]{};
     constexpr float scale = D==64 ? 0.125f : 0.08838834764831845f;
     for (int start=S==Q ? 0 : row; start<(S==Q ? row+1 : t); start+=16) {
+        if constexpr (S==Q) {
+            if (doc && doc[min(start+15,t-1)] < doc[row]) continue;
+        } else {
+            if (doc && doc[start] > doc[min(row+15,t-1)]) break;
+        }
         Score prob=dot<D>(x,S==Q ? a.k+kv : a.q+off*D,start+r,t,col);
         [[maybe_unused]] Score ds;
         if constexpr (S!=V) ds=dot<D>(y,S==Q ? a.v+kv : a.dy+off*D,start+r,t,col);
@@ -204,7 +215,8 @@ __global__ void backward(Data a) {
                 int query=S==Q ? u : w, key=S==Q ? w : u;
                 int idx=off+min(query,t-1);
                 float& p=prob.x[j/2][2*i+j%2];
-                p = query<t && key<=query ? exp2f(p*(scale*1.4426950408889634f)-a.lse[idx]) : 0.f;
+                bool visible = query<t && key<=query && (!doc || doc[min(key,t-1)]==doc[min(query,t-1)]);
+                p = visible ? exp2f(p*(scale*1.4426950408889634f)-a.lse[idx]) : 0.f;
                 if constexpr (S!=V) {
                     float& g=ds.x[j/2][2*i+j%2];
                     g=p*(g-a.delta[idx])*scale;

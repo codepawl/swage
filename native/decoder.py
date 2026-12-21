@@ -254,6 +254,9 @@ def _lib():
     if hasattr(lib, "lm_create_v9"):
         lib.lm_create_v9.argtypes = lib.lm_create_v7.argtypes + [i, i, i, f]
         lib.lm_create_v9.restype = ct.c_char_p
+    if hasattr(lib, "lm_create_v10"):
+        lib.lm_create_v10.argtypes = lib.lm_create_v7.argtypes + [i, i, i, f, i]
+        lib.lm_create_v10.restype = ct.c_char_p
     lib.lm_sdpa.argtypes = [p, i, ct.POINTER(i), ct.POINTER(f), ct.POINTER(f),
                            ct.POINTER(ct.c_size_t), ct.POINTER(ct.c_size_t)]
     lib.lm_sdpa.restype = ct.c_char_p
@@ -269,7 +272,13 @@ def _lib():
     if hasattr(lib, "lm_group_v1"):
         lib.lm_group_v1.argtypes = [p, p, i, f, f, p, p]
         lib.lm_group_v1.restype = ct.c_char_p
+    if hasattr(lib, "lm_group_packed"):
+        lib.lm_group_packed.argtypes = [p, p, i, f, f, p, p]
+        lib.lm_group_packed.restype = ct.c_char_p
     lib.lm_batch.argtypes = [p, p, i, p, p]
+    if hasattr(lib, "lm_batch_packed"):
+        lib.lm_batch_packed.argtypes = [p, p, i, p, p]
+        lib.lm_batch_packed.restype = ct.c_char_p
     for fn in (lib.lm_create_v7, lib.lm_tensor_v2, lib.lm_batch):
         fn.restype = ct.c_char_p
     lib.lm_profile.argtypes = [p, ct.POINTER(ct.c_double)]
@@ -341,7 +350,10 @@ class Decoder:
                  graph=True, seed=42, step=0, adapter=None, bf16=False, flash=False, checkpoint_blocks=False,
                  backend="auto", workspace_mib=None, activation_storage="gpu", kernel_cache=None, nf4=False,
                  host_embeddings=False, stream_embeddings=False, experimental_gate=0, nf4_cache=None, _source=None,
-                 host_layers=0, async_checkpoints=False):
+                 host_layers=0, async_checkpoints=False, packed=False):
+        if packed and backend in ("cudnn", "cutlass"):
+            raise ValueError("Sequence packing requires the native or auto attention backend")
+        self.packed = bool(packed)
         if nf4_cache is not None and (not nf4 or base is None):
             raise ValueError("The packed cache needs NF4 and a pretrained base")
         if backend not in BACKENDS:
@@ -426,13 +438,19 @@ class Decoder:
         cache_key = layout.tolist() + [quant_mode, host_layers, int(async_checkpoints)]
         if rank and target_mask != 5:
             cache_key.append(target_mask)
+        if self.packed:
+            cache_key.append(1024)
         self._cache = KernelCache(kernel_cache, list(identity), cache_key, graph,
                                   [vendor, runtime[0].cudnnGetVersion() if runtime else 0], self._lib._name)
         layout = np.append(layout, np.asarray([self._cache.attention, quant_mode], np.int32))
         self.projection_hits = 0
         custom_lora = bool(rank and (target_mask != 5 or lora_scale != 1.))
         create, extra = self._lib.lm_create_v7, ()
-        if hasattr(self._lib, "lm_create_v9"):
+        if hasattr(self._lib, "lm_create_v10"):
+            create, extra = self._lib.lm_create_v10, (host_layers, int(async_checkpoints), target_mask, lora_scale, int(self.packed))
+        elif self.packed:
+            raise RuntimeError("Rebuild the native library for sequence packing")
+        elif hasattr(self._lib, "lm_create_v9"):
             create, extra = self._lib.lm_create_v9, (host_layers, int(async_checkpoints), target_mask, lora_scale)
         elif custom_lora:
             raise RuntimeError("Rebuild the native library for custom LoRA targets or alpha")
@@ -668,24 +686,48 @@ class Decoder:
         buf[:self._rows], buf[self._rows:-1], buf[-1] = x.ravel(), y.ravel(), count
         return buf, count
 
+    def _packed_batch(self, tokens, targets, positions, documents):
+        base_buf, count = self._batch(tokens, targets)
+        pos_arr = np.asarray(positions)
+        doc_arr = np.asarray(documents)
+        if (pos_arr.shape != self.dims[:2] or doc_arr.shape != self.dims[:2]
+                or pos_arr.dtype.kind not in "iu" or doc_arr.dtype.kind not in "iu"):
+            raise ValueError("Invalid position or document ID arrays")
+        if pos_arr.min() < 0 or pos_arr.max() >= self.dims[1] or doc_arr.min() < 0:
+            raise ValueError("Position or document ID out of range")
+        if self.dims[1] > 1 and np.any(doc_arr[:, 1:] < doc_arr[:, :-1]):
+            raise ValueError("Document IDs must be nondecreasing within each row")
+        packed = np.empty(4 * self._rows + 1, dtype=np.int32)
+        packed[:2 * self._rows + 1] = base_buf
+        packed[2 * self._rows + 1:3 * self._rows + 1] = pos_arr.ravel()
+        packed[3 * self._rows + 1:] = doc_arr.ravel()
+        return packed, count
+
     def update(self, batches, *, lr=None, max_grad_norm=0.):
         """Take one AdamW step, weighting microbatches by their supervised token counts."""
         rate = self.lr if lr is None else lr
         if not (0 < rate <= np.finfo(np.float32).max and 0 <= max_grad_norm <= np.finfo(np.float32).max):
             raise ValueError("Use a positive learning rate and a nonnegative clipping limit")
-        if not hasattr(self._lib, "lm_group_v1"):
-            raise RuntimeError("Rebuild with native/build.ps1 to use grouped updates")
-        inputs = [self._batch(tokens, targets) for tokens, targets in batches]
+        if self.packed:
+            if not hasattr(self._lib, "lm_group_packed"):
+                raise RuntimeError("Rebuild the native library for sequence packing")
+            inputs = [self._packed_batch(*item) for item in batches]
+            group_fn = self._lib.lm_group_packed
+        else:
+            if not hasattr(self._lib, "lm_group_v1"):
+                raise RuntimeError("Rebuild with native/build.ps1 to use grouped updates")
+            inputs = [self._batch(tokens, targets) for tokens, targets in batches]
+            group_fn = self._lib.lm_group_v1
         total = sum(count for _, count in inputs)
         if not 0 < total < 2**31:
             raise ValueError("Supply between 1 and 2147483647 supervised tokens")
         packed = np.stack([data for data, _ in inputs])
-        packed[:, -1] = total
+        packed[:, 2 * self._rows] = total
         losses = np.empty((len(inputs), self._rows), np.float32)
         norm = ct.c_float()
         try:
-            _check(self._lib.lm_group_v1(self._handle(), packed.ctypes.data, len(inputs), rate,
-                                         max_grad_norm, losses.ctypes.data, ct.byref(norm)))
+            _check(group_fn(self._handle(), packed.ctypes.data, len(inputs), rate,
+                            max_grad_norm, losses.ctypes.data, ct.byref(norm)))
         except RuntimeError:
             self.close()
             raise
@@ -713,11 +755,21 @@ class Decoder:
             raise FloatingPointError("Nonfinite logits")
         return output
 
-    def run(self, tokens, targets, *, train=True, last_logits=False, score_slice=None, trace=False):
+    def run(self, tokens, targets, *, train=True, last_logits=False, score_slice=None, trace=False,
+            positions=None, documents=None):
         """A traced update runs eagerly and returns (loss, CUDA milliseconds by category)."""
         if trace and (not train or last_logits or score_slice is not None):
             raise ValueError("Trace one training step without logits")
-        buf, count = self._batch(tokens, targets)
+        if self.packed and (positions is not None or documents is not None):
+            if positions is None or documents is None:
+                raise ValueError("Pass both positions and documents for packed sequences")
+            buf, count = self._packed_batch(tokens, targets, positions, documents)
+            batch_fn = self._lib.lm_batch_packed
+        elif positions is not None or documents is not None:
+            raise ValueError("Enable packed=True to pass positions and documents")
+        else:
+            buf, count = self._batch(tokens, targets)
+            batch_fn = self._lib.lm_batch
         if score_slice is not None:
             start, width = score_slice
             if (train or last_logits or type(start) is not int or type(width) is not int
@@ -730,8 +782,8 @@ class Decoder:
                 ms = np.empty(5, np.float32)
                 _check(self._lib.lm_trace_step(handle, buf.ctypes.data, self._loss.ctypes.data, ms.ctypes.data))
             else:
-                _check(self._lib.lm_batch(handle, buf.ctypes.data, train, self._loss.ctypes.data,
-                                          last.ctypes.data if last_logits else None))
+                _check(batch_fn(handle, buf.ctypes.data, train, self._loss.ctypes.data,
+                                last.ctypes.data if last_logits else None))
         except RuntimeError:
             self.close()
             raise

@@ -67,7 +67,7 @@ bool compare(int t) {
         flash_dkv<<<grid,256>>>(q,k,v,dy,lse.p,delta.p,pair64(ref.p+2*n),pair64(ref.p+3*n),t,rows);
     };
     tile::Data data{compact.p,compact.p+n,compact.p+2*n,actual.p,lse.p,delta.p,
-                    actual.p+n,actual.p+2*n,actual.p+3*n,compact.p+3*n,t,1,heads};
+                    actual.p+n,actual.p+2*n,actual.p+3*n,compact.p+3*n,t,1,heads,nullptr,heads};
     auto mma=[&] {
         tile::run<64>(data,nullptr);
         tile::run<64>(data,nullptr,src.p+3*n);

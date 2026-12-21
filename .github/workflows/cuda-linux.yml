@@ -36,7 +36,7 @@ jobs:
       - name: Build shared library and inspect ABI symbols
         run: |
           bash native/build.sh --arch sm_86
-          nm -D build/native/libswage_native.so | grep -E ' (sw_create|lm_create_v9|lm_logits_at|lm_gpu_memory)$'
+          nm -D build/native/libswage_native.so | grep -E ' (sw_create|lm_create_v9|lm_create_v10|lm_batch_packed|lm_group_packed|lm_logits_at|lm_gpu_memory)$'
       - name: Build and smoke-test swage-cuda wheel without PyTorch
         run: |
           SWAGE_CUDA_ARCH=sm_86 uv build --wheel native/ --out-dir dist-cuda
@@ -56,6 +56,7 @@ jobs:
           uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest discover -s native -p "test_report_nf4.py" -v
           PYTHONPATH=native uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest test_weight_source.SourceTests -v
           PYTHONPATH=native uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest test_lora_targets.TargetConfigTests -v
+          PYTHONPATH=native uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest test_packing.PackingConfigTests -v
           PYTHONPATH=native uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest test_ux_and_generate.AutoFitTests -v
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable

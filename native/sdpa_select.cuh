@@ -73,7 +73,7 @@ struct Probe {
         auto out=values.p,dq=out+n,dk=dq+n,dv=dk+n;
         auto delta=stats.p+rows;
         swage::IO io{q,k,v,out,stats.p,dy,dq,dk,dv,delta};
-        tile::Data data{q,k,v,out,stats.p,delta,dq,dk,dv,cast_dy,s.time,s.heads/s.kv,h};
+        tile::Data data{q,k,v,out,stats.p,delta,dq,dk,dv,cast_dy,s.time,s.heads/s.kv,h,nullptr,s.heads};
         auto iteration=[&] {
             for(int j=0;j<(checkpoint?2:1);++j) {
                 if(plan) plan->run(io,false,workspace);

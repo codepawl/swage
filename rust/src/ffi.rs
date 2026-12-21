@@ -104,6 +104,24 @@ pub type FnLmHasVendor = unsafe extern "C" fn() -> i32;
 pub type FnLmSupportsQkNorm = unsafe extern "C" fn() -> i32;
 pub type FnLmGpuMemory = unsafe extern "C" fn(*mut usize, *mut usize) -> *const c_char;
 pub type FnLmEmbeddingWindowRows = unsafe extern "C" fn() -> i32;
+pub type FnLmCreateV10 = unsafe extern "C" fn(
+    *mut *mut c_void,
+    *const i32,
+    usize,
+    i32,
+    *const f32,
+    f32,
+    f32,
+    f32,
+    i32,
+    i32,
+    *mut c_void,
+    i32,
+    i32,
+    i32,
+    f32,
+    i32,
+) -> *const c_char;
 pub type FnLmCreateV9 = unsafe extern "C" fn(
     *mut *mut c_void,
     *const i32,
@@ -458,6 +476,7 @@ pub struct NativeLib {
     pub lm_supports_qk_norm: Option<FnLmSupportsQkNorm>,
     pub lm_gpu_memory: Option<FnLmGpuMemory>,
     pub lm_embedding_window_rows: Option<FnLmEmbeddingWindowRows>,
+    pub lm_create_v10: Option<FnLmCreateV10>,
     pub lm_create_v9: Option<FnLmCreateV9>,
     pub lm_create_v8: Option<FnLmCreateV8>,
     pub lm_create_v7: FnLmCreateV7,
@@ -472,7 +491,9 @@ pub struct NativeLib {
     pub lm_profile: FnLmProfile,
     pub lm_tune_v2: FnLmTuneV2,
     pub lm_batch: FnLmBatch,
+    pub lm_batch_packed: Option<FnLmBatch>,
     pub lm_group_v1: Option<FnLmGroupV1>,
+    pub lm_group_packed: Option<FnLmGroupV1>,
     pub lm_logits_at: Option<FnLmLogitsAt>,
     pub lm_close: FnLmClose,
 }
@@ -512,6 +533,7 @@ impl NativeLib {
                     "lm_embedding_window_rows",
                     FnLmEmbeddingWindowRows
                 ),
+                lm_create_v10: load_opt!(library, "lm_create_v10", FnLmCreateV10),
                 lm_create_v9: load_opt!(library, "lm_create_v9", FnLmCreateV9),
                 lm_create_v8: load_opt!(library, "lm_create_v8", FnLmCreateV8),
                 lm_create_v7: load_req!(library, "lm_create_v7", FnLmCreateV7),
@@ -526,7 +548,9 @@ impl NativeLib {
                 lm_profile: load_req!(library, "lm_profile", FnLmProfile),
                 lm_tune_v2: load_req!(library, "lm_tune_v2", FnLmTuneV2),
                 lm_batch: load_req!(library, "lm_batch", FnLmBatch),
+                lm_batch_packed: load_opt!(library, "lm_batch_packed", FnLmBatch),
                 lm_group_v1: load_opt!(library, "lm_group_v1", FnLmGroupV1),
+                lm_group_packed: load_opt!(library, "lm_group_packed", FnLmGroupV1),
                 lm_logits_at: load_opt!(library, "lm_logits_at", FnLmLogitsAt),
                 lm_close: load_req!(library, "lm_close", FnLmClose),
                 path,

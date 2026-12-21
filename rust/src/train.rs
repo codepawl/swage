@@ -54,6 +54,7 @@ pub struct TrainArgs {
     pub workspace_mib: Option<i32>,
     pub activation_storage: String,
     pub checkpoint_blocks: bool,
+    pub pack: bool,
     pub no_graph: bool,
     pub accumulate_steps: usize,
     pub max_grad_norm: f32,
@@ -169,6 +170,95 @@ pub fn read_records(
     Ok(rows)
 }
 
+#[derive(Debug, Clone)]
+pub struct PackedRow {
+    pub inputs: Vec<i32>,
+    pub labels: Vec<i32>,
+    pub positions: Vec<i32>,
+    pub documents: Vec<i32>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PackStats {
+    pub packed: bool,
+    pub unpacked_rows: usize,
+    pub packed_rows: usize,
+    pub pack_ratio: f64,
+    pub token_utilization: f64,
+}
+
+pub fn pack_records(rows: &[(Vec<i32>, Vec<i32>)], length: usize) -> (Vec<PackedRow>, PackStats) {
+    let mut indexed: Vec<(usize, &(Vec<i32>, Vec<i32>))> = rows.iter().enumerate().collect();
+    indexed.sort_by(|left, right| {
+        right
+            .1
+             .0
+            .len()
+            .cmp(&left.1 .0.len())
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    let mut bins: Vec<Vec<&(Vec<i32>, Vec<i32>)>> = Vec::new();
+    let mut remaining: Vec<usize> = Vec::new();
+    for (_, pair) in indexed {
+        let size = pair.0.len();
+        let mut best_index: Option<usize> = None;
+        let mut best_left = length + 1;
+        for (bin_index, &left) in remaining.iter().enumerate() {
+            if left >= size && left < best_left {
+                best_index = Some(bin_index);
+                best_left = left;
+            }
+        }
+        match best_index {
+            Some(bin_index) => {
+                bins[bin_index].push(pair);
+                remaining[bin_index] -= size;
+            }
+            None => {
+                bins.push(vec![pair]);
+                remaining.push(length - size);
+            }
+        }
+    }
+    let mut packed_rows = Vec::with_capacity(bins.len());
+    let mut total_tokens = 0usize;
+    for items in bins {
+        let mut inputs = Vec::with_capacity(length);
+        let mut labels = Vec::with_capacity(length);
+        let mut positions = Vec::with_capacity(length);
+        let mut documents = Vec::with_capacity(length);
+        for (document_index, (item_inputs, item_labels)) in items.into_iter().enumerate() {
+            let item_len = item_inputs.len();
+            inputs.extend_from_slice(item_inputs);
+            labels.extend_from_slice(item_labels);
+            for offset in 0..item_len {
+                positions.push(offset as i32);
+                documents.push(document_index as i32);
+            }
+            total_tokens += item_len;
+        }
+        packed_rows.push(PackedRow {
+            inputs,
+            labels,
+            positions,
+            documents,
+        });
+    }
+    let capacity = packed_rows.len() * length;
+    let stats = PackStats {
+        packed: true,
+        unpacked_rows: rows.len(),
+        packed_rows: packed_rows.len(),
+        pack_ratio: rows.len() as f64 / packed_rows.len() as f64,
+        token_utilization: if capacity > 0 {
+            total_tokens as f64 / capacity as f64
+        } else {
+            0.0
+        },
+    };
+    (packed_rows, stats)
+}
+
 fn build_batch(
     rows: &[(Vec<i32>, Vec<i32>)],
     order: &[usize],
@@ -187,6 +277,59 @@ fn build_batch(
         supervised += row_labels.iter().filter(|label| **label != -100).count();
     }
     (inputs, labels, supervised)
+}
+
+fn build_packed_batch(
+    rows: &[PackedRow],
+    order: &[usize],
+    batch: usize,
+    length: usize,
+) -> (Vec<i32>, Vec<i32>, Vec<i32>, Vec<i32>, usize) {
+    let total_elems = batch * length;
+    let mut inputs = vec![0i32; total_elems];
+    let mut labels = vec![-100i32; total_elems];
+    let mut positions = vec![0i32; total_elems];
+    let mut documents = vec![0i32; total_elems];
+    let mut supervised = 0usize;
+    for (row_offset, &row_index) in order.iter().take(batch).enumerate() {
+        let row = &rows[row_index];
+        let dest_start = row_offset * length;
+        let count = row.inputs.len();
+        inputs[dest_start..dest_start + count].copy_from_slice(&row.inputs);
+        labels[dest_start..dest_start + count].copy_from_slice(&row.labels);
+        positions[dest_start..dest_start + count].copy_from_slice(&row.positions);
+        documents[dest_start..dest_start + count].copy_from_slice(&row.documents);
+        if count < length {
+            let pad_doc = row.documents.last().copied().unwrap_or(0) + 1;
+            for pad_slot in &mut documents[dest_start + count..dest_start + length] {
+                *pad_slot = pad_doc;
+            }
+        }
+        supervised += row.labels.iter().filter(|label| **label != -100).count();
+    }
+    (inputs, labels, positions, documents, supervised)
+}
+
+fn evaluate_packed_epoch(
+    decoder: &mut Decoder,
+    rows: &[PackedRow],
+    batch: usize,
+    length: usize,
+) -> Result<f64> {
+    let order: Vec<usize> = (0..rows.len()).collect();
+    let mut total_loss = 0.0f64;
+    let mut total_count = 0usize;
+    let mut start = 0usize;
+    while start < order.len() {
+        let end = (start + batch).min(order.len());
+        let (inputs, labels, positions, documents, count) =
+            build_packed_batch(rows, &order[start..end], batch, length);
+        total_loss +=
+            (count as f64) * decoder.run_packed(&inputs, &labels, &positions, &documents, false)?;
+        total_count += count;
+        start = end;
+    }
+    Ok(total_loss / (total_count as f64))
 }
 
 fn evaluate_epoch(
@@ -286,6 +429,9 @@ fn build_signature(
             json!(alpha)
         };
         signature.insert("lora_alpha".into(), alpha_val);
+    }
+    if args.pack {
+        signature.insert("pack".into(), json!(true));
     }
     signature
 }
@@ -430,8 +576,29 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
     let _ = tokenizer.with_truncation(None);
     tokenizer.with_padding(None);
 
+    if args.pack && matches!(args.backend.as_str(), "cudnn" | "cutlass") {
+        bail!("--pack requires the native or auto attention backend");
+    }
     let train_rows = read_records(&args.train, &tokenizer, eos, args.length)?;
     let valid_rows = read_records(&args.valid, &tokenizer, eos, args.length)?;
+    let (packed_train, packed_valid) = if args.pack {
+        let (pt, train_stats) = pack_records(&train_rows, args.length);
+        let (pv, valid_stats) = pack_records(&valid_rows, args.length);
+        println!(
+            "{}",
+            json!({
+                "train_packing": train_stats,
+                "valid_packing": valid_stats,
+            })
+        );
+        (Some(pt), Some(pv))
+    } else {
+        (None, None)
+    };
+    let train_len = packed_train
+        .as_ref()
+        .map(Vec::len)
+        .unwrap_or(train_rows.len());
 
     let weight_source = if args.scratch {
         None
@@ -514,7 +681,7 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
                 .and_then(Value::as_u64)
                 .unwrap_or(0) as usize;
             if position == 0
-                || position >= train_rows.len()
+                || position >= train_len
                 || position % group_rows != 0
                 || completed + position / group_rows != step
                 || labelled == 0
@@ -567,6 +734,7 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         nf4_cache: args.nf4_cache.as_deref(),
         host_layers: args.host_layers,
         async_checkpoints: args.async_checkpoints,
+        packed: args.pack,
         lib_override: args.lib_override.as_deref(),
     };
     let mut decoder = Decoder::new(
@@ -606,7 +774,11 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
             })
         );
     }
-    let initial_valid_loss = evaluate_epoch(&mut decoder, &valid_rows, args.batch, args.length)?;
+    let initial_valid_loss = if let Some(ref rows) = packed_valid {
+        evaluate_packed_epoch(&mut decoder, rows, args.batch, args.length)?
+    } else {
+        evaluate_epoch(&mut decoder, &valid_rows, args.batch, args.length)?
+    };
     println!(
         "{}",
         json!({
@@ -632,7 +804,7 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         });
 
     for epoch_index in (history.len() + 1)..=args.epochs {
-        let mut order: Vec<usize> = (0..train_rows.len()).collect();
+        let mut order: Vec<usize> = (0..train_len).collect();
         let mut shuffle_rng = ChaCha8Rng::seed_from_u64(args.seed ^ (epoch_index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
         order.shuffle(&mut shuffle_rng);
 
@@ -642,27 +814,47 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         let mut stopped_early = false;
 
         while position < order.len() {
-            let mut group = Vec::with_capacity(args.accumulate_steps);
+            let rate = rate_at(args.lr, args.warmup_steps, args.decay_steps, decoder.step + 1);
             let mut group_supervised = 0usize;
             let mut cursor = position;
-            while group.len() < args.accumulate_steps && cursor < order.len() {
-                let end = (cursor + args.batch).min(order.len());
-                let (inputs, labels, count) =
-                    build_batch(&train_rows, &order[cursor..end], args.batch, args.length);
-                group_supervised += count;
-                group.push((inputs, labels));
-                cursor = end;
-            }
-            let rate = rate_at(args.lr, args.warmup_steps, args.decay_steps, decoder.step + 1);
-            let loss = if args.accumulate_steps == 1 && args.max_grad_norm == 0.0 && rate == args.lr {
-                decoder.run(&group[0].0, &group[0].1, true)?
+            let (loss, group_count) = if let Some(ref rows) = packed_train {
+                let mut group = Vec::with_capacity(args.accumulate_steps);
+                while group.len() < args.accumulate_steps && cursor < order.len() {
+                    let end = (cursor + args.batch).min(order.len());
+                    let (inputs, labels, positions, documents, count) =
+                        build_packed_batch(rows, &order[cursor..end], args.batch, args.length);
+                    group_supervised += count;
+                    group.push((inputs, labels, positions, documents));
+                    cursor = end;
+                }
+                let step_loss = if args.accumulate_steps == 1 && args.max_grad_norm == 0.0 && rate == args.lr {
+                    let first = &group[0];
+                    decoder.run_packed(&first.0, &first.1, &first.2, &first.3, true)?
+                } else {
+                    decoder.update_packed(&group, Some(rate), args.max_grad_norm)?
+                };
+                (step_loss, group.len())
             } else {
-                decoder.update(&group, Some(rate), args.max_grad_norm)?
+                let mut group = Vec::with_capacity(args.accumulate_steps);
+                while group.len() < args.accumulate_steps && cursor < order.len() {
+                    let end = (cursor + args.batch).min(order.len());
+                    let (inputs, labels, count) =
+                        build_batch(&train_rows, &order[cursor..end], args.batch, args.length);
+                    group_supervised += count;
+                    group.push((inputs, labels));
+                    cursor = end;
+                }
+                let step_loss = if args.accumulate_steps == 1 && args.max_grad_norm == 0.0 && rate == args.lr {
+                    decoder.run(&group[0].0, &group[0].1, true)?
+                } else {
+                    decoder.update(&group, Some(rate), args.max_grad_norm)?
+                };
+                (step_loss, group.len())
             };
             labelled += group_supervised;
             loss_sum += (group_supervised as f64) * loss;
-            position = (position + group.len() * args.batch).min(train_rows.len());
-            if position < train_rows.len() {
+            position = (position + group_count * args.batch).min(train_len);
+            if position < train_len {
                 let stopping = args.stop_after > 0 && decoder.step == args.stop_after;
                 let periodic =
                     args.checkpoint_every > 0 && decoder.step % args.checkpoint_every == 0;
@@ -706,7 +898,11 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
             labelled: 0,
         };
         let train_loss = loss_sum / (labelled as f64);
-        let valid_loss = evaluate_epoch(&mut decoder, &valid_rows, args.batch, args.length)?;
+        let valid_loss = if let Some(ref rows) = packed_valid {
+            evaluate_packed_epoch(&mut decoder, rows, args.batch, args.length)?
+        } else {
+            evaluate_epoch(&mut decoder, &valid_rows, args.batch, args.length)?
+        };
         if valid_loss < best_loss {
             let best_dir = args.output.join("best");
             decoder.export(&best_dir, &config, &base_label)?;
@@ -755,6 +951,9 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
                 };
                 object.insert("lora_alpha".into(), alpha_json);
             }
+            if args.pack {
+                object.insert("pack".into(), json!(true));
+            }
             if let Some(ref attention) = decoder.attention {
                 object.insert("attention".into(), json!(attention));
                 object.insert("activation_storage".into(), json!(args.activation_storage));
@@ -785,5 +984,30 @@ mod tests {
         assert!((rate_at(1e-3, 4, 10, 4) - 1e-3).abs() < 1e-7);
         assert!((rate_at(1e-3, 4, 10, 14) - 1e-4).abs() < 1e-7);
         assert!((rate_at(1e-3, 0, 0, 5) - 1e-3).abs() < 1e-7);
+    }
+
+    #[test]
+    fn bfd_packing_resets_positions_and_isolates_tail() {
+        let rows = vec![
+            (vec![1, 2, 3, 4, 5], vec![2, 3, 4, 5, 0]),
+            (vec![6, 7, 8], vec![7, 8, 0]),
+            (vec![9, 10, 11, 12], vec![10, 11, 12, 0]),
+            (vec![13, 14], vec![14, 0]),
+        ];
+        let (packed, stats) = pack_records(&rows, 8);
+        assert_eq!(stats.unpacked_rows, 4);
+        assert_eq!(stats.packed_rows, 2);
+        // Sorted lengths: [5, 4, 3, 2] -> bin0: [5, 3] (8/8), bin1: [4, 2] (6/8)
+        assert_eq!(packed[0].inputs, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(packed[0].positions, vec![0, 1, 2, 3, 4, 0, 1, 2]);
+        assert_eq!(packed[0].documents, vec![0, 0, 0, 0, 0, 1, 1, 1]);
+        assert_eq!(packed[1].inputs, vec![9, 10, 11, 12, 13, 14]);
+        assert_eq!(packed[1].positions, vec![0, 1, 2, 3, 0, 1]);
+        assert_eq!(packed[1].documents, vec![0, 0, 0, 0, 1, 1]);
+
+        let (_, _, positions, documents, supervised) = build_packed_batch(&packed, &[1], 1, 8);
+        assert_eq!(positions, vec![0, 1, 2, 3, 0, 1, 0, 0]);
+        assert_eq!(documents, vec![0, 0, 0, 0, 1, 1, 2, 2]);
+        assert_eq!(supervised, 6);
     }
 }

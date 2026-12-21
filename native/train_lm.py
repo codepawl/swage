@@ -62,22 +62,89 @@ def records(path, tokenizer, eos, length):
     return rows
 
 
-def batches(rows, batch, length, order):
+def pack_records(rows, length):
+    """Pack variable-length examples using deterministic Best-Fit Decreasing."""
+    indexed = sorted(enumerate(rows), key=lambda item: (-len(item[1][0]), item[0]))
+    bins = []
+    remaining = []
+    for _, (inputs, labels) in indexed:
+        size = len(inputs)
+        best_index = None
+        best_left = length + 1
+        for bin_index, left in enumerate(remaining):
+            if left >= size and left < best_left:
+                best_index = bin_index
+                best_left = left
+        if best_index is None:
+            bins.append([(inputs, labels)])
+            remaining.append(length - size)
+        else:
+            bins[best_index].append((inputs, labels))
+            remaining[best_index] -= size
+    packed_rows = []
+    total_tokens = 0
+    for items in bins:
+        packed_inputs = []
+        packed_labels = []
+        packed_positions = []
+        packed_documents = []
+        for document_index, (inputs, labels) in enumerate(items):
+            item_length = len(inputs)
+            packed_inputs.extend(inputs)
+            packed_labels.extend(labels)
+            packed_positions.extend(range(item_length))
+            packed_documents.extend([document_index] * item_length)
+            total_tokens += item_length
+        packed_rows.append((packed_inputs, packed_labels, packed_positions, packed_documents))
+    capacity = len(packed_rows) * length
+    stats = dict(
+        packed=True,
+        unpacked_rows=len(rows),
+        packed_rows=len(packed_rows),
+        pack_ratio=len(rows) / len(packed_rows),
+        token_utilization=total_tokens / capacity if capacity else 0.0,
+    )
+    return packed_rows, stats
+
+
+def batches(rows, batch, length, order, packed=False):
     for begin in range(0, len(order), batch):
-        x = np.zeros((batch, length), np.int32)
-        y = np.full_like(x, -100)
-        for i, idx in enumerate(order[begin:begin + batch]):
-            tokens, labels = rows[idx]
-            x[i, :len(tokens)], y[i, :len(labels)] = tokens, labels
-        yield x, y
+        inputs = np.zeros((batch, length), np.int32)
+        labels = np.full_like(inputs, -100)
+        if packed:
+            positions = np.zeros((batch, length), np.int32)
+            documents = np.zeros((batch, length), np.int32)
+            for row_offset, row_index in enumerate(order[begin:begin + batch]):
+                tokens, targets, pos_ids, doc_ids = rows[row_index]
+                count = len(tokens)
+                inputs[row_offset, :count] = tokens
+                labels[row_offset, :count] = targets
+                positions[row_offset, :count] = pos_ids
+                documents[row_offset, :count] = doc_ids
+                if count < length:
+                    documents[row_offset, count:] = doc_ids[-1] + 1
+            yield inputs, labels, positions, documents
+        else:
+            for row_offset, row_index in enumerate(order[begin:begin + batch]):
+                tokens, targets = rows[row_index]
+                inputs[row_offset, :len(tokens)], labels[row_offset, :len(tokens)] = tokens, targets
+            yield inputs, labels
 
 
-def epoch(model, rows, order, train):
+def epoch(model, rows, order, train, packed=False):
     total, count = 0., 0
-    for x, y in batches(rows, *model.dims[:2], order):
-        n = int(np.count_nonzero(y != -100))
-        total += n * model.run(x, y, train=train)
-        count += n
+    for item in batches(rows, *model.dims[:2], order, packed=packed):
+        if packed:
+            inputs, labels, positions, documents = item
+            supervised = int(np.count_nonzero(labels != -100))
+            total += supervised * model.run(
+                inputs, labels, train=train, positions=positions, documents=documents
+            )
+        else:
+            inputs, labels = item
+            supervised = int(np.count_nonzero(labels != -100))
+            total += supervised * model.run(inputs, labels, train=train)
+        count += supervised
     return total / count
 
 
@@ -95,12 +162,16 @@ def train_epoch(engine, rows, order, args, progress, save):
     position = progress["position"]
     loss_sum = progress["loss_sum"]
     labelled = progress["labelled"]
-    iterator = batches(rows, args.batch, args.length, order[position:])
+    iterator = batches(rows, args.batch, args.length, order[position:], packed=args.pack)
     while group := list(islice(iterator, args.accumulate_steps)):
-        count = sum(int(np.count_nonzero(labels != -100)) for _, labels in group)
+        count = sum(int(np.count_nonzero(item[1] != -100)) for item in group)
         rate = rate_at(args, engine.step + 1)
         if args.accumulate_steps == 1 and not args.max_grad_norm and rate == args.lr:
-            loss = engine.run(*group[0])
+            if args.pack:
+                inputs, labels, positions, documents = group[0]
+                loss = engine.run(inputs, labels, positions=positions, documents=documents)
+            else:
+                loss = engine.run(*group[0])
         else:
             loss = engine.update(group, lr=rate, max_grad_norm=args.max_grad_norm)
         labelled += count
@@ -211,7 +282,14 @@ def fit(a):
         raise ValueError("Tokenizer emits IDs outside the model vocabulary")
     tokenizer.no_truncation()
     tokenizer.no_padding()
+    if a.pack and a.backend in ("cudnn", "cutlass"):
+        raise ValueError("--pack requires the native or auto attention backend")
     train, valid = [records(p, tokenizer, eos, a.length) for p in (a.train, a.valid)]
+    pack_stats = None
+    if a.pack:
+        train, pack_stats = pack_records(train, a.length)
+        valid, valid_pack_stats = pack_records(valid, a.length)
+        print(json.dumps(dict(train_packing=pack_stats, valid_packing=valid_pack_stats)), flush=True)
     source = None if a.scratch else WeightSource(a.base)
     base_hashes = source.hashes if source else fingerprints([a.base/"config.json", a.base/"tokenizer.json"])
     signature_files = base_hashes[:2] + fingerprints([a.train, a.valid]) + base_hashes[2:]
@@ -238,6 +316,8 @@ def fit(a):
         sig["lora_targets"] = list(targets)
     if custom_alpha:
         sig["lora_alpha"] = int(alpha) if alpha.is_integer() else alpha
+    if a.pack:
+        sig["pack"] = True
     signature = json.dumps(sig, sort_keys=True)
     path = a.output / "last.safetensors"
     step, history = 0, []
@@ -283,7 +363,7 @@ def fit(a):
                  experimental_gate=a.experimental_gate, checkpoint_blocks=a.checkpoint_blocks,
                  backend=a.backend, workspace_mib=workspace,
                  activation_storage=a.activation_storage, kernel_cache=a.kernel_cache,
-                 nf4_cache=a.nf4_cache, _source=source) as engine:
+                 nf4_cache=a.nf4_cache, _source=source, packed=a.pack) as engine:
         if source:
             source.verify(a.base)
         if engine.attention:
@@ -295,7 +375,7 @@ def fit(a):
             started = perf_counter()
             plans = engine.tune()
             print(json.dumps(dict(selected_plans=plans, tuning_seconds=perf_counter()-started, profile=engine.profile)), flush=True)
-        before = epoch(engine, valid, range(len(valid)), False)
+        before = epoch(engine, valid, range(len(valid)), False, packed=a.pack)
         print(json.dumps(dict(step=step, trainable=engine.count, initial_valid_loss=before)), flush=True)
         best = min((r["valid_loss"] for r in history), default=math.inf)
         for i in range(len(history) + 1, a.epochs + 1):
@@ -305,7 +385,7 @@ def fit(a):
             if loss is None:
                 return
             progress = fresh
-            val = epoch(engine, valid, range(len(valid)), False)
+            val = epoch(engine, valid, range(len(valid)), False, packed=a.pack)
             if val < best:
                 engine.export(a.output / "best", cfg, a.base_id or a.base.name)
                 if not a.rank:
@@ -326,6 +406,8 @@ def fit(a):
                 row["lora_targets"] = list(targets)
             if custom_alpha:
                 row["lora_alpha"] = int(alpha) if alpha.is_integer() else alpha
+            if a.pack:
+                row["pack"] = True
             if engine.attention:
                 row.update(attention=engine.attention, activation_storage=a.activation_storage,
                            buffer_bytes=engine.buffer_bytes, profile=engine.profile)
@@ -378,6 +460,8 @@ def parser():
                    help="Block residuals for BF16 Flash LoRA. gpu/host use FP32. bf16/bf16-host use BF16.")
     p.add_argument("--checkpoint-blocks", action="store_true",
                    help="Recompute each block during backward to save activation memory")
+    p.add_argument("--pack", action="store_true",
+                   help="Pack multiple sequences per row with block-diagonal attention and RoPE reset")
     p.add_argument("--no-graph", action="store_true")
     p.add_argument("--accumulate-steps", type=int, default=1, help="Microbatches per optimizer update")
     p.add_argument("--max-grad-norm", type=float, default=0., help="Clip the global gradient norm after accumulation")

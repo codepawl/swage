@@ -155,6 +155,8 @@ struct TrainCmd {
     #[arg(long)]
     checkpoint_blocks: bool,
     #[arg(long)]
+    pack: bool,
+    #[arg(long)]
     no_graph: bool,
     #[arg(long, default_value_t = 1)]
     accumulate_steps: usize,
@@ -395,6 +397,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 workspace_mib: cmd.workspace_mib,
                 activation_storage: cmd.activation_storage,
                 checkpoint_blocks: cmd.checkpoint_blocks,
+                pack: cmd.pack,
                 no_graph: cmd.no_graph,
                 accumulate_steps: cmd.accumulate_steps,
                 max_grad_norm: cmd.max_grad_norm,
