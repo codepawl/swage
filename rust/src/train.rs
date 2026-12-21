@@ -1,0 +1,789 @@
+//! Training loop, JSONL dataset reader, and resumable checkpointing.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use anyhow::{bail, Context, Result};
+use rand::seq::SliceRandom;
+use rand::SeedableRng;
+use rand_chacha::ChaCha8Rng;
+use serde_json::{json, Value};
+use tokenizers::Tokenizer;
+
+use crate::cache::{fingerprints, WeightSource};
+use crate::config::{
+    attention_budget, is_default_targets, read_config, resolve_lora_alpha, resolve_lora_targets,
+    shape, validate_storage,
+};
+use crate::decoder::{
+    read_safetensors_metadata, restore_checkpoint, save_checkpoint, Decoder, DecoderOptions,
+};
+use crate::hub::resolve_model;
+use crate::memory_plan::auto_fit;
+
+pub struct TrainArgs {
+    pub base: String,
+    pub train: PathBuf,
+    pub valid: PathBuf,
+    pub output: PathBuf,
+    pub scratch: bool,
+    pub host_layers: usize,
+    pub host_checkpoints: bool,
+    pub fit: bool,
+    pub vram_gb: Option<f64>,
+    pub ram_gb: Option<f64>,
+    pub async_checkpoints: bool,
+    pub stream_embeddings: bool,
+    pub host_embeddings: bool,
+    pub nf4_cache: Option<PathBuf>,
+    pub nf4: bool,
+    pub rank: usize,
+    pub alpha: Option<f64>,
+    pub targets: Option<String>,
+    pub base_id: Option<String>,
+    pub revision: Option<String>,
+    pub cache_dir: Option<PathBuf>,
+    pub resume: bool,
+    pub bf16: bool,
+    pub kernel_cache: Option<PathBuf>,
+    pub tune: bool,
+    pub flash: bool,
+    pub backend: String,
+    pub workspace_mib: Option<i32>,
+    pub activation_storage: String,
+    pub checkpoint_blocks: bool,
+    pub no_graph: bool,
+    pub accumulate_steps: usize,
+    pub max_grad_norm: f32,
+    pub warmup_steps: usize,
+    pub decay_steps: usize,
+    pub checkpoint_every: usize,
+    pub stop_after: usize,
+    pub epochs: usize,
+    pub length: usize,
+    pub batch: usize,
+    pub seed: u64,
+    pub lr: f32,
+    pub wd: f32,
+    pub lib_override: Option<PathBuf>,
+}
+
+pub fn read_records(
+    path: &Path,
+    tokenizer: &Tokenizer,
+    eos: usize,
+    length: usize,
+) -> Result<Vec<(Vec<i32>, Vec<i32>)>> {
+    let raw_content = fs::read_to_string(path)
+        .with_context(|| format!("Failed to read dataset {}", path.display()))?;
+    let content = raw_content.strip_prefix('\u{feff}').unwrap_or(&raw_content);
+    let mut rows = Vec::new();
+    for (line_offset, raw_line) in content.lines().enumerate() {
+        let line_number = line_offset + 1;
+        if raw_line.trim().is_empty() {
+            continue;
+        }
+        let parsed: Value = serde_json::from_str(raw_line)
+            .with_context(|| format!("Invalid JSON at {}:{line_number}", path.display()))?;
+        let Some(object) = parsed.as_object() else {
+            bail!(
+                "Expected an object at {}:{line_number}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            );
+        };
+        let (mut token_ids, mask_prefix) = if object.len() == 1 && object.contains_key("text") {
+            let text = object["text"]
+                .as_str()
+                .with_context(|| format!("Expected string text at line {line_number}"))?;
+            let encoded = tokenizer
+                .encode(text, false)
+                .map_err(|err| anyhow::anyhow!("Tokenize error: {err}"))?;
+            let ids: Vec<i32> = encoded.get_ids().iter().map(|id| *id as i32).collect();
+            if ids.is_empty() {
+                bail!("Empty text at line {line_number}");
+            }
+            (ids, 0usize)
+        } else if object.len() == 2
+            && object.contains_key("prompt")
+            && object.contains_key("completion")
+        {
+            let prompt = object["prompt"]
+                .as_str()
+                .with_context(|| format!("Expected string prompt at line {line_number}"))?;
+            let completion = object["completion"]
+                .as_str()
+                .with_context(|| format!("Expected string completion at line {line_number}"))?;
+            let prompt_ids: Vec<i32> = tokenizer
+                .encode(prompt, false)
+                .map_err(|err| anyhow::anyhow!("Tokenize error: {err}"))?
+                .get_ids()
+                .iter()
+                .map(|id| *id as i32)
+                .collect();
+            let answer_ids: Vec<i32> = tokenizer
+                .encode(completion, false)
+                .map_err(|err| anyhow::anyhow!("Tokenize error: {err}"))?
+                .get_ids()
+                .iter()
+                .map(|id| *id as i32)
+                .collect();
+            if prompt_ids.is_empty()
+                || answer_ids.is_empty()
+                || prompt_ids.len() + answer_ids.len() > length
+            {
+                bail!("Empty or oversized pair at line {line_number}. Check --length.");
+            }
+            let prefix = prompt_ids.len() - 1;
+            let mut combined = prompt_ids;
+            combined.extend(answer_ids);
+            (combined, prefix)
+        } else {
+            bail!(
+                "Expected text or prompt and completion at {}:{line_number}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            );
+        };
+        token_ids.push(eos as i32);
+        let mut begin = 0usize;
+        while begin + 1 < token_ids.len() {
+            let end = (begin + length + 1).min(token_ids.len());
+            let chunk = &token_ids[begin..end];
+            let inputs = chunk[..chunk.len() - 1].to_vec();
+            let mut labels = chunk[1..].to_vec();
+            let mask_count = mask_prefix.min(labels.len());
+            for label in labels.iter_mut().take(mask_count) {
+                *label = -100;
+            }
+            rows.push((inputs, labels));
+            begin += length;
+        }
+    }
+    if rows.is_empty() {
+        bail!(
+            "Empty dataset {}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        );
+    }
+    Ok(rows)
+}
+
+fn build_batch(
+    rows: &[(Vec<i32>, Vec<i32>)],
+    order: &[usize],
+    batch: usize,
+    length: usize,
+) -> (Vec<i32>, Vec<i32>, usize) {
+    let total_elems = batch * length;
+    let mut inputs = vec![0i32; total_elems];
+    let mut labels = vec![-100i32; total_elems];
+    let mut supervised = 0usize;
+    for (row_offset, &row_index) in order.iter().take(batch).enumerate() {
+        let (row_inputs, row_labels) = &rows[row_index];
+        let dest_start = row_offset * length;
+        inputs[dest_start..dest_start + row_inputs.len()].copy_from_slice(row_inputs);
+        labels[dest_start..dest_start + row_labels.len()].copy_from_slice(row_labels);
+        supervised += row_labels.iter().filter(|label| **label != -100).count();
+    }
+    (inputs, labels, supervised)
+}
+
+fn evaluate_epoch(
+    decoder: &mut Decoder,
+    rows: &[(Vec<i32>, Vec<i32>)],
+    batch: usize,
+    length: usize,
+) -> Result<f64> {
+    let order: Vec<usize> = (0..rows.len()).collect();
+    let mut total_loss = 0.0f64;
+    let mut total_count = 0usize;
+    let mut start = 0usize;
+    while start < order.len() {
+        let end = (start + batch).min(order.len());
+        let (inputs, labels, count) = build_batch(rows, &order[start..end], batch, length);
+        total_loss += (count as f64) * decoder.run(&inputs, &labels, false)?;
+        total_count += count;
+        start = end;
+    }
+    Ok(total_loss / (total_count as f64))
+}
+
+pub fn rate_at(lr: f32, warmup_steps: usize, decay_steps: usize, step: usize) -> f32 {
+    if step <= warmup_steps && warmup_steps > 0 {
+        return lr * (step as f32) / (warmup_steps as f32);
+    }
+    if decay_steps > 0 {
+        let fraction = (((step.saturating_sub(warmup_steps)) as f64) / (decay_steps as f64)).min(1.0);
+        return (f64::from(lr) * (1.0 - 0.9 * fraction)) as f32;
+    }
+    lr
+}
+
+#[derive(Clone)]
+struct EpochProgress {
+    position: usize,
+    loss_sum: f64,
+    labelled: usize,
+}
+
+fn canonical_json_string(map: &BTreeMap<String, Value>) -> Result<String> {
+    serde_json::to_string(map).context("Failed to serialize canonical signature")
+}
+
+fn build_signature(
+    args: &TrainArgs,
+    files: &[String],
+    workspace: i32,
+    targets: &[String],
+    alpha: f64,
+) -> BTreeMap<String, Value> {
+    let mut signature = BTreeMap::new();
+    signature.insert("batch".into(), json!(args.batch));
+    signature.insert("files".into(), json!(files));
+    signature.insert("graph".into(), json!(!args.no_graph));
+    signature.insert("length".into(), json!(args.length));
+    signature.insert("lr".into(), json!(args.lr));
+    signature.insert("rank".into(), json!(args.rank));
+    signature.insert("scratch".into(), json!(args.scratch));
+    signature.insert("seed".into(), json!(args.seed));
+    signature.insert("wd".into(), json!(args.wd));
+    if args.nf4 {
+        signature.insert("nf4".into(), json!(true));
+    }
+    if args.bf16 || args.flash {
+        signature.insert("bf16".into(), json!(args.bf16));
+        signature.insert("flash".into(), json!(args.flash));
+        signature.insert("tune".into(), json!(args.tune));
+    }
+    if args.bf16 && args.flash {
+        signature.insert("backend".into(), json!(args.backend));
+        signature.insert("workspace_mib".into(), json!(workspace));
+    }
+    if args.checkpoint_blocks {
+        signature.insert("checkpoint_blocks".into(), json!(true));
+    }
+    if matches!(args.activation_storage.as_str(), "bf16" | "bf16-host") {
+        signature.insert("activation_storage".into(), json!("bf16"));
+    }
+    if args.accumulate_steps != 1
+        || args.max_grad_norm != 0.0
+        || args.warmup_steps != 0
+        || args.decay_steps != 0
+    {
+        signature.insert("accumulate_steps".into(), json!(args.accumulate_steps));
+        signature.insert("decay_steps".into(), json!(args.decay_steps));
+        signature.insert("max_grad_norm".into(), json!(args.max_grad_norm));
+        signature.insert("warmup_steps".into(), json!(args.warmup_steps));
+    }
+    if args.rank > 0 && !is_default_targets(targets) {
+        signature.insert("lora_targets".into(), json!(targets));
+    }
+    if args.rank > 0 && alpha != args.rank as f64 {
+        let alpha_val = if alpha.fract() == 0.0 {
+            json!(alpha as i64)
+        } else {
+            json!(alpha)
+        };
+        signature.insert("lora_alpha".into(), alpha_val);
+    }
+    signature
+}
+
+pub fn run_training(mut args: TrainArgs) -> Result<()> {
+    if args.accumulate_steps < 1
+        || !args.max_grad_norm.is_finite()
+        || args.max_grad_norm < 0.0
+    {
+        bail!("Use positive accumulation and nonnegative finite optimizer controls");
+    }
+    if args.host_checkpoints {
+        args.checkpoint_blocks = true;
+        args.activation_storage = "bf16-host".into();
+    }
+    if args.fit {
+        if args.scratch || args.rank == 0 {
+            bail!("--fit requires a pretrained base and a positive --rank");
+        }
+        args.nf4 = true;
+        args.bf16 = true;
+        args.flash = true;
+        args.checkpoint_blocks = true;
+    }
+    if args.stream_embeddings {
+        args.host_embeddings = true;
+    }
+    if args.host_embeddings && !args.nf4 {
+        bail!("--host-embeddings requires --nf4");
+    }
+    if args.nf4_cache.is_some() && !args.nf4 {
+        bail!("--nf4-cache requires --nf4");
+    }
+    if args.nf4 {
+        if args.rank == 0 || args.scratch {
+            bail!("--nf4 requires a pretrained base and a positive --rank");
+        }
+        args.bf16 = true;
+        args.flash = true;
+    }
+    if args.epochs == 0 || args.length == 0 || args.batch == 0 {
+        bail!("Use positive epochs, length and batch");
+    }
+    if args.tune && !(args.bf16 && args.rank > 0) {
+        bail!("--tune requires --bf16 and a positive --rank");
+    }
+    if matches!(args.backend.as_str(), "cudnn" | "cutlass") && !(args.bf16 && args.flash) {
+        bail!("A vendor backend requires --bf16 --flash");
+    }
+    if args.scratch && args.rank > 0 {
+        bail!("Training from scratch requires full updates");
+    }
+
+    let base_path = if args.scratch {
+        PathBuf::from(&args.base)
+    } else {
+        let (resolved, repo_id, _) = resolve_model(
+            &args.base,
+            args.revision.as_deref(),
+            args.cache_dir.as_deref(),
+            None,
+        )?;
+        if let Some(id) = repo_id {
+            if args.base_id.is_none() {
+                args.base_id = Some(id);
+            }
+        }
+        resolved
+    };
+
+    let config = read_config(&base_path)?;
+    if args.fit {
+        let vram_bytes = args.vram_gb.map(|value| (value * 1e9) as u64);
+        let ram_bytes = args.ram_gb.map(|value| (value * 1e9) as u64);
+        let fit_report = auto_fit(
+            &config,
+            args.batch,
+            args.length,
+            args.rank,
+            args.targets.as_deref(),
+            args.accumulate_steps,
+            512,
+            vram_bytes,
+            ram_bytes,
+            args.lib_override.as_deref(),
+        )?;
+        if !fit_report.fits {
+            bail!(
+                "{}",
+                fit_report
+                    .advice
+                    .unwrap_or_else(|| "Configuration does not fit available memory".into())
+            );
+        }
+        let rec = &fit_report.recommended;
+        args.activation_storage = rec.activation_storage.clone();
+        args.host_checkpoints = rec.host_checkpoints;
+        args.host_embeddings = args.host_embeddings || rec.host_embeddings;
+        args.stream_embeddings = args.stream_embeddings || rec.stream_embeddings;
+        args.async_checkpoints = args.async_checkpoints || rec.async_checkpoints;
+        if args.host_layers == 0 {
+            args.host_layers = rec.host_layers;
+        }
+        println!(
+            "{}",
+            json!({
+                "fit_plan": rec,
+                "estimated_bytes": fit_report.plan.estimated_bytes,
+                "budget_bytes": fit_report.plan.budget_bytes,
+                "total_host_bytes": fit_report.plan.total_host_bytes,
+            })
+        );
+    }
+
+    let dims = shape(&config, args.batch, args.length, args.rank)?;
+    let targets = resolve_lora_targets(args.targets.as_deref(), args.rank)?;
+    let alpha = resolve_lora_alpha(args.alpha, args.rank)?;
+    let custom_targets = args.rank > 0 && !is_default_targets(&targets);
+    let custom_alpha = args.rank > 0 && alpha != args.rank as f64;
+    validate_storage(
+        &args.activation_storage,
+        args.bf16,
+        args.flash,
+        args.rank,
+        args.checkpoint_blocks,
+        dims.layers,
+    )?;
+    let head_dim = dims.hidden / dims.heads;
+    if args.flash && !(head_dim == 64 || (args.bf16 && head_dim == 128)) {
+        bail!("Flash attention requires head dimension 64 or BF16 with dimension 128");
+    }
+    let eos = config
+        .eos_token_id
+        .filter(|token| *token < config.vocab_size)
+        .context("Expected one EOS token ID")?;
+    let mut tokenizer = Tokenizer::from_file(base_path.join("tokenizer.json"))
+        .map_err(|err| anyhow::anyhow!("Failed to load tokenizer.json: {err}"))?;
+    let max_vocab_id = tokenizer.get_vocab(true).into_values().max().unwrap_or(0) as usize;
+    if max_vocab_id >= config.vocab_size {
+        bail!("Tokenizer emits IDs outside the model vocabulary");
+    }
+    let _ = tokenizer.with_truncation(None);
+    tokenizer.with_padding(None);
+
+    let train_rows = read_records(&args.train, &tokenizer, eos, args.length)?;
+    let valid_rows = read_records(&args.valid, &tokenizer, eos, args.length)?;
+
+    let weight_source = if args.scratch {
+        None
+    } else {
+        Some(WeightSource::open(&base_path)?)
+    };
+    let base_hashes = match weight_source {
+        Some(ref source) => source.hashes.clone(),
+        None => fingerprints(&[base_path.join("config.json"), base_path.join("tokenizer.json")])?,
+    };
+    let dataset_hashes = fingerprints(&[args.train.clone(), args.valid.clone()])?;
+    let mut signature_files = Vec::with_capacity(base_hashes.len() + dataset_hashes.len());
+    signature_files.extend_from_slice(&base_hashes[..2]);
+    signature_files.extend_from_slice(&dataset_hashes);
+    signature_files.extend_from_slice(&base_hashes[2..]);
+
+    let mut workspace = attention_budget(
+        args.workspace_mib,
+        &dims,
+        args.nf4,
+        args.checkpoint_blocks,
+    )?;
+    let mut signature_map = build_signature(&args, &signature_files, workspace, &targets, alpha);
+    let mut signature = canonical_json_string(&signature_map)?;
+    let checkpoint_path = args.output.join("last.safetensors");
+    let mut step = 0usize;
+    let mut history: Vec<Value> = Vec::new();
+    let mut progress = EpochProgress {
+        position: 0,
+        loss_sum: 0.0,
+        labelled: 0,
+    };
+
+    if args.resume {
+        let meta = read_safetensors_metadata(&checkpoint_path)?;
+        let saved_raw = meta
+            .get("signature")
+            .context("Checkpoint missing signature metadata")?;
+        let mut saved_map: BTreeMap<String, Value> = serde_json::from_str(saved_raw)?;
+        if saved_map.get("bf16").and_then(Value::as_bool) == Some(true)
+            && saved_map.get("flash").and_then(Value::as_bool) == Some(true)
+            && !saved_map.contains_key("backend")
+        {
+            saved_map.insert("backend".into(), json!("native"));
+            saved_map.insert("workspace_mib".into(), json!(workspace));
+        }
+        if args.workspace_mib.is_none()
+            && saved_map.contains_key("workspace_mib")
+            && signature_map.contains_key("workspace_mib")
+        {
+            let saved_ws = saved_map["workspace_mib"].as_i64().unwrap_or(workspace as i64) as i32;
+            workspace = attention_budget(Some(saved_ws), &dims, args.nf4, args.checkpoint_blocks)?;
+            signature_map.insert("workspace_mib".into(), json!(workspace));
+            signature = canonical_json_string(&signature_map)?;
+        }
+        if canonical_json_string(&saved_map)? != signature {
+            bail!("Inputs or settings changed since checkpoint");
+        }
+        step = meta
+            .get("step")
+            .and_then(|text| text.parse().ok())
+            .context("Invalid checkpoint step")?;
+        history = serde_json::from_str(
+            meta.get("history")
+                .map(String::as_str)
+                .unwrap_or("[]"),
+        )?;
+        if args.stop_after > 0 && args.stop_after <= step {
+            bail!("Increase --stop-after beyond the saved optimizer step");
+        }
+        if let Some(prog_raw) = meta.get("progress") {
+            let parsed: Value = serde_json::from_str(prog_raw)?;
+            let position = parsed["position"].as_u64().unwrap_or(0) as usize;
+            let labelled = parsed["labelled"].as_u64().unwrap_or(0) as usize;
+            let loss_sum = parsed["loss_sum"].as_f64().unwrap_or(f64::NAN);
+            let group_rows = args.batch * args.accumulate_steps;
+            let completed = history
+                .last()
+                .and_then(|entry| entry.get("step"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            if position == 0
+                || position >= train_rows.len()
+                || position % group_rows != 0
+                || completed + position / group_rows != step
+                || labelled == 0
+                || labelled > position * args.length
+                || !loss_sum.is_finite()
+            {
+                bail!("Invalid checkpoint progress. Resume a complete saved update.");
+            }
+            progress = EpochProgress {
+                position,
+                loss_sum,
+                labelled,
+            };
+        }
+        if args.epochs <= history.len() {
+            bail!("Increase total epochs to resume");
+        }
+    } else {
+        if args.output.exists() {
+            bail!("Output directory already exists: {}", args.output.display());
+        }
+        fs::create_dir_all(&args.output)?;
+    }
+
+    let decoder_options = DecoderOptions {
+        rank: args.rank,
+        alpha: if args.rank > 0 { Some(alpha) } else { None },
+        targets: if args.rank > 0 { Some(&targets) } else { None },
+        base: if args.scratch {
+            None
+        } else {
+            Some(base_path.as_path())
+        },
+        lr: args.lr,
+        wd: args.wd,
+        graph: !args.no_graph,
+        seed: args.seed,
+        step,
+        adapter: None,
+        bf16: args.bf16,
+        flash: args.flash,
+        checkpoint_blocks: args.checkpoint_blocks,
+        backend: &args.backend,
+        workspace_mib: Some(workspace),
+        activation_storage: &args.activation_storage,
+        kernel_cache: args.kernel_cache.as_deref(),
+        nf4: args.nf4,
+        host_embeddings: args.host_embeddings,
+        stream_embeddings: args.stream_embeddings,
+        nf4_cache: args.nf4_cache.as_deref(),
+        host_layers: args.host_layers,
+        async_checkpoints: args.async_checkpoints,
+        lib_override: args.lib_override.as_deref(),
+    };
+    let mut decoder = Decoder::new(
+        &config,
+        args.batch,
+        args.length,
+        decoder_options,
+        weight_source.as_ref(),
+    )?;
+    if let Some(ref source) = weight_source {
+        source.verify(&base_path)?;
+    }
+    if let Some(ref attention) = decoder.attention {
+        println!(
+            "{}",
+            json!({
+                "attention": attention,
+                "setup_s": decoder.setup_s,
+                "profile": decoder.profile(),
+                "activation_storage": args.activation_storage,
+                "buffer_bytes": decoder.buffer_bytes,
+            })
+        );
+    }
+    if args.resume {
+        restore_checkpoint(&checkpoint_path, &decoder)?;
+    }
+    if args.tune {
+        let started = Instant::now();
+        let plans = decoder.tune()?;
+        println!(
+            "{}",
+            json!({
+                "selected_plans": plans,
+                "tuning_seconds": started.elapsed().as_secs_f64(),
+                "profile": decoder.profile(),
+            })
+        );
+    }
+    let initial_valid_loss = evaluate_epoch(&mut decoder, &valid_rows, args.batch, args.length)?;
+    println!(
+        "{}",
+        json!({
+            "step": step,
+            "trainable": decoder.trainable_count,
+            "initial_valid_loss": initial_valid_loss,
+        })
+    );
+
+    let mut best_loss = history
+        .iter()
+        .filter_map(|row| row.get("valid_loss").and_then(Value::as_f64))
+        .fold(f64::INFINITY, f64::min);
+    let base_label = args
+        .base_id
+        .clone()
+        .unwrap_or_else(|| {
+            base_path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string()
+        });
+
+    for epoch_index in (history.len() + 1)..=args.epochs {
+        let mut order: Vec<usize> = (0..train_rows.len()).collect();
+        let mut shuffle_rng = ChaCha8Rng::seed_from_u64(args.seed ^ (epoch_index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        order.shuffle(&mut shuffle_rng);
+
+        let mut position = progress.position;
+        let mut loss_sum = progress.loss_sum;
+        let mut labelled = progress.labelled;
+        let mut stopped_early = false;
+
+        while position < order.len() {
+            let mut group = Vec::with_capacity(args.accumulate_steps);
+            let mut group_supervised = 0usize;
+            let mut cursor = position;
+            while group.len() < args.accumulate_steps && cursor < order.len() {
+                let end = (cursor + args.batch).min(order.len());
+                let (inputs, labels, count) =
+                    build_batch(&train_rows, &order[cursor..end], args.batch, args.length);
+                group_supervised += count;
+                group.push((inputs, labels));
+                cursor = end;
+            }
+            let rate = rate_at(args.lr, args.warmup_steps, args.decay_steps, decoder.step + 1);
+            let loss = if args.accumulate_steps == 1 && args.max_grad_norm == 0.0 && rate == args.lr {
+                decoder.run(&group[0].0, &group[0].1, true)?
+            } else {
+                decoder.update(&group, Some(rate), args.max_grad_norm)?
+            };
+            labelled += group_supervised;
+            loss_sum += (group_supervised as f64) * loss;
+            position = (position + group.len() * args.batch).min(train_rows.len());
+            if position < train_rows.len() {
+                let stopping = args.stop_after > 0 && decoder.step == args.stop_after;
+                let periodic =
+                    args.checkpoint_every > 0 && decoder.step % args.checkpoint_every == 0;
+                if stopping || periodic {
+                    let current_progress = json!({
+                        "position": position,
+                        "loss_sum": loss_sum,
+                        "labelled": labelled,
+                    });
+                    save_checkpoint(
+                        &checkpoint_path,
+                        &decoder,
+                        &signature,
+                        &history,
+                        Some(&current_progress),
+                    )?;
+                    println!(
+                        "{}",
+                        json!({
+                            "step": decoder.step,
+                            "epoch_rows": position,
+                            "labelled_tokens": labelled,
+                            "lr": rate,
+                            "grad_norm": decoder.last_grad_norm,
+                            "stopped": stopping,
+                        })
+                    );
+                }
+                if stopping {
+                    stopped_early = true;
+                    break;
+                }
+            }
+        }
+        if stopped_early {
+            return Ok(());
+        }
+        progress = EpochProgress {
+            position: 0,
+            loss_sum: 0.0,
+            labelled: 0,
+        };
+        let train_loss = loss_sum / (labelled as f64);
+        let valid_loss = evaluate_epoch(&mut decoder, &valid_rows, args.batch, args.length)?;
+        if valid_loss < best_loss {
+            let best_dir = args.output.join("best");
+            decoder.export(&best_dir, &config, &base_label)?;
+            if args.rank == 0 {
+                fs::copy(base_path.join("tokenizer.json"), best_dir.join("tokenizer.json"))?;
+            }
+            best_loss = valid_loss;
+        }
+        let mut row = json!({
+            "epoch": epoch_index,
+            "step": decoder.step,
+            "train_loss": train_loss,
+            "valid_loss": valid_loss,
+            "best_loss": best_loss,
+        });
+        if let Some(object) = row.as_object_mut() {
+            if signature_map.contains_key("accumulate_steps") {
+                object.insert(
+                    "lr".into(),
+                    json!(rate_at(args.lr, args.warmup_steps, args.decay_steps, decoder.step)),
+                );
+                object.insert("grad_norm".into(), json!(decoder.last_grad_norm));
+                object.insert("accumulate_steps".into(), json!(args.accumulate_steps));
+            }
+            if args.nf4 {
+                object.insert("nf4".into(), json!(true));
+                object.insert("nf4_count".into(), json!(decoder.nf4_count));
+                object.insert("host_embeddings".into(), json!(args.host_embeddings));
+                object.insert("stream_embeddings".into(), json!(args.stream_embeddings));
+                object.insert("host_layers".into(), json!(args.host_layers));
+                object.insert("async_checkpoints".into(), json!(args.async_checkpoints));
+            }
+            if args.bf16 || args.flash {
+                object.insert("bf16".into(), json!(args.bf16));
+                object.insert("flash".into(), json!(args.flash));
+                object.insert("tune".into(), json!(args.tune));
+            }
+            if custom_targets {
+                object.insert("lora_targets".into(), json!(targets));
+            }
+            if custom_alpha {
+                let alpha_json = if alpha.fract() == 0.0 {
+                    json!(alpha as i64)
+                } else {
+                    json!(alpha)
+                };
+                object.insert("lora_alpha".into(), alpha_json);
+            }
+            if let Some(ref attention) = decoder.attention {
+                object.insert("attention".into(), json!(attention));
+                object.insert("activation_storage".into(), json!(args.activation_storage));
+                object.insert("buffer_bytes".into(), json!(decoder.buffer_bytes));
+                object.insert("profile".into(), json!(decoder.profile()));
+            }
+        }
+        history.push(row.clone());
+        save_checkpoint(&checkpoint_path, &decoder, &signature, &history, None)?;
+        let temp_metrics = args.output.join("metrics.tmp");
+        fs::write(&temp_metrics, serde_json::to_string_pretty(&history)?)?;
+        fs::rename(&temp_metrics, args.output.join("metrics.json"))?;
+        println!("{}", row);
+        if args.stop_after > 0 && decoder.step == args.stop_after {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_schedule_warmup_and_decay() {
+        assert!((rate_at(1e-3, 4, 10, 2) - 5e-4).abs() < 1e-7);
+        assert!((rate_at(1e-3, 4, 10, 4) - 1e-3).abs() < 1e-7);
+        assert!((rate_at(1e-3, 4, 10, 14) - 1e-4).abs() < 1e-7);
+        assert!((rate_at(1e-3, 0, 0, 5) - 1e-3).abs() < 1e-7);
+    }
+}

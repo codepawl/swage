@@ -4,10 +4,12 @@ on:
   push:
     paths:
       - "native/**"
+      - "rust/**"
       - ".github/workflows/cuda-linux.yml"
   pull_request:
     paths:
       - "native/**"
+      - "rust/**"
       - ".github/workflows/cuda-linux.yml"
 
 permissions:
@@ -48,10 +50,17 @@ jobs:
           .venv-cuda/bin/swage-cuda plan /tmp/tiny-model --length 32 --rank 4 --targets all
       - name: Run CPU-only native unit tests
         run: |
-          uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest discover -s native -p "test_build_config.py" -v
+          uv run --no-project --python 3.13 --with setuptools --with-requirements native/requirements-lm.txt python -m unittest discover -s native -p "test_build_config.py" -v
           uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest discover -s native -p "test_hub.py" -v
           uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest discover -s native -p "test_paired_nf4.py" -v
           uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest discover -s native -p "test_report_nf4.py" -v
           uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest discover -s native -p "test_weight_source.py" -v
           PYTHONPATH=native uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest test_lora_targets.TargetConfigTests -v
           PYTHONPATH=native uv run --no-project --python 3.13 --with-requirements native/requirements-lm.txt python -m unittest test_ux_and_generate.AutoFitTests -v
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Test, build, and smoke-test Rust CLI
+        run: |
+          cargo test --manifest-path rust/Cargo.toml
+          cargo build --release --manifest-path rust/Cargo.toml
+          ./rust/target/release/swage plan /tmp/tiny-model --length 32 --rank 4 --targets all --fit --vram-gb 12 --ram-gb 32

@@ -1,0 +1,585 @@
+//! Exact NF4 memory planner and `--fit` auto-offload selector.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Command;
+
+use anyhow::{bail, Result};
+use serde::Serialize;
+
+use crate::config::{is_default_targets, resolve_lora_targets, shape, ModelConfig};
+use crate::ffi::{system_memory_bytes, NativeLib};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RecommendedFlags {
+    pub nf4: bool,
+    pub bf16: bool,
+    pub flash: bool,
+    pub checkpoint_blocks: bool,
+    pub activation_storage: String,
+    pub host_checkpoints: bool,
+    pub async_checkpoints: bool,
+    pub host_embeddings: bool,
+    pub stream_embeddings: bool,
+    pub host_layers: usize,
+    pub targets: Vec<String>,
+    pub rank: usize,
+    pub batch: usize,
+    pub length: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PlanReport {
+    pub assumptions: String,
+    pub targets: Vec<String>,
+    pub components_bytes: BTreeMap<String, u64>,
+    pub estimated_bytes: u64,
+    pub reserve_mib: i64,
+    pub budget_bytes: u64,
+    pub pinned_host_bytes: u64,
+    pub pinned_embedding_bytes: u64,
+    pub pinned_checkpoint_bytes: u64,
+    pub pinned_code_bytes: u64,
+    pub host_embedding_bytes: u64,
+    pub total_host_bytes: u64,
+    pub embedding_file_bytes: u64,
+    pub cache_file_bytes: u64,
+    pub trainable: u64,
+    pub excludes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FitReport {
+    #[serde(flatten)]
+    pub plan: PlanReport,
+    pub fits: bool,
+    pub vram_budget_bytes: u64,
+    pub ram_budget_bytes: Option<u64>,
+    pub recommended: RecommendedFlags,
+    pub advice: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlanOptions<'a> {
+    pub targets: Option<&'a str>,
+    pub host_embeddings: bool,
+    pub host_checkpoints: bool,
+    pub host_layers: usize,
+    pub stream_embeddings: bool,
+    pub async_checkpoints: bool,
+    pub accumulate_steps: usize,
+    pub reserve_mib: i64,
+}
+
+pub fn detect_system_memory() -> Option<(u64, u64)> {
+    system_memory_bytes()
+}
+
+pub fn detect_gpu_memory(lib_override: Option<&Path>) -> Option<(u64, u64)> {
+    if let Ok(lib) = NativeLib::load(lib_override) {
+        if let Some(mem) = lib.gpu_memory_bytes() {
+            return Some(mem);
+        }
+    }
+    let output = Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=memory.free,memory.total",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let first_line = stdout.lines().next()?.trim();
+    let (free_s, total_s) = first_line.split_once(',')?;
+    let free_mib: u64 = free_s.trim().parse().ok()?;
+    let total_mib: u64 = total_s.trim().parse().ok()?;
+    Some((free_mib << 20, total_mib << 20))
+}
+
+pub fn plan(
+    config: &ModelConfig,
+    batch: usize,
+    length: usize,
+    rank: usize,
+    opts: &PlanOptions<'_>,
+) -> Result<PlanReport> {
+    let dims = shape(config, batch, length, rank)?;
+    let width = dims.hidden;
+    let heads = dims.heads;
+    let kv_heads = dims.kv_heads;
+    let hidden = dims.intermediate;
+    let vocab = dims.vocab;
+    let layers = dims.layers;
+    let head_dim = width / heads;
+    if rank == 0
+        || width % 64 != 0
+        || !matches!(head_dim, 64 | 128)
+        || opts.reserve_mib < 0
+        || opts.accumulate_steps < 1
+    {
+        bail!("Use BF16 Flash LoRA dimensions, positive rank and accumulation, and nonnegative reserve");
+    }
+    let resolved_targets = resolve_lora_targets(opts.targets, rank)?;
+    let host_embeddings = opts.host_embeddings || opts.stream_embeddings;
+    if host_embeddings && config.tie_word_embeddings {
+        bail!("Host embeddings require an untied head");
+    }
+    if opts.host_checkpoints && layers < 3 {
+        bail!("Offload requires at least three blocks");
+    }
+    if opts.async_checkpoints && !opts.host_checkpoints {
+        bail!("Use --host-checkpoints with --async-checkpoints");
+    }
+    if opts.host_layers != 0 && !(3..=layers).contains(&opts.host_layers) {
+        bail!("Use 3 to depth host layers, or zero to keep codes on the GPU");
+    }
+    let rows = (batch * length) as u64;
+    let w = width as u64;
+    let h = hidden as u64;
+    let v = vocab as u64;
+    let layer_count = layers as u64;
+    let rank_u64 = rank as u64;
+    let kv_width = (kv_heads * head_dim) as u64;
+    let projections = layer_count * w * (2 * w + 2 * kv_width + 3 * h);
+    let mut trainable_sum = 0u64;
+    for name in &resolved_targets {
+        let (out_dim, in_dim) = match name.as_str() {
+            "q_proj" => (w, w),
+            "k_proj" => (kv_width, w),
+            "v_proj" => (kv_width, w),
+            "o_proj" => (w, w),
+            "gate_proj" => (h, w),
+            "up_proj" => (h, w),
+            "down_proj" => (w, h),
+            _ => unreachable!(),
+        };
+        trainable_sum += out_dim + in_dim;
+    }
+    let trainable = layer_count * rank_u64 * trainable_sum;
+    let tables = if config.tie_word_embeddings || host_embeddings {
+        1u64
+    } else {
+        2u64
+    };
+    let tile = rows.min(256) * v;
+    let expansion = w * w.max(2 * h);
+    let shared = (rows > 256 || (v >= w && tile % 128 == 0)) && 3 * tile <= expansion;
+    let has_target = |name: &str| resolved_targets.iter().any(|t| t == name);
+    let mlp_in_lora = has_target("gate_proj") || has_target("up_proj");
+
+    let mut nf4 = projections / 2 + projections / 64 * 2;
+    let cache_size = nf4 + 80;
+    let layer_bytes = projections / (2 * layer_count);
+    if opts.host_layers > 0 {
+        nf4 -= (opts.host_layers as u64 - 2) * layer_bytes;
+    }
+
+    let mut workspaces = rows * (8 * h + 28 * w + 8 * rank_u64 * resolved_targets.len() as u64);
+    if has_target("o_proj") {
+        workspaces += 4 * rows * w;
+    }
+    if host_embeddings {
+        workspaces -= 2 * rows * w;
+    }
+    if h >= 2 * w && !mlp_in_lora {
+        workspaces -= 4 * rows * w;
+    }
+    if mlp_in_lora {
+        workspaces += 4 * rows * w;
+    }
+    let output_bytes = if shared {
+        4 * v + 2 * rows * w
+    } else {
+        4 * tile + 2 * (rows * w).max(tile)
+    };
+    let checkpoints = 2 * if opts.host_checkpoints { 2 } else { layer_count } * rows * w;
+    let opt_bytes = trainable * if opts.accumulate_steps > 1 { 20 } else { 16 };
+
+    let mut parts = BTreeMap::new();
+    parts.insert("nf4".to_string(), nf4);
+    parts.insert("tables".to_string(), 2 * tables * v * w);
+    parts.insert("optimizer_and_adapters".to_string(), opt_bytes);
+    parts.insert("expanded".to_string(), 2 * expansion);
+    parts.insert("checkpoints".to_string(), checkpoints);
+    parts.insert("workspaces".to_string(), workspaces);
+    parts.insert("output".to_string(), output_bytes);
+    if config.model_type == "qwen3" {
+        parts.insert("query_key_norm".to_string(), 8 * rows * (w + kv_width));
+    }
+
+    let pinned = if opts.host_checkpoints {
+        2 * (layer_count - 1 - u64::from(opts.async_checkpoints)) * rows * w
+    } else {
+        0
+    };
+    let staging = if host_embeddings {
+        2 * rows.min(512) * w
+    } else {
+        0
+    };
+    let resident_host_embedding = if host_embeddings && !opts.stream_embeddings {
+        2 * v * w
+    } else {
+        0
+    };
+    let pinned_code_bytes = opts.host_layers as u64 * layer_bytes;
+    let pinned_host_bytes = pinned + pinned_code_bytes + staging;
+    let total_host_bytes = pinned_host_bytes + resident_host_embedding;
+    let estimated: u64 = parts.values().sum();
+    let label = if is_default_targets(&resolved_targets) {
+        "Q/V".to_string()
+    } else {
+        resolved_targets.join(", ")
+    };
+
+    Ok(PlanReport {
+        assumptions: format!(
+            "NF4-64 {label} LoRA, BF16 block checkpoints, default attention workspace"
+        ),
+        targets: resolved_targets,
+        components_bytes: parts,
+        estimated_bytes: estimated,
+        reserve_mib: opts.reserve_mib,
+        budget_bytes: estimated + (opts.reserve_mib as u64) * (1 << 20),
+        pinned_host_bytes,
+        pinned_embedding_bytes: staging,
+        pinned_checkpoint_bytes: pinned,
+        pinned_code_bytes,
+        host_embedding_bytes: staging + resident_host_embedding,
+        total_host_bytes,
+        embedding_file_bytes: if opts.stream_embeddings {
+            2 * v * w
+        } else {
+            0
+        },
+        cache_file_bytes: cache_size,
+        trainable,
+        excludes: vec![
+            "allocator rounding".into(),
+            "CUDA context".into(),
+            "kernel probes".into(),
+            "other applications".into(),
+        ],
+    })
+}
+
+fn within_budgets(candidate: &PlanReport, vram_bytes: u64, ram_bytes: Option<u64>) -> bool {
+    if candidate.budget_bytes > vram_bytes {
+        return false;
+    }
+    if let Some(ram) = ram_bytes {
+        if candidate.total_host_bytes > ram {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Clone, Copy)]
+struct CandidateFlags {
+    host_emb: bool,
+    stream_emb: bool,
+    host_ckpt: bool,
+    async_ckpt: bool,
+    host_layers: usize,
+}
+
+fn candidate_options(config: &ModelConfig) -> Vec<CandidateFlags> {
+    let layers = config.num_hidden_layers;
+    let untied = !config.tie_word_embeddings;
+    let mut options = vec![CandidateFlags {
+        host_emb: false,
+        stream_emb: false,
+        host_ckpt: false,
+        async_ckpt: false,
+        host_layers: 0,
+    }];
+    if untied {
+        options.push(CandidateFlags {
+            host_emb: true,
+            stream_emb: false,
+            host_ckpt: false,
+            async_ckpt: false,
+            host_layers: 0,
+        });
+        options.push(CandidateFlags {
+            host_emb: true,
+            stream_emb: true,
+            host_ckpt: false,
+            async_ckpt: false,
+            host_layers: 0,
+        });
+    }
+    if layers >= 3 {
+        options.push(CandidateFlags {
+            host_emb: false,
+            stream_emb: false,
+            host_ckpt: true,
+            async_ckpt: true,
+            host_layers: 0,
+        });
+        if untied {
+            options.push(CandidateFlags {
+                host_emb: true,
+                stream_emb: false,
+                host_ckpt: true,
+                async_ckpt: true,
+                host_layers: 0,
+            });
+            options.push(CandidateFlags {
+                host_emb: true,
+                stream_emb: true,
+                host_ckpt: true,
+                async_ckpt: true,
+                host_layers: 0,
+            });
+        }
+        for host_layers in 3..=layers {
+            if untied {
+                options.push(CandidateFlags {
+                    host_emb: true,
+                    stream_emb: false,
+                    host_ckpt: true,
+                    async_ckpt: true,
+                    host_layers,
+                });
+                options.push(CandidateFlags {
+                    host_emb: true,
+                    stream_emb: true,
+                    host_ckpt: true,
+                    async_ckpt: true,
+                    host_layers,
+                });
+            } else {
+                options.push(CandidateFlags {
+                    host_emb: false,
+                    stream_emb: false,
+                    host_ckpt: true,
+                    async_ckpt: true,
+                    host_layers,
+                });
+            }
+        }
+    }
+    options
+}
+
+fn build_recommended(
+    candidate: &PlanReport,
+    batch: usize,
+    length: usize,
+    rank: usize,
+    flags: CandidateFlags,
+) -> RecommendedFlags {
+    RecommendedFlags {
+        nf4: true,
+        bf16: true,
+        flash: true,
+        checkpoint_blocks: true,
+        activation_storage: if flags.host_ckpt {
+            "bf16-host".into()
+        } else {
+            "bf16".into()
+        },
+        host_checkpoints: flags.host_ckpt,
+        async_checkpoints: flags.async_ckpt,
+        host_embeddings: flags.host_emb,
+        stream_embeddings: flags.stream_emb,
+        host_layers: flags.host_layers,
+        targets: candidate.targets.clone(),
+        rank,
+        batch,
+        length,
+    }
+}
+
+pub fn auto_fit(
+    config: &ModelConfig,
+    batch: usize,
+    length: usize,
+    rank: usize,
+    targets: Option<&str>,
+    accumulate_steps: usize,
+    reserve_mib: i64,
+    vram_bytes: Option<u64>,
+    ram_bytes: Option<u64>,
+    lib_override: Option<&Path>,
+) -> Result<FitReport> {
+    let vram = match vram_bytes {
+        Some(v) => v,
+        None => detect_gpu_memory(lib_override)
+            .map(|(free, _)| free)
+            .ok_or_else(|| {
+                anyhow::anyhow!("Could not detect GPU memory. Pass --vram-gb explicitly.")
+            })?,
+    };
+    let ram = ram_bytes.or_else(|| detect_system_memory().map(|(avail, _)| avail));
+    if vram == 0 || ram == Some(0) {
+        bail!("Memory budgets must be positive");
+    }
+    let options = candidate_options(config);
+    for flags in &options {
+        let candidate = plan(
+            config,
+            batch,
+            length,
+            rank,
+            &PlanOptions {
+                targets,
+                host_embeddings: flags.host_emb,
+                host_checkpoints: flags.host_ckpt,
+                host_layers: flags.host_layers,
+                stream_embeddings: flags.stream_emb,
+                async_checkpoints: flags.async_ckpt,
+                accumulate_steps,
+                reserve_mib,
+            },
+        )?;
+        if within_budgets(&candidate, vram, ram) {
+            let recommended = build_recommended(&candidate, batch, length, rank, *flags);
+            return Ok(FitReport {
+                plan: candidate,
+                fits: true,
+                vram_budget_bytes: vram,
+                ram_budget_bytes: ram,
+                recommended,
+                advice: None,
+            });
+        }
+    }
+    let fallback_flags = *options.last().unwrap();
+    let fallback = plan(
+        config,
+        batch,
+        length,
+        rank,
+        &PlanOptions {
+            targets,
+            host_embeddings: fallback_flags.host_emb,
+            host_checkpoints: fallback_flags.host_ckpt,
+            host_layers: fallback_flags.host_layers,
+            stream_embeddings: fallback_flags.stream_emb,
+            async_checkpoints: fallback_flags.async_ckpt,
+            accumulate_steps,
+            reserve_mib,
+        },
+    )?;
+    let mut suggested_length = None;
+    let mut probe = length / 2;
+    while probe >= 128 {
+        let probe_plan = plan(
+            config,
+            batch,
+            probe,
+            rank,
+            &PlanOptions {
+                targets,
+                host_embeddings: fallback_flags.host_emb,
+                host_checkpoints: fallback_flags.host_ckpt,
+                host_layers: fallback_flags.host_layers,
+                stream_embeddings: fallback_flags.stream_emb,
+                async_checkpoints: fallback_flags.async_ckpt,
+                accumulate_steps,
+                reserve_mib,
+            },
+        )?;
+        if within_budgets(&probe_plan, vram, ram) {
+            suggested_length = Some(probe);
+            break;
+        }
+        probe /= 2;
+    }
+    let advice = if let Some(suggested) = suggested_length {
+        format!(
+            "Configuration does not fit {:.2} GB VRAM. Try --length {suggested} or reduce --batch.",
+            vram as f64 / 1e9
+        )
+    } else {
+        let ram_text = match ram {
+            Some(bytes) => format!(" and {:.2} GB RAM", bytes as f64 / 1e9),
+            None => String::new(),
+        };
+        format!(
+            "Configuration does not fit {:.2} GB VRAM{ram_text}. Reduce --batch, --length, or --rank.",
+            vram as f64 / 1e9
+        )
+    };
+    let recommended = build_recommended(&fallback, batch, length, rank, fallback_flags);
+    Ok(FitReport {
+        plan: fallback,
+        fits: false,
+        vram_budget_bytes: vram,
+        ram_budget_bytes: ram,
+        recommended,
+        advice: Some(advice),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::parse_config;
+
+    fn qwen2_7b() -> ModelConfig {
+        parse_config(serde_json::json!({
+            "model_type": "qwen2",
+            "tie_word_embeddings": false,
+            "hidden_act": "silu",
+            "hidden_size": 3584,
+            "num_attention_heads": 28,
+            "num_key_value_heads": 4,
+            "intermediate_size": 18944,
+            "num_hidden_layers": 28,
+            "vocab_size": 152064,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 32768
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn auto_fit_qwen2_7b_8k_12gb() {
+        let config = qwen2_7b();
+        let report = auto_fit(
+            &config,
+            1,
+            8192,
+            4,
+            Some("all"),
+            1,
+            512,
+            Some(12_000_000_000),
+            Some(32_000_000_000),
+            None,
+        )
+        .unwrap();
+        assert!(report.fits);
+        assert!(report.recommended.nf4);
+        assert!(report.plan.budget_bytes <= 12_000_000_000);
+        assert!(report.plan.total_host_bytes <= 32_000_000_000);
+        assert_eq!(report.recommended.targets.len(), 7);
+    }
+
+    #[test]
+    fn auto_fit_reports_unfit_with_advice() {
+        let config = qwen2_7b();
+        let report = auto_fit(
+            &config,
+            1,
+            8192,
+            4,
+            Some("all"),
+            1,
+            512,
+            Some(1_000_000_000),
+            Some(32_000_000_000),
+            None,
+        )
+        .unwrap();
+        assert!(!report.fits);
+        assert!(report.advice.unwrap().contains("does not fit"));
+    }
+}

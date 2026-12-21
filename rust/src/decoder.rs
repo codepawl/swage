@@ -1,0 +1,1375 @@
+//! Safe RAII wrapper around the native CUDA `Decoder` C ABI.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{c_void, CString};
+use std::fs::{self, File};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{bail, Context, Result};
+use half::bf16;
+use memmap2::Mmap;
+use rand::distributions::{Distribution, Uniform};
+use rand::SeedableRng;
+use rand_chacha::ChaCha8Rng;
+use rand_distr::StandardNormal;
+use safetensors::tensor::{Dtype, SafeTensors, TensorView};
+use serde::Serialize;
+
+use crate::cache::{weight_files, KernelCache, PackedCache, WeightSource};
+use crate::config::{
+    attention_budget, backend_index, has_mlp_lora, lora_target_mask, read_config_value,
+    resolve_lora_alpha, resolve_lora_targets_slice, shape, specs, storage_index, validate_storage,
+    Dims, ModelConfig, ParamSpec, BACKENDS,
+};
+use crate::ffi::{check_status, cstr_non_empty, NativeLib};
+
+const STREAM_WINDOW_ELEMENTS: usize = 8 * 1024 * 1024;
+const BUFFER_FIELDS: [&str; 14] = [
+    "values",
+    "recomputed",
+    "scales",
+    "grads",
+    "dy16",
+    "carry",
+    "attention_scratch",
+    "frozen16",
+    "pinned_host",
+    "pair_workspace",
+    "boundaries",
+    "nf4_codes",
+    "nf4_absmax",
+    "weight16",
+];
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AttentionCandidate {
+    pub ms: Option<f32>,
+    pub workspace_bytes: usize,
+    pub version: Option<usize>,
+    pub relative_l2: Option<f32>,
+    pub skipped: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AttentionReport {
+    pub selected: String,
+    pub candidates: BTreeMap<String, AttentionCandidate>,
+    pub workspace_mib: i32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProfileReport {
+    pub selection_s: f64,
+    pub capture_s: f64,
+    pub cache: String,
+    pub attention_reused: bool,
+    pub projections_reused: i32,
+    pub weights_s: f64,
+    pub nf4_cache: String,
+    pub cache_read_s: f64,
+    pub cache_write_s: f64,
+    pub base_transfer_s: f64,
+    pub nf4_transfer_and_pack_s: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecoderOptions<'a> {
+    pub rank: usize,
+    pub alpha: Option<f64>,
+    pub targets: Option<&'a [String]>,
+    pub base: Option<&'a Path>,
+    pub lr: f32,
+    pub wd: f32,
+    pub graph: bool,
+    pub seed: u64,
+    pub step: usize,
+    pub adapter: Option<&'a Path>,
+    pub bf16: bool,
+    pub flash: bool,
+    pub checkpoint_blocks: bool,
+    pub backend: &'a str,
+    pub workspace_mib: Option<i32>,
+    pub activation_storage: &'a str,
+    pub kernel_cache: Option<&'a Path>,
+    pub nf4: bool,
+    pub host_embeddings: bool,
+    pub stream_embeddings: bool,
+    pub nf4_cache: Option<&'a Path>,
+    pub host_layers: usize,
+    pub async_checkpoints: bool,
+    pub lib_override: Option<&'a Path>,
+}
+
+impl Default for DecoderOptions<'_> {
+    fn default() -> Self {
+        Self {
+            rank: 0,
+            alpha: None,
+            targets: None,
+            base: None,
+            lr: 1e-4,
+            wd: 0.01,
+            graph: true,
+            seed: 42,
+            step: 0,
+            adapter: None,
+            bf16: false,
+            flash: false,
+            checkpoint_blocks: false,
+            backend: "auto",
+            workspace_mib: None,
+            activation_storage: "gpu",
+            kernel_cache: None,
+            nf4: false,
+            host_embeddings: false,
+            stream_embeddings: false,
+            nf4_cache: None,
+            host_layers: 0,
+            async_checkpoints: false,
+            lib_override: None,
+        }
+    }
+}
+
+pub struct Decoder {
+    library: Arc<NativeLib>,
+    handle: *mut c_void,
+    pub dims: Dims,
+    pub targets: Vec<String>,
+    pub alpha: f64,
+    pub nf4: bool,
+    pub compact: bool,
+    pub stream_embeddings: bool,
+    pub rows: usize,
+    pub vocab: usize,
+    pub specs: Vec<ParamSpec>,
+    pub spec_index: BTreeMap<String, usize>,
+    pub trainable_names: Vec<String>,
+    pub trainable_count: usize,
+    pub step: usize,
+    pub lr: f32,
+    pub last_grad_norm: Option<f32>,
+    pub nf4_count: i32,
+    pub setup_s: f64,
+    pub load_s: f64,
+    pub cache_read_s: f64,
+    pub cache_write_s: f64,
+    pub base_transfer_s: f64,
+    pub pack_transfer_s: f64,
+    pub projection_hits: i32,
+    pub buffer_bytes: BTreeMap<String, usize>,
+    pub attention: Option<AttentionReport>,
+    winner: i32,
+    kernel_cache: KernelCache,
+    nf4_cache_status: String,
+    loss_scratch: Vec<f32>,
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                (self.library.lm_close)(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+fn tensor_to_f32_vec(view: &TensorView<'_>) -> Result<Vec<f32>> {
+    let data = view.data();
+    match view.dtype() {
+        Dtype::F32 => Ok(data
+            .chunks_exact(4)
+            .map(|bytes| f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+            .collect()),
+        Dtype::BF16 => Ok(data
+            .chunks_exact(2)
+            .map(|bytes| bf16::from_le_bytes([bytes[0], bytes[1]]).to_f32())
+            .collect()),
+        Dtype::F16 => Ok(data
+            .chunks_exact(2)
+            .map(|bytes| half::f16::from_le_bytes([bytes[0], bytes[1]]).to_f32())
+            .collect()),
+        other => bail!("Unsupported tensor dtype: {other:?}"),
+    }
+}
+
+fn safetensors_header_len(path: &Path) -> Result<u64> {
+    let mut file = File::open(path)?;
+    let mut prefix = [0u8; 8];
+    use std::io::Read;
+    file.read_exact(&mut prefix)?;
+    Ok(u64::from_le_bytes(prefix))
+}
+
+fn safetensors_data_offset(path: &Path, tensor_name: &str) -> Result<i64> {
+    let header_len = safetensors_header_len(path)?;
+    let mut file = File::open(path)?;
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(8))?;
+    let mut header_bytes = vec![0u8; header_len as usize];
+    file.read_exact(&mut header_bytes)?;
+    let header_json: serde_json::Value = serde_json::from_slice(&header_bytes)?;
+    let offsets = header_json
+        .get(tensor_name)
+        .and_then(|entry| entry.get("data_offsets"))
+        .and_then(serde_json::Value::as_array)
+        .with_context(|| format!("Missing data_offsets for {tensor_name}"))?;
+    let start = offsets
+        .first()
+        .and_then(serde_json::Value::as_u64)
+        .context("Invalid tensor start offset")?;
+    Ok((8 + header_len + start) as i64)
+}
+
+fn initial_tensor(
+    name: &str,
+    tensor_shape: &[usize],
+    rng: &mut ChaCha8Rng,
+    std_dev: f32,
+) -> Vec<f32> {
+    let count: usize = tensor_shape.iter().product();
+    if name.ends_with(".bias") || name.contains(".lora_B.") {
+        return vec![0.0f32; count];
+    }
+    if tensor_shape.len() == 1 {
+        return vec![1.0f32; count];
+    }
+    if name.contains(".lora_A.") {
+        let bound = 1.0f32 / (tensor_shape[1] as f32).sqrt();
+        let uniform = Uniform::new(-bound, bound);
+        return (0..count).map(|_| uniform.sample(rng)).collect();
+    }
+    (0..count)
+        .map(|_| {
+            let sample: f64 = StandardNormal.sample(rng);
+            (sample as f32) * std_dev
+        })
+        .collect()
+}
+
+fn compute_rope(length: usize, head_dim: usize, theta: f64) -> Vec<f32> {
+    let half_dim = head_dim / 2;
+    let mut rope = vec![0.0f32; length * head_dim];
+    for pos in 0..length {
+        let row = &mut rope[pos * head_dim..(pos + 1) * head_dim];
+        for pair in 0..half_dim {
+            let exponent = -((pair * 2) as f64) / (head_dim as f64);
+            let angle = (pos as f64) * theta.powf(exponent);
+            row[pair] = angle.cos() as f32;
+            row[pair + half_dim] = angle.sin() as f32;
+        }
+    }
+    rope
+}
+
+fn validate_all_finite(values: &[f32], label: &str) -> Result<()> {
+    if values.iter().any(|entry| !entry.is_finite()) {
+        bail!("Nonfinite tensor {label}");
+    }
+    Ok(())
+}
+
+impl Decoder {
+    pub fn new(
+        config: &ModelConfig,
+        batch: usize,
+        length: usize,
+        options: DecoderOptions<'_>,
+        existing_source: Option<&WeightSource>,
+    ) -> Result<Self> {
+        if options.nf4_cache.is_some() && (!options.nf4 || options.base.is_none()) {
+            bail!("The packed cache needs NF4 and a pretrained base");
+        }
+        let chosen_backend = backend_index(options.backend)?;
+        if matches!(options.backend, "cudnn" | "cutlass") && !(options.bf16 && options.flash) {
+            bail!("Vendor attention requires BF16 and FlashAttention");
+        }
+        let mode = if options.bf16 && options.flash {
+            chosen_backend as i32
+        } else {
+            0
+        };
+        let dims = shape(config, batch, length, options.rank)?;
+        let targets = match options.targets {
+            Some(list) => resolve_lora_targets_slice(list, options.rank)?,
+            None => crate::config::resolve_lora_targets(None, options.rank)?,
+        };
+        let alpha = resolve_lora_alpha(options.alpha, options.rank)?;
+        let target_mask = lora_target_mask(&targets);
+        let lora_scale = if options.rank > 0 {
+            (alpha / (options.rank as f64)) as f32
+        } else {
+            1.0
+        };
+        let workspace_mib = attention_budget(
+            options.workspace_mib,
+            &dims,
+            options.nf4,
+            options.checkpoint_blocks,
+        )?;
+        validate_storage(
+            options.activation_storage,
+            options.bf16,
+            options.flash,
+            options.rank,
+            options.checkpoint_blocks,
+            dims.layers,
+        )?;
+        let head_dim = dims.hidden / dims.heads;
+        if options.flash
+            && !(head_dim == 64 || (options.bf16 && head_dim == 128))
+        {
+            bail!("Flash attention requires head dimension 64 or BF16 with dimension 128");
+        }
+        if options.nf4
+            && !(options.bf16 && options.flash && options.rank > 0 && dims.hidden % 64 == 0)
+        {
+            bail!("NF4 requires BF16 flash LoRA and a hidden size divisible by 64");
+        }
+        if options.stream_embeddings && options.base.is_none() {
+            bail!("Streamed embeddings require BF16 pretrained shards");
+        }
+        let host_embeddings = options.host_embeddings || options.stream_embeddings;
+        if host_embeddings && (!options.nf4 || config.tie_word_embeddings) {
+            bail!("Host embeddings require NF4 and an untied head");
+        }
+        if options.host_layers != 0
+            && !((3..=dims.layers).contains(&options.host_layers)
+                && options.nf4
+                && options.checkpoint_blocks)
+        {
+            bail!("Use 3 to depth host layers with checkpointed NF4 and the standard gate");
+        }
+        if options.async_checkpoints
+            && !matches!(options.activation_storage, "host" | "bf16-host")
+        {
+            bail!("Async copies require host or bf16-host checkpoints");
+        }
+        let quant_mode: i32 = if options.stream_embeddings {
+            5
+        } else if host_embeddings {
+            2
+        } else {
+            i32::from(options.nf4)
+        };
+        let compact = options.bf16 && options.rank > 0;
+        let rows = dims.batch * dims.length;
+        let vocab = dims.vocab;
+        let head_rows = if compact { rows.min(256) } else { rows };
+        if head_rows * vocab >= (1usize << 31)
+            || (!options.flash && rows * dims.length * dims.heads >= (1usize << 31))
+        {
+            bail!("Dense tensor too large. Use BF16 LoRA with FlashAttention.");
+        }
+        let qkv_bias = config.model_type == "qwen2";
+        let qk_norm = config.model_type == "qwen3";
+        let spec_list = specs(
+            &dims,
+            config.tie_word_embeddings,
+            qkv_bias,
+            qk_norm,
+            &targets,
+        );
+        let mut spec_index = BTreeMap::new();
+        let mut trainable_names = Vec::new();
+        let mut trainable_count = 0usize;
+        let mut total_count = 0usize;
+        for (index, item) in spec_list.iter().enumerate() {
+            let count = item.numel();
+            if count >= (1usize << 31) {
+                bail!("Parameter tensor exceeds native limits");
+            }
+            total_count += count;
+            spec_index.insert(item.name.clone(), index);
+            if options.rank == 0 || item.name.contains(".lora_") {
+                trainable_names.push(item.name.clone());
+                trainable_count += count;
+            }
+        }
+        let frozen_count = total_count - trainable_count;
+        if trainable_count >= (1usize << 31) || options.step >= (1usize << 31) {
+            bail!("Parameter count or step exceeds native limits");
+        }
+        if !config.rope_theta.is_finite() || config.rope_theta <= 0.0 {
+            bail!("Invalid rope_theta");
+        }
+        let rope = compute_rope(dims.length, head_dim, config.rope_theta);
+        let storage_idx = storage_index(options.activation_storage)? as i32;
+        let mut layout = vec![
+            dims.batch as i32,
+            dims.length as i32,
+            dims.hidden as i32,
+            dims.heads as i32,
+            dims.kv_heads as i32,
+            dims.intermediate as i32,
+            dims.vocab as i32,
+            dims.rank as i32,
+            dims.layers as i32,
+            i32::from(options.bf16),
+            i32::from(options.flash),
+            i32::from(config.tie_word_embeddings),
+            i32::from(options.checkpoint_blocks),
+            if qk_norm { 2 } else { i32::from(qkv_bias) },
+            mode,
+            workspace_mib,
+            storage_idx,
+        ];
+
+        let library = NativeLib::load(options.lib_override)?;
+        if options.stream_embeddings && library.lm_embedding_source.is_none() {
+            bail!("Rebuild the native library for streamed embeddings");
+        }
+        if qk_norm && library.lm_supports_qk_norm.is_none() {
+            bail!("Rebuild swage native for Qwen3 query and key normalization");
+        }
+        let started_setup = Instant::now();
+        let vendor = library.has_vendor();
+        let cudnn_pair = if vendor && (mode == 1 || mode == 3) {
+            library.cudnn()
+        } else {
+            None
+        };
+        let cache_dir = if options.bf16 && options.rank > 0 {
+            options.kernel_cache
+        } else {
+            None
+        };
+        let identity = if cache_dir.is_some() {
+            library.identity()?
+        } else {
+            [0i32; 9]
+        };
+        let mut cache_key = layout.clone();
+        cache_key.push(quant_mode);
+        cache_key.push(options.host_layers as i32);
+        cache_key.push(i32::from(options.async_checkpoints));
+        if options.rank > 0 && target_mask != 5 {
+            cache_key.push(target_mask);
+        }
+        let runtime_key = [
+            usize::from(vendor),
+            cudnn_pair.map(|(_, version)| version).unwrap_or(0),
+        ];
+        let kernel_cache = KernelCache::open(
+            cache_dir,
+            identity,
+            &cache_key,
+            options.graph,
+            runtime_key,
+            &library.path,
+        );
+        layout.push(kernel_cache.attention);
+        layout.push(quant_mode);
+
+        let cudnn_handle = cudnn_pair
+            .map(|(handle, _)| handle)
+            .unwrap_or(std::ptr::null_mut());
+        let custom_lora = options.rank > 0 && (target_mask != 5 || lora_scale != 1.0);
+        let mut raw_handle: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            let status = if let Some(create_v9) = library.lm_create_v9 {
+                create_v9(
+                    &mut raw_handle,
+                    layout.as_ptr(),
+                    frozen_count,
+                    trainable_count as i32,
+                    rope.as_ptr(),
+                    config.rms_norm_eps,
+                    options.lr,
+                    options.wd,
+                    i32::from(options.graph),
+                    options.step as i32,
+                    cudnn_handle,
+                    options.host_layers as i32,
+                    i32::from(options.async_checkpoints),
+                    target_mask,
+                    lora_scale,
+                )
+            } else if custom_lora {
+                bail!("Rebuild the native library for custom LoRA targets or alpha");
+            } else if options.host_layers > 0 || options.async_checkpoints {
+                let Some(create_v8) = library.lm_create_v8 else {
+                    bail!("Rebuild the native library for asynchronous transfers");
+                };
+                create_v8(
+                    &mut raw_handle,
+                    layout.as_ptr(),
+                    frozen_count,
+                    trainable_count as i32,
+                    rope.as_ptr(),
+                    config.rms_norm_eps,
+                    options.lr,
+                    options.wd,
+                    i32::from(options.graph),
+                    options.step as i32,
+                    cudnn_handle,
+                    options.host_layers as i32,
+                    i32::from(options.async_checkpoints),
+                )
+            } else {
+                (library.lm_create_v7)(
+                    &mut raw_handle,
+                    layout.as_ptr(),
+                    frozen_count,
+                    trainable_count as i32,
+                    rope.as_ptr(),
+                    config.rms_norm_eps,
+                    options.lr,
+                    options.wd,
+                    i32::from(options.graph),
+                    options.step as i32,
+                    cudnn_handle,
+                )
+            };
+            check_status(status)?;
+        }
+
+        let mut decoder = Self {
+            library,
+            handle: raw_handle,
+            dims,
+            targets,
+            alpha,
+            nf4: options.nf4,
+            compact,
+            stream_embeddings: options.stream_embeddings,
+            rows,
+            vocab,
+            specs: spec_list,
+            spec_index,
+            trainable_names,
+            trainable_count,
+            step: options.step,
+            lr: options.lr,
+            last_grad_norm: None,
+            nf4_count: 0,
+            setup_s: started_setup.elapsed().as_secs_f64(),
+            load_s: 0.0,
+            cache_read_s: 0.0,
+            cache_write_s: 0.0,
+            base_transfer_s: 0.0,
+            pack_transfer_s: 0.0,
+            projection_hits: 0,
+            buffer_bytes: BTreeMap::new(),
+            attention: None,
+            winner: -1,
+            kernel_cache,
+            nf4_cache_status: "disabled".into(),
+            loss_scratch: vec![0.0f32; rows],
+        };
+
+        if options.bf16 && options.flash {
+            decoder.attention = Some(decoder.query_attention(workspace_mib)?);
+        }
+        decoder.nf4_count = unsafe { (decoder.library.lm_nf4_count)(decoder.handle) };
+        let mut sizes = [0usize; BUFFER_FIELDS.len()];
+        unsafe {
+            (decoder.library.lm_memory)(decoder.handle, sizes.as_mut_ptr());
+        }
+        for (field, size) in BUFFER_FIELDS.iter().zip(sizes.iter()) {
+            decoder.buffer_bytes.insert((*field).to_string(), *size);
+        }
+        let mut cache_codes_bytes = decoder.buffer_bytes["nf4_codes"];
+        let cache_absmax_bytes = decoder.buffer_bytes["nf4_absmax"];
+        if options.host_layers > 0 {
+            let layer_bytes = cache_absmax_bytes * 16 / dims.layers;
+            decoder
+                .buffer_bytes
+                .insert("pinned_codes".into(), options.host_layers * layer_bytes);
+            cache_codes_bytes = layer_bytes * dims.layers;
+        }
+        if host_embeddings {
+            let mut window = rows;
+            if let Some(window_fn) = decoder.library.lm_embedding_window_rows {
+                window = window.min(unsafe { window_fn() } as usize);
+                decoder
+                    .buffer_bytes
+                    .insert("pinned_embedding_rows".into(), window * dims.hidden * 2);
+            }
+            let resident = if options.stream_embeddings { 0 } else { vocab };
+            decoder
+                .buffer_bytes
+                .insert("embedding_host".into(), (resident + window) * dims.hidden * 2);
+        }
+
+        let load_started = Instant::now();
+        let owned_source;
+        let active_source = if let Some(base_dir) = options.base {
+            if options.nf4_cache.is_some() {
+                if let Some(existing) = existing_source {
+                    existing.verify(base_dir)?;
+                    Some(existing)
+                } else {
+                    owned_source = WeightSource::open(base_dir)?;
+                    Some(&owned_source)
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut packed_cache = match (options.nf4_cache, active_source) {
+            (Some(dir), Some(source)) => {
+                if decoder.library.lm_packed_v2.is_none() {
+                    bail!("Rebuild native library to use --nf4-cache");
+                }
+                Some(PackedCache::new(
+                    dir,
+                    source,
+                    cache_codes_bytes,
+                    cache_absmax_bytes,
+                )?)
+            }
+            _ => None,
+        };
+
+        decoder.initialize(
+            config,
+            options.base,
+            options.seed,
+            options.adapter,
+            packed_cache.as_mut(),
+            active_source,
+        )?;
+        if let Some(source) = active_source {
+            if let Some(base_dir) = options.base {
+                source.verify(base_dir)?;
+            }
+        }
+        if let Some(cache) = packed_cache {
+            decoder.nf4_cache_status = cache.status;
+        }
+        decoder.load_s = load_started.elapsed().as_secs_f64();
+
+        if mode == 3 {
+            if let Some(ref report) = decoder.attention {
+                let cudnn_skipped = report
+                    .candidates
+                    .get("cudnn")
+                    .and_then(|cand| cand.skipped.as_deref());
+                if cudnn_skipped != Some("insufficient probe memory") {
+                    let selected_idx = backend_index(&report.selected)? as i32;
+                    decoder.winner = selected_idx;
+                    let projections = decoder.kernel_cache.projections.clone();
+                    decoder.kernel_cache.save(selected_idx, &projections);
+                }
+            }
+        }
+        let _ = has_mlp_lora(&decoder.targets);
+        Ok(decoder)
+    }
+
+    fn query_attention(&self, workspace_mib: i32) -> Result<AttentionReport> {
+        let mut candidates = BTreeMap::new();
+        let mut chosen = 0i32;
+        for (index, name) in BACKENDS[..3].iter().enumerate() {
+            let mut ms = 0.0f32;
+            let mut rel = 0.0f32;
+            let mut size = 0usize;
+            let mut version = 0usize;
+            let reason_ptr = unsafe {
+                (self.library.lm_sdpa)(
+                    self.handle,
+                    index as i32,
+                    &mut chosen,
+                    &mut ms,
+                    &mut rel,
+                    &mut size,
+                    &mut version,
+                )
+            };
+            let skipped = unsafe { cstr_non_empty(reason_ptr) };
+            let relative_l2 = if skipped.is_none() { Some(rel) } else { None };
+            candidates.insert(
+                (*name).to_string(),
+                AttentionCandidate {
+                    ms: if ms != 0.0 { Some(ms) } else { None },
+                    workspace_bytes: size,
+                    version: if version != 0 { Some(version) } else { None },
+                    relative_l2,
+                    skipped,
+                },
+            );
+        }
+        Ok(AttentionReport {
+            selected: BACKENDS[chosen as usize].to_string(),
+            candidates,
+            workspace_mib,
+        })
+    }
+
+    pub fn profile(&self) -> ProfileReport {
+        let mut seconds = [0.0f64; 2];
+        let reused = unsafe { (self.library.lm_profile)(self.handle, seconds.as_mut_ptr()) };
+        ProfileReport {
+            selection_s: seconds[0],
+            capture_s: seconds[1],
+            cache: self.kernel_cache.status.clone(),
+            attention_reused: reused != 0,
+            projections_reused: self.projection_hits,
+            weights_s: self.load_s,
+            nf4_cache: self.nf4_cache_status.clone(),
+            cache_read_s: self.cache_read_s,
+            cache_write_s: self.cache_write_s,
+            base_transfer_s: self.base_transfer_s,
+            nf4_transfer_and_pack_s: self.pack_transfer_s,
+        }
+    }
+
+    fn packed_transfer(&self, data: &mut [u8], read_from_gpu: bool) -> Result<()> {
+        let func = self
+            .library
+            .lm_packed_v2
+            .context("Native library missing lm_packed_v2")?;
+        unsafe {
+            check_status(func(
+                self.handle,
+                data.as_mut_ptr() as *mut c_void,
+                data.len(),
+                i32::from(read_from_gpu),
+            ))
+        }
+    }
+
+    fn transfer_raw_bf16(&self, index: i32, bytes: &[u8]) -> Result<()> {
+        let count = bytes.len() / 2;
+        unsafe {
+            check_status((self.library.lm_tensor_v2)(
+                self.handle,
+                index,
+                bytes.as_ptr() as *mut c_void,
+                count as i32,
+                0,
+                2,
+            ))
+        }
+    }
+
+    fn initialize(
+        &mut self,
+        config: &ModelConfig,
+        base: Option<&Path>,
+        seed: u64,
+        adapter: Option<&Path>,
+        mut packed_cache: Option<&mut PackedCache>,
+        source: Option<&WeightSource>,
+    ) -> Result<()> {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        if let Some(base_dir) = base {
+            let disk_config = read_config_value(base_dir)?;
+            if disk_config != config.raw {
+                bail!("Base configuration mismatch");
+            }
+            let (paths, mapping) = weight_files(base_dir)?;
+            let mut expected: BTreeSet<String> = self
+                .specs
+                .iter()
+                .filter(|item| !item.name.contains(".lora_"))
+                .map(|item| item.name.clone())
+                .collect();
+            let head_name = "lm_head.weight";
+            let embed_name = "model.embed_tokens.weight";
+            if config.tie_word_embeddings {
+                let has_duplicate = if let Some(ref map) = mapping {
+                    map.contains_key(head_name)
+                } else {
+                    let file = File::open(&paths[0])?;
+                    let mmap = unsafe { Mmap::map(&file)? };
+                    let tensors = SafeTensors::deserialize(&mmap)?;
+                    tensors.names().iter().any(|name| *name == head_name)
+                };
+                if has_duplicate {
+                    expected.insert(head_name.to_string());
+                }
+            }
+            if let Some(ref map) = mapping {
+                let map_keys: BTreeSet<String> = map.keys().cloned().collect();
+                if map_keys != expected {
+                    bail!("Unexpected base weights or missing tensors in index");
+                }
+            }
+
+            let mut cache_hit = false;
+            if let Some(ref mut cache) = packed_cache {
+                let started = Instant::now();
+                cache_hit = cache.restore(|data, read| self.packed_transfer(data, read));
+                self.cache_read_s = started.elapsed().as_secs_f64();
+            }
+
+            let mut tied_head_bytes: Option<(Dtype, Vec<usize>, Vec<u8>)> = None;
+            let mut tied_embed_bytes: Option<(Dtype, Vec<usize>, Vec<u8>)> = None;
+            let need_tied_check = !self.spec_index.contains_key(head_name) && expected.contains(head_name);
+
+            for path in &paths {
+                let expected_for_shard: BTreeSet<String> = match mapping {
+                    None => expected.clone(),
+                    Some(ref map) => {
+                        let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+                        expected
+                            .iter()
+                            .filter(|key| map.get(*key).map(String::as_str) == Some(file_name))
+                            .cloned()
+                            .collect()
+                    }
+                };
+                let file = File::open(path)?;
+                let mmap = unsafe { Mmap::map(&file)? };
+                let tensors = SafeTensors::deserialize(&mmap)?;
+                let present: BTreeSet<String> =
+                    tensors.names().into_iter().map(String::from).collect();
+                if present != expected_for_shard {
+                    bail!("Unexpected base weights or missing tensors");
+                }
+                for key in &present {
+                    let is_projection = self.nf4 && key.ends_with("_proj.weight");
+                    if cache_hit && is_projection {
+                        continue;
+                    }
+                    let view = tensors.tensor(key)?;
+                    if need_tied_check && (key == head_name || key == embed_name) {
+                        let entry = (view.dtype(), view.shape().to_vec(), view.data().to_vec());
+                        if key == head_name {
+                            tied_head_bytes = Some(entry);
+                            continue;
+                        }
+                        tied_embed_bytes = Some(entry);
+                    }
+                    let Some(&index) = self.spec_index.get(key) else {
+                        continue;
+                    };
+                    let spec = &self.specs[index];
+                    if view.shape() != spec.shape.as_slice() {
+                        bail!("Unexpected shape for {key}");
+                    }
+                    if key == embed_name && self.stream_embeddings {
+                        if view.dtype() != Dtype::BF16 {
+                            bail!("Streamed embeddings need an all-BF16 safetensors shard");
+                        }
+                        let offset = safetensors_data_offset(path, key)?;
+                        let canonical = fs::canonicalize(path)?;
+                        let path_cstr = CString::new(canonical.to_string_lossy().as_bytes())?;
+                        let embed_fn = self
+                            .library
+                            .lm_embedding_source
+                            .context("Rebuild native library for streamed embeddings")?;
+                        unsafe {
+                            check_status(embed_fn(self.handle, path_cstr.as_ptr(), offset))?;
+                        }
+                    }
+                    let is_compact_2d =
+                        self.compact && spec.shape.len() == 2 && !self.trainable_names.contains(key);
+                    let started = Instant::now();
+                    if is_compact_2d && view.dtype() == Dtype::BF16 {
+                        if self.nf4
+                            && !config.tie_word_embeddings
+                            && (key == head_name || key == embed_name)
+                        {
+                            if let Some(slice_fn) = self.library.lm_table_slice {
+                                let raw = view.data();
+                                let total_elems = raw.len() / 2;
+                                let mut start = 0usize;
+                                while start < total_elems {
+                                    let chunk_elems = (total_elems - start).min(STREAM_WINDOW_ELEMENTS);
+                                    let byte_slice = &raw[start * 2..(start + chunk_elems) * 2];
+                                    unsafe {
+                                        check_status(slice_fn(
+                                            self.handle,
+                                            index as i32,
+                                            byte_slice.as_ptr() as *const c_void,
+                                            start as i32,
+                                            chunk_elems as i32,
+                                        ))?;
+                                    }
+                                    start += chunk_elems;
+                                }
+                                self.base_transfer_s += started.elapsed().as_secs_f64();
+                                continue;
+                            }
+                        }
+                        self.transfer_raw_bf16(index as i32, view.data())?;
+                    } else if is_compact_2d {
+                        let f32_values = tensor_to_f32_vec(&view)?;
+                        let mut raw_bf16 = Vec::with_capacity(f32_values.len() * 2);
+                        for value in f32_values {
+                            raw_bf16.extend_from_slice(&bf16::from_f32(value).to_le_bytes());
+                        }
+                        self.transfer_raw_bf16(index as i32, &raw_bf16)?;
+                    } else {
+                        let values = tensor_to_f32_vec(&view)?;
+                        self.write_f32(key, &values)?;
+                    }
+                    let elapsed = started.elapsed().as_secs_f64();
+                    self.base_transfer_s += elapsed;
+                    if is_projection {
+                        self.pack_transfer_s += elapsed;
+                    }
+                }
+            }
+            if let (Some(left), Some(right)) = (tied_head_bytes, tied_embed_bytes) {
+                if left != right {
+                    bail!("Tied output head differs from input embeddings");
+                }
+            }
+            if self.compact {
+                unsafe {
+                    check_status((self.library.lm_check_base)(self.handle))?;
+                }
+            }
+            if let (Some(cache), Some(src)) = (packed_cache.as_deref_mut(), source) {
+                if !cache_hit {
+                    let started = Instant::now();
+                    cache.save(src, |data, read| self.packed_transfer(data, read));
+                    self.cache_write_s = started.elapsed().as_secs_f64();
+                }
+            }
+        }
+
+        let spec_clones: Vec<(String, Vec<usize>)> = self
+            .specs
+            .iter()
+            .map(|item| (item.name.clone(), item.shape.clone()))
+            .collect();
+        for (name, tensor_shape) in spec_clones {
+            if base.is_none() || name.contains(".lora_") {
+                let values = initial_tensor(&name, &tensor_shape, &mut rng, config.initializer_range);
+                let is_compact_2d = self.compact
+                    && tensor_shape.len() == 2
+                    && !self.trainable_names.contains(&name);
+                if is_compact_2d {
+                    let index = self.spec_index[&name] as i32;
+                    let mut raw_bf16 = Vec::with_capacity(values.len() * 2);
+                    for value in values {
+                        raw_bf16.extend_from_slice(&bf16::from_f32(value).to_le_bytes());
+                    }
+                    self.transfer_raw_bf16(index, &raw_bf16)?;
+                } else {
+                    self.write_f32(&name, &values)?;
+                }
+            }
+        }
+
+        if let Some(adapter_path) = adapter {
+            if self.dims.rank == 0 || base.is_none() {
+                bail!("Adapters require a base and a positive rank");
+            }
+            let file = File::open(adapter_path)?;
+            let mmap = unsafe { Mmap::map(&file)? };
+            let tensors = SafeTensors::deserialize(&mmap)?;
+            let expected: BTreeSet<String> = self
+                .trainable_names
+                .iter()
+                .map(|name| format!("base_model.model.{name}"))
+                .collect();
+            let actual: BTreeSet<String> = tensors.names().into_iter().map(String::from).collect();
+            if actual != expected {
+                bail!("Unexpected adapter targets");
+            }
+            let names = self.trainable_names.clone();
+            for name in names {
+                let key = format!("base_model.model.{name}");
+                let view = tensors.tensor(&key)?;
+                let values = tensor_to_f32_vec(&view)?;
+                self.write_f32(&name, &values)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn write_f32(&self, name: &str, values: &[f32]) -> Result<()> {
+        let index = *self
+            .spec_index
+            .get(name)
+            .with_context(|| format!("Unknown parameter {name}"))?;
+        let expected_len = self.specs[index].numel();
+        if values.len() != expected_len {
+            bail!("Invalid tensor length for {name}");
+        }
+        validate_all_finite(values, name)?;
+        unsafe {
+            check_status((self.library.lm_tensor_v2)(
+                self.handle,
+                index as i32,
+                values.as_ptr() as *mut c_void,
+                values.len() as i32,
+                0,
+                4,
+            ))
+        }
+    }
+
+    pub fn write_moment(&self, slot: i32, values: &[f32]) -> Result<()> {
+        if (slot != -1 && slot != -2) || values.len() != self.trainable_count {
+            bail!("Invalid optimizer moment buffer");
+        }
+        validate_all_finite(values, "moment")?;
+        if slot == -2 && values.iter().any(|entry| *entry < 0.0) {
+            bail!("Negative second moment");
+        }
+        unsafe {
+            check_status((self.library.lm_tensor_v2)(
+                self.handle,
+                slot,
+                values.as_ptr() as *mut c_void,
+                values.len() as i32,
+                0,
+                4,
+            ))
+        }
+    }
+
+    pub fn read_f32(&self, name: &str) -> Result<Vec<f32>> {
+        let index = *self
+            .spec_index
+            .get(name)
+            .with_context(|| format!("Unknown parameter {name}"))?;
+        let expected_len = self.specs[index].numel();
+        let mut buffer = vec![0.0f32; expected_len];
+        unsafe {
+            check_status((self.library.lm_tensor_v2)(
+                self.handle,
+                index as i32,
+                buffer.as_mut_ptr() as *mut c_void,
+                expected_len as i32,
+                1,
+                4,
+            ))?;
+        }
+        validate_all_finite(&buffer, name)?;
+        Ok(buffer)
+    }
+
+    pub fn read_moment(&self, slot: i32) -> Result<Vec<f32>> {
+        if slot != -1 && slot != -2 {
+            bail!("Invalid optimizer moment slot");
+        }
+        let mut buffer = vec![0.0f32; self.trainable_count];
+        unsafe {
+            check_status((self.library.lm_tensor_v2)(
+                self.handle,
+                slot,
+                buffer.as_mut_ptr() as *mut c_void,
+                self.trainable_count as i32,
+                1,
+                4,
+            ))?;
+        }
+        validate_all_finite(&buffer, "moment")?;
+        Ok(buffer)
+    }
+
+    pub fn tune(&mut self) -> Result<i32> {
+        let mut rows = vec![0i32; 16 * 4];
+        for (index, row) in self.kernel_cache.projections.iter().take(16).enumerate() {
+            rows[index * 4..(index + 1) * 4].copy_from_slice(row);
+        }
+        let mut count = self.kernel_cache.projections.len().min(16) as i32;
+        let mut selected = 0i32;
+        let mut hits = 0i32;
+        unsafe {
+            check_status((self.library.lm_tune_v2)(
+                self.handle,
+                rows.as_mut_ptr(),
+                16,
+                &mut count,
+                &mut selected,
+                &mut hits,
+            ))?;
+        }
+        self.projection_hits = hits;
+        let saved_rows: Vec<[i32; 4]> = (0..count as usize)
+            .map(|index| [rows[index * 4], rows[index * 4 + 1], rows[index * 4 + 2], rows[index * 4 + 3]])
+            .collect();
+        self.kernel_cache.save(self.winner, &saved_rows);
+        Ok(selected)
+    }
+
+    fn pack_batch(&self, tokens: &[i32], targets: &[i32]) -> Result<(Vec<i32>, usize)> {
+        if tokens.len() != self.rows || targets.len() != self.rows {
+            bail!("Invalid batch shape");
+        }
+        let vocab_i32 = self.vocab as i32;
+        if tokens.iter().any(|token| *token < 0 || *token >= vocab_i32) {
+            bail!("Token ID out of vocabulary range");
+        }
+        let mut count = 0usize;
+        for target in targets {
+            if *target != -100 {
+                if *target < 0 || *target >= vocab_i32 {
+                    bail!("Target token ID out of vocabulary range");
+                }
+                count += 1;
+            }
+        }
+        if count == 0 {
+            bail!("Batch has no supervised tokens");
+        }
+        let mut packed = Vec::with_capacity(2 * self.rows + 1);
+        packed.extend_from_slice(tokens);
+        packed.extend_from_slice(targets);
+        packed.push(count as i32);
+        Ok((packed, count))
+    }
+
+    pub fn run(&mut self, tokens: &[i32], targets: &[i32], train: bool) -> Result<f64> {
+        let (packed, count) = self.pack_batch(tokens, targets)?;
+        unsafe {
+            check_status((self.library.lm_batch)(
+                self.handle,
+                packed.as_ptr(),
+                i32::from(train),
+                self.loss_scratch.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ))?;
+        }
+        if train {
+            self.step += 1;
+        }
+        let total_loss: f64 = self.loss_scratch.iter().map(|entry| f64::from(*entry)).sum();
+        let mean_loss = total_loss / (count as f64);
+        if !mean_loss.is_finite() {
+            bail!("Nonfinite loss. Restore a checkpoint.");
+        }
+        Ok(mean_loss)
+    }
+
+    pub fn update(
+        &mut self,
+        batches: &[(Vec<i32>, Vec<i32>)],
+        lr: Option<f32>,
+        max_grad_norm: f32,
+    ) -> Result<f64> {
+        let rate = lr.unwrap_or(self.lr);
+        if !(rate > 0.0 && rate.is_finite() && max_grad_norm >= 0.0 && max_grad_norm.is_finite()) {
+            bail!("Use a positive learning rate and a nonnegative clipping limit");
+        }
+        let group_fn = self
+            .library
+            .lm_group_v1
+            .context("Rebuild native library to use grouped updates")?;
+        let stride = 2 * self.rows + 1;
+        let mut packed = Vec::with_capacity(batches.len() * stride);
+        let mut total_supervised = 0usize;
+        for (tokens, targets) in batches {
+            let (row, count) = self.pack_batch(tokens, targets)?;
+            total_supervised += count;
+            packed.extend_from_slice(&row);
+        }
+        if total_supervised == 0 || total_supervised >= (1usize << 31) {
+            bail!("Supply between 1 and 2147483647 supervised tokens");
+        }
+        for group_index in 0..batches.len() {
+            packed[(group_index + 1) * stride - 1] = total_supervised as i32;
+        }
+        let mut losses = vec![0.0f32; batches.len() * self.rows];
+        let mut grad_norm = 0.0f32;
+        unsafe {
+            check_status(group_fn(
+                self.handle,
+                packed.as_ptr(),
+                batches.len() as i32,
+                rate,
+                max_grad_norm,
+                losses.as_mut_ptr(),
+                &mut grad_norm,
+            ))?;
+        }
+        self.last_grad_norm = if max_grad_norm > 0.0 {
+            Some(grad_norm)
+        } else {
+            None
+        };
+        self.step += 1;
+        let total_loss: f64 = losses.iter().map(|entry| f64::from(*entry)).sum();
+        Ok(total_loss / (total_supervised as f64))
+    }
+
+    pub fn logits_at(&self, tokens: &[i32], position: usize) -> Result<Vec<f32>> {
+        let logits_fn = self
+            .library
+            .lm_logits_at
+            .context("Rebuild the native library for single-position logits")?;
+        if tokens.len() != self.rows {
+            bail!("Invalid batch shape");
+        }
+        let vocab_i32 = self.vocab as i32;
+        if tokens.iter().any(|token| *token < 0 || *token >= vocab_i32) {
+            bail!("Token ID out of vocabulary range");
+        }
+        if position >= self.rows {
+            bail!("Position out of range");
+        }
+        let mut output = vec![0.0f32; self.vocab];
+        unsafe {
+            check_status(logits_fn(
+                self.handle,
+                tokens.as_ptr(),
+                position as i32,
+                output.as_mut_ptr(),
+            ))?;
+        }
+        validate_all_finite(&output, "logits")?;
+        Ok(output)
+    }
+
+    pub fn export(&self, output: &Path, config: &ModelConfig, base_id: &str) -> Result<()> {
+        fs::create_dir_all(output)?;
+        let (prefix, weights_stem, config_stem, metadata_json) = if self.dims.rank > 0 {
+            let alpha_json = if self.alpha.fract() == 0.0 {
+                serde_json::json!(self.alpha as i64)
+            } else {
+                serde_json::json!(self.alpha)
+            };
+            let meta = serde_json::json!({
+                "peft_type": "LORA",
+                "task_type": "CAUSAL_LM",
+                "base_model_name_or_path": base_id,
+                "r": self.dims.rank,
+                "lora_alpha": alpha_json,
+                "lora_dropout": 0.0,
+                "bias": "none",
+                "target_modules": self.targets,
+                "inference_mode": true,
+            });
+            ("base_model.model.", "adapter_model", "adapter_config", meta)
+        } else {
+            let mut meta = config.raw.clone();
+            if let Some(object) = meta.as_object_mut() {
+                object.insert("torch_dtype".into(), serde_json::json!("float32"));
+            }
+            ("", "model", "config", meta)
+        };
+
+        let mut owned: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+        for name in &self.trainable_names {
+            let index = self.spec_index[name];
+            let values = self.read_f32(name)?;
+            let mut raw = Vec::with_capacity(values.len() * 4);
+            for value in values {
+                raw.extend_from_slice(&value.to_le_bytes());
+            }
+            owned.push((
+                format!("{prefix}{name}"),
+                self.specs[index].shape.clone(),
+                raw,
+            ));
+        }
+        let tensor_map: Vec<(String, TensorView<'_>)> = owned
+            .iter()
+            .map(|(name, tensor_shape, raw)| {
+                let view = TensorView::new(Dtype::F32, tensor_shape.clone(), raw.as_slice())
+                    .expect("valid f32 tensor view");
+                (name.clone(), view)
+            })
+            .collect();
+        let mut format_meta = std::collections::HashMap::new();
+        format_meta.insert("format".to_string(), "pt".to_string());
+        let weights_bytes = safetensors::tensor::serialize(
+            tensor_map
+                .iter()
+                .map(|(name, view)| (name.as_str(), view.clone())),
+            &Some(format_meta),
+        )?;
+        let temp_weights = output.join(format!("{weights_stem}.tmp"));
+        let final_weights = output.join(format!("{weights_stem}.safetensors"));
+        fs::write(&temp_weights, weights_bytes)?;
+        fs::rename(&temp_weights, &final_weights)?;
+
+        let temp_config = output.join(format!("{config_stem}.tmp"));
+        let final_config = output.join(format!("{config_stem}.json"));
+        fs::write(&temp_config, serde_json::to_string_pretty(&metadata_json)?)?;
+        fs::rename(&temp_config, &final_config)?;
+        Ok(())
+    }
+}
+
+pub fn save_checkpoint(
+    path: &Path,
+    decoder: &Decoder,
+    signature: &str,
+    history: &[serde_json::Value],
+    progress: Option<&serde_json::Value>,
+) -> Result<()> {
+    let mut owned: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+    for name in &decoder.trainable_names {
+        let index = decoder.spec_index[name];
+        let values = decoder.read_f32(name)?;
+        let mut raw = Vec::with_capacity(values.len() * 4);
+        for value in values {
+            raw.extend_from_slice(&value.to_le_bytes());
+        }
+        owned.push((name.clone(), decoder.specs[index].shape.clone(), raw));
+    }
+    for (label, slot) in [("adam.m", -1), ("adam.v", -2)] {
+        let values = decoder.read_moment(slot)?;
+        let mut raw = Vec::with_capacity(values.len() * 4);
+        for value in values {
+            raw.extend_from_slice(&value.to_le_bytes());
+        }
+        owned.push((label.to_string(), vec![decoder.trainable_count], raw));
+    }
+    let views: Vec<(String, TensorView<'_>)> = owned
+        .iter()
+        .map(|(name, tensor_shape, raw)| {
+            let view = TensorView::new(Dtype::F32, tensor_shape.clone(), raw.as_slice())
+                .expect("valid checkpoint tensor");
+            (name.clone(), view)
+        })
+        .collect();
+    let mut metadata = std::collections::HashMap::new();
+    metadata.insert("signature".to_string(), signature.to_string());
+    metadata.insert("step".to_string(), decoder.step.to_string());
+    metadata.insert("history".to_string(), serde_json::to_string(history)?);
+    if let Some(prog) = progress {
+        metadata.insert("progress".to_string(), serde_json::to_string(prog)?);
+    }
+    let serialized = safetensors::tensor::serialize(
+        views
+            .iter()
+            .map(|(name, view)| (name.as_str(), view.clone())),
+        &Some(metadata),
+    )?;
+    let temp_path = path.with_extension("tmp");
+    fs::write(&temp_path, serialized)?;
+    fs::rename(&temp_path, path)?;
+    Ok(())
+}
+
+pub fn restore_checkpoint(path: &Path, decoder: &Decoder) -> Result<()> {
+    let file = File::open(path)?;
+    let mmap = unsafe { Mmap::map(&file)? };
+    let tensors = SafeTensors::deserialize(&mmap)?;
+    for name in &decoder.trainable_names {
+        let view = tensors.tensor(name)?;
+        let values = tensor_to_f32_vec(&view)?;
+        decoder.write_f32(name, &values)?;
+    }
+    let m_values = tensor_to_f32_vec(&tensors.tensor("adam.m")?)?;
+    decoder.write_moment(-1, &m_values)?;
+    let v_values = tensor_to_f32_vec(&tensors.tensor("adam.v")?)?;
+    decoder.write_moment(-2, &v_values)?;
+    Ok(())
+}
+
+pub fn read_safetensors_metadata(path: &Path) -> Result<BTreeMap<String, String>> {
+    let header_len = safetensors_header_len(path)?;
+    let mut file = File::open(path)?;
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(8))?;
+    let mut header_bytes = vec![0u8; header_len as usize];
+    file.read_exact(&mut header_bytes)?;
+    let header_json: serde_json::Value = serde_json::from_slice(&header_bytes)?;
+    let mut output = BTreeMap::new();
+    if let Some(meta) = header_json.get("__metadata__").and_then(serde_json::Value::as_object) {
+        for (key, value) in meta {
+            if let Some(text) = value.as_str() {
+                output.insert(key.clone(), text.to_string());
+            }
+        }
+    }
+    Ok(output)
+}

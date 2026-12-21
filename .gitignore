@@ -9,3 +9,4 @@ data/
 *.safetensors
 *.gguf
 *.nf4
+rust/target/

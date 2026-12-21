@@ -1,0 +1,565 @@
+//! Dynamic C ABI loader for `swage_native.dll` / `libswage_native.so`.
+
+use std::env;
+use std::ffi::{c_char, c_void, CStr};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+use anyhow::{bail, Context, Result};
+use libloading::{Library, Symbol};
+
+#[cfg(windows)]
+mod win32 {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    pub const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+    pub const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
+
+    #[repr(C)]
+    pub struct MemoryStatusEx {
+        pub length: u32,
+        pub memory_load: u32,
+        pub total_phys: u64,
+        pub avail_phys: u64,
+        pub total_page_file: u64,
+        pub avail_page_file: u64,
+        pub total_virtual: u64,
+        pub avail_virtual: u64,
+        pub avail_extended_virtual: u64,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn SetDefaultDllDirectories(directory_flags: u32) -> i32;
+        pub fn AddDllDirectory(new_directory: *const u16) -> *mut c_void;
+        pub fn GetModuleHandleW(module_name: *const u16) -> *mut c_void;
+        pub fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+    }
+
+    pub fn wide_path(path: &Path) -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    pub fn wide_str(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+}
+
+#[cfg(windows)]
+pub fn system_memory_bytes() -> Option<(u64, u64)> {
+    let mut status = win32::MemoryStatusEx {
+        length: std::mem::size_of::<win32::MemoryStatusEx>() as u32,
+        memory_load: 0,
+        total_phys: 0,
+        avail_phys: 0,
+        total_page_file: 0,
+        avail_page_file: 0,
+        total_virtual: 0,
+        avail_virtual: 0,
+        avail_extended_virtual: 0,
+    };
+    let ok = unsafe { win32::GlobalMemoryStatusEx(&mut status) };
+    if ok == 0 {
+        return None;
+    }
+    Some((status.avail_phys, status.total_phys))
+}
+
+#[cfg(not(windows))]
+pub fn system_memory_bytes() -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let mut avail: Option<u64> = None;
+    let mut total: Option<u64> = None;
+    for line in text.lines() {
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let Some(first) = rest.split_whitespace().next() else {
+            continue;
+        };
+        let Ok(kib) = first.parse::<u64>() else {
+            continue;
+        };
+        match key {
+            "MemAvailable" => avail = Some(kib.saturating_mul(1024)),
+            "MemTotal" => total = Some(kib.saturating_mul(1024)),
+            _ => {}
+        }
+    }
+    Some((avail?, total?))
+}
+
+#[cfg(windows)]
+const LIB_FILENAME: &str = "swage_native.dll";
+#[cfg(not(windows))]
+const LIB_FILENAME: &str = "libswage_native.so";
+
+pub type FnLmIdentity = unsafe extern "C" fn(*mut i32) -> *const c_char;
+pub type FnLmHasVendor = unsafe extern "C" fn() -> i32;
+pub type FnLmSupportsQkNorm = unsafe extern "C" fn() -> i32;
+pub type FnLmGpuMemory = unsafe extern "C" fn(*mut usize, *mut usize) -> *const c_char;
+pub type FnLmEmbeddingWindowRows = unsafe extern "C" fn() -> i32;
+pub type FnLmCreateV9 = unsafe extern "C" fn(
+    *mut *mut c_void,
+    *const i32,
+    usize,
+    i32,
+    *const f32,
+    f32,
+    f32,
+    f32,
+    i32,
+    i32,
+    *mut c_void,
+    i32,
+    i32,
+    i32,
+    f32,
+) -> *const c_char;
+pub type FnLmCreateV8 = unsafe extern "C" fn(
+    *mut *mut c_void,
+    *const i32,
+    usize,
+    i32,
+    *const f32,
+    f32,
+    f32,
+    f32,
+    i32,
+    i32,
+    *mut c_void,
+    i32,
+    i32,
+) -> *const c_char;
+pub type FnLmCreateV7 = unsafe extern "C" fn(
+    *mut *mut c_void,
+    *const i32,
+    usize,
+    i32,
+    *const f32,
+    f32,
+    f32,
+    f32,
+    i32,
+    i32,
+    *mut c_void,
+) -> *const c_char;
+pub type FnLmEmbeddingSource =
+    unsafe extern "C" fn(*mut c_void, *const c_char, i64) -> *const c_char;
+pub type FnLmTableSlice =
+    unsafe extern "C" fn(*mut c_void, i32, *const c_void, i32, i32) -> *const c_char;
+pub type FnLmTensorV2 =
+    unsafe extern "C" fn(*mut c_void, i32, *mut c_void, i32, i32, i32) -> *const c_char;
+pub type FnLmPackedV2 =
+    unsafe extern "C" fn(*mut c_void, *mut c_void, usize, i32) -> *const c_char;
+pub type FnLmCheckBase = unsafe extern "C" fn(*mut c_void) -> *const c_char;
+pub type FnLmNf4Count = unsafe extern "C" fn(*mut c_void) -> i32;
+pub type FnLmMemory = unsafe extern "C" fn(*mut c_void, *mut usize);
+pub type FnLmSdpa = unsafe extern "C" fn(
+    *mut c_void,
+    i32,
+    *mut i32,
+    *mut f32,
+    *mut f32,
+    *mut usize,
+    *mut usize,
+) -> *const c_char;
+pub type FnLmProfile = unsafe extern "C" fn(*mut c_void, *mut f64) -> i32;
+pub type FnLmTuneV2 = unsafe extern "C" fn(
+    *mut c_void,
+    *mut i32,
+    i32,
+    *mut i32,
+    *mut i32,
+    *mut i32,
+) -> *const c_char;
+pub type FnLmBatch =
+    unsafe extern "C" fn(*mut c_void, *const i32, i32, *mut f32, *mut f32) -> *const c_char;
+pub type FnLmGroupV1 = unsafe extern "C" fn(
+    *mut c_void,
+    *const i32,
+    i32,
+    f32,
+    f32,
+    *mut f32,
+    *mut f32,
+) -> *const c_char;
+pub type FnLmLogitsAt =
+    unsafe extern "C" fn(*mut c_void, *const i32, i32, *mut f32) -> *const c_char;
+pub type FnLmClose = unsafe extern "C" fn(*mut c_void);
+
+#[allow(dead_code)]
+struct CudnnRuntime {
+    handle: *mut c_void,
+    version: usize,
+    _libraries: Vec<Library>,
+}
+
+unsafe impl Send for CudnnRuntime {}
+unsafe impl Sync for CudnnRuntime {}
+
+static CUDNN_RUNTIME: OnceLock<Option<CudnnRuntime>> = OnceLock::new();
+
+#[cfg(windows)]
+static DLL_COOKIES: OnceLock<std::sync::Mutex<Vec<usize>>> = OnceLock::new();
+
+#[cfg(windows)]
+fn register_dll_dir(dir: &Path) {
+    let cookies = DLL_COOKIES.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    let wide = win32::wide_path(dir);
+    unsafe {
+        win32::SetDefaultDllDirectories(win32::LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        let cookie = win32::AddDllDirectory(wide.as_ptr());
+        if !cookie.is_null() {
+            if let Ok(mut guard) = cookies.lock() {
+                guard.push(cookie as usize);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn cuda_bin_dir() -> Option<PathBuf> {
+    let cuda_root = env::var_os("CUDA_PATH").map(PathBuf::from)?;
+    let bin = cuda_root.join("bin");
+    let x64 = bin.join("x64");
+    if x64.is_dir() {
+        Some(x64)
+    } else if bin.is_dir() {
+        Some(bin)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn load_platform_library(path: &Path) -> Result<Library> {
+    if let Some(dir) = cuda_bin_dir() {
+        register_dll_dir(&dir);
+    }
+    let flags = win32::LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | win32::LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR;
+    unsafe {
+        libloading::os::windows::Library::load_with_flags(path, flags)
+            .map(Library::from)
+            .with_context(|| format!("Failed to load {}", path.display()))
+    }
+}
+
+#[cfg(not(windows))]
+fn load_platform_library(path: &Path) -> Result<Library> {
+    match unsafe { Library::new(path) } {
+        Ok(library) => Ok(library),
+        Err(initial_error) => {
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            for var in ["CUDA_HOME", "CUDA_PATH"] {
+                if let Some(val) = env::var_os(var) {
+                    candidates.push(PathBuf::from(val).join("lib64"));
+                }
+            }
+            candidates.push(PathBuf::from("/usr/local/cuda/lib64"));
+            let mut preload_handles: Vec<libloading::os::unix::Library> = Vec::new();
+            for candidate in candidates {
+                if !candidate.is_dir() {
+                    continue;
+                }
+                for soname in ["libcudart.so", "libcublas.so", "libcublasLt.so"] {
+                    let shared = candidate.join(soname);
+                    if shared.exists() {
+                        let flags = libloading::os::unix::RTLD_GLOBAL
+                            | libloading::os::unix::RTLD_NOW;
+                        if let Ok(handle) =
+                            unsafe { libloading::os::unix::Library::open(Some(&shared), flags) }
+                        {
+                            preload_handles.push(handle);
+                        }
+                    }
+                }
+                if let Ok(library) = unsafe { Library::new(path) } {
+                    std::mem::forget(preload_handles);
+                    return Ok(library);
+                }
+            }
+            bail!(
+                "{initial_error}. Ensure CUDA runtime libraries (libcudart, libcublas, libcublasLt) are on LD_LIBRARY_PATH or set CUDA_HOME."
+            );
+        }
+    }
+}
+
+pub fn discover_library(explicit: Option<&Path>) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        if path.is_file() {
+            return Ok(path.to_path_buf());
+        }
+        bail!("Native library not found at --lib path: {}", path.display());
+    }
+    if let Some(env_path) = env::var_os("SWAGE_NATIVE_LIB") {
+        let path = PathBuf::from(env_path);
+        if path.is_file() {
+            return Ok(path);
+        }
+        bail!(
+            "Native library not found at SWAGE_NATIVE_LIB: {}",
+            path.display()
+        );
+    }
+    let mut searched: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(LIB_FILENAME);
+            searched.push(sibling.clone());
+            if sibling.is_file() {
+                return Ok(sibling);
+            }
+            let mut cursor = Some(dir);
+            while let Some(current) = cursor {
+                let candidate = current.join("build").join("native").join(LIB_FILENAME);
+                searched.push(candidate.clone());
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+                cursor = current.parent();
+            }
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        let mut cursor = Some(cwd.as_path());
+        while let Some(current) = cursor {
+            let candidate = current.join("build").join("native").join(LIB_FILENAME);
+            searched.push(candidate.clone());
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+            cursor = current.parent();
+        }
+    }
+    bail!(
+        "Could not locate {LIB_FILENAME}. Pass --lib or set SWAGE_NATIVE_LIB. Checked {} locations.",
+        searched.len()
+    );
+}
+
+fn infer_repo_root(lib_path: &Path) -> Option<PathBuf> {
+    // Expect <repo>/build/native/swage_native.dll
+    let native_dir = lib_path.parent()?;
+    let build_dir = native_dir.parent()?;
+    if native_dir.file_name()?.to_str()? == "native"
+        && build_dir.file_name()?.to_str()? == "build"
+    {
+        return build_dir.parent().map(Path::to_path_buf);
+    }
+    None
+}
+
+#[cfg(windows)]
+fn load_cudnn_runtime(lib_path: &Path) -> Option<CudnnRuntime> {
+    let repo_root = infer_repo_root(lib_path)?;
+    let root = repo_root
+        .join("build")
+        .join("vendor")
+        .join("cudnn")
+        .join("nvidia")
+        .join("cudnn")
+        .join("bin");
+    let main_dll = root.join("cudnn64_9.dll");
+    if !main_dll.is_file() {
+        return None;
+    }
+    let name_main = win32::wide_str("cudnn64_9.dll");
+    let name_graph = win32::wide_str("cudnn_graph64_9.dll");
+    unsafe {
+        if !win32::GetModuleHandleW(name_main.as_ptr()).is_null()
+            || !win32::GetModuleHandleW(name_graph.as_ptr()).is_null()
+        {
+            return None;
+        }
+    }
+    register_dll_dir(&root);
+    if let Some(dir) = cuda_bin_dir() {
+        register_dll_dir(&dir);
+    }
+    let flags = win32::LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | win32::LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR;
+    let components = [
+        "graph",
+        "heuristic",
+        "engines_runtime_compiled",
+        "engines_precompiled",
+        "engines_tensor_ir",
+        "ops",
+        "cnn",
+        "adv",
+        "ext",
+    ];
+    let mut loaded = Vec::with_capacity(components.len() + 1);
+    for component in components {
+        let path = root.join(format!("cudnn_{component}64_9.dll"));
+        let lib = unsafe { libloading::os::windows::Library::load_with_flags(&path, flags) }.ok()?;
+        loaded.push(Library::from(lib));
+    }
+    let main_lib =
+        unsafe { libloading::os::windows::Library::load_with_flags(&main_dll, flags) }.ok()?;
+    let handle = unsafe { win32::GetModuleHandleW(name_main.as_ptr()) };
+    if handle.is_null() {
+        return None;
+    }
+    let main_lib = Library::from(main_lib);
+    let version = unsafe {
+        let sym: Symbol<unsafe extern "C" fn() -> usize> = main_lib.get(b"cudnnGetVersion\0").ok()?;
+        sym()
+    };
+    loaded.push(main_lib);
+    Some(CudnnRuntime {
+        handle,
+        version,
+        _libraries: loaded,
+    })
+}
+
+#[cfg(not(windows))]
+fn load_cudnn_runtime(_lib_path: &Path) -> Option<CudnnRuntime> {
+    None
+}
+
+/// Convert a status pointer returned by `guarded(...)` into `Result<()>`.
+/// Null means success; non-null points to a thread-local C error string.
+pub unsafe fn check_status(status: *const c_char) -> Result<()> {
+    if status.is_null() {
+        Ok(())
+    } else {
+        let message = CStr::from_ptr(status).to_string_lossy().into_owned();
+        bail!("{message}");
+    }
+}
+
+/// Convert a C string pointer from `lm_sdpa` into `Option<String>`.
+/// Treats both null and empty string as `None`.
+pub unsafe fn cstr_non_empty(pointer: *const c_char) -> Option<String> {
+    if pointer.is_null() {
+        return None;
+    }
+    let text = CStr::from_ptr(pointer).to_string_lossy();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.into_owned())
+    }
+}
+
+pub struct NativeLib {
+    _library: Library,
+    pub path: PathBuf,
+    pub lm_identity: FnLmIdentity,
+    pub lm_has_vendor: FnLmHasVendor,
+    pub lm_supports_qk_norm: Option<FnLmSupportsQkNorm>,
+    pub lm_gpu_memory: Option<FnLmGpuMemory>,
+    pub lm_embedding_window_rows: Option<FnLmEmbeddingWindowRows>,
+    pub lm_create_v9: Option<FnLmCreateV9>,
+    pub lm_create_v8: Option<FnLmCreateV8>,
+    pub lm_create_v7: FnLmCreateV7,
+    pub lm_embedding_source: Option<FnLmEmbeddingSource>,
+    pub lm_table_slice: Option<FnLmTableSlice>,
+    pub lm_tensor_v2: FnLmTensorV2,
+    pub lm_packed_v2: Option<FnLmPackedV2>,
+    pub lm_check_base: FnLmCheckBase,
+    pub lm_nf4_count: FnLmNf4Count,
+    pub lm_memory: FnLmMemory,
+    pub lm_sdpa: FnLmSdpa,
+    pub lm_profile: FnLmProfile,
+    pub lm_tune_v2: FnLmTuneV2,
+    pub lm_batch: FnLmBatch,
+    pub lm_group_v1: Option<FnLmGroupV1>,
+    pub lm_logits_at: Option<FnLmLogitsAt>,
+    pub lm_close: FnLmClose,
+}
+
+unsafe impl Send for NativeLib {}
+unsafe impl Sync for NativeLib {}
+
+macro_rules! load_req {
+    ($lib:expr, $name:literal, $ty:ty) => {{
+        let sym: Symbol<$ty> = $lib
+            .get(concat!($name, "\0").as_bytes())
+            .with_context(|| format!("Missing required symbol `{}` in native library", $name))?;
+        *sym
+    }};
+}
+
+macro_rules! load_opt {
+    ($lib:expr, $name:literal, $ty:ty) => {{
+        $lib.get::<$ty>(concat!($name, "\0").as_bytes())
+            .ok()
+            .map(|sym| *sym)
+    }};
+}
+
+impl NativeLib {
+    pub fn load(explicit: Option<&Path>) -> Result<Arc<Self>> {
+        let path = discover_library(explicit)?;
+        let library = load_platform_library(&path)?;
+        let resolved = unsafe {
+            Self {
+                lm_identity: load_req!(library, "lm_identity", FnLmIdentity),
+                lm_has_vendor: load_req!(library, "lm_has_vendor", FnLmHasVendor),
+                lm_supports_qk_norm: load_opt!(library, "lm_supports_qk_norm", FnLmSupportsQkNorm),
+                lm_gpu_memory: load_opt!(library, "lm_gpu_memory", FnLmGpuMemory),
+                lm_embedding_window_rows: load_opt!(
+                    library,
+                    "lm_embedding_window_rows",
+                    FnLmEmbeddingWindowRows
+                ),
+                lm_create_v9: load_opt!(library, "lm_create_v9", FnLmCreateV9),
+                lm_create_v8: load_opt!(library, "lm_create_v8", FnLmCreateV8),
+                lm_create_v7: load_req!(library, "lm_create_v7", FnLmCreateV7),
+                lm_embedding_source: load_opt!(library, "lm_embedding_source", FnLmEmbeddingSource),
+                lm_table_slice: load_opt!(library, "lm_table_slice", FnLmTableSlice),
+                lm_tensor_v2: load_req!(library, "lm_tensor_v2", FnLmTensorV2),
+                lm_packed_v2: load_opt!(library, "lm_packed_v2", FnLmPackedV2),
+                lm_check_base: load_req!(library, "lm_check_base", FnLmCheckBase),
+                lm_nf4_count: load_req!(library, "lm_nf4_count", FnLmNf4Count),
+                lm_memory: load_req!(library, "lm_memory", FnLmMemory),
+                lm_sdpa: load_req!(library, "lm_sdpa", FnLmSdpa),
+                lm_profile: load_req!(library, "lm_profile", FnLmProfile),
+                lm_tune_v2: load_req!(library, "lm_tune_v2", FnLmTuneV2),
+                lm_batch: load_req!(library, "lm_batch", FnLmBatch),
+                lm_group_v1: load_opt!(library, "lm_group_v1", FnLmGroupV1),
+                lm_logits_at: load_opt!(library, "lm_logits_at", FnLmLogitsAt),
+                lm_close: load_req!(library, "lm_close", FnLmClose),
+                path,
+                _library: library,
+            }
+        };
+        Ok(Arc::new(resolved))
+    }
+
+    pub fn cudnn(&self) -> Option<(*mut c_void, usize)> {
+        let runtime = CUDNN_RUNTIME.get_or_init(|| load_cudnn_runtime(&self.path));
+        runtime.as_ref().map(|rt| (rt.handle, rt.version))
+    }
+
+    pub fn gpu_memory_bytes(&self) -> Option<(u64, u64)> {
+        let func = self.lm_gpu_memory?;
+        let mut free_bytes: usize = 0;
+        let mut total_bytes: usize = 0;
+        unsafe {
+            check_status(func(&mut free_bytes, &mut total_bytes)).ok()?;
+        }
+        Some((free_bytes as u64, total_bytes as u64))
+    }
+
+    pub fn identity(&self) -> Result<[i32; 9]> {
+        let mut id = [0i32; 9];
+        unsafe {
+            check_status((self.lm_identity)(id.as_mut_ptr()))?;
+        }
+        Ok(id)
+    }
+
+    pub fn has_vendor(&self) -> bool {
+        unsafe { (self.lm_has_vendor)() != 0 }
+    }
+}

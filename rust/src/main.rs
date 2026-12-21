@@ -1,0 +1,461 @@
+//! Unified zero-Python CLI (`swage`) wrapping the native CUDA C ABI.
+
+mod cache;
+mod config;
+mod decoder;
+mod ffi;
+mod generate;
+mod hub;
+mod memory_plan;
+mod train;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::Result;
+use clap::{Args, Parser, Subcommand};
+use serde_json::json;
+
+use crate::cache::default_kernel_cache_dir;
+use crate::config::parse_config;
+use crate::decoder::{Decoder, DecoderOptions};
+use crate::ffi::NativeLib;
+use crate::generate::{generate_text, GenerateArgs};
+use crate::hub::{download_model, fetch_config_value};
+use crate::memory_plan::{auto_fit, plan, PlanOptions};
+use crate::train::{run_training, TrainArgs};
+
+#[derive(Parser)]
+#[command(name = "swage", version, about = "Native CUDA QLoRA trainer and generator without Python or PyTorch")]
+struct Cli {
+    /// Override path to swage_native.dll or libswage_native.so
+    #[arg(long, global = true)]
+    lib: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Run one NF4 update and print a JSON report
+    Doctor,
+    /// Download and cache a HuggingFace safetensors model
+    Download {
+        repo_id: String,
+        #[arg(long, default_value = "main")]
+        revision: String,
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Estimate NF4 memory for a local model config or HuggingFace repo ID
+    Plan(PlanCmd),
+    /// Train a local decoder or HuggingFace repo ID
+    Train(TrainCmd),
+    /// Generate text from a base model or LoRA adapter without PyTorch
+    Generate(GenerateCmd),
+}
+
+#[derive(Args)]
+struct PlanCmd {
+    base: String,
+    #[arg(long)]
+    revision: Option<String>,
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
+    #[arg(long, default_value_t = 1)]
+    batch: usize,
+    #[arg(long, default_value_t = 2048)]
+    length: usize,
+    #[arg(long, default_value_t = 4)]
+    rank: usize,
+    #[arg(long)]
+    targets: Option<String>,
+    #[arg(long)]
+    fit: bool,
+    #[arg(long)]
+    vram_gb: Option<f64>,
+    #[arg(long)]
+    ram_gb: Option<f64>,
+    #[arg(long, default_value_t = 0)]
+    host_layers: usize,
+    #[arg(long)]
+    async_checkpoints: bool,
+    #[arg(long)]
+    host_embeddings: bool,
+    #[arg(long)]
+    stream_embeddings: bool,
+    #[arg(long)]
+    host_checkpoints: bool,
+    #[arg(long, default_value_t = 1)]
+    accumulate_steps: usize,
+    #[arg(long, default_value_t = 512)]
+    reserve_mib: i64,
+}
+
+#[derive(Args)]
+struct TrainCmd {
+    base: String,
+    train: PathBuf,
+    valid: PathBuf,
+    output: PathBuf,
+    #[arg(long)]
+    scratch: bool,
+    #[arg(long, default_value_t = 0)]
+    host_layers: usize,
+    #[arg(long)]
+    host_checkpoints: bool,
+    #[arg(long)]
+    fit: bool,
+    #[arg(long)]
+    vram_gb: Option<f64>,
+    #[arg(long)]
+    ram_gb: Option<f64>,
+    #[arg(long)]
+    async_checkpoints: bool,
+    #[arg(long)]
+    stream_embeddings: bool,
+    #[arg(long)]
+    host_embeddings: bool,
+    #[arg(long)]
+    nf4_cache: Option<PathBuf>,
+    #[arg(long)]
+    nf4: bool,
+    #[arg(long, default_value_t = 0)]
+    rank: usize,
+    #[arg(long)]
+    alpha: Option<f64>,
+    #[arg(long)]
+    targets: Option<String>,
+    #[arg(long)]
+    base_id: Option<String>,
+    #[arg(long)]
+    revision: Option<String>,
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
+    #[arg(long)]
+    resume: bool,
+    #[arg(long)]
+    bf16: bool,
+    #[arg(long, conflicts_with = "no_kernel_cache")]
+    kernel_cache: Option<PathBuf>,
+    #[arg(long)]
+    no_kernel_cache: bool,
+    #[arg(long)]
+    tune: bool,
+    #[arg(long)]
+    flash: bool,
+    #[arg(long, default_value = "auto")]
+    backend: String,
+    #[arg(long)]
+    workspace_mib: Option<i32>,
+    #[arg(long, default_value = "gpu")]
+    activation_storage: String,
+    #[arg(long)]
+    checkpoint_blocks: bool,
+    #[arg(long)]
+    no_graph: bool,
+    #[arg(long, default_value_t = 1)]
+    accumulate_steps: usize,
+    #[arg(long, default_value_t = 0.0)]
+    max_grad_norm: f32,
+    #[arg(long, default_value_t = 0)]
+    warmup_steps: usize,
+    #[arg(long, default_value_t = 0)]
+    decay_steps: usize,
+    #[arg(long, default_value_t = 0)]
+    checkpoint_every: usize,
+    #[arg(long, default_value_t = 0)]
+    stop_after: usize,
+    #[arg(long, default_value_t = 1)]
+    epochs: usize,
+    #[arg(long, default_value_t = 64)]
+    length: usize,
+    #[arg(long, default_value_t = 1)]
+    batch: usize,
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    #[arg(long, default_value_t = 1e-5)]
+    lr: f32,
+    #[arg(long, default_value_t = 0.01)]
+    wd: f32,
+}
+
+#[derive(Args)]
+struct GenerateCmd {
+    base: String,
+    prompt: String,
+    #[arg(long)]
+    adapter: Option<PathBuf>,
+    #[arg(long)]
+    revision: Option<String>,
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
+    #[arg(long, default_value_t = 64)]
+    max_new_tokens: usize,
+    #[arg(long)]
+    length: Option<usize>,
+    #[arg(long, default_value_t = 0.0)]
+    temperature: f64,
+    #[arg(long, default_value_t = 40)]
+    top_k: usize,
+    #[arg(long, default_value_t = 0.95)]
+    top_p: f64,
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    #[arg(long)]
+    nf4: bool,
+    #[arg(long)]
+    bf16: bool,
+    #[arg(long)]
+    flash: bool,
+    #[arg(long)]
+    fit: bool,
+    #[arg(long)]
+    vram_gb: Option<f64>,
+    #[arg(long)]
+    ram_gb: Option<f64>,
+    #[arg(long)]
+    host_embeddings: bool,
+    #[arg(long)]
+    stream_embeddings: bool,
+    #[arg(long, default_value_t = 0)]
+    host_layers: usize,
+    #[arg(long)]
+    host_checkpoints: bool,
+    #[arg(long)]
+    async_checkpoints: bool,
+    #[arg(long, default_value = "auto")]
+    backend: String,
+    #[arg(long)]
+    no_stop_on_eos: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+fn run_doctor(lib_override: Option<&std::path::Path>) -> Result<serde_json::Value> {
+    let library = NativeLib::load(lib_override)?;
+    let identity = library.identity()?;
+    let config = parse_config(json!({
+        "model_type": "llama",
+        "tie_word_embeddings": true,
+        "hidden_act": "silu",
+        "hidden_size": 128,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "intermediate_size": 192,
+        "num_hidden_layers": 2,
+        "vocab_size": 32,
+        "rms_norm_eps": 1e-5,
+        "max_position_embeddings": 32,
+    }))?;
+    let mut model = Decoder::new(
+        &config,
+        1,
+        8,
+        DecoderOptions {
+            rank: 4,
+            nf4: true,
+            flash: true,
+            bf16: true,
+            backend: "native",
+            lib_override,
+            ..Default::default()
+        },
+        None,
+    )?;
+    let tokens: Vec<i32> = (0..8).collect();
+    let targets: Vec<i32> = (1..9).collect();
+    let loss = model.update(&[(tokens, targets)], None, 0.0)?;
+    Ok(json!({
+        "ok": true,
+        "architecture": format!("sm_{}", identity[7]),
+        "runtime": identity[5],
+        "driver": identity[4],
+        "vendor_build": library.has_vendor(),
+        "step": model.step,
+        "loss": loss,
+        "nf4_projections": model.nf4_count,
+        "torch_imported": false,
+        "python_runtime": false,
+    }))
+}
+
+fn dispatch(cli: Cli) -> Result<()> {
+    let lib_override = cli.lib;
+    match cli.command {
+        Commands::Doctor => {
+            let report = run_doctor(lib_override.as_deref())?;
+            println!("{}", serde_json::to_string(&report)?);
+        }
+        Commands::Download {
+            repo_id,
+            revision,
+            cache_dir,
+            output,
+        } => {
+            let result = download_model(
+                &repo_id,
+                &revision,
+                cache_dir.as_deref(),
+                output.as_deref(),
+                None,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string(&json!({
+                    "ok": true,
+                    "repo_id": result.repo_id,
+                    "revision": result.revision,
+                    "path": result.path,
+                    "files": result.files,
+                    "cached": result.cached,
+                }))?
+            );
+        }
+        Commands::Plan(cmd) => {
+            let raw_config = fetch_config_value(
+                &cmd.base,
+                cmd.revision.as_deref(),
+                cmd.cache_dir.as_deref(),
+                None,
+            )?;
+            let config = parse_config(raw_config)?;
+            if cmd.fit {
+                let vram_bytes = cmd.vram_gb.map(|value| (value * 1e9) as u64);
+                let ram_bytes = cmd.ram_gb.map(|value| (value * 1e9) as u64);
+                let report = auto_fit(
+                    &config,
+                    cmd.batch,
+                    cmd.length,
+                    cmd.rank,
+                    cmd.targets.as_deref(),
+                    cmd.accumulate_steps,
+                    cmd.reserve_mib,
+                    vram_bytes,
+                    ram_bytes,
+                    lib_override.as_deref(),
+                )?;
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                let report = plan(
+                    &config,
+                    cmd.batch,
+                    cmd.length,
+                    cmd.rank,
+                    &PlanOptions {
+                        targets: cmd.targets.as_deref(),
+                        host_embeddings: cmd.host_embeddings,
+                        host_checkpoints: cmd.host_checkpoints,
+                        host_layers: cmd.host_layers,
+                        stream_embeddings: cmd.stream_embeddings,
+                        async_checkpoints: cmd.async_checkpoints,
+                        accumulate_steps: cmd.accumulate_steps,
+                        reserve_mib: cmd.reserve_mib,
+                    },
+                )?;
+                println!("{}", serde_json::to_string(&report)?);
+            }
+        }
+        Commands::Train(cmd) => {
+            let kernel_cache = if cmd.no_kernel_cache {
+                None
+            } else {
+                cmd.kernel_cache.or_else(|| Some(default_kernel_cache_dir()))
+            };
+            run_training(TrainArgs {
+                base: cmd.base,
+                train: cmd.train,
+                valid: cmd.valid,
+                output: cmd.output,
+                scratch: cmd.scratch,
+                host_layers: cmd.host_layers,
+                host_checkpoints: cmd.host_checkpoints,
+                fit: cmd.fit,
+                vram_gb: cmd.vram_gb,
+                ram_gb: cmd.ram_gb,
+                async_checkpoints: cmd.async_checkpoints,
+                stream_embeddings: cmd.stream_embeddings,
+                host_embeddings: cmd.host_embeddings,
+                nf4_cache: cmd.nf4_cache,
+                nf4: cmd.nf4,
+                rank: cmd.rank,
+                alpha: cmd.alpha,
+                targets: cmd.targets,
+                base_id: cmd.base_id,
+                revision: cmd.revision,
+                cache_dir: cmd.cache_dir,
+                resume: cmd.resume,
+                bf16: cmd.bf16,
+                kernel_cache,
+                tune: cmd.tune,
+                flash: cmd.flash,
+                backend: cmd.backend,
+                workspace_mib: cmd.workspace_mib,
+                activation_storage: cmd.activation_storage,
+                checkpoint_blocks: cmd.checkpoint_blocks,
+                no_graph: cmd.no_graph,
+                accumulate_steps: cmd.accumulate_steps,
+                max_grad_norm: cmd.max_grad_norm,
+                warmup_steps: cmd.warmup_steps,
+                decay_steps: cmd.decay_steps,
+                checkpoint_every: cmd.checkpoint_every,
+                stop_after: cmd.stop_after,
+                epochs: cmd.epochs,
+                length: cmd.length,
+                batch: cmd.batch,
+                seed: cmd.seed,
+                lr: cmd.lr,
+                wd: cmd.wd,
+                lib_override,
+            })?;
+        }
+        Commands::Generate(cmd) => {
+            let report = generate_text(GenerateArgs {
+                base: cmd.base,
+                prompt: cmd.prompt,
+                adapter: cmd.adapter,
+                revision: cmd.revision,
+                cache_dir: cmd.cache_dir,
+                max_new_tokens: cmd.max_new_tokens,
+                length: cmd.length,
+                temperature: cmd.temperature,
+                top_k: cmd.top_k,
+                top_p: cmd.top_p,
+                seed: cmd.seed,
+                nf4: cmd.nf4,
+                bf16: cmd.bf16,
+                flash: cmd.flash,
+                fit: cmd.fit,
+                vram_gb: cmd.vram_gb,
+                ram_gb: cmd.ram_gb,
+                host_embeddings: cmd.host_embeddings,
+                stream_embeddings: cmd.stream_embeddings,
+                host_layers: cmd.host_layers,
+                host_checkpoints: cmd.host_checkpoints,
+                async_checkpoints: cmd.async_checkpoints,
+                backend: cmd.backend,
+                stop_on_eos: !cmd.no_stop_on_eos,
+                lib_override,
+            })?;
+            if cmd.json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                println!("{}", report.completion);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match dispatch(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{}", json!({ "ok": false, "error": error.to_string() }));
+            ExitCode::FAILURE
+        }
+    }
+}
