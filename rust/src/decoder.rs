@@ -2054,6 +2054,104 @@ impl Drop for DFlashModel {
     }
 }
 
+struct DFlashAdapterData {
+    specs: Vec<DFlashLoraSpec>,
+    rank: usize,
+    alpha: f32,
+    targets: Vec<String>,
+    flat: Vec<f32>,
+    by_weight: BTreeMap<String, (Vec<f32>, Vec<f32>)>,
+}
+
+fn read_dflash_adapter_dir(
+    adapter_dir: &Path,
+    draft_config: &ModelConfig,
+    num_tap: usize,
+) -> Result<DFlashAdapterData> {
+    let cfg_path = adapter_dir.join("adapter_config.json");
+    let weights_path = adapter_dir.join("adapter_model.safetensors");
+    let raw_cfg = fs::read_to_string(&cfg_path)
+        .with_context(|| format!("Failed to read {}", cfg_path.display()))?;
+    let adapter_config: serde_json::Value = serde_json::from_str(&raw_cfg)?;
+    if adapter_config
+        .get("adapter_type")
+        .and_then(serde_json::Value::as_str)
+        != Some("dflash_lora")
+    {
+        bail!("Expected adapter_type=dflash_lora in {}", cfg_path.display());
+    }
+    let rank = adapter_config["r"]
+        .as_u64()
+        .context("Missing r in DFlash adapter_config.json")? as usize;
+    if rank == 0 || rank > 256 {
+        bail!("Invalid r={rank} in {}", cfg_path.display());
+    }
+    let alpha = adapter_config["lora_alpha"]
+        .as_f64()
+        .context("Missing lora_alpha in DFlash adapter_config.json")? as f32;
+    if !alpha.is_finite() || alpha <= 0.0 {
+        bail!("Invalid lora_alpha={alpha} in {}", cfg_path.display());
+    }
+    let targets: Vec<String> = adapter_config["target_modules"]
+        .as_array()
+        .context("Missing target_modules in DFlash adapter_config.json")?
+        .iter()
+        .filter_map(|value| value.as_str().map(str::to_string))
+        .collect();
+    if dflash_target_mask(&targets) == 0 {
+        bail!("Empty target_modules in {}", cfg_path.display());
+    }
+    let specs = dflash_lora_specs(draft_config, num_tap, rank, &targets);
+    let file = File::open(&weights_path)
+        .with_context(|| format!("Failed to open {}", weights_path.display()))?;
+    let mmap = unsafe { Mmap::map(&file)? };
+    let tensors = SafeTensors::deserialize(&mmap)?;
+    let total: usize = specs.iter().map(|spec| spec.count).sum();
+    let mut flat = vec![0.0f32; total];
+    let mut by_weight: BTreeMap<String, (Vec<f32>, Vec<f32>)> = BTreeMap::new();
+    let mut pair_a: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+    let mut pair_b: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+    for spec in &specs {
+        let view = tensors.tensor(&spec.name).with_context(|| {
+            format!(
+                "Missing DFlash LoRA tensor `{}` in {}",
+                spec.name,
+                weights_path.display()
+            )
+        })?;
+        if view.shape() != spec.shape.as_slice() {
+            bail!(
+                "Unexpected shape for DFlash LoRA tensor `{}`: expected {:?}, got {:?}",
+                spec.name,
+                spec.shape,
+                view.shape()
+            );
+        }
+        let vals = tensor_to_f32_vec(&view)?;
+        validate_all_finite(&vals, &spec.name)?;
+        flat[spec.offset..spec.offset + spec.count].copy_from_slice(&vals);
+        if let Some(prefix) = spec.name.strip_suffix(".lora_A.weight") {
+            pair_a.insert(format!("{prefix}.weight"), vals);
+        } else if let Some(prefix) = spec.name.strip_suffix(".lora_B.weight") {
+            pair_b.insert(format!("{prefix}.weight"), vals);
+        }
+    }
+    for (weight_name, lora_a) in pair_a {
+        let lora_b = pair_b
+            .remove(&weight_name)
+            .with_context(|| format!("Missing lora_B pair for DFlash weight `{weight_name}`"))?;
+        by_weight.insert(weight_name, (lora_a, lora_b));
+    }
+    Ok(DFlashAdapterData {
+        specs,
+        rank,
+        alpha,
+        targets,
+        flat,
+        by_weight,
+    })
+}
+
 impl DFlashModel {
     pub fn load(
         target: &Decoder,
@@ -2063,6 +2161,26 @@ impl DFlashModel {
         max_time: usize,
         use_nf4: bool,
     ) -> Result<Self> {
+        Self::load_internal(
+            target,
+            draft_path,
+            draft_config,
+            dflash_cfg,
+            max_time,
+            use_nf4,
+            None,
+        )
+    }
+
+    fn load_internal(
+        target: &Decoder,
+        draft_path: &Path,
+        draft_config: &ModelConfig,
+        dflash_cfg: &crate::config::DFlashConfig,
+        max_time: usize,
+        use_nf4: bool,
+        merged_adapter: Option<&DFlashAdapterData>,
+    ) -> Result<Self> {
         let create_fn = target
             .library
             .dflash_create
@@ -2071,6 +2189,16 @@ impl DFlashModel {
             .library
             .dflash_load_tensor
             .context("Rebuild the native library for DFlash")?;
+        let load_merged_fn = if merged_adapter.is_some() {
+            Some(
+                target
+                    .library
+                    .dflash_load_tensor_merged
+                    .context("Rebuild the native library for merged DFlash LoRA loading")?,
+            )
+        } else {
+            None
+        };
         let head_dim = draft_config
             .head_dim
             .unwrap_or(draft_config.hidden_size / draft_config.num_attention_heads);
@@ -2195,6 +2323,12 @@ impl DFlashModel {
                         view.shape()
                     );
                 }
+                let merge_pair = merged_adapter.and_then(|adapter| {
+                    adapter
+                        .by_weight
+                        .get(name)
+                        .map(|(lora_a, lora_b)| (lora_a, lora_b, adapter.rank, adapter.alpha / adapter.rank as f32))
+                });
                 let count = expected_shape.iter().product::<usize>();
                 if expected_shape.len() == 1 {
                     let f32_vals = tensor_to_f32_vec(&view)?;
@@ -2212,14 +2346,31 @@ impl DFlashModel {
                 } else if use_nf4 || target_bf16 {
                     if view.dtype() == Dtype::BF16 {
                         unsafe {
-                            check_status(load_fn(
-                                model.handle,
-                                target.handle,
-                                *idx as i32,
-                                view.data().as_ptr() as *const c_void,
-                                count as i32,
-                                2,
-                            ))?;
+                            if let (Some(merged_fn), Some((lora_a, lora_b, rank, scale))) =
+                                (load_merged_fn, merge_pair)
+                            {
+                                check_status(merged_fn(
+                                    model.handle,
+                                    target.handle,
+                                    *idx as i32,
+                                    view.data().as_ptr() as *const c_void,
+                                    count as i32,
+                                    2,
+                                    lora_a.as_ptr(),
+                                    lora_b.as_ptr(),
+                                    rank as i32,
+                                    scale,
+                                ))?;
+                            } else {
+                                check_status(load_fn(
+                                    model.handle,
+                                    target.handle,
+                                    *idx as i32,
+                                    view.data().as_ptr() as *const c_void,
+                                    count as i32,
+                                    2,
+                                ))?;
+                            }
                         }
                     } else {
                         let f32_vals = tensor_to_f32_vec(&view)?;
@@ -2228,28 +2379,62 @@ impl DFlashModel {
                             raw_bf16.extend_from_slice(&bf16::from_f32(val).to_le_bytes());
                         }
                         unsafe {
-                            check_status(load_fn(
-                                model.handle,
-                                target.handle,
-                                *idx as i32,
-                                raw_bf16.as_ptr() as *const c_void,
-                                count as i32,
-                                2,
-                            ))?;
+                            if let (Some(merged_fn), Some((lora_a, lora_b, rank, scale))) =
+                                (load_merged_fn, merge_pair)
+                            {
+                                check_status(merged_fn(
+                                    model.handle,
+                                    target.handle,
+                                    *idx as i32,
+                                    raw_bf16.as_ptr() as *const c_void,
+                                    count as i32,
+                                    2,
+                                    lora_a.as_ptr(),
+                                    lora_b.as_ptr(),
+                                    rank as i32,
+                                    scale,
+                                ))?;
+                            } else {
+                                check_status(load_fn(
+                                    model.handle,
+                                    target.handle,
+                                    *idx as i32,
+                                    raw_bf16.as_ptr() as *const c_void,
+                                    count as i32,
+                                    2,
+                                ))?;
+                            }
                         }
                     }
                 } else {
                     let f32_vals = tensor_to_f32_vec(&view)?;
                     validate_all_finite(&f32_vals, name)?;
                     unsafe {
-                        check_status(load_fn(
-                            model.handle,
-                            target.handle,
-                            *idx as i32,
-                            f32_vals.as_ptr() as *const c_void,
-                            count as i32,
-                            4,
-                        ))?;
+                        if let (Some(merged_fn), Some((lora_a, lora_b, rank, scale))) =
+                            (load_merged_fn, merge_pair)
+                        {
+                            check_status(merged_fn(
+                                model.handle,
+                                target.handle,
+                                *idx as i32,
+                                f32_vals.as_ptr() as *const c_void,
+                                count as i32,
+                                4,
+                                lora_a.as_ptr(),
+                                lora_b.as_ptr(),
+                                rank as i32,
+                                scale,
+                            ))?;
+                        } else {
+                            check_status(load_fn(
+                                model.handle,
+                                target.handle,
+                                *idx as i32,
+                                f32_vals.as_ptr() as *const c_void,
+                                count as i32,
+                                4,
+                            ))?;
+                        }
                     }
                 }
                 loaded_count += 1;
@@ -2363,11 +2548,29 @@ impl DFlashModel {
         use_nf4: bool,
         draft_adapter: Option<&Path>,
     ) -> Result<Self> {
-        let mut model = Self::load(target, draft_path, draft_config, dflash_cfg, max_time, use_nf4)?;
-        if let Some(adapter_dir) = draft_adapter {
+        let Some(adapter_dir) = draft_adapter else {
+            return Self::load(target, draft_path, draft_config, dflash_cfg, max_time, use_nf4);
+        };
+        if std::env::var("SWAGE_DFLASH_UNMERGED_LORA").as_deref() == Ok("1") {
+            let mut model =
+                Self::load(target, draft_path, draft_config, dflash_cfg, max_time, use_nf4)?;
             model.load_lora_adapter(target, adapter_dir)?;
+            return Ok(model);
         }
-        Ok(model)
+        let adapter = read_dflash_adapter_dir(
+            adapter_dir,
+            draft_config,
+            dflash_cfg.target_layer_ids.len(),
+        )?;
+        Self::load_internal(
+            target,
+            draft_path,
+            draft_config,
+            dflash_cfg,
+            max_time,
+            use_nf4,
+            Some(&adapter),
+        )
     }
 
     pub fn lora_count(&self) -> usize {
@@ -2641,73 +2844,30 @@ impl DFlashModel {
     }
 
     pub fn load_lora_adapter(&mut self, target: &Decoder, adapter_dir: &Path) -> Result<()> {
-        let cfg_path = adapter_dir.join("adapter_config.json");
-        let weights_path = adapter_dir.join("adapter_model.safetensors");
-        let raw_cfg = fs::read_to_string(&cfg_path)
-            .with_context(|| format!("Failed to read {}", cfg_path.display()))?;
-        let adapter_config: serde_json::Value = serde_json::from_str(&raw_cfg)?;
-        if adapter_config
-            .get("adapter_type")
-            .and_then(serde_json::Value::as_str)
-            != Some("dflash_lora")
-        {
-            bail!("Expected adapter_type=dflash_lora in {}", cfg_path.display());
-        }
-        let rank = adapter_config["r"]
-            .as_u64()
-            .context("Missing r in DFlash adapter_config.json")? as usize;
-        let alpha = adapter_config["lora_alpha"]
-            .as_f64()
-            .context("Missing lora_alpha in DFlash adapter_config.json")? as f32;
-        let targets: Vec<String> = adapter_config["target_modules"]
-            .as_array()
-            .context("Missing target_modules in DFlash adapter_config.json")?
-            .iter()
-            .filter_map(|value| value.as_str().map(str::to_string))
-            .collect();
+        let adapter = read_dflash_adapter_dir(
+            adapter_dir,
+            &self.draft_config,
+            self.target_layer_ids.len(),
+        )?;
         let init_fn = self
             .library
             .dflash_init_lora
             .context("Rebuild the native library for DFlash LoRA")?;
-        let mask = dflash_target_mask(&targets);
-        if mask == 0 {
-            bail!("Empty target_modules in {}", cfg_path.display());
-        }
+        let mask = dflash_target_mask(&adapter.targets);
         unsafe {
-            check_status(init_fn(self.handle, target.handle, rank as i32, alpha, mask))?;
+            check_status(init_fn(
+                self.handle,
+                target.handle,
+                adapter.rank as i32,
+                adapter.alpha,
+                mask,
+            ))?;
         }
-        let specs = dflash_lora_specs(&self.draft_config, self.target_layer_ids.len(), rank, &targets);
-        let file = File::open(&weights_path)
-            .with_context(|| format!("Failed to open {}", weights_path.display()))?;
-        let mmap = unsafe { Mmap::map(&file)? };
-        let tensors = SafeTensors::deserialize(&mmap)?;
-        let total: usize = specs.iter().map(|spec| spec.count).sum();
-        let mut flat = vec![0.0f32; total];
-        for spec in &specs {
-            let view = tensors.tensor(&spec.name).with_context(|| {
-                format!(
-                    "Missing DFlash LoRA tensor `{}` in {}",
-                    spec.name,
-                    weights_path.display()
-                )
-            })?;
-            if view.shape() != spec.shape.as_slice() {
-                bail!(
-                    "Unexpected shape for DFlash LoRA tensor `{}`: expected {:?}, got {:?}",
-                    spec.name,
-                    spec.shape,
-                    view.shape()
-                );
-            }
-            let vals = tensor_to_f32_vec(&view)?;
-            validate_all_finite(&vals, &spec.name)?;
-            flat[spec.offset..spec.offset + spec.count].copy_from_slice(&vals);
-        }
-        self.write_lora_all(target, &flat)?;
-        self.lora_specs = specs;
-        self.lora_rank = rank;
-        self.lora_alpha = alpha;
-        self.lora_targets = targets;
+        self.write_lora_all(target, &adapter.flat)?;
+        self.lora_specs = adapter.specs;
+        self.lora_rank = adapter.rank;
+        self.lora_alpha = adapter.alpha;
+        self.lora_targets = adapter.targets;
         Ok(())
     }
 }

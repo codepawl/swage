@@ -3113,6 +3113,16 @@ API const char* dflash_load_tensor(void* dflash_handle,void* target_handle,int i
             *static_cast<Decoder*>(target_handle),idx,data,count,elem_bytes);
     });
 }
+API const char* dflash_load_tensor_merged(void* dflash_handle,void* target_handle,int idx,
+                                          const void* data,int count,int elem_bytes,
+                                          const float* lora_a,const float* lora_b,
+                                          int rank,float scale) {
+    return guarded([&] {
+        static_cast<DFlashEngine*>(dflash_handle)->load_tensor_merged(
+            *static_cast<Decoder*>(target_handle),idx,data,count,elem_bytes,
+            lora_a,lora_b,rank,scale);
+    });
+}
 API const char* dflash_reset(void* dflash_handle) {
     return guarded([&] {
         static_cast<DFlashEngine*>(dflash_handle)->reset();

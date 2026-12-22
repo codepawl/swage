@@ -67,7 +67,7 @@ Release bundles (`swage-windows-x64.zip` and `swage-linux-x64.tar.gz` with `SHA2
      --adapter runs/qwen-all/best --rank 8 --epochs 6 --no-think
    ```
 
-   On one RTX 3060 12 GB (`Qwen3-8B` NF4 with `z-lab/Qwen3-8B-DFlash-b16`, `--no-think`, `exact=True`), `DFlash` reaches `138.19 tok/s` on `divisors`, `130.76 tok/s` on `json`, and `109.74 tok/s` on `math`. `swage train-draft` peaks at `7.54 GB` VRAM (`3.23M` trainable parameters). On a 24-row QLoRA JSON test (`in_node`), it raises acceptance from `0.17/7` to `2.29/7` (`+2.12` tokens per verify, `32.3` to `42.3 tok/s` vs `48.1 tok/s` vanilla). Pass `--draft-adapter runs/draft-lora` to `swage generate` or `swage chat` to use the adapted draft.
+   On one RTX 3060 12 GB (`Qwen3-8B` NF4 with `z-lab/Qwen3-8B-DFlash-b16`, `--no-think`, `exact=True`), `DFlash` reaches `138.19 tok/s` on `divisors`, `130.76 tok/s` on `json`, and `109.74 tok/s` on `math`. `swage train-draft` peaks at `7.54 GB` VRAM (`3.23M` trainable parameters). On a 24-row QLoRA JSON test (`in_node`), it raises acceptance from `0.17/7` to `2.29/7` (`+2.12` tokens per verify, `32.3` to `42.3 tok/s` vs `48.1 tok/s` vanilla). Pass `--draft-adapter runs/draft-lora` to `swage generate` or `swage chat` to merge the adapter into draft weights on load with zero extra runtime LoRA calls (set `SWAGE_DFLASH_UNMERGED_LORA=1` to keep LoRA unmerged).
 
 See [native/LLM.md](native/LLM.md) for checkpoint resume, manual offload flags, sequence packing, HuggingFace caching, and JSONL formatting. See [native/BENCHMARKS.md](native/BENCHMARKS.md) to reproduce the engine comparisons.
 

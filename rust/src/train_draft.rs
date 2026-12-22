@@ -1180,6 +1180,7 @@ mod tests {
             Some(&adapter_dir),
         )
         .unwrap();
+        assert_eq!(reloaded.lora_count(), 0);
         let _ = target.prefill(&prompt).unwrap();
         let post_logits = reloaded
             .step_logits(&target, prompt.len(), &[13, 63, 63, 63])
@@ -1231,6 +1232,243 @@ mod tests {
         reloaded.reset().unwrap();
         let init_spec = target.prefill(&prompt).unwrap();
         let mut drafter: Box<dyn crate::speculative::Drafter> = Box::new(DFlashDrafter::new(reloaded));
+        drafter.prefill(&prompt).unwrap();
+        let spec = run_generation_turn(
+            &target,
+            Some(&mut drafter),
+            &dummy_tokenizer,
+            init_spec,
+            &mut spec_ids,
+            12,
+            48,
+            3,
+            sampling,
+            &[],
+            false,
+            false,
+            &mut rng_spec,
+        )
+        .unwrap();
+        assert_eq!(vanilla.generated, spec.generated);
+
+        let _ = fs::remove_dir_all(&target_dir);
+        let _ = fs::remove_dir_all(&draft_dir);
+        let _ = fs::remove_dir_all(&adapter_dir);
+    }
+
+    #[test]
+    fn dflash_lora_merged_nf4_parity_and_zero_runtime_lora() {
+        let target_cfg = parse_config(json!({
+            "model_type": "qwen3",
+            "tie_word_embeddings": true,
+            "hidden_act": "silu",
+            "hidden_size": 128,
+            "head_dim": 64,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "intermediate_size": 192,
+            "num_hidden_layers": 2,
+            "vocab_size": 64,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 64,
+            "rope_theta": 10000.0
+        }))
+        .unwrap();
+        let pid = std::process::id();
+        let target_dir = std::env::temp_dir().join(format!("swage-dflash-mrg-tgt-{pid}"));
+        let draft_dir = std::env::temp_dir().join(format!("swage-dflash-mrg-dft-{pid}"));
+        let adapter_dir = std::env::temp_dir().join(format!("swage-dflash-mrg-adp-{pid}"));
+        let _ = fs::remove_dir_all(&target_dir);
+        let _ = fs::remove_dir_all(&draft_dir);
+        let _ = fs::remove_dir_all(&adapter_dir);
+        let fp32 = Decoder::new(
+            &target_cfg,
+            1,
+            48,
+            DecoderOptions {
+                graph: false,
+                seed: 31,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        fp32.export(&target_dir, &target_cfg, "tiny-mrg-target").unwrap();
+        write_tiny_dflash_checkpoint(&draft_dir, 128, 2, 1, 64, 192, 1, 64, &[0, 1], 4, 91);
+        let loaded_target_cfg = read_config(&target_dir).unwrap();
+        let draft_cfg = read_config(&draft_dir).unwrap();
+        let dflash_meta = parse_dflash_config(&draft_cfg, &loaded_target_cfg)
+            .unwrap()
+            .unwrap();
+        let tgt_lora = vec!["q_proj".to_string()];
+        let target = Decoder::new(
+            &loaded_target_cfg,
+            1,
+            48,
+            DecoderOptions {
+                base: Some(&target_dir),
+                rank: 1,
+                alpha: Some(1.0),
+                targets: Some(&tgt_lora),
+                bf16: true,
+                flash: true,
+                nf4: true,
+                checkpoint_blocks: true,
+                activation_storage: "bf16",
+                backend: "native",
+                graph: false,
+                quantize_lm_head: true,
+                seed: 31,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        target.set_lora_enabled(false).unwrap();
+        let mut dflash = DFlashModel::load(
+            &target,
+            &draft_dir,
+            &draft_cfg,
+            &dflash_meta,
+            48,
+            true,
+        )
+        .unwrap();
+        let targets = resolve_dflash_lora_targets(Some("all")).unwrap();
+        dflash.init_lora(&target, 4, 8.0, &targets, 42).unwrap();
+
+        let prompt = vec![2i32, 5, 9, 13, 17, 21, 25, 29, 33, 37];
+        let anchors = vec![3i32, 5i32];
+        let block_ids = vec![13i32, 63, 63, 63, 21, 63, 63, 63];
+        let labels = vec![-100i32, 17, 21, 25, -100, 25, 29, 33];
+        let weights = vec![0.0f32, 1.0, 0.8, 0.6, 0.0, 1.0, 0.8, 0.6];
+
+        let _ = target.prefill(&prompt).unwrap();
+        for _ in 0..20 {
+            dflash.zero_grad(&target).unwrap();
+            let _ = dflash
+                .train_step(
+                    &target,
+                    prompt.len(),
+                    &anchors,
+                    &block_ids,
+                    &labels,
+                    &weights,
+                    4,
+                    1.0,
+                    true,
+                )
+                .unwrap();
+            let _ = dflash.optimizer_step(&target, 8e-3, 0.0, 1.0).unwrap();
+        }
+        dflash
+            .save_lora_adapter(&target, &adapter_dir, "tiny-draft", "tiny-target")
+            .unwrap();
+
+        let mut unmerged = DFlashModel::load(
+            &target,
+            &draft_dir,
+            &draft_cfg,
+            &dflash_meta,
+            48,
+            true,
+        )
+        .unwrap();
+        unmerged.load_lora_adapter(&target, &adapter_dir).unwrap();
+        assert!(unmerged.lora_count() > 0);
+        let _ = target.prefill(&prompt).unwrap();
+        unmerged.reset().unwrap();
+        let unmerged_logits = unmerged
+            .step_logits(&target, prompt.len(), &[13, 63, 63, 63])
+            .unwrap();
+
+        let mut merged = DFlashModel::load_with_adapter(
+            &target,
+            &draft_dir,
+            &draft_cfg,
+            &dflash_meta,
+            48,
+            true,
+            Some(&adapter_dir),
+        )
+        .unwrap();
+        assert_eq!(merged.lora_count(), 0);
+        let _ = target.prefill(&prompt).unwrap();
+        merged.reset().unwrap();
+        let merged_logits = merged
+            .step_logits(&target, prompt.len(), &[13, 63, 63, 63])
+            .unwrap();
+
+        let mut dot = 0.0f64;
+        let mut norm_u = 0.0f64;
+        let mut norm_m = 0.0f64;
+        for (&u, &m) in unmerged_logits.iter().zip(merged_logits.iter()) {
+            dot += (u as f64) * (m as f64);
+            norm_u += (u as f64) * (u as f64);
+            norm_m += (m as f64) * (m as f64);
+        }
+        let cosine = dot / (norm_u.sqrt() * norm_m.sqrt());
+        assert!(
+            cosine > 0.99,
+            "Merged vs unmerged NF4 logit cosine too low: {cosine}"
+        );
+        let vocab = merged.vocab;
+        for slot in 0..3 {
+            let u_slice = &unmerged_logits[slot * vocab..(slot + 1) * vocab];
+            let m_slice = &merged_logits[slot * vocab..(slot + 1) * vocab];
+            let u_top = u_slice
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0;
+            let m_top = m_slice
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0;
+            assert_eq!(u_top, m_top, "Greedy top-1 mismatch at draft slot {slot}");
+        }
+
+        // Exact lossless greedy speculative decode parity vs vanilla target
+        let dummy_tokenizer = tokenizers::Tokenizer::new(
+            tokenizers::models::wordlevel::WordLevel::builder()
+                .vocab(
+                    (0..64)
+                        .map(|token_index| (format!("t{token_index}"), token_index as u32))
+                        .collect(),
+                )
+                .unk_token("t0".into())
+                .build()
+                .unwrap(),
+        );
+        let sampling = SamplingParams::default();
+        let mut rng_vanilla = ChaCha8Rng::seed_from_u64(1);
+        let mut vanilla_ids = prompt.clone();
+        let init_vanilla = target.prefill(&prompt).unwrap();
+        let vanilla = run_generation_turn(
+            &target,
+            None,
+            &dummy_tokenizer,
+            init_vanilla,
+            &mut vanilla_ids,
+            12,
+            48,
+            3,
+            sampling,
+            &[],
+            false,
+            false,
+            &mut rng_vanilla,
+        )
+        .unwrap();
+
+        let mut rng_spec = ChaCha8Rng::seed_from_u64(1);
+        let mut spec_ids = prompt.clone();
+        merged.reset().unwrap();
+        let init_spec = target.prefill(&prompt).unwrap();
+        let mut drafter: Box<dyn crate::speculative::Drafter> = Box::new(DFlashDrafter::new(merged));
         drafter.prefill(&prompt).unwrap();
         let spec = run_generation_turn(
             &target,

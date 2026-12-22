@@ -303,6 +303,18 @@ pub type FnDflashLoadTensor = unsafe extern "C" fn(
     i32,
     i32,
 ) -> *const c_char;
+pub type FnDflashLoadTensorMerged = unsafe extern "C" fn(
+    *mut c_void,
+    *mut c_void,
+    i32,
+    *const c_void,
+    i32,
+    i32,
+    *const f32,
+    *const f32,
+    i32,
+    f32,
+) -> *const c_char;
 pub type FnDflashReset = unsafe extern "C" fn(*mut c_void) -> *const c_char;
 pub type FnDflashIngestCtx =
     unsafe extern "C" fn(*mut c_void, *mut c_void, i32) -> *const c_char;
@@ -753,6 +765,7 @@ pub struct NativeLib {
     pub lm_set_tap_layers: Option<FnLmSetTapLayers>,
     pub dflash_create: Option<FnDflashCreate>,
     pub dflash_load_tensor: Option<FnDflashLoadTensor>,
+    pub dflash_load_tensor_merged: Option<FnDflashLoadTensorMerged>,
     pub dflash_reset: Option<FnDflashReset>,
     pub dflash_ingest_ctx: Option<FnDflashIngestCtx>,
     pub dflash_kv_len: Option<FnDflashKvLen>,
@@ -849,6 +862,11 @@ impl NativeLib {
                 lm_set_tap_layers: load_opt!(library, "lm_set_tap_layers", FnLmSetTapLayers),
                 dflash_create: load_opt!(library, "dflash_create", FnDflashCreate),
                 dflash_load_tensor: load_opt!(library, "dflash_load_tensor", FnDflashLoadTensor),
+                dflash_load_tensor_merged: load_opt!(
+                    library,
+                    "dflash_load_tensor_merged",
+                    FnDflashLoadTensorMerged
+                ),
                 dflash_reset: load_opt!(library, "dflash_reset", FnDflashReset),
                 dflash_ingest_ctx: load_opt!(library, "dflash_ingest_ctx", FnDflashIngestCtx),
                 dflash_kv_len: load_opt!(library, "dflash_kv_len", FnDflashKvLen),

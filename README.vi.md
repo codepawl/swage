@@ -67,7 +67,7 @@ Gói release (`swage-windows-x64.zip` và `swage-linux-x64.tar.gz` kèm `SHA256S
      --adapter runs/qwen-all/best --rank 8 --epochs 6 --no-think
    ```
 
-   Trên RTX 3060 12 GB (`Qwen3-8B` NF4 kèm `z-lab/Qwen3-8B-DFlash-b16`, `--no-think`, `exact=True`), `DFlash` đạt `138.19 tok/s` ở `divisors`, `130.76 tok/s` ở `json` và `109.74 tok/s` ở `math`. `swage train-draft` dùng tối đa `7.54 GB` VRAM (`3.23M` tham số trainable). Trên bài thử 24 mẫu JSON sau QLoRA (`in_node`), nó kéo acceptance từ `0.17/7` lên `2.29/7` (`+2.12` token mỗi lượt verify, `32.3` lên `42.3 tok/s` so với `48.1 tok/s` vanilla). Dùng `--draft-adapter runs/draft-lora` với `swage generate` hoặc `swage chat` để nạp adapter draft.
+   Trên RTX 3060 12 GB (`Qwen3-8B` NF4 kèm `z-lab/Qwen3-8B-DFlash-b16`, `--no-think`, `exact=True`), `DFlash` đạt `138.19 tok/s` ở `divisors`, `130.76 tok/s` ở `json` và `109.74 tok/s` ở `math`. `swage train-draft` dùng tối đa `7.54 GB` VRAM (`3.23M` tham số trainable). Trên bài thử 24 mẫu JSON sau QLoRA (`in_node`), nó kéo acceptance từ `0.17/7` lên `2.29/7` (`+2.12` token mỗi lượt verify, `32.3` lên `42.3 tok/s` so với `48.1 tok/s` vanilla). Dùng `--draft-adapter runs/draft-lora` với `swage generate` hoặc `swage chat` để tự merge LoRA vào trọng số draft lúc nạp (đặt `SWAGE_DFLASH_UNMERGED_LORA=1` nếu muốn chạy rời).
 
 Xem [native/LLM.md](native/LLM.md) cho dừng/tiếp tục giữa epoch, cờ bộ nhớ thủ công, sequence packing, cache HuggingFace và định dạng JSONL. Xem [native/BENCHMARKS.md](native/BENCHMARKS.md) để chạy lại các bài so sánh.
 

@@ -754,6 +754,37 @@ struct DFlashEngine {
         finalized = true;
     }
 
+    static int gcd_int(int a, int b) {
+        while (b) {
+            int t = a % b;
+            a = b;
+            b = t;
+        }
+        return a > 0 ? a : 1;
+    }
+
+    void repack_matrix_to_marlin(Decoder& target, DFlashMatrix& mat, Buffer<BF>& stage, size_t cap) {
+        if ((mat.rows % 8) != 0 || (mat.cols % 128) != 0) return;
+        const size_t strip_bytes = size_t(4) * mat.cols;
+        const size_t num_row_tiles = size_t(mat.rows >> 3);
+        const size_t stage_bytes = cap * sizeof(BF);
+        const size_t max_strips = std::min(num_row_tiles, stage_bytes / strip_bytes);
+        if (max_strips == 0) return;
+        auto s = target.stream;
+        for (size_t rt_start = 0; rt_start < num_row_tiles; rt_start += max_strips) {
+            const size_t rt_count = std::min(max_strips, num_row_tiles - rt_start);
+            const size_t chunk_bytes = rt_count * strip_bytes;
+            nf4::repack_to_marlin<<<dim3(mat.cols >> 7, int(rt_count)), 32, 0, s>>>(
+                mat.codes.p, reinterpret_cast<uint4*>(stage.p),
+                int(rt_start), int(rt_count), mat.cols);
+            check(cudaMemcpyAsync(mat.codes.p + rt_start * strip_bytes, stage.p,
+                                  chunk_bytes, cudaMemcpyDeviceToDevice, s));
+        }
+        check(cudaGetLastError());
+        check(cudaStreamSynchronize(s));
+        mat.marlin = true;
+    }
+
     void upload_matrix(Decoder& target, DFlashMatrix& mat, const void* data, int count, int elem_bytes) {
         require(data && size_t(count) == mat.numel(), "Unexpected DFlash matrix size");
         auto s = target.stream;
@@ -783,26 +814,7 @@ struct DFlashEngine {
             check(cudaMemcpyAsync(&invalid, target.tokens.p, sizeof(int), cudaMemcpyDeviceToHost, s));
             check(cudaStreamSynchronize(s));
             require(!invalid, "Nonfinite DFlash weight");
-            if ((mat.rows % 8) == 0 && (mat.cols % 128) == 0) {
-                const size_t strip_bytes = size_t(4) * mat.cols;
-                const size_t num_row_tiles = size_t(mat.rows >> 3);
-                const size_t stage_bytes = cap * sizeof(BF);
-                const size_t max_strips = std::min(num_row_tiles, stage_bytes / strip_bytes);
-                if (max_strips > 0) {
-                    for (size_t rt_start = 0; rt_start < num_row_tiles; rt_start += max_strips) {
-                        const size_t rt_count = std::min(max_strips, num_row_tiles - rt_start);
-                        const size_t chunk_bytes = rt_count * strip_bytes;
-                        nf4::repack_to_marlin<<<dim3(mat.cols >> 7, int(rt_count)), 32, 0, s>>>(
-                            mat.codes.p, reinterpret_cast<uint4*>(stage.p),
-                            int(rt_start), int(rt_count), mat.cols);
-                        check(cudaMemcpyAsync(mat.codes.p + rt_start * strip_bytes, stage.p,
-                                              chunk_bytes, cudaMemcpyDeviceToDevice, s));
-                    }
-                    check(cudaGetLastError());
-                    check(cudaStreamSynchronize(s));
-                    mat.marlin = true;
-                }
-            }
+            repack_matrix_to_marlin(target, mat, stage, cap);
         } else if (mat.low.p) {
             require(elem_bytes == int(sizeof(BF)), "DFlash BF16 loader expects BF16 source");
             check(cudaMemcpyAsync(mat.low.p, data, size_t(count) * sizeof(BF), cudaMemcpyHostToDevice, s));
@@ -810,6 +822,103 @@ struct DFlashEngine {
         } else {
             require(elem_bytes == int(sizeof(float)), "DFlash FP32 loader expects FP32 source");
             check(cudaMemcpyAsync(mat.f32.p, data, size_t(count) * sizeof(float), cudaMemcpyHostToDevice, s));
+            check(cudaStreamSynchronize(s));
+        }
+        mat.loaded = true;
+    }
+
+    void upload_matrix_merged(Decoder& target, DFlashMatrix& mat, const void* data, int count,
+                              int elem_bytes, const float* lora_a, const float* lora_b,
+                              int rank, float scale) {
+        if (!lora_a || !lora_b || rank <= 0) {
+            upload_matrix(target, mat, data, count, elem_bytes);
+            return;
+        }
+        require(data && size_t(count) == mat.numel(), "Unexpected DFlash matrix size");
+        require(rank >= 1 && rank <= 256, "Invalid DFlash merge LoRA rank");
+        require(std::isfinite(scale), "Nonfinite DFlash merge LoRA scale");
+        require(elem_bytes == int(sizeof(BF)) || elem_bytes == int(sizeof(float)),
+                "Unsupported DFlash merge weight dtype");
+
+        const int rows = mat.rows;
+        const int cols = mat.cols;
+        const size_t a_count = size_t(rank) * size_t(cols);
+        const size_t b_count = size_t(rows) * size_t(rank);
+        for (size_t i = 0; i < a_count; ++i) require(std::isfinite(lora_a[i]), "Nonfinite DFlash lora_A");
+        for (size_t i = 0; i < b_count; ++i) require(std::isfinite(lora_b[i]), "Nonfinite DFlash lora_B");
+
+        auto s = target.stream;
+        Buffer<float> a_dev, b_dev;
+        a_dev.reserve(a_count);
+        b_dev.reserve(b_count);
+        check(cudaMemcpyAsync(a_dev.p, lora_a, a_count * sizeof(float), cudaMemcpyHostToDevice, s));
+        check(cudaMemcpyAsync(b_dev.p, lora_b, b_count * sizeof(float), cudaMemcpyHostToDevice, s));
+
+        const int row_align = mat.codes.p ? (64 / gcd_int(64, cols)) : 1;
+        constexpr size_t kMaxStripElems = 8 * 1024 * 1024;
+        int strip_rows = int(std::min(size_t(rows), std::max(size_t(row_align), kMaxStripElems / size_t(cols))));
+        if (row_align > 1 && strip_rows < rows) {
+            strip_rows = (strip_rows / row_align) * row_align;
+            if (strip_rows < row_align) strip_rows = row_align;
+        }
+        strip_rows = std::min(strip_rows, rows);
+        const size_t strip_cap = size_t(strip_rows) * size_t(cols);
+
+        Buffer<float> stage_f32;
+        stage_f32.reserve(strip_cap);
+        Buffer<BF> stage_bf16;
+        if (mat.codes.p || mat.low.p || elem_bytes == int(sizeof(BF))) {
+            stage_bf16.reserve(strip_cap);
+        }
+
+        if (mat.codes.p) {
+            require(target.tokens.capacity >= 1, "Target invalid flag buffer missing");
+            check(cudaMemsetAsync(target.tokens.p, 0, sizeof(int), s));
+        }
+
+        const float alpha_s = scale, one_s = 1.f;
+        for (int r0 = 0; r0 < rows; r0 += strip_rows) {
+            const int rc = std::min(strip_rows, rows - r0);
+            const size_t elem_off = size_t(r0) * size_t(cols);
+            const size_t step = size_t(rc) * size_t(cols);
+            if (elem_bytes == int(sizeof(BF))) {
+                const BF* src = static_cast<const BF*>(data) + elem_off;
+                check(cudaMemcpyAsync(stage_bf16.p, src, step * sizeof(BF), cudaMemcpyHostToDevice, s));
+                bf16_to_f32<<<blocks(int(step)), threads, 0, s>>>(stage_bf16.p, stage_f32.p, int(step));
+            } else {
+                const float* src = static_cast<const float*>(data) + elem_off;
+                check(cudaMemcpyAsync(stage_f32.p, src, step * sizeof(float), cudaMemcpyHostToDevice, s));
+            }
+            // Row-major W_strip[rc, cols] is col-major W_strip^T[cols, rc] += scale * A^T[cols, rank] @ B_strip^T[rank, rc].
+            check_blas(cublasSgemm(target.blas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                   cols, rc, rank, &alpha_s,
+                                   a_dev.p, cols,
+                                   b_dev.p + size_t(r0) * rank, rank,
+                                   &one_s, stage_f32.p, cols),
+                       "dflash_merge_lora", cols, rc, rank);
+            if (mat.codes.p) {
+                target.cast(stage_f32.p, stage_bf16.p, int(step));
+                nf4::pack<<<blocks(int(step / 2)), threads, 0, s>>>(
+                    reinterpret_cast<__nv_bfloat162*>(stage_bf16.p),
+                    mat.codes.p + elem_off / 2,
+                    mat.absmax.p + elem_off / 64,
+                    int(step / 2),
+                    target.tokens.p);
+            } else if (mat.low.p) {
+                target.cast(stage_f32.p, mat.low.p + elem_off, int(step));
+            } else {
+                check(cudaMemcpyAsync(mat.f32.p + elem_off, stage_f32.p, step * sizeof(float),
+                                      cudaMemcpyDeviceToDevice, s));
+            }
+        }
+        if (mat.codes.p) {
+            int invalid = 0;
+            check(cudaMemcpyAsync(&invalid, target.tokens.p, sizeof(int), cudaMemcpyDeviceToHost, s));
+            check(cudaStreamSynchronize(s));
+            require(!invalid, "Nonfinite merged DFlash weight");
+            repack_matrix_to_marlin(target, mat, stage_bf16, stage_bf16.capacity);
+        } else {
+            check(cudaGetLastError());
             check(cudaStreamSynchronize(s));
         }
         mat.loaded = true;
@@ -826,19 +935,23 @@ struct DFlashEngine {
         loaded_flag = true;
     }
 
-    void load_tensor(Decoder& target, int idx, const void* data, int count, int elem_bytes) {
+    void load_tensor_merged(Decoder& target, int idx, const void* data, int count, int elem_bytes,
+                            const float* lora_a, const float* lora_b, int rank, float scale) {
         const int total_tensors = 3 + depth * 11;
         require(idx >= 0 && idx < total_tensors, "Invalid DFlash tensor index");
         finalized = false;
+        const bool has_lora = lora_a || lora_b || rank > 0;
         if (idx == 0) {
-            upload_matrix(target, fc, data, count, elem_bytes);
+            upload_matrix_merged(target, fc, data, count, elem_bytes, lora_a, lora_b, rank, scale);
             return;
         }
         if (idx == 1) {
+            require(!has_lora, "DFlash norm tensor cannot merge LoRA");
             upload_norm(target, hidden_norm, hidden_norm_loaded, data, count, elem_bytes);
             return;
         }
         if (idx == 2 + depth * 11) {
+            require(!has_lora, "DFlash norm tensor cannot merge LoRA");
             upload_norm(target, final_norm, final_norm_loaded, data, count, elem_bytes);
             return;
         }
@@ -848,19 +961,23 @@ struct DFlashEngine {
         auto& layer = *layers[l];
         auto& flags = layer_norm_loaded[l];
         switch (slot) {
-            case 0: upload_norm(target, layer.in_norm, flags[0], data, count, elem_bytes); break;
-            case 1: upload_matrix(target, layer.q_proj, data, count, elem_bytes); break;
-            case 2: upload_norm(target, layer.q_norm, flags[1], data, count, elem_bytes); break;
-            case 3: upload_matrix(target, layer.k_proj, data, count, elem_bytes); break;
-            case 4: upload_norm(target, layer.k_norm, flags[2], data, count, elem_bytes); break;
-            case 5: upload_matrix(target, layer.v_proj, data, count, elem_bytes); break;
-            case 6: upload_matrix(target, layer.o_proj, data, count, elem_bytes); break;
-            case 7: upload_norm(target, layer.post_norm, flags[3], data, count, elem_bytes); break;
-            case 8: upload_matrix(target, layer.gate_proj, data, count, elem_bytes); break;
-            case 9: upload_matrix(target, layer.up_proj, data, count, elem_bytes); break;
-            case 10: upload_matrix(target, layer.down_proj, data, count, elem_bytes); break;
+            case 0: require(!has_lora, "DFlash norm tensor cannot merge LoRA"); upload_norm(target, layer.in_norm, flags[0], data, count, elem_bytes); break;
+            case 1: upload_matrix_merged(target, layer.q_proj, data, count, elem_bytes, lora_a, lora_b, rank, scale); break;
+            case 2: require(!has_lora, "DFlash norm tensor cannot merge LoRA"); upload_norm(target, layer.q_norm, flags[1], data, count, elem_bytes); break;
+            case 3: upload_matrix_merged(target, layer.k_proj, data, count, elem_bytes, lora_a, lora_b, rank, scale); break;
+            case 4: require(!has_lora, "DFlash norm tensor cannot merge LoRA"); upload_norm(target, layer.k_norm, flags[2], data, count, elem_bytes); break;
+            case 5: upload_matrix_merged(target, layer.v_proj, data, count, elem_bytes, lora_a, lora_b, rank, scale); break;
+            case 6: upload_matrix_merged(target, layer.o_proj, data, count, elem_bytes, lora_a, lora_b, rank, scale); break;
+            case 7: require(!has_lora, "DFlash norm tensor cannot merge LoRA"); upload_norm(target, layer.post_norm, flags[3], data, count, elem_bytes); break;
+            case 8: upload_matrix_merged(target, layer.gate_proj, data, count, elem_bytes, lora_a, lora_b, rank, scale); break;
+            case 9: upload_matrix_merged(target, layer.up_proj, data, count, elem_bytes, lora_a, lora_b, rank, scale); break;
+            case 10: upload_matrix_merged(target, layer.down_proj, data, count, elem_bytes, lora_a, lora_b, rank, scale); break;
             default: require(false, "Invalid DFlash tensor slot");
         }
+    }
+
+    void load_tensor(Decoder& target, int idx, const void* data, int count, int elem_bytes) {
+        load_tensor_merged(target, idx, data, count, elem_bytes, nullptr, nullptr, 0, 0.f);
     }
 
     BF* expand_nf4_matrix(Decoder& target, const DFlashMatrix& mat) {
