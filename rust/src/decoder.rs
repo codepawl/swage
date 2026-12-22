@@ -113,6 +113,7 @@ pub struct DecoderOptions<'a> {
     pub host_layers: usize,
     pub async_checkpoints: bool,
     pub packed: bool,
+    pub quantize_lm_head: bool,
     pub lib_override: Option<&'a Path>,
 }
 
@@ -144,6 +145,7 @@ impl Default for DecoderOptions<'_> {
             host_layers: 0,
             async_checkpoints: false,
             packed: false,
+            quantize_lm_head: false,
             lib_override: None,
         }
     }
@@ -361,6 +363,9 @@ impl Decoder {
         {
             bail!("Flash attention requires head dimension 64 or BF16 with dimension 128");
         }
+        if options.quantize_lm_head && !options.nf4 {
+            bail!("NF4 lm_head requires --nf4");
+        }
         if options.nf4
             && !(options.bf16
                 && options.flash
@@ -501,6 +506,9 @@ impl Decoder {
             cache_key.push(4096);
             cache_key.push(head_dim as i32);
         }
+        if options.quantize_lm_head {
+            cache_key.push(8192);
+        }
         let runtime_key = [
             usize::from(vendor),
             cudnn_pair.map(|(_, version)| version).unwrap_or(0),
@@ -522,7 +530,31 @@ impl Decoder {
         let custom_lora = options.rank > 0 && (target_mask != 5 || lora_scale != 1.0);
         let mut raw_handle: *mut c_void = std::ptr::null_mut();
         unsafe {
-            let status = if let Some(create_v12) = library.lm_create_v12 {
+            let status = if let Some(create_v13) = library.lm_create_v13 {
+                create_v13(
+                    &mut raw_handle,
+                    layout.as_ptr(),
+                    frozen_count,
+                    trainable_count as i32,
+                    rope.as_ptr(),
+                    config.rms_norm_eps,
+                    options.lr,
+                    options.wd,
+                    i32::from(options.graph),
+                    options.step as i32,
+                    cudnn_handle,
+                    options.host_layers as i32,
+                    i32::from(options.async_checkpoints),
+                    target_mask,
+                    lora_scale,
+                    i32::from(options.packed),
+                    resolved_ckpt as i32,
+                    head_dim as i32,
+                    i32::from(options.quantize_lm_head),
+                )
+            } else if options.quantize_lm_head {
+                bail!("Rebuild the native library for NF4 lm_head");
+            } else if let Some(create_v12) = library.lm_create_v12 {
                 create_v12(
                     &mut raw_handle,
                     layout.as_ptr(),
@@ -1643,6 +1675,23 @@ impl Decoder {
         Ok(output)
     }
 
+    pub fn set_lora_enabled(&self, enabled: bool) -> Result<()> {
+        if let Some(toggle_fn) = self.library.lm_set_lora_enabled {
+            unsafe {
+                check_status(toggle_fn(self.handle, i32::from(enabled)))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn decode_graph_active(&self) -> bool {
+        if let Some(query_fn) = self.library.lm_decode_graph_active {
+            unsafe { query_fn(self.handle) != 0 }
+        } else {
+            false
+        }
+    }
+
     pub fn decode_step(&self, token_id: i32) -> Result<Vec<f32>> {
         let decode_fn = self
             .library
@@ -1996,5 +2045,125 @@ mod tests {
             let _ = reloaded.run(&tokens, &targets, false).unwrap();
             let _ = fs::remove_dir_all(&export_dir);
         }
+    }
+
+    #[test]
+    fn decode_graph_and_quantize_lm_head_nf4_parity() {
+        let model_config = parse_config(serde_json::json!({
+            "model_type": "qwen2",
+            "tie_word_embeddings": false,
+            "hidden_act": "silu",
+            "hidden_size": 128,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "intermediate_size": 192,
+            "num_hidden_layers": 3,
+            "vocab_size": 64,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 64
+        }))
+        .unwrap();
+        let export_dir =
+            std::env::temp_dir().join(format!("swage-nf4-head-rs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&export_dir);
+        let fp32 = Decoder::new(
+            &model_config,
+            1,
+            32,
+            DecoderOptions {
+                graph: false,
+                seed: 5,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        fp32.export(&export_dir, &model_config, "tiny-head-rs")
+            .unwrap();
+        let loaded_config = crate::config::read_config(&export_dir).unwrap();
+        let targets = vec!["q_proj".to_string()];
+
+        let bf16_engine = Decoder::new(
+            &loaded_config,
+            1,
+            32,
+            DecoderOptions {
+                base: Some(&export_dir),
+                rank: 1,
+                alpha: Some(1.0),
+                targets: Some(&targets),
+                bf16: true,
+                flash: true,
+                nf4: true,
+                checkpoint_blocks: true,
+                activation_storage: "bf16",
+                backend: "native",
+                graph: false,
+                seed: 9,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let quant_engine = Decoder::new(
+            &loaded_config,
+            1,
+            32,
+            DecoderOptions {
+                base: Some(&export_dir),
+                rank: 1,
+                alpha: Some(1.0),
+                targets: Some(&targets),
+                bf16: true,
+                flash: true,
+                nf4: true,
+                checkpoint_blocks: true,
+                activation_storage: "bf16",
+                backend: "native",
+                graph: false,
+                quantize_lm_head: true,
+                seed: 9,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        // Untied GPU embeddings keep embed_tokens in BF16 (2 B/elem) and quantize lm_head (~0.53 B/elem).
+        assert!(
+            quant_engine.buffer_bytes["frozen16"] * 4
+                < bf16_engine.buffer_bytes["frozen16"] * 3,
+            "quant={} bf16={}",
+            quant_engine.buffer_bytes["frozen16"],
+            bf16_engine.buffer_bytes["frozen16"],
+        );
+        quant_engine.set_lora_enabled(false).unwrap();
+        let prompt = vec![1i32, 2, 3, 4, 5, 6];
+        let mut buffer = vec![0i32; 32];
+        buffer[..prompt.len()].copy_from_slice(&prompt);
+        let ref_prefill = quant_engine.logits_at(&buffer, prompt.len() - 1).unwrap();
+        let kv_prefill = quant_engine.prefill(&prompt).unwrap();
+        let prefill_diff = ref_prefill
+            .iter()
+            .zip(kv_prefill.iter())
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        assert!(prefill_diff < 5e-2, "prefill_diff={prefill_diff}");
+        assert!(!quant_engine.decode_graph_active());
+        for offset in 0..5 {
+            let token_id = 7 + offset;
+            buffer[prompt.len() + offset as usize] = token_id;
+            let ref_step = quant_engine
+                .logits_at(&buffer, prompt.len() + offset as usize)
+                .unwrap();
+            let kv_step = quant_engine.decode_step(token_id).unwrap();
+            let step_diff = ref_step
+                .iter()
+                .zip(kv_step.iter())
+                .map(|(left, right)| (left - right).abs())
+                .fold(0.0f32, f32::max);
+            assert!(step_diff < 5e-2, "step_diff={step_diff}");
+        }
+        assert!(quant_engine.decode_graph_active());
+        let _ = fs::remove_dir_all(&export_dir);
     }
 }

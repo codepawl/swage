@@ -92,10 +92,13 @@ def generate_text(base, prompt, *, adapter=None, revision=None, cache_dir=None,
                   seed=42, nf4=False, bf16=False, flash=False, fit=False, vram_gb=None, ram_gb=None,
                   host_embeddings=False, stream_embeddings=False, host_layers=0,
                   host_checkpoints=False, async_checkpoints=False, backend="auto",
-                  stop_on_eos=True, stream=False, chat=False, system=None, chat_template="auto"):
+                  stop_on_eos=True, stream=False, chat=False, system=None, chat_template="auto",
+                  quantize_lm_head=False):
     """Generate text from a local or HuggingFace model using native CUDA KV-cache and no PyTorch."""
     if max_new_tokens < 1:
         raise ValueError("max_new_tokens must be positive")
+    if quantize_lm_head and not (nf4 or fit):
+        raise ValueError("--quantize-lm-head requires --nf4 or --fit")
     if chat_template not in CHAT_TEMPLATES:
         raise ValueError(f"Unsupported chat template: {chat_template}")
     resolved_base, _, _ = resolve_model(base, revision=revision, cache_dir=cache_dir)
@@ -170,6 +173,7 @@ def generate_text(base, prompt, *, adapter=None, revision=None, cache_dir=None,
             activation_storage = "bf16"
         else:
             activation_storage = "gpu"
+    dummy_lora = adapter is None and rank > 0
     limit = min(max_new_tokens, total_length - len(prompt_ids))
     generator = np.random.default_rng(seed)
     token_ids = list(prompt_ids)
@@ -180,7 +184,9 @@ def generate_text(base, prompt, *, adapter=None, revision=None, cache_dir=None,
                  checkpoint_blocks=checkpoint_blocks, activation_storage=activation_storage,
                  host_embeddings=host_embeddings, stream_embeddings=stream_embeddings,
                  host_layers=host_layers, async_checkpoints=async_checkpoints,
-                 backend=backend, graph=False) as engine:
+                 backend=backend, graph=False, quantize_lm_head=quantize_lm_head) as engine:
+        if dummy_lora:
+            engine.set_lora_enabled(False)
         started = perf_counter()
         prefill_started = perf_counter()
         step_logits = engine.prefill(prompt_ids)
@@ -211,6 +217,7 @@ def generate_text(base, prompt, *, adapter=None, revision=None, cache_dir=None,
             sys.stdout.write("\n")
             sys.stdout.flush()
         elapsed = perf_counter() - started
+        decode_graph = engine.decode_graph_active
     completion = tokenizer.decode(generated, skip_special_tokens=True)
     full_text = tokenizer.decode(token_ids, skip_special_tokens=True)
     return dict(
@@ -229,5 +236,7 @@ def generate_text(base, prompt, *, adapter=None, revision=None, cache_dir=None,
         decode_tokens_per_second=(len(generated) / decode_seconds if decode_seconds > 0 else 0.0),
         tokens_per_second=(len(generated) / elapsed if elapsed > 0 else 0.0),
         kv_cache=True,
+        decode_graph=decode_graph,
+        quantize_lm_head=bool(quantize_lm_head),
         torch_imported="torch" in sys.modules,
     )

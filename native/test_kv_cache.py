@@ -129,6 +129,118 @@ class KvCacheGpuTests(unittest.TestCase):
             tolerance=5e-2,
         )
 
+    def test_decode_graph_capture_toggle_and_reprefill(self):
+        generator = np.random.default_rng(31)
+        prompt_one = generator.integers(1, 64, size=10, dtype=np.int32).tolist()
+        prompt_two = generator.integers(1, 64, size=7, dtype=np.int32).tolist()
+        step_tokens = generator.integers(1, 64, size=6, dtype=np.int32).tolist()
+        configs = (
+            (LLAMA_TIED, dict(bf16=False, flash=False, nf4=False, rank=0), 1e-4),
+            (LLAMA_UNTIED, dict(bf16=True, flash=True, nf4=True, rank=4, alpha=8, targets="all",
+                                checkpoint_blocks=True, activation_storage="bf16",
+                                host_embeddings=True), 5e-2),
+            (QWEN3_HEAD128, dict(bf16=True, flash=True, nf4=True, rank=4, alpha=8, targets="all",
+                                 checkpoint_blocks=True, activation_storage="bf16",
+                                 host_layers=3), 5e-2),
+            (dict(QWEN3_HEAD128, hidden_size=128, head_dim=128, intermediate_size=192),
+             dict(bf16=True, flash=True, nf4=True, rank=4, alpha=8, targets="all",
+                  checkpoint_blocks=True, activation_storage="bf16"), 5e-2),
+        )
+        for model_config, options, tolerance in configs:
+            with self.subTest(model_type=model_config["model_type"], head_dim=model_config.get("head_dim")):
+                with Decoder(model_config, 1, 64, backend="native", graph=False, seed=7, **options) as engine:
+                    if options.get("rank", 0) > 0:
+                        for name in engine.names:
+                            if ".lora_B." in name:
+                                tensor = engine.read(name)
+                                engine.write(name, generator.normal(0.0, 0.05, size=tensor.shape).astype(np.float32))
+                    buffer = np.zeros((1, 64), dtype=np.int32)
+                    buffer[0, :len(prompt_one)] = prompt_one
+                    self.assertLessEqual(float(np.max(np.abs(engine.logits_at(buffer, len(prompt_one) - 1) - engine.prefill(prompt_one)))), tolerance)
+                    self.assertFalse(engine.decode_graph_active)
+                    cursor = len(prompt_one)
+                    for token_id in step_tokens:
+                        buffer[0, cursor] = token_id
+                        ref_logits = engine.logits_at(buffer, cursor)
+                        kv_logits = engine.decode_step(token_id)
+                        self.assertLessEqual(float(np.max(np.abs(ref_logits - kv_logits))), tolerance)
+                        cursor += 1
+                    self.assertTrue(engine.decode_graph_active)
+
+                    # Reprefill with a new prompt reuses the captured graph cleanly.
+                    buffer.fill(0)
+                    buffer[0, :len(prompt_two)] = prompt_two
+                    self.assertLessEqual(float(np.max(np.abs(engine.logits_at(buffer, len(prompt_two) - 1) - engine.prefill(prompt_two)))), tolerance)
+                    cursor = len(prompt_two)
+                    for token_id in step_tokens[:4]:
+                        buffer[0, cursor] = token_id
+                        ref_logits = engine.logits_at(buffer, cursor)
+                        kv_logits = engine.decode_step(token_id)
+                        self.assertLessEqual(float(np.max(np.abs(ref_logits - kv_logits))), tolerance)
+                        cursor += 1
+                    self.assertTrue(engine.decode_graph_active)
+
+                    # Toggling LoRA invalidates and re-captures cleanly.
+                    if options.get("rank", 0) > 0:
+                        engine.set_lora_enabled(False)
+                        self.assertFalse(engine.decode_graph_active)
+                        engine.prefill(prompt_two)
+                        for token_id in step_tokens[:3]:
+                            engine.decode_step(token_id)
+                        self.assertTrue(engine.decode_graph_active)
+
+    def test_quantize_lm_head_nf4_parity_vram_cache_and_guards(self):
+        generator = np.random.default_rng(43)
+        prompt = generator.integers(1, 64, size=10, dtype=np.int32).tolist()
+        step_tokens = generator.integers(1, 64, size=5, dtype=np.int32).tolist()
+        for model_config in (LLAMA_UNTIED, QWEN2_UNTIED, QWEN3_HEAD128,
+                             dict(QWEN3_HEAD128, hidden_size=128, head_dim=128, intermediate_size=192)):
+            with self.subTest(model_type=model_config["model_type"], tied=model_config["tie_word_embeddings"]):
+                with tempfile.TemporaryDirectory(prefix="swage-nf4-head-") as folder:
+                    base_dir = Path(folder) / "base"
+                    cache_dir = Path(folder) / "cache"
+                    with Decoder(model_config, 1, 64, seed=5) as source_model:
+                        source_model.export(base_dir, model_config, "tiny-head")
+                    (base_dir / "tokenizer.json").write_text("{}", encoding="utf8")
+                    loaded = read_config(base_dir)
+                    common = dict(base=base_dir, rank=4, alpha=8, targets="all",
+                                  bf16=True, flash=True, nf4=True,
+                                  checkpoint_blocks=True, activation_storage="bf16",
+                                  backend="native", graph=False, seed=9)
+                    with Decoder(loaded, 1, 64, **common) as bf16_engine:
+                        bf16_frozen = bf16_engine.buffer_bytes["frozen16"]
+                        bf16_prefill = bf16_engine.prefill(prompt)
+                    with Decoder(loaded, 1, 64, quantize_lm_head=True, nf4_cache=cache_dir, **common) as quant_engine:
+                        quant_frozen = quant_engine.buffer_bytes["frozen16"]
+                        if model_config["tie_word_embeddings"]:
+                            self.assertLess(quant_frozen * 2, bf16_frozen)
+                        else:
+                            self.assertLess(quant_frozen * 4, bf16_frozen * 3)
+                        buffer = np.zeros((1, 64), dtype=np.int32)
+                        buffer[0, :len(prompt)] = prompt
+                        ref_prefill = quant_engine.logits_at(buffer, len(prompt) - 1)
+                        quant_prefill = quant_engine.prefill(prompt)
+                        self.assertLessEqual(float(np.max(np.abs(ref_prefill - quant_prefill))), 5e-2)
+                        self.assertEqual(int(np.argmax(bf16_prefill)), int(np.argmax(quant_prefill)))
+                        cursor = len(prompt)
+                        for token_id in step_tokens:
+                            buffer[0, cursor] = token_id
+                            ref_step = quant_engine.logits_at(buffer, cursor)
+                            quant_step = quant_engine.decode_step(token_id)
+                            self.assertLessEqual(float(np.max(np.abs(ref_step - quant_step))), 5e-2)
+                            cursor += 1
+                        self.assertTrue(quant_engine.decode_graph_active)
+                        with self.assertRaisesRegex(RuntimeError, "inference"):
+                            quant_engine.run(buffer, np.roll(buffer, -1, axis=1), train=True)
+                    # Second load hits --nf4-cache cleanly with NF4 lm_head.
+                    with Decoder(loaded, 1, 64, quantize_lm_head=True, nf4_cache=cache_dir, **common) as cached_engine:
+                        self.assertEqual(cached_engine.profile["nf4_cache"], "hit")
+                        cached_prefill = cached_engine.prefill(prompt)
+                        np.testing.assert_allclose(cached_prefill, quant_prefill, atol=1e-4)
+
+        with self.assertRaisesRegex(ValueError, "requires --nf4"):
+            Decoder(LLAMA_UNTIED, 1, 32, quantize_lm_head=True)
+
     def test_chunked_prefill_over_256_tokens(self):
         self.assert_kv_matches_logits_at(
             LLAMA_TIED, length=384, prompt_len=300, decode_steps=4, tolerance=1e-4,

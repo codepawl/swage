@@ -104,6 +104,29 @@ pub type FnLmHasVendor = unsafe extern "C" fn() -> i32;
 pub type FnLmSupportsQkNorm = unsafe extern "C" fn() -> i32;
 pub type FnLmGpuMemory = unsafe extern "C" fn(*mut usize, *mut usize) -> *const c_char;
 pub type FnLmEmbeddingWindowRows = unsafe extern "C" fn() -> i32;
+pub type FnLmCreateV13 = unsafe extern "C" fn(
+    *mut *mut c_void,
+    *const i32,
+    usize,
+    i32,
+    *const f32,
+    f32,
+    f32,
+    f32,
+    i32,
+    i32,
+    *mut c_void,
+    i32,
+    i32,
+    i32,
+    f32,
+    i32,
+    i32,
+    i32,
+    i32,
+) -> *const c_char;
+pub type FnLmSetLoraEnabled = unsafe extern "C" fn(*mut c_void, i32) -> *const c_char;
+pub type FnLmDecodeGraphActive = unsafe extern "C" fn(*mut c_void) -> i32;
 pub type FnLmCreateV12 = unsafe extern "C" fn(
     *mut *mut c_void,
     *const i32,
@@ -629,6 +652,9 @@ pub struct NativeLib {
     pub lm_supports_qk_norm: Option<FnLmSupportsQkNorm>,
     pub lm_gpu_memory: Option<FnLmGpuMemory>,
     pub lm_embedding_window_rows: Option<FnLmEmbeddingWindowRows>,
+    pub lm_create_v13: Option<FnLmCreateV13>,
+    pub lm_set_lora_enabled: Option<FnLmSetLoraEnabled>,
+    pub lm_decode_graph_active: Option<FnLmDecodeGraphActive>,
     pub lm_create_v12: Option<FnLmCreateV12>,
     pub lm_create_v11: Option<FnLmCreateV11>,
     pub lm_create_v10: Option<FnLmCreateV10>,
@@ -693,6 +719,13 @@ impl NativeLib {
                     library,
                     "lm_embedding_window_rows",
                     FnLmEmbeddingWindowRows
+                ),
+                lm_create_v13: load_opt!(library, "lm_create_v13", FnLmCreateV13),
+                lm_set_lora_enabled: load_opt!(library, "lm_set_lora_enabled", FnLmSetLoraEnabled),
+                lm_decode_graph_active: load_opt!(
+                    library,
+                    "lm_decode_graph_active",
+                    FnLmDecodeGraphActive
                 ),
                 lm_create_v12: load_opt!(library, "lm_create_v12", FnLmCreateV12),
                 lm_create_v11: load_opt!(library, "lm_create_v11", FnLmCreateV11),

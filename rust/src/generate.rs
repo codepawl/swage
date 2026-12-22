@@ -49,6 +49,7 @@ pub struct GenerateArgs {
     pub chat: bool,
     pub system: Option<String>,
     pub chat_template: String,
+    pub quantize_lm_head: bool,
     pub lib_override: Option<PathBuf>,
 }
 
@@ -69,6 +70,8 @@ pub struct GenerateReport {
     pub decode_tokens_per_second: f64,
     pub tokens_per_second: f64,
     pub kv_cache: bool,
+    pub decode_graph: bool,
+    pub quantize_lm_head: bool,
     pub torch_imported: bool,
 }
 
@@ -196,6 +199,9 @@ pub fn load_adapter_metadata(adapter_path: &Path) -> Result<(PathBuf, usize, f64
 pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
     if args.max_new_tokens == 0 {
         bail!("max_new_tokens must be positive");
+    }
+    if args.quantize_lm_head && !(args.nf4 || args.fit) {
+        bail!("--quantize-lm-head requires --nf4 or --fit");
     }
     let (resolved_base, _, _) = resolve_model(
         &args.base,
@@ -348,6 +354,7 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
         };
     }
 
+    let dummy_lora = args.adapter.is_none() && rank > 0;
     let limit = args.max_new_tokens.min(total_length - prompt_ids.len());
     let mut rng = ChaCha8Rng::seed_from_u64(args.seed);
     let mut token_ids = prompt_ids.clone();
@@ -375,11 +382,15 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
             async_checkpoints,
             backend: &args.backend,
             graph: false,
+            quantize_lm_head: args.quantize_lm_head,
             lib_override: args.lib_override.as_deref(),
             ..Default::default()
         },
         None,
     )?;
+    if dummy_lora {
+        decoder.set_lora_enabled(false)?;
+    }
 
     let started = Instant::now();
     let prefill_started = Instant::now();
@@ -454,6 +465,8 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
             0.0
         },
         kv_cache: true,
+        decode_graph: decoder.decode_graph_active(),
+        quantize_lm_head: args.quantize_lm_head,
         torch_imported: false,
     })
 }

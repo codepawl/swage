@@ -283,6 +283,15 @@ def _lib():
     if hasattr(lib, "lm_create_v12"):
         lib.lm_create_v12.argtypes = lib.lm_create_v7.argtypes + [i, i, i, f, i, i, i]
         lib.lm_create_v12.restype = ct.c_char_p
+    if hasattr(lib, "lm_create_v13"):
+        lib.lm_create_v13.argtypes = lib.lm_create_v7.argtypes + [i, i, i, f, i, i, i, i]
+        lib.lm_create_v13.restype = ct.c_char_p
+    if hasattr(lib, "lm_set_lora_enabled"):
+        lib.lm_set_lora_enabled.argtypes = [p, i]
+        lib.lm_set_lora_enabled.restype = ct.c_char_p
+    if hasattr(lib, "lm_decode_graph_active"):
+        lib.lm_decode_graph_active.argtypes = [p]
+        lib.lm_decode_graph_active.restype = i
     lib.lm_sdpa.argtypes = [p, i, ct.POINTER(i), ct.POINTER(f), ct.POINTER(f),
                            ct.POINTER(ct.c_size_t), ct.POINTER(ct.c_size_t)]
     lib.lm_sdpa.restype = ct.c_char_p
@@ -394,7 +403,7 @@ class Decoder:
                  graph=True, seed=42, step=0, adapter=None, bf16=False, flash=False, checkpoint_blocks=False,
                  checkpoint_layers=None, backend="auto", workspace_mib=None, activation_storage="gpu", kernel_cache=None, nf4=False,
                  host_embeddings=False, stream_embeddings=False, experimental_gate=0, nf4_cache=None, _source=None,
-                 host_layers=0, async_checkpoints=False, packed=False):
+                 host_layers=0, async_checkpoints=False, packed=False, quantize_lm_head=False):
         if packed and backend in ("cudnn", "cutlass"):
             raise ValueError("Sequence packing requires the native or auto attention backend")
         self.packed = bool(packed)
@@ -425,6 +434,9 @@ class Decoder:
         if flash and self.head_dim not in ((64, 128) if bf16 else (64,)):
             raise ValueError("Flash attention requires head dimension 64 or BF16 with dimension 128")
         self.nf4 = bool(nf4)
+        self.quantize_lm_head = bool(quantize_lm_head)
+        if self.quantize_lm_head and not self.nf4:
+            raise ValueError("NF4 lm_head requires --nf4")
         if nf4 and not (bf16 and flash and rank > 0 and self._dims[2] % 64 == 0 and q_dim % 64 == 0):
             raise ValueError("NF4 requires BF16 flash LoRA and a hidden size divisible by 64")
         if stream_embeddings and base is None:
@@ -500,13 +512,22 @@ class Decoder:
             cache_key.extend([2048, resolved_ckpt])
         if q_dim != self._dims[2]:
             cache_key.extend([4096, self.head_dim])
+        if self.quantize_lm_head:
+            cache_key.append(8192)
         self._cache = KernelCache(kernel_cache, list(identity), cache_key, graph,
                                   [vendor, runtime[0].cudnnGetVersion() if runtime else 0], self._lib._name)
         layout = np.append(layout, np.asarray([self._cache.attention, quant_mode], np.int32))
         self.projection_hits = 0
         custom_lora = bool(rank and (target_mask != 5 or lora_scale != 1.))
         create, extra = self._lib.lm_create_v7, ()
-        if hasattr(self._lib, "lm_create_v12"):
+        if hasattr(self._lib, "lm_create_v13"):
+            create, extra = self._lib.lm_create_v13, (
+                host_layers, int(async_checkpoints), target_mask, lora_scale, int(self.packed),
+                resolved_ckpt, self.head_dim, int(self.quantize_lm_head),
+            )
+        elif self.quantize_lm_head:
+            raise RuntimeError("Rebuild the native library for NF4 lm_head")
+        elif hasattr(self._lib, "lm_create_v12"):
             create, extra = self._lib.lm_create_v12, (
                 host_layers, int(async_checkpoints), target_mask, lora_scale, int(self.packed),
                 resolved_ckpt, self.head_dim,
@@ -1035,6 +1056,18 @@ class Decoder:
         tmp_config = output / (cfg + ".tmp")
         tmp_config.write_text(json.dumps(meta, indent=2), encoding="utf8")
         tmp_config.replace(output / (cfg + ".json"))
+
+    def set_lora_enabled(self, enabled):
+        """Enable or bypass LoRA branches during KV-cache inference."""
+        if hasattr(self._lib, "lm_set_lora_enabled"):
+            _check(self._lib.lm_set_lora_enabled(self._handle(), int(bool(enabled))))
+
+    @property
+    def decode_graph_active(self):
+        """Return True once lm_decode_step has captured a CUDA Graph."""
+        if hasattr(self._lib, "lm_decode_graph_active"):
+            return bool(self._lib.lm_decode_graph_active(self._handle()))
+        return False
 
     def close(self):
         if self._ptr:

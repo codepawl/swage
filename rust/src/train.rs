@@ -1234,6 +1234,7 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         host_layers: args.host_layers,
         async_checkpoints: args.async_checkpoints,
         packed: args.pack,
+        quantize_lm_head: false,
         lib_override: args.lib_override.as_deref(),
     };
     let mut decoder = Decoder::new(

@@ -73,6 +73,8 @@ def main():
     gen.add_argument("--top-p", type=float, default=0.95)
     gen.add_argument("--seed", type=int, default=42)
     gen.add_argument("--nf4", action="store_true")
+    gen.add_argument("--quantize-lm-head", action="store_true",
+                     help="Quantize lm_head to NF4 during inference to speed up decode and save VRAM")
     gen.add_argument("--bf16", action="store_true")
     gen.add_argument("--flash", action="store_true")
     gen.add_argument("--fit", action="store_true", help="Automatically choose NF4 offload flags for available VRAM and RAM")

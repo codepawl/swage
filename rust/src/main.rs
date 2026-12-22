@@ -268,6 +268,9 @@ struct GenerateCmd {
     seed: u64,
     #[arg(long)]
     nf4: bool,
+    /// Quantize lm_head to NF4 during inference to speed up decode and save VRAM
+    #[arg(long)]
+    quantize_lm_head: bool,
     #[arg(long)]
     bf16: bool,
     #[arg(long)]
@@ -545,6 +548,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 chat: cmd.chat,
                 system: cmd.system,
                 chat_template: cmd.chat_template,
+                quantize_lm_head: cmd.quantize_lm_head,
                 lib_override,
             })?;
             if cmd.json {
