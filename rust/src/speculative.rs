@@ -4,7 +4,7 @@ use anyhow::{bail, Result};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 
-use crate::decoder::Decoder;
+use crate::decoder::{DFlashModel, Decoder};
 
 #[derive(Debug, Clone, Copy)]
 pub struct SamplingParams {
@@ -41,6 +41,7 @@ pub trait Drafter {
     fn prefill(&mut self, prompt_ids: &[i32]) -> Result<()>;
     fn draft(
         &mut self,
+        target: &Decoder,
         history: &[i32],
         max_tokens: usize,
         sampling: SamplingParams,
@@ -87,6 +88,7 @@ impl Drafter for SuffixDrafter {
 
     fn draft(
         &mut self,
+        _target: &Decoder,
         history: &[i32],
         max_tokens: usize,
         _sampling: SamplingParams,
@@ -156,6 +158,7 @@ impl Drafter for ModelDrafter {
 
     fn draft(
         &mut self,
+        _target: &Decoder,
         history: &[i32],
         max_tokens: usize,
         sampling: SamplingParams,
@@ -210,6 +213,90 @@ impl Drafter for ModelDrafter {
         } else if drafted_count > 0 {
             let _ = self.decoder.decode_step(accepted_tokens[drafted_count - 1])?;
         }
+        Ok(())
+    }
+}
+
+pub struct DFlashDrafter {
+    model: DFlashModel,
+    pending_ctx_len: usize,
+}
+
+impl DFlashDrafter {
+    pub fn new(model: DFlashModel) -> Self {
+        Self {
+            model,
+            pending_ctx_len: 0,
+        }
+    }
+}
+
+impl Drafter for DFlashDrafter {
+    fn mode_name(&self) -> &'static str {
+        "dflash"
+    }
+
+    fn prefill(&mut self, prompt_ids: &[i32]) -> Result<()> {
+        self.model.reset()?;
+        self.pending_ctx_len = prompt_ids.len();
+        Ok(())
+    }
+
+    fn draft(
+        &mut self,
+        target: &Decoder,
+        history: &[i32],
+        max_tokens: usize,
+        sampling: SamplingParams,
+        rng: &mut ChaCha8Rng,
+    ) -> Result<DraftProposal> {
+        sampling.validate()?;
+        let block_size = (max_tokens + 1).min(16);
+        if block_size < 2 || history.is_empty() {
+            return Ok(DraftProposal {
+                tokens: Vec::new(),
+                distributions: None,
+            });
+        }
+        let mut block_ids = vec![self.model.mask_token_id; block_size];
+        block_ids[0] = *history.last().unwrap();
+        let ctx_len = self.pending_ctx_len;
+        self.pending_ctx_len = 0;
+        if sampling.is_greedy() {
+            let tokens = self.model.step_greedy(target, ctx_len, &block_ids)?;
+            Ok(DraftProposal {
+                tokens,
+                distributions: None,
+            })
+        } else {
+            let logits = self.model.step_logits(target, ctx_len, &block_ids)?;
+            let draft_n = block_size - 1;
+            let vocab = self.model.vocab;
+            let mut tokens = Vec::with_capacity(draft_n);
+            let mut dists = Vec::with_capacity(draft_n);
+            for i in 0..draft_n {
+                let row = &logits[i * vocab..(i + 1) * vocab];
+                let probs = sampling_probs(row, sampling)?;
+                let drawn = sample_from_probs(&probs, rng) as i32;
+                tokens.push(drawn);
+                dists.push(probs);
+            }
+            Ok(DraftProposal {
+                tokens,
+                distributions: Some(dists),
+            })
+        }
+    }
+
+    fn on_accept(
+        &mut self,
+        _accepted_tokens: &[i32],
+        _bonus_token: i32,
+        accepted_count: usize,
+        _drafted_count: usize,
+        _base_kv_len: usize,
+    ) -> Result<()> {
+        self.pending_ctx_len = accepted_count + 1;
         Ok(())
     }
 }
@@ -393,6 +480,32 @@ mod tests {
 
     #[test]
     fn suffix_drafter_prefers_longest_and_most_recent_match() {
+        let target_cfg = crate::config::parse_config(serde_json::json!({
+            "model_type": "llama",
+            "tie_word_embeddings": true,
+            "hidden_act": "silu",
+            "hidden_size": 64,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "intermediate_size": 96,
+            "num_hidden_layers": 1,
+            "vocab_size": 32,
+            "rms_norm_eps": 1e-5,
+            "max_position_embeddings": 32
+        }))
+        .unwrap();
+        let target = Decoder::new(
+            &target_cfg,
+            1,
+            8,
+            crate::decoder::DecoderOptions {
+                graph: false,
+                seed: 1,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
         let mut drafter = SuffixDrafter::new(2, 6);
         let mut rng = ChaCha8Rng::seed_from_u64(1);
         let greedy = SamplingParams {
@@ -401,16 +514,18 @@ mod tests {
             top_p: 1.0,
         };
         let history = vec![10, 20, 30, 40, 10, 20, 50, 60, 20, 30];
-        let proposal = drafter.draft(&history, 4, greedy, &mut rng).unwrap();
+        let proposal = drafter.draft(&target, &history, 4, greedy, &mut rng).unwrap();
         assert_eq!(proposal.tokens, vec![40, 10, 20, 50]);
         assert!(proposal.distributions.is_none());
 
         let no_match = vec![1, 2, 3, 4, 5];
-        let empty = drafter.draft(&no_match, 4, greedy, &mut rng).unwrap();
+        let empty = drafter.draft(&target, &no_match, 4, greedy, &mut rng).unwrap();
         assert!(empty.tokens.is_empty());
 
         let recent_history = vec![7, 8, 100, 7, 8, 200, 7, 8];
-        let recent_prop = drafter.draft(&recent_history, 3, greedy, &mut rng).unwrap();
+        let recent_prop = drafter
+            .draft(&target, &recent_history, 3, greedy, &mut rng)
+            .unwrap();
         assert_eq!(recent_prop.tokens, vec![200, 7, 8]);
     }
 

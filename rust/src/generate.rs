@@ -13,12 +13,16 @@ use serde::Serialize;
 use serde_json::Value;
 use tokenizers::Tokenizer;
 
-use crate::chat_template::{detect_chat_template, encode_chat_prompt, turn_stop_token_id};
-use crate::config::read_config;
-use crate::decoder::{Decoder, DecoderOptions};
+use crate::chat_template::{
+    detect_chat_template, encode_chat_prompt_with_options, turn_stop_token_id,
+};
+use crate::config::{parse_dflash_config, read_config, DFlashConfig};
+use crate::decoder::{DFlashModel, Decoder, DecoderOptions};
 use crate::hub::resolve_model;
 use crate::memory_plan::auto_fit;
-use crate::speculative::{verify_proposal, Drafter, ModelDrafter, SamplingParams, SuffixDrafter};
+use crate::speculative::{
+    verify_proposal, DFlashDrafter, Drafter, ModelDrafter, SamplingParams, SuffixDrafter,
+};
 
 #[derive(Debug, Clone)]
 pub struct GenerateArgs {
@@ -48,12 +52,13 @@ pub struct GenerateArgs {
     pub stop_on_eos: bool,
     pub stream: bool,
     pub chat: bool,
+    pub no_think: bool,
     pub system: Option<String>,
     pub chat_template: String,
     pub quantize_lm_head: bool,
     pub speculative: String,
     pub draft_model: Option<String>,
-    pub draft_tokens: usize,
+    pub draft_tokens: Option<usize>,
     pub lib_override: Option<PathBuf>,
 }
 
@@ -215,18 +220,18 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
     if args.quantize_lm_head && !(args.nf4 || args.fit) {
         bail!("--quantize-lm-head requires --nf4 or --fit");
     }
-    let resolved_speculative = match args.speculative.trim().to_ascii_lowercase().as_str() {
+    let mut resolved_speculative = match args.speculative.trim().to_ascii_lowercase().as_str() {
         "none" if args.draft_model.is_some() => "draft",
         "none" => "none",
         "suffix" => "suffix",
         "draft" => "draft",
-        other => bail!("Unsupported --speculative mode `{other}` (use none, suffix, or draft)"),
+        "dflash" => "dflash",
+        other => {
+            bail!("Unsupported --speculative mode `{other}` (use none, suffix, draft, or dflash)")
+        }
     };
-    if resolved_speculative == "draft" && args.draft_model.is_none() {
-        bail!("--speculative draft requires --draft-model <path-or-hf-id>");
-    }
-    if resolved_speculative != "none" && !(1..=15).contains(&args.draft_tokens) {
-        bail!("--draft-tokens must be between 1 and 15");
+    if matches!(resolved_speculative, "draft" | "dflash") && args.draft_model.is_none() {
+        bail!("--speculative {resolved_speculative} requires --draft-model <path-or-hf-id>");
     }
     let (resolved_base, _, _) = resolve_model(
         &args.base,
@@ -235,22 +240,37 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
         None,
     )?;
     let config = read_config(&resolved_base)?;
-    let draft_resolved = if resolved_speculative == "draft" {
-        let spec = args.draft_model.as_deref().unwrap();
-        let (draft_path, _, _) =
-            resolve_model(spec, None, args.cache_dir.as_deref(), None)?;
-        let draft_config = read_config(&draft_path)?;
-        if draft_config.vocab_size != config.vocab_size {
-            bail!(
-                "Draft model vocab_size ({}) does not match target vocab_size ({})",
-                draft_config.vocab_size,
-                config.vocab_size
-            );
-        }
-        Some((draft_path, draft_config))
-    } else {
-        None
+    let draft_resolved: Option<(PathBuf, crate::config::ModelConfig, Option<DFlashConfig>)> =
+        if matches!(resolved_speculative, "draft" | "dflash") {
+            let spec = args.draft_model.as_deref().unwrap();
+            let (draft_path, _, _) = resolve_model(spec, None, args.cache_dir.as_deref(), None)?;
+            let draft_config = read_config(&draft_path)?;
+            if draft_config.vocab_size != config.vocab_size {
+                bail!(
+                    "Draft model vocab_size ({}) does not match target vocab_size ({})",
+                    draft_config.vocab_size,
+                    config.vocab_size
+                );
+            }
+            let dflash_cfg = parse_dflash_config(&draft_config, &config)?;
+            if resolved_speculative == "dflash" && dflash_cfg.is_none() {
+                bail!("--speculative dflash requires a DFlashDraftModel checkpoint");
+            }
+            if dflash_cfg.is_some() {
+                resolved_speculative = "dflash";
+            }
+            Some((draft_path, draft_config, dflash_cfg))
+        } else {
+            None
+        };
+    let effective_draft_tokens = match args.draft_tokens {
+        Some(value) => value,
+        None if resolved_speculative == "dflash" => 7,
+        None => 5,
     };
+    if resolved_speculative != "none" && !(1..=15).contains(&effective_draft_tokens) {
+        bail!("--draft-tokens must be between 1 and 15");
+    }
     let mut tokenizer = Tokenizer::from_file(resolved_base.join("tokenizer.json"))
         .map_err(|err| anyhow::anyhow!("Failed to load tokenizer.json: {err}"))?;
     let _ = tokenizer.with_truncation(None);
@@ -275,7 +295,13 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
                 stop_tokens.push(turn_stop);
             }
         }
-        encode_chat_prompt(&serde_json::Value::Array(messages), &tokenizer, primary_eos, &resolved_template)?
+        encode_chat_prompt_with_options(
+            &serde_json::Value::Array(messages),
+            &tokenizer,
+            primary_eos,
+            &resolved_template,
+            args.no_think,
+        )?
     } else {
         tokenizer
             .encode(args.prompt.as_str(), false)
@@ -289,13 +315,13 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
         bail!("Prompt tokenized to zero tokens");
     }
     let max_ctx = match draft_resolved {
-        Some((_, ref draft_config)) => config
+        Some((_, ref draft_config, _)) => config
             .max_position_embeddings
             .min(draft_config.max_position_embeddings),
         None => config.max_position_embeddings,
     };
     let spec_headroom = if resolved_speculative != "none" {
-        args.draft_tokens + 1
+        effective_draft_tokens + 1
     } else {
         0
     };
@@ -442,8 +468,22 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
     }
     let mut drafter: Option<Box<dyn Drafter>> = match resolved_speculative {
         "suffix" => Some(Box::new(SuffixDrafter::default())),
+        "dflash" => {
+            let (draft_path, draft_config, dflash_cfg) = draft_resolved.unwrap();
+            let dflash_cfg = dflash_cfg.unwrap();
+            let use_nf4 = nf4 && std::env::var("SWAGE_DFLASH_BF16").as_deref() != Ok("1");
+            let dflash_model = DFlashModel::load(
+                &decoder,
+                &draft_path,
+                &draft_config,
+                &dflash_cfg,
+                total_length,
+                use_nf4,
+            )?;
+            Some(Box::new(DFlashDrafter::new(dflash_model)))
+        }
         "draft" => {
-            let (draft_path, draft_config) = draft_resolved.unwrap();
+            let (draft_path, draft_config, _) = draft_resolved.unwrap();
             let draft_targets = vec!["q_proj".to_string()];
             let draft_decoder = Decoder::new(
                 &draft_config,
@@ -555,8 +595,7 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
                 )?;
                 break;
             }
-            let max_k = args
-                .draft_tokens
+            let max_k = effective_draft_tokens
                 .min(remaining - 1)
                 .min(total_length.saturating_sub(decoder.kv_len() + 1));
             if max_k == 0 {
@@ -579,7 +618,7 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
                 continue;
             }
             let base_kv_len = decoder.kv_len();
-            let proposal = active_drafter.draft(&token_ids, max_k, sampling, &mut rng)?;
+            let proposal = active_drafter.draft(&decoder, &token_ids, max_k, sampling, &mut rng)?;
             if proposal.tokens.is_empty() {
                 let next_logits = decoder.decode_step(cur_token)?;
                 let next_token = sample_next_token(
@@ -735,7 +774,7 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
         draft_tokens: if resolved_speculative == "none" {
             0
         } else {
-            args.draft_tokens
+            effective_draft_tokens
         },
         verify_steps,
         total_drafted,
@@ -864,12 +903,13 @@ mod tests {
             stop_on_eos: false,
             stream: false,
             chat: false,
+            no_think: false,
             system: None,
             chat_template: "auto".to_string(),
             quantize_lm_head: true,
             speculative: speculative.to_string(),
             draft_model,
-            draft_tokens: 5,
+            draft_tokens: Some(5),
             lib_override: None,
         };
 
@@ -887,6 +927,210 @@ mod tests {
             self_draft.total_accepted, self_draft.total_drafted,
             "self-draft must accept 100% of greedy tokens"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn speculative_dflash_matches_vanilla_greedy() {
+        use half::bf16;
+        use safetensors::tensor::{Dtype, TensorView};
+
+        let root = std::env::temp_dir().join(format!("swage-dflash-parity-{}", std::process::id()));
+        let draft_dir = root.join("draft");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&draft_dir).unwrap();
+
+        let h = 256usize;
+        let heads = 2usize;
+        let kv = 1usize;
+        let head_dim = 128usize;
+        let q_dim = heads * head_dim;
+        let kv_dim = kv * head_dim;
+        let ff = 512usize;
+        let vocab = 64usize;
+        let target_layers = 4usize;
+        let draft_layers = 2usize;
+        let tap_ids = [1i32, 2i32];
+
+        let target_config = crate::config::parse_config(serde_json::json!({
+            "model_type": "qwen3",
+            "tie_word_embeddings": true,
+            "hidden_act": "silu",
+            "hidden_size": h,
+            "head_dim": head_dim,
+            "num_attention_heads": heads,
+            "num_key_value_heads": kv,
+            "intermediate_size": ff,
+            "num_hidden_layers": target_layers,
+            "vocab_size": vocab,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 64,
+            "eos_token_id": 0,
+        }))
+        .unwrap();
+        let mut vocab_map = serde_json::Map::new();
+        vocab_map.insert("<eos>".to_string(), serde_json::json!(0));
+        for index in 1..vocab {
+            vocab_map.insert(format!("t{index}"), serde_json::json!(index));
+        }
+        let tokenizer_json = serde_json::json!({
+            "version": "1.0",
+            "model": { "type": "WordLevel", "vocab": vocab_map, "unk_token": "t1" },
+            "pre_tokenizer": { "type": "Whitespace" },
+            "decoder": { "type": "Sequence", "decoders": [] }
+        });
+        fs::write(root.join("tokenizer.json"), tokenizer_json.to_string()).unwrap();
+        let exporter = Decoder::new(
+            &target_config,
+            1,
+            64,
+            DecoderOptions {
+                seed: 19,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        exporter.export(&root, &target_config, "tiny-dflash-target").unwrap();
+        drop(exporter);
+
+        let draft_config_json = serde_json::json!({
+            "architectures": ["DFlashDraftModel"],
+            "model_type": "qwen3",
+            "tie_word_embeddings": false,
+            "hidden_act": "silu",
+            "hidden_size": h,
+            "head_dim": head_dim,
+            "num_attention_heads": heads,
+            "num_key_value_heads": kv,
+            "intermediate_size": ff,
+            "num_hidden_layers": draft_layers,
+            "num_target_layers": target_layers,
+            "block_size": 4,
+            "dflash_config": {
+                "mask_token_id": 31,
+                "target_layer_ids": tap_ids
+            },
+            "vocab_size": vocab,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 64,
+            "rope_theta": 10000.0
+        });
+        fs::write(draft_dir.join("config.json"), draft_config_json.to_string()).unwrap();
+
+        let make_bf16 = |shape: Vec<usize>, scale: f32, seed: &mut u64| -> (Vec<usize>, Vec<u8>) {
+            let count: usize = shape.iter().product();
+            let mut raw = Vec::with_capacity(count * 2);
+            for _ in 0..count {
+                *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let u = ((*seed >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0;
+                raw.extend_from_slice(&bf16::from_f32(u * scale).to_le_bytes());
+            }
+            (shape, raw)
+        };
+        let make_ones = |dim: usize| -> (Vec<usize>, Vec<u8>) {
+            let mut raw = Vec::with_capacity(dim * 2);
+            for _ in 0..dim {
+                raw.extend_from_slice(&bf16::from_f32(1.0).to_le_bytes());
+            }
+            (vec![dim], raw)
+        };
+        let mut seed = 777u64;
+        let mut entries: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+        let (sh, raw) = make_bf16(vec![h, tap_ids.len() * h], 0.02, &mut seed);
+        entries.push(("fc.weight".into(), sh, raw));
+        let (sh, raw) = make_ones(h);
+        entries.push(("hidden_norm.weight".into(), sh, raw));
+        for layer in 0..draft_layers {
+            let (sh, raw) = make_ones(h);
+            entries.push((format!("layers.{layer}.input_layernorm.weight"), sh, raw));
+            for (name, shape) in [
+                ("self_attn.q_proj.weight", vec![q_dim, h]),
+                ("self_attn.k_proj.weight", vec![kv_dim, h]),
+                ("self_attn.v_proj.weight", vec![kv_dim, h]),
+                ("self_attn.o_proj.weight", vec![h, q_dim]),
+                ("mlp.gate_proj.weight", vec![ff, h]),
+                ("mlp.up_proj.weight", vec![ff, h]),
+                ("mlp.down_proj.weight", vec![h, ff]),
+            ] {
+                let (sh, raw) = make_bf16(shape, 0.02, &mut seed);
+                entries.push((format!("layers.{layer}.{name}"), sh, raw));
+            }
+            for norm_name in ["self_attn.q_norm.weight", "self_attn.k_norm.weight"] {
+                let (sh, raw) = make_ones(head_dim);
+                entries.push((format!("layers.{layer}.{norm_name}"), sh, raw));
+            }
+            let (sh, raw) = make_ones(h);
+            entries.push((format!("layers.{layer}.post_attention_layernorm.weight"), sh, raw));
+        }
+        let (sh, raw) = make_ones(h);
+        entries.push(("norm.weight".into(), sh, raw));
+        let views: Vec<(String, TensorView<'_>)> = entries
+            .iter()
+            .map(|(name, sh, raw)| {
+                (
+                    name.clone(),
+                    TensorView::new(Dtype::BF16, sh.clone(), raw.as_slice()).unwrap(),
+                )
+            })
+            .collect();
+        let serialized = safetensors::tensor::serialize(
+            views.iter().map(|(n, v)| (n.as_str(), v.clone())),
+            &None,
+        )
+        .unwrap();
+        fs::write(draft_dir.join("model.safetensors"), serialized).unwrap();
+
+        let make_args = |speculative: &str, draft_model: Option<String>, temperature: f64| GenerateArgs {
+            base: root.display().to_string(),
+            prompt: "t2 t3 t4 t5 t6".to_string(),
+            adapter: None,
+            revision: None,
+            cache_dir: None,
+            max_new_tokens: 12,
+            length: Some(48),
+            temperature,
+            top_k: 40,
+            top_p: 0.95,
+            seed: 42,
+            nf4: true,
+            bf16: true,
+            flash: true,
+            fit: false,
+            vram_gb: None,
+            ram_gb: None,
+            host_embeddings: false,
+            stream_embeddings: false,
+            host_layers: 0,
+            host_checkpoints: false,
+            async_checkpoints: false,
+            backend: "native".to_string(),
+            stop_on_eos: false,
+            stream: false,
+            chat: false,
+            no_think: false,
+            system: None,
+            chat_template: "auto".to_string(),
+            quantize_lm_head: true,
+            speculative: speculative.to_string(),
+            draft_model,
+            draft_tokens: Some(3),
+            lib_override: None,
+        };
+
+        let vanilla = generate_text(make_args("none", None, 0.0)).unwrap();
+        let dflash =
+            generate_text(make_args("dflash", Some(draft_dir.display().to_string()), 0.0)).unwrap();
+        assert_eq!(dflash.completion, vanilla.completion);
+        assert_eq!(dflash.speculative_mode.as_deref(), Some("dflash"));
+        assert!(dflash.verify_steps > 0);
+
+        let dflash_sampled =
+            generate_text(make_args("dflash", Some(draft_dir.display().to_string()), 0.8)).unwrap();
+        assert_eq!(dflash_sampled.generated_tokens, 12);
+        assert_eq!(dflash_sampled.speculative_mode.as_deref(), Some("dflash"));
+        assert!(dflash_sampled.verify_steps > 0);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

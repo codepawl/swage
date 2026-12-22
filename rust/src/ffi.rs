@@ -281,6 +281,36 @@ pub type FnLmVerifyStep =
     unsafe extern "C" fn(*mut c_void, *const i32, i32, *mut f32) -> *const c_char;
 pub type FnLmKvTruncate = unsafe extern "C" fn(*mut c_void, i32) -> *const c_char;
 pub type FnLmKvLen = unsafe extern "C" fn(*mut c_void) -> i32;
+pub type FnLmSetTapLayers =
+    unsafe extern "C" fn(*mut c_void, *const i32, i32) -> *const c_char;
+pub type FnDflashCreate = unsafe extern "C" fn(
+    *mut *mut c_void,
+    *mut c_void,
+    *const i32,
+    *const f32,
+    f32,
+    i32,
+) -> *const c_char;
+pub type FnDflashLoadTensor = unsafe extern "C" fn(
+    *mut c_void,
+    *mut c_void,
+    i32,
+    *const c_void,
+    i32,
+    i32,
+) -> *const c_char;
+pub type FnDflashReset = unsafe extern "C" fn(*mut c_void) -> *const c_char;
+pub type FnDflashKvLen = unsafe extern "C" fn(*mut c_void) -> i32;
+pub type FnDflashStep = unsafe extern "C" fn(
+    *mut c_void,
+    *mut c_void,
+    i32,
+    *const i32,
+    i32,
+    *mut i32,
+    *mut f32,
+) -> *const c_char;
+pub type FnDflashClose = unsafe extern "C" fn(*mut c_void);
 pub type FnLmLogprob =
     unsafe extern "C" fn(*mut c_void, *const i32, i32, *mut f64) -> *const c_char;
 pub type FnLmDpoGroup = unsafe extern "C" fn(
@@ -686,6 +716,13 @@ pub struct NativeLib {
     pub lm_verify_step: Option<FnLmVerifyStep>,
     pub lm_kv_truncate: Option<FnLmKvTruncate>,
     pub lm_kv_len: Option<FnLmKvLen>,
+    pub lm_set_tap_layers: Option<FnLmSetTapLayers>,
+    pub dflash_create: Option<FnDflashCreate>,
+    pub dflash_load_tensor: Option<FnDflashLoadTensor>,
+    pub dflash_reset: Option<FnDflashReset>,
+    pub dflash_kv_len: Option<FnDflashKvLen>,
+    pub dflash_step: Option<FnDflashStep>,
+    pub dflash_close: Option<FnDflashClose>,
     pub lm_logprob: Option<FnLmLogprob>,
     pub lm_dpo_group: Option<FnLmDpoGroup>,
     pub lm_trainable_slice: Option<FnLmTrainableSlice>,
@@ -760,6 +797,13 @@ impl NativeLib {
                 lm_verify_step: load_opt!(library, "lm_verify_step", FnLmVerifyStep),
                 lm_kv_truncate: load_opt!(library, "lm_kv_truncate", FnLmKvTruncate),
                 lm_kv_len: load_opt!(library, "lm_kv_len", FnLmKvLen),
+                lm_set_tap_layers: load_opt!(library, "lm_set_tap_layers", FnLmSetTapLayers),
+                dflash_create: load_opt!(library, "dflash_create", FnDflashCreate),
+                dflash_load_tensor: load_opt!(library, "dflash_load_tensor", FnDflashLoadTensor),
+                dflash_reset: load_opt!(library, "dflash_reset", FnDflashReset),
+                dflash_kv_len: load_opt!(library, "dflash_kv_len", FnDflashKvLen),
+                dflash_step: load_opt!(library, "dflash_step", FnDflashStep),
+                dflash_close: load_opt!(library, "dflash_close", FnDflashClose),
                 lm_logprob: load_opt!(library, "lm_logprob", FnLmLogprob),
                 lm_dpo_group: load_opt!(library, "lm_dpo_group", FnLmDpoGroup),
                 lm_trainable_slice: load_opt!(library, "lm_trainable_slice", FnLmTrainableSlice),

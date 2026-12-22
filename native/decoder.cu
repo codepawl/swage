@@ -8,6 +8,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <cfloat>
+#include <array>
 #include <cuda_bf16.h>
 #include "flash.cuh"
 #include "flash_bf16.cuh"
@@ -286,7 +287,7 @@ __global__ void kv_write_kv(const float* k_in, const float* v_in, T* k_cache, T*
 
 // Multi-warp online-softmax GQA attention against a [kv, max_time, d] cache.
 // Grid: (m, heads), Block: 256 threads (8 warps), smem: (16 + 8 * d) floats.
-template<class T>
+template<class T, bool Causal = true>
 __global__ void kv_attention(const float* q, const T* k_cache, const T* v_cache, float* out,
                              int m, int kv_pos, int max_time, int heads, int kv, int d,
                              const int* kv_pos_dev = nullptr) {
@@ -299,7 +300,8 @@ __global__ void kv_attention(const float* q, const T* k_cache, const T* v_cache,
     const int head = blockIdx.y;
     const int group = heads / kv;
     const int kv_head = head / group;
-    const int end = (kv_pos_dev ? *kv_pos_dev : kv_pos) + q_row + 1;
+    const int base_pos = kv_pos_dev ? *kv_pos_dev : kv_pos;
+    const int end = Causal ? (base_pos + q_row + 1) : (base_pos + m);
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const float scale = rsqrtf(float(d));
@@ -378,6 +380,66 @@ __global__ void kv_attention(const float* q, const T* k_cache, const T* v_cache,
                 out_ptr[col] = merged * inv_sum;
             }
         }
+    }
+}
+
+__global__ void tap_copy_bf16(const float* src, BF* dst, int m, int h,
+                              int row_offset, int slot, int num_tap) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = m * h;
+    if (i >= total) return;
+    int t = i / h;
+    int j = i - t * h;
+    dst[(size_t(row_offset + t) * num_tap + slot) * h + j] = __float2bfloat16(src[i]);
+}
+
+__global__ void bf16_to_f32(const BF* src, float* dst, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __bfloat162float(src[i]);
+}
+
+__global__ void argmax_rows(const float* logits, int* out_ids, int vocab) {
+    __shared__ float s_val[8];
+    __shared__ int s_idx[8];
+    const float* row = logits + size_t(blockIdx.x) * vocab;
+    float best_val = -FLT_MAX;
+    int best_idx = 0;
+    for (int j = threadIdx.x; j < vocab; j += threads) {
+        float v = row[j];
+        if (v > best_val || (v == best_val && j < best_idx)) {
+            best_val = v;
+            best_idx = j;
+        }
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float ov = __shfl_xor_sync(0xffffffff, best_val, offset);
+        int oi = __shfl_xor_sync(0xffffffff, best_idx, offset);
+        if (ov > best_val || (ov == best_val && oi < best_idx)) {
+            best_val = ov;
+            best_idx = oi;
+        }
+    }
+    int lane = threadIdx.x & 31;
+    int warp = threadIdx.x >> 5;
+    if (!lane) {
+        s_val[warp] = best_val;
+        s_idx[warp] = best_idx;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        best_val = (lane < 8) ? s_val[lane] : -FLT_MAX;
+        best_idx = (lane < 8) ? s_idx[lane] : 0;
+        #pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffff, best_val, offset);
+            int oi = __shfl_xor_sync(0xffffffff, best_idx, offset);
+            if (ov > best_val || (ov == best_val && oi < best_idx)) {
+                best_val = ov;
+                best_idx = oi;
+            }
+        }
+        if (!lane) out_ids[blockIdx.x] = best_idx;
     }
 }
 
@@ -709,6 +771,10 @@ struct Decoder {
     Buffer<float> kv_k32, kv_v32, kv_x, kv_norm, kv_q, kv_q_rot, kv_k_tmp, kv_v_tmp;
     Buffer<float> kv_gate, kv_up, kv_lora, kv_logits;
     int kv_len = 0;
+    std::vector<int> tap_layers;
+    Buffer<BF> tap_buf;
+    int tap_last_rows = 0;
+    int tap_row_offset = 0;
     bool has_lora(int bit) const { return rank && ((target_mask >> bit) & 1); }
     int train_count = 0, updates = 0, chunk = 0;
     size_t frozen_count = 0;
@@ -1830,6 +1896,56 @@ struct Decoder {
         }
     }
 
+    void set_tap_layers(const int* ids, int count) {
+        require(count >= 0 && count <= 16, "Invalid tap layer count");
+        tap_layers.clear();
+        for (int i = 0; i < count; ++i) {
+            require(ids && ids[i] >= 0 && ids[i] < depth, "Invalid tap layer index");
+            tap_layers.push_back(ids[i]);
+        }
+        tap_last_rows = 0;
+        tap_row_offset = 0;
+        invalidate_decode_graph();
+        decode_warmed = false;
+    }
+
+    void ensure_tap_buffer(int rows_needed) {
+        if (tap_layers.empty()) return;
+        size_t need = size_t(std::max(rows_needed, kMaxVerifyTokens)) * tap_layers.size() * h;
+        if (tap_buf.capacity < need) {
+            invalidate_decode_graph();
+            decode_warmed = false;
+            tap_buf.reserve(need);
+        }
+    }
+
+    void embed_tokens_into(const int* ids, int m, float* dst_mh) {
+        require(ids && dst_mh && m >= 1 && m <= kMaxVerifyTokens, "Invalid embed_tokens_into args");
+        for (int i = 0; i < m; ++i)
+            require(ids[i] >= 0 && ids[i] < vocab, "Invalid token id");
+        ensure_kv_buffers(std::max(m, 1), std::max(m, 1));
+        stage_kv_inputs(ids, m);
+        const auto& embed_param = params.at(0);
+        int n = m * h;
+        if (embed_param.tensor.host_table) {
+            gather_bf16<<<blocks(n), threads, 0, stream>>>(nullptr, kv_in16.p, dst_mh, n, h);
+        } else if (embed_param.tensor.codes) {
+            gather_nf4<<<blocks(n), threads, 0, stream>>>(tokens.p, embed_param.tensor.codes, embed_param.tensor.absmax, dst_mh, n, h);
+        } else if (embed_param.tensor.low) {
+            gather_bf16<<<blocks(n), threads, 0, stream>>>(tokens.p, embed_param.tensor.low, dst_mh, n, h);
+        } else {
+            embed<false><<<blocks(n), threads, 0, stream>>>(tokens.p, embed_param.tensor.x, dst_mh, n, h);
+        }
+    }
+
+    void project_lm_head(const float* hidden_f32, int m, float* out_logits) {
+        require(hidden_f32 && out_logits && m >= 1 && m <= kMaxVerifyTokens, "Invalid project_lm_head args");
+        ensure_kv_buffers(std::max(m, 1), std::max(m, 1));
+        if (four_bit && m >= 2 && m <= kMaxVerifyTokens) ensure_marlin_weights();
+        const auto& head_param = params.at(tied_head ? 0 : params.size() - 1);
+        infer_linear(hidden_f32, m, h, vocab, head_param, out_logits);
+    }
+
     void launch_kv_compute(int m, int kv_pos, const int* kv_pos_ptr, int emit_logits_mode) {
         const auto& embed_param = params.at(0);
         int n = m * h;
@@ -1893,6 +2009,15 @@ struct Decoder {
             swiglu<false><<<blocks(mlp_n), threads, 0, stream>>>(kv_gate.p, kv_up.p, kv_gate.p, nullptr, nullptr, nullptr, mlp_n);
             infer_project(kv_gate.p, m, ff, h, 6, false, kv_norm.p, p_cursor);
             add<<<blocks(n), threads, 0, stream>>>(kv_x.p, kv_norm.p, kv_x.p, n);
+            if (!tap_layers.empty()) {
+                const int num_tap = int(tap_layers.size());
+                for (int slot = 0; slot < num_tap; ++slot) {
+                    if (tap_layers[slot] == layer) {
+                        tap_copy_bf16<<<blocks(n), threads, 0, stream>>>(
+                            kv_x.p, tap_buf.p, m, h, tap_row_offset, slot, num_tap);
+                    }
+                }
+            }
         }
         const auto& final_norm = params.at(p_cursor++);
         const auto& head_param = tied_head ? params.at(0) : params.at(p_cursor++);
@@ -1915,13 +2040,17 @@ struct Decoder {
             require(input[i] >= 0 && input[i] < vocab, "Invalid token id");
         const int chunk_cap = std::min(time, 256);
         ensure_kv_buffers(chunk_cap);
+        ensure_tap_buffer(count);
         kv_len = 0;
         for (int pos = 0; pos < count; pos += chunk_cap) {
             int m = std::min(chunk_cap, count - pos);
             bool last = (pos + m) == count;
+            tap_row_offset = pos;
             stage_kv_inputs(input + pos, m);
             launch_kv_compute(m, pos, nullptr, last ? 1 : 0);
         }
+        tap_row_offset = 0;
+        tap_last_rows = count;
         check(cudaMemcpyAsync(kv_logits_host, kv_logits.p, size_t(vocab) * sizeof(float), cudaMemcpyDeviceToHost, stream));
         kv_len = count;
         check(cudaGetLastError());
@@ -1934,6 +2063,11 @@ struct Decoder {
         require(out_logits && kv_len > 0 && kv_len < time, "Call prefill first and stay within context length");
         require(token_id >= 0 && token_id < vocab, "Invalid token id");
         if (decode_graph && decode_graph_lora != lora_enabled) invalidate_decode_graph();
+        if (!tap_layers.empty()) {
+            ensure_tap_buffer(1);
+            tap_row_offset = 0;
+            tap_last_rows = 1;
+        }
         stage_kv_inputs(&token_id, 1);
         check(cudaMemcpyAsync(kv_pos_dev.p, &kv_len, sizeof(int), cudaMemcpyHostToDevice, stream));
         if (decode_graph_enabled) {
@@ -1981,6 +2115,11 @@ struct Decoder {
         }
         ensure_kv_buffers(std::max(count, 1), count);
         ensure_marlin_weights();
+        if (!tap_layers.empty()) {
+            ensure_tap_buffer(count);
+            tap_row_offset = 0;
+            tap_last_rows = count;
+        }
         if (verify_graphs[count] && verify_graph_lora[count] != lora_enabled) {
             cudaGraphExecDestroy(verify_graphs[count]);
             verify_graphs[count] = nullptr;
@@ -2314,6 +2453,7 @@ struct Decoder {
     }
 
 };
+#include "dflash.cuh"
 } // namespace
 
 API const char* lm_embedding_source(void* handle,const char* path,int64_t offset) {
@@ -2743,4 +2883,41 @@ API const char* lm_trainable_slice(void* handle,int offset,float* data,int count
         check(cudaStreamSynchronize(e.stream));
     });
 }
+API const char* lm_set_tap_layers(void* handle,const int* layers,int count) {
+    return guarded([&] {
+        static_cast<Decoder*>(handle)->set_tap_layers(layers,count);
+    });
+}
+API const char* dflash_create(void** out,void* target_handle,const int* shape,
+                              const float* rotary,float eps,int use_nf4) {
+    return guarded([&] {
+        auto& target=*static_cast<Decoder*>(target_handle);
+        auto engine=std::make_unique<DFlashEngine>();
+        engine->init(target,shape,rotary,eps,use_nf4!=0);
+        *out=engine.release();
+    });
+}
+API const char* dflash_load_tensor(void* dflash_handle,void* target_handle,int idx,
+                                   const void* data,int count,int elem_bytes) {
+    return guarded([&] {
+        static_cast<DFlashEngine*>(dflash_handle)->load_tensor(
+            *static_cast<Decoder*>(target_handle),idx,data,count,elem_bytes);
+    });
+}
+API const char* dflash_reset(void* dflash_handle) {
+    return guarded([&] {
+        static_cast<DFlashEngine*>(dflash_handle)->reset();
+    });
+}
+API int dflash_kv_len(void* dflash_handle) {
+    return static_cast<DFlashEngine*>(dflash_handle)->kv_len;
+}
+API const char* dflash_step(void* dflash_handle,void* target_handle,int ctx_len,
+                            const int* block_ids,int block_size,int* out_tokens,float* out_logits) {
+    return guarded([&] {
+        static_cast<DFlashEngine*>(dflash_handle)->step(
+            *static_cast<Decoder*>(target_handle),ctx_len,block_ids,block_size,out_tokens,out_logits);
+    });
+}
+API void dflash_close(void* dflash_handle) { delete static_cast<DFlashEngine*>(dflash_handle); }
 API void lm_close(void* handle) { delete static_cast<Decoder*>(handle); }

@@ -580,27 +580,44 @@ pub fn download_model(
     let target_dir = output
         .map(Path::to_path_buf)
         .unwrap_or_else(|| repo_root.join(&commit));
-    for required in ["config.json", "tokenizer.json"] {
-        if !siblings.contains_key(required) {
-            bail!("Repository {repo_id} is missing {required}.");
-        }
+    if !siblings.contains_key("config.json") {
+        bail!("Repository {repo_id} is missing config.json.");
     }
     let mut downloaded_any = false;
     let mut file_sizes: BTreeMap<String, Option<u64>> = BTreeMap::new();
-    for meta_name in ["config.json", "tokenizer.json"] {
-        let info = &siblings[meta_name];
-        let dest = target_dir.join(meta_name);
+    {
+        let info = &siblings["config.json"];
+        let dest = target_dir.join("config.json");
         let changed = download_file(
             repo_id,
             &commit,
-            meta_name,
+            "config.json",
             &dest,
             info.size,
             info.sha256.as_deref(),
             token,
         )?;
         downloaded_any |= changed;
-        file_sizes.insert(meta_name.to_string(), Some(fs::metadata(&dest)?.len()));
+        file_sizes.insert("config.json".to_string(), Some(fs::metadata(&dest)?.len()));
+    }
+    let raw_config: Value =
+        serde_json::from_str(&fs::read_to_string(target_dir.join("config.json"))?)?;
+    let is_dflash = crate::config::is_dflash_raw_config(&raw_config);
+    if let Some(info) = siblings.get("tokenizer.json") {
+        let dest = target_dir.join("tokenizer.json");
+        let changed = download_file(
+            repo_id,
+            &commit,
+            "tokenizer.json",
+            &dest,
+            info.size,
+            info.sha256.as_deref(),
+            token,
+        )?;
+        downloaded_any |= changed;
+        file_sizes.insert("tokenizer.json".to_string(), Some(fs::metadata(&dest)?.len()));
+    } else if !is_dflash {
+        bail!("Repository {repo_id} is missing tokenizer.json.");
     }
     if let Some(info) = siblings.get("tokenizer_config.json") {
         let dest = target_dir.join("tokenizer_config.json");

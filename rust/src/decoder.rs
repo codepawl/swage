@@ -1758,6 +1758,17 @@ impl Decoder {
         Ok(())
     }
 
+    pub fn set_tap_layers(&self, layers: &[i32]) -> Result<()> {
+        let tap_fn = self
+            .library
+            .lm_set_tap_layers
+            .context("Rebuild the native library for DFlash hidden-state tapping")?;
+        unsafe {
+            check_status(tap_fn(self.handle, layers.as_ptr(), layers.len() as i32))?;
+        }
+        Ok(())
+    }
+
     pub fn kv_len(&self) -> usize {
         if let Some(len_fn) = self.library.lm_kv_len {
             unsafe { len_fn(self.handle).max(0) as usize }
@@ -1834,6 +1845,315 @@ impl Decoder {
         fs::write(&temp_config, serde_json::to_string_pretty(&metadata_json)?)?;
         fs::rename(&temp_config, &final_config)?;
         Ok(())
+    }
+}
+
+pub struct DFlashModel {
+    library: Arc<NativeLib>,
+    handle: *mut c_void,
+    pub mask_token_id: i32,
+    #[allow(dead_code)]
+    pub target_layer_ids: Vec<i32>,
+    #[allow(dead_code)]
+    pub block_size: usize,
+    pub vocab: usize,
+}
+
+impl Drop for DFlashModel {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            if let Some(close_fn) = self.library.dflash_close {
+                unsafe {
+                    close_fn(self.handle);
+                }
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+impl DFlashModel {
+    pub fn load(
+        target: &Decoder,
+        draft_path: &Path,
+        draft_config: &ModelConfig,
+        dflash_cfg: &crate::config::DFlashConfig,
+        max_time: usize,
+        use_nf4: bool,
+    ) -> Result<Self> {
+        let create_fn = target
+            .library
+            .dflash_create
+            .context("Rebuild the native library for DFlash")?;
+        let load_fn = target
+            .library
+            .dflash_load_tensor
+            .context("Rebuild the native library for DFlash")?;
+        let head_dim = draft_config
+            .head_dim
+            .unwrap_or(draft_config.hidden_size / draft_config.num_attention_heads);
+        let q_dim = draft_config.num_attention_heads * head_dim;
+        let kv_dim = draft_config.num_key_value_heads * head_dim;
+        let depth = draft_config.num_hidden_layers;
+        let num_tap = dflash_cfg.target_layer_ids.len();
+        let cache_time = max_time + 16;
+        let rope = compute_rope(cache_time, head_dim, draft_config.rope_theta);
+        let shape_arr: [i32; 8] = [
+            max_time as i32,
+            draft_config.hidden_size as i32,
+            draft_config.num_attention_heads as i32,
+            draft_config.num_key_value_heads as i32,
+            head_dim as i32,
+            draft_config.intermediate_size as i32,
+            depth as i32,
+            num_tap as i32,
+        ];
+        target.set_tap_layers(&dflash_cfg.target_layer_ids)?;
+        let mut handle: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            check_status(create_fn(
+                &mut handle,
+                target.handle,
+                shape_arr.as_ptr(),
+                rope.as_ptr(),
+                draft_config.rms_norm_eps,
+                i32::from(use_nf4),
+            ))?;
+        }
+        let mut model = Self {
+            library: Arc::clone(&target.library),
+            handle,
+            mask_token_id: dflash_cfg.mask_token_id,
+            target_layer_ids: dflash_cfg.target_layer_ids.clone(),
+            block_size: dflash_cfg.block_size,
+            vocab: target.vocab,
+        };
+        let mut expected: BTreeMap<String, (usize, Vec<usize>)> = BTreeMap::new();
+        expected.insert(
+            "fc.weight".to_string(),
+            (0, vec![draft_config.hidden_size, num_tap * draft_config.hidden_size]),
+        );
+        expected.insert(
+            "hidden_norm.weight".to_string(),
+            (1, vec![draft_config.hidden_size]),
+        );
+        for layer in 0..depth {
+            let base = 2 + layer * 11;
+            expected.insert(
+                format!("layers.{layer}.input_layernorm.weight"),
+                (base, vec![draft_config.hidden_size]),
+            );
+            expected.insert(
+                format!("layers.{layer}.self_attn.q_proj.weight"),
+                (base + 1, vec![q_dim, draft_config.hidden_size]),
+            );
+            expected.insert(
+                format!("layers.{layer}.self_attn.q_norm.weight"),
+                (base + 2, vec![head_dim]),
+            );
+            expected.insert(
+                format!("layers.{layer}.self_attn.k_proj.weight"),
+                (base + 3, vec![kv_dim, draft_config.hidden_size]),
+            );
+            expected.insert(
+                format!("layers.{layer}.self_attn.k_norm.weight"),
+                (base + 4, vec![head_dim]),
+            );
+            expected.insert(
+                format!("layers.{layer}.self_attn.v_proj.weight"),
+                (base + 5, vec![kv_dim, draft_config.hidden_size]),
+            );
+            expected.insert(
+                format!("layers.{layer}.self_attn.o_proj.weight"),
+                (base + 6, vec![draft_config.hidden_size, q_dim]),
+            );
+            expected.insert(
+                format!("layers.{layer}.post_attention_layernorm.weight"),
+                (base + 7, vec![draft_config.hidden_size]),
+            );
+            expected.insert(
+                format!("layers.{layer}.mlp.gate_proj.weight"),
+                (base + 8, vec![draft_config.intermediate_size, draft_config.hidden_size]),
+            );
+            expected.insert(
+                format!("layers.{layer}.mlp.up_proj.weight"),
+                (base + 9, vec![draft_config.intermediate_size, draft_config.hidden_size]),
+            );
+            expected.insert(
+                format!("layers.{layer}.mlp.down_proj.weight"),
+                (base + 10, vec![draft_config.hidden_size, draft_config.intermediate_size]),
+            );
+        }
+        expected.insert(
+            "norm.weight".to_string(),
+            (2 + depth * 11, vec![draft_config.hidden_size]),
+        );
+
+        let (paths, _) = weight_files(draft_path)?;
+        let target_bf16 = target.compact;
+        let mut loaded_count = 0usize;
+        for path in &paths {
+            let file = File::open(path)?;
+            let mmap = unsafe { Mmap::map(&file)? };
+            let tensors = SafeTensors::deserialize(&mmap)?;
+            for name in tensors.names() {
+                let Some((idx, expected_shape)) = expected.get(name) else {
+                    bail!("Unexpected DFlash tensor `{name}` in {}", path.display());
+                };
+                let view = tensors.tensor(name)?;
+                if view.shape() != expected_shape.as_slice() {
+                    bail!(
+                        "Unexpected shape for DFlash tensor `{name}`: expected {:?}, got {:?}",
+                        expected_shape,
+                        view.shape()
+                    );
+                }
+                let count = expected_shape.iter().product::<usize>();
+                if expected_shape.len() == 1 {
+                    let f32_vals = tensor_to_f32_vec(&view)?;
+                    validate_all_finite(&f32_vals, name)?;
+                    unsafe {
+                        check_status(load_fn(
+                            model.handle,
+                            target.handle,
+                            *idx as i32,
+                            f32_vals.as_ptr() as *const c_void,
+                            count as i32,
+                            4,
+                        ))?;
+                    }
+                } else if use_nf4 || target_bf16 {
+                    if view.dtype() == Dtype::BF16 {
+                        unsafe {
+                            check_status(load_fn(
+                                model.handle,
+                                target.handle,
+                                *idx as i32,
+                                view.data().as_ptr() as *const c_void,
+                                count as i32,
+                                2,
+                            ))?;
+                        }
+                    } else {
+                        let f32_vals = tensor_to_f32_vec(&view)?;
+                        let mut raw_bf16 = Vec::with_capacity(count * 2);
+                        for val in f32_vals {
+                            raw_bf16.extend_from_slice(&bf16::from_f32(val).to_le_bytes());
+                        }
+                        unsafe {
+                            check_status(load_fn(
+                                model.handle,
+                                target.handle,
+                                *idx as i32,
+                                raw_bf16.as_ptr() as *const c_void,
+                                count as i32,
+                                2,
+                            ))?;
+                        }
+                    }
+                } else {
+                    let f32_vals = tensor_to_f32_vec(&view)?;
+                    validate_all_finite(&f32_vals, name)?;
+                    unsafe {
+                        check_status(load_fn(
+                            model.handle,
+                            target.handle,
+                            *idx as i32,
+                            f32_vals.as_ptr() as *const c_void,
+                            count as i32,
+                            4,
+                        ))?;
+                    }
+                }
+                loaded_count += 1;
+            }
+        }
+        if loaded_count != expected.len() {
+            bail!(
+                "Incomplete DFlash checkpoint: loaded {loaded_count}/{} tensors",
+                expected.len()
+            );
+        }
+        model.reset()?;
+        Ok(model)
+    }
+
+    pub fn reset(&mut self) -> Result<()> {
+        let reset_fn = self
+            .library
+            .dflash_reset
+            .context("Rebuild the native library for DFlash")?;
+        unsafe {
+            check_status(reset_fn(self.handle))?;
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn kv_len(&self) -> usize {
+        if let Some(len_fn) = self.library.dflash_kv_len {
+            unsafe { len_fn(self.handle).max(0) as usize }
+        } else {
+            0
+        }
+    }
+
+    pub fn step_greedy(
+        &mut self,
+        target: &Decoder,
+        ctx_len: usize,
+        block_ids: &[i32],
+    ) -> Result<Vec<i32>> {
+        let step_fn = self
+            .library
+            .dflash_step
+            .context("Rebuild the native library for DFlash")?;
+        if block_ids.len() < 2 || block_ids.len() > 16 {
+            bail!("DFlash block_ids length must be 2..=16");
+        }
+        let mut out_tokens = vec![0i32; block_ids.len() - 1];
+        unsafe {
+            check_status(step_fn(
+                self.handle,
+                target.handle,
+                ctx_len as i32,
+                block_ids.as_ptr(),
+                block_ids.len() as i32,
+                out_tokens.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ))?;
+        }
+        Ok(out_tokens)
+    }
+
+    pub fn step_logits(
+        &mut self,
+        target: &Decoder,
+        ctx_len: usize,
+        block_ids: &[i32],
+    ) -> Result<Vec<f32>> {
+        let step_fn = self
+            .library
+            .dflash_step
+            .context("Rebuild the native library for DFlash")?;
+        if block_ids.len() < 2 || block_ids.len() > 16 {
+            bail!("DFlash block_ids length must be 2..=16");
+        }
+        let draft_n = block_ids.len() - 1;
+        let mut out_logits = vec![0.0f32; draft_n * self.vocab];
+        unsafe {
+            check_status(step_fn(
+                self.handle,
+                target.handle,
+                ctx_len as i32,
+                block_ids.as_ptr(),
+                block_ids.len() as i32,
+                std::ptr::null_mut(),
+                out_logits.as_mut_ptr(),
+            ))?;
+        }
+        validate_all_finite(&out_logits, "dflash logits")?;
+        Ok(out_logits)
     }
 }
 

@@ -272,15 +272,15 @@ struct GenerateCmd {
     /// Quantize lm_head to NF4 during inference to speed up decode and save VRAM
     #[arg(long)]
     quantize_lm_head: bool,
-    /// Speculative decoding mode: none, suffix, or draft
+    /// Speculative decoding mode: none, suffix, draft, or dflash
     #[arg(long, default_value = "none")]
     speculative: String,
     /// Draft model local path or HuggingFace repo ID for speculative decoding
     #[arg(long)]
     draft_model: Option<String>,
-    /// Number of speculative draft tokens per verification pass (1..=15)
-    #[arg(long, default_value_t = 5)]
-    draft_tokens: usize,
+    /// Number of speculative draft tokens per verification pass (1..=15; defaults to 7 for dflash, 5 otherwise)
+    #[arg(long)]
+    draft_tokens: Option<usize>,
     #[arg(long)]
     bf16: bool,
     #[arg(long)]
@@ -309,6 +309,9 @@ struct GenerateCmd {
     no_stop_on_eos: bool,
     #[arg(long)]
     chat: bool,
+    /// Disable Qwen3 thinking mode in chat prompts by appending an empty <think></think> block
+    #[arg(long)]
+    no_think: bool,
     #[arg(long)]
     system: Option<String>,
     #[arg(long, default_value = "auto")]
@@ -556,6 +559,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 stop_on_eos: !cmd.no_stop_on_eos,
                 stream: !cmd.json,
                 chat: cmd.chat,
+                no_think: cmd.no_think,
                 system: cmd.system,
                 chat_template: cmd.chat_template,
                 quantize_lm_head: cmd.quantize_lm_head,

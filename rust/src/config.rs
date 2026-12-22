@@ -225,6 +225,112 @@ pub fn parse_config(raw: Value) -> Result<ModelConfig> {
     })
 }
 
+#[derive(Debug, Clone)]
+pub struct DFlashConfig {
+    pub block_size: usize,
+    pub mask_token_id: i32,
+    pub target_layer_ids: Vec<i32>,
+}
+
+pub fn build_target_layer_ids(num_target_layers: usize, num_draft_layers: usize) -> Vec<i32> {
+    if num_draft_layers == 1 {
+        return vec![(num_target_layers / 2) as i32];
+    }
+    let start = 1.0f64;
+    let end = (num_target_layers.saturating_sub(3)) as f64;
+    let span = end - start;
+    (0..num_draft_layers)
+        .map(|i| (start + (i as f64 * span) / ((num_draft_layers - 1) as f64)).round() as i32)
+        .collect()
+}
+
+pub fn is_dflash_raw_config(raw: &Value) -> bool {
+    if raw.get("dflash_config").is_some_and(Value::is_object) {
+        return true;
+    }
+    raw.get("architectures")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().any(|item| item.as_str() == Some("DFlashDraftModel")))
+        .unwrap_or(false)
+}
+
+pub fn parse_dflash_config(
+    draft: &ModelConfig,
+    target: &ModelConfig,
+) -> Result<Option<DFlashConfig>> {
+    if !is_dflash_raw_config(&draft.raw) {
+        return Ok(None);
+    }
+    if draft.hidden_size != target.hidden_size {
+        bail!(
+            "DFlash draft hidden_size ({}) must match target hidden_size ({})",
+            draft.hidden_size,
+            target.hidden_size
+        );
+    }
+    if draft.vocab_size != target.vocab_size {
+        bail!(
+            "DFlash draft vocab_size ({}) must match target vocab_size ({})",
+            draft.vocab_size,
+            target.vocab_size
+        );
+    }
+    let block_size = draft
+        .raw
+        .get("block_size")
+        .and_then(Value::as_u64)
+        .map(|v| v as usize)
+        .unwrap_or(16);
+    if !(2..=16).contains(&block_size) {
+        bail!("DFlash block_size ({block_size}) must be between 2 and 16");
+    }
+    let dflash_section = draft.raw.get("dflash_config").and_then(Value::as_object);
+    let mask_token_id = dflash_section
+        .and_then(|section| section.get("mask_token_id"))
+        .and_then(Value::as_u64)
+        .context("DFlash config missing integer `dflash_config.mask_token_id`")?
+        as i32;
+    if mask_token_id < 0 || (mask_token_id as usize) >= target.vocab_size {
+        bail!(
+            "DFlash mask_token_id ({mask_token_id}) out of target vocab range ({})",
+            target.vocab_size
+        );
+    }
+    let target_layer_ids = match dflash_section.and_then(|section| section.get("target_layer_ids")) {
+        Some(Value::Array(items)) if !items.is_empty() => {
+            let mut ids = Vec::with_capacity(items.len());
+            for item in items {
+                let id = item
+                    .as_u64()
+                    .context("DFlash target_layer_ids must contain nonnegative integers")?
+                    as i32;
+                ids.push(id);
+            }
+            ids
+        }
+        _ => build_target_layer_ids(target.num_hidden_layers, draft.num_hidden_layers),
+    };
+    if target_layer_ids.is_empty() || target_layer_ids.len() > 16 {
+        bail!(
+            "DFlash target_layer_ids count ({}) must be between 1 and 16",
+            target_layer_ids.len()
+        );
+    }
+    for &layer_id in &target_layer_ids {
+        if layer_id < 0 || (layer_id as usize) >= target.num_hidden_layers {
+            bail!(
+                "DFlash target layer id {layer_id} out of range for target with {} layers",
+                target.num_hidden_layers
+            );
+        }
+    }
+    Ok(Some(DFlashConfig {
+        block_size,
+        mask_token_id,
+        target_layer_ids,
+    }))
+}
+
 pub fn read_config(folder: &Path) -> Result<ModelConfig> {
     parse_config(read_config_value(folder)?)
 }
@@ -751,5 +857,53 @@ mod tests {
             "max_position_embeddings": 64
         }))
         .is_err());
+    }
+
+    #[test]
+    fn dflash_config_parses_qwen3_8b_b16_metadata() {
+        let target = parse_config(serde_json::json!({
+            "model_type": "qwen3",
+            "tie_word_embeddings": false,
+            "hidden_act": "silu",
+            "hidden_size": 4096,
+            "head_dim": 128,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "intermediate_size": 12288,
+            "num_hidden_layers": 36,
+            "vocab_size": 151936,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 40960
+        }))
+        .unwrap();
+        let draft = parse_config(serde_json::json!({
+            "architectures": ["DFlashDraftModel"],
+            "model_type": "qwen3",
+            "tie_word_embeddings": false,
+            "hidden_act": "silu",
+            "hidden_size": 4096,
+            "head_dim": 128,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "intermediate_size": 12288,
+            "num_hidden_layers": 5,
+            "num_target_layers": 36,
+            "block_size": 16,
+            "dflash_config": {
+                "mask_token_id": 151669,
+                "target_layer_ids": [1, 9, 17, 25, 33]
+            },
+            "vocab_size": 151936,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 40960,
+            "rope_theta": 1000000
+        }))
+        .unwrap();
+        let parsed = parse_dflash_config(&draft, &target).unwrap().unwrap();
+        assert_eq!(parsed.block_size, 16);
+        assert_eq!(parsed.mask_token_id, 151669);
+        assert_eq!(parsed.target_layer_ids, vec![1, 9, 17, 25, 33]);
+        assert_eq!(build_target_layer_ids(36, 5), vec![1, 9, 17, 25, 33]);
+        assert!(parse_dflash_config(&target, &target).unwrap().is_none());
     }
 }

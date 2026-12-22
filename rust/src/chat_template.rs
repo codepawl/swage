@@ -301,8 +301,33 @@ pub fn encode_chat_prompt(
     eos: usize,
     template_name: &str,
 ) -> Result<Vec<i32>> {
+    encode_chat_prompt_with_options(messages_value, tokenizer, eos, template_name, false)
+}
+
+pub fn encode_chat_prompt_with_options(
+    messages_value: &Value,
+    tokenizer: &Tokenizer,
+    eos: usize,
+    template_name: &str,
+    no_think: bool,
+) -> Result<Vec<i32>> {
     let parsed = validate_messages(messages_value, false, 0)?;
-    let (all_ids, _) = format_turns(&parsed, tokenizer, eos, template_name, true)?;
+    let (mut all_ids, _) = format_turns(&parsed, tokenizer, eos, template_name, true)?;
+    if no_think && template_name == "chatml" {
+        if let (Some(open_id), Some(close_id)) = (
+            tokenizer.token_to_id("<think>"),
+            tokenizer.token_to_id("</think>"),
+        ) {
+            let newlines = encode_piece(tokenizer, "\n\n")?;
+            all_ids.push(open_id as i32);
+            all_ids.extend_from_slice(&newlines);
+            all_ids.push(close_id as i32);
+            all_ids.extend_from_slice(&newlines);
+        } else {
+            let block = encode_piece(tokenizer, "<think>\n\n</think>\n\n")?;
+            all_ids.extend_from_slice(&block);
+        }
+    }
     if all_ids.is_empty() {
         bail!("Chat prompt tokenized to zero tokens");
     }
@@ -508,5 +533,27 @@ mod tests {
         assert_eq!(c_active, vec![yes_id, im_end]);
         assert_eq!(r_active, vec![no_id, im_end]);
         assert_eq!(turn_stop_token_id("chatml", &chatml_tok), Some(im_end as usize));
+    }
+
+    #[test]
+    fn chat_prompt_no_think_appends_empty_think_block() {
+        let tok = make_word_tokenizer(&["<|im_start|>", "<|im_end|>", "<think>", "</think>"]);
+        let open_think = tok.token_to_id("<think>").unwrap() as i32;
+        let close_think = tok.token_to_id("</think>").unwrap() as i32;
+        let messages = json!([{"role": "user", "content": "hi"}]);
+        let normal = encode_chat_prompt(&messages, &tok, 2, "chatml").unwrap();
+        let no_think = encode_chat_prompt_with_options(&messages, &tok, 2, "chatml", true).unwrap();
+        assert!(no_think.starts_with(&normal));
+        assert!(no_think[normal.len()..].contains(&open_think));
+        assert!(no_think[normal.len()..].contains(&close_think));
+        let open_pos = no_think[normal.len()..]
+            .iter()
+            .position(|&token_id| token_id == open_think)
+            .unwrap();
+        let close_pos = no_think[normal.len()..]
+            .iter()
+            .position(|&token_id| token_id == close_think)
+            .unwrap();
+        assert!(open_pos < close_pos);
     }
 }
