@@ -351,7 +351,7 @@ __global__ void gemv_marlin(const uint4* codes4, const B* scales, const float* x
 }
 
 #ifndef SWAGE_MARLIN_PAIR_LUT
-#define SWAGE_MARLIN_PAIR_LUT 1
+#define SWAGE_MARLIN_PAIR_LUT 0
 #endif
 
 #ifndef SWAGE_MARLIN_UNROLL_M16
@@ -360,6 +360,26 @@ __global__ void gemv_marlin(const uint4* codes4, const B* scales, const float* x
 
 #ifndef SWAGE_MARLIN_TWO_TILES
 #define SWAGE_MARLIN_TWO_TILES 1
+#endif
+
+#ifndef SWAGE_MARLIN_MIN_BLOCKS
+#define SWAGE_MARLIN_MIN_BLOCKS 4
+#endif
+
+#ifndef SWAGE_MARLIN_SPLIT_K_KV
+#define SWAGE_MARLIN_SPLIT_K_KV 7
+#endif
+
+#ifndef SWAGE_MARLIN_SPLIT_K_4K
+#define SWAGE_MARLIN_SPLIT_K_4K 7
+#endif
+
+#ifndef SWAGE_MARLIN_SPLIT_K_DOWN
+#define SWAGE_MARLIN_SPLIT_K_DOWN 7
+#endif
+
+#ifndef SWAGE_MARLIN_SPLIT_K_12K
+#define SWAGE_MARLIN_SPLIT_K_12K 1
 #endif
 
 __global__ void reduce_split_k(const float* partials, float* out, int split_k, int total) {
@@ -372,12 +392,27 @@ __global__ void reduce_split_k(const float* partials, float* out, int split_k, i
     out[i] = sum;
 }
 
+__global__ void reduce_split_k_vec4(const float4* partials, float4* out, int split_k, int total4) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total4) return;
+    float4 sum = partials[i];
+    for (int s = 1; s < split_k; ++s) {
+        const float4 v = partials[size_t(s) * total4 + i];
+        sum.x += v.x;
+        sum.y += v.y;
+        sum.z += v.z;
+        sum.w += v.w;
+    }
+    out[i] = sum;
+}
+
 // Double-buffered shared-memory PTX mma.sync.aligned.m16n8k16 on Marlin-interleaved 8x128 NF4 tiles.
 // Cooperative coalesced float4 x->BF16x2 loader + ldmatrix.sync.aligned + optional 2-strip/warp reuse.
+// Prefetched bfloat162 scales loaded once per row (lanes 0..15) and broadcast via __shfl_sync.
 // Optional deterministic Split-K improves SM occupancy on smaller-M projections (k/v, o, down, fc).
 // Grid: (((rows >> 3) + 3) / 4, split_k) [or +7 / 8 with TWO_TILES], Block: 128 threads (4 warps).
 template<bool M_GT_8, bool USE_SPLIT_K>
-__global__ __launch_bounds__(128, 4) void gemm_mma_marlin(
+__global__ __launch_bounds__(128, SWAGE_MARLIN_MIN_BLOCKS) void gemm_mma_marlin(
     const uint4* codes4, const B* scales, const float* x,
     float* out, int m, int rows, int cols) {
     constexpr int M_TILE = M_GT_8 ? 16 : 8;
@@ -461,7 +496,15 @@ __global__ __launch_bounds__(128, 4) void gemm_mma_marlin(
     const uint4* strip0 = codes4 + size_t(active0 ? rt0 : 0) * num_k_tiles * 32;
 #if SWAGE_MARLIN_TWO_TILES
     const uint4* strip1 = codes4 + size_t(active1 ? rt1 : 0) * num_k_tiles * 32;
+    const bool s_lane_active = (lane < 8) ? active0 : ((lane < 16) ? active1 : false);
+    const int s_row = (lane < 8) ? (rt0 * 8 + lane) : (rt1 * 8 + (lane - 8));
+#else
+    const bool s_lane_active = (lane < 8) && active0;
+    const int s_row = rt0 * 8 + lane;
 #endif
+    const unsigned* s_row_pair_ptr = s_lane_active
+        ? reinterpret_cast<const unsigned*>(scales + size_t(s_row) * groups)
+        : nullptr;
 
     float acc0[M_GT_8 ? 4 : 2];
     #pragma unroll
@@ -477,6 +520,7 @@ __global__ __launch_bounds__(128, 4) void gemm_mma_marlin(
 #if SWAGE_MARLIN_TWO_TILES
     uint4 cur1 = active1 ? __ldcs(strip1 + size_t(kt_start) * 32 + lane) : make_uint4(0u, 0u, 0u, 0u);
 #endif
+    unsigned cur_s_pair = s_row_pair_ptr ? __ldg(s_row_pair_ptr + kt_start) : 0u;
     __syncthreads();
 
     auto decode_b = [&](unsigned byte) -> unsigned {
@@ -490,13 +534,15 @@ __global__ __launch_bounds__(128, 4) void gemm_mma_marlin(
 
     auto run_half = [&](int buf, int half_idx, unsigned w0_0, unsigned w1_0,
                         [[maybe_unused]] unsigned w0_1, [[maybe_unused]] unsigned w1_1,
-                        int group_idx) {
-        const float s0_0 = active0 ? __bfloat162float(__ldg(scales + size_t(row0_0) * groups + group_idx)) : 0.f;
-        const float s1_0 = active0 ? __bfloat162float(__ldg(scales + size_t(row1_0) * groups + group_idx)) : 0.f;
+                        unsigned s_pair_word) {
+        const unsigned s_bits = (half_idx == 0) ? (s_pair_word & 0xffffu) : (s_pair_word >> 16);
+        const float s_mine = __bfloat162float(__ushort_as_bfloat16(static_cast<unsigned short>(s_bits)));
+        const float s0_0 = __shfl_sync(0xffffffff, s_mine, 2 * t_ig);
+        const float s1_0 = __shfl_sync(0xffffffff, s_mine, 2 * t_ig + 1);
         float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
 #if SWAGE_MARLIN_TWO_TILES
-        const float s0_1 = active1 ? __bfloat162float(__ldg(scales + size_t(row0_1) * groups + group_idx)) : 0.f;
-        const float s1_1 = active1 ? __bfloat162float(__ldg(scales + size_t(row1_1) * groups + group_idx)) : 0.f;
+        const float s0_1 = __shfl_sync(0xffffffff, s_mine, 8 + 2 * t_ig);
+        const float s1_1 = __shfl_sync(0xffffffff, s_mine, 8 + 2 * t_ig + 1);
         float e0 = 0.f, e1 = 0.f, e2 = 0.f, e3 = 0.f;
 #endif
         const int half_off = half_idx * 32;
@@ -597,20 +643,22 @@ __global__ __launch_bounds__(128, 4) void gemm_mma_marlin(
             ? __ldcs(strip1 + size_t(kt + 1) * 32 + lane)
             : make_uint4(0u, 0u, 0u, 0u);
 #endif
+        const unsigned next_s_pair = (has_next && s_row_pair_ptr) ? __ldg(s_row_pair_ptr + (kt + 1)) : 0u;
         if (has_next) {
             load_x_tile(next_buf, kt + 1);
         }
 #if SWAGE_MARLIN_TWO_TILES
-        run_half(cur_buf, 0, cur0.x, cur0.y, cur1.x, cur1.y, kt * 2);
-        run_half(cur_buf, 1, cur0.z, cur0.w, cur1.z, cur1.w, kt * 2 + 1);
+        run_half(cur_buf, 0, cur0.x, cur0.y, cur1.x, cur1.y, cur_s_pair);
+        run_half(cur_buf, 1, cur0.z, cur0.w, cur1.z, cur1.w, cur_s_pair);
         cur1 = next1;
 #else
         if (active0) {
-            run_half(cur_buf, 0, cur0.x, cur0.y, 0u, 0u, kt * 2);
-            run_half(cur_buf, 1, cur0.z, cur0.w, 0u, 0u, kt * 2 + 1);
+            run_half(cur_buf, 0, cur0.x, cur0.y, 0u, 0u, cur_s_pair);
+            run_half(cur_buf, 1, cur0.z, cur0.w, 0u, 0u, cur_s_pair);
         }
 #endif
         cur0 = next0;
+        cur_s_pair = next_s_pair;
         if (has_next) {
             __syncthreads();
         }
@@ -652,10 +700,12 @@ inline void launch_gemm_marlin(const unsigned* codes, const B* scales, const flo
         const int chunk = (m - offset) < 16 ? (m - offset) : 16;
         int split_k = 1;
         if (split_buf != nullptr) {
-            if (rows <= 1024 && num_k_tiles >= 16) split_k = 8;
+            if (rows <= 1024 && num_k_tiles >= 16) split_k = SWAGE_MARLIN_SPLIT_K_KV;
             else if (rows <= 1024 && num_k_tiles >= 8) split_k = 4;
-            else if (rows <= 4096 && num_k_tiles >= 64) split_k = 4;
-            else if (rows <= 4096 && num_k_tiles >= 32) split_k = 2;
+            else if (rows <= 4096 && num_k_tiles >= 64) split_k = SWAGE_MARLIN_SPLIT_K_DOWN;
+            else if (rows <= 4096 && num_k_tiles >= 32) split_k = SWAGE_MARLIN_SPLIT_K_4K;
+            else if (rows <= 12288 && num_k_tiles >= 32) split_k = SWAGE_MARLIN_SPLIT_K_12K;
+            if (split_k > num_k_tiles) split_k = num_k_tiles;
             if (split_k > 1 && size_t(split_k) * size_t(chunk) * size_t(rows) > split_cap) {
                 split_k = 1;
             }
@@ -672,14 +722,249 @@ inline void launch_gemm_marlin(const unsigned* codes, const B* scales, const flo
                     codes4, scales, x_chunk, split_buf, chunk, rows, cols);
             }
             const int total = chunk * rows;
-            reduce_split_k<<<(total + 255) / 256, 256, 0, stream>>>(
-                split_buf, out_chunk, split_k, total);
+            if ((total & 3) == 0) {
+                const int total4 = total >> 2;
+                reduce_split_k_vec4<<<(total4 + 255) / 256, 256, 0, stream>>>(
+                    reinterpret_cast<const float4*>(split_buf),
+                    reinterpret_cast<float4*>(out_chunk),
+                    split_k, total4);
+            } else {
+                reduce_split_k<<<(total + 255) / 256, 256, 0, stream>>>(
+                    split_buf, out_chunk, split_k, total);
+            }
         } else if (chunk > 8) {
             gemm_mma_marlin<true, false><<<grid, 128, 0, stream>>>(
                 codes4, scales, x_chunk, out_chunk, chunk, rows, cols);
         } else {
             gemm_mma_marlin<false, false><<<grid, 128, 0, stream>>>(
                 codes4, scales, x_chunk, out_chunk, chunk, rows, cols);
+        }
+    }
+}
+
+// Fused gate_proj + up_proj + SiLU*up kernel on Marlin-interleaved 8x128 NF4 tiles.
+// Loads x into shared memory once and runs ldmatrix once per K-step for both projections.
+// Grid: ((rows >> 3) + 3) / 4 (384 blocks for 12288 rows = 3.43 waves on 28 SMs).
+template<bool M_GT_8>
+__global__ __launch_bounds__(128, SWAGE_MARLIN_MIN_BLOCKS) void gemm_mma_marlin_gate_up_swiglu(
+    const uint4* gate_codes4, const B* gate_scales,
+    const uint4* up_codes4, const B* up_scales,
+    const float* x, float* out, int m, int rows, int cols) {
+    constexpr int M_TILE = M_GT_8 ? 16 : 8;
+    __shared__ unsigned sx[2][M_TILE][68];
+
+    const int num_k_tiles = cols >> 7;
+    const int tid = threadIdx.x;
+    const int row_local = tid >> 5;
+    const int col4 = tid & 31;
+
+    auto load_x_tile = [&](int buf, int kt) {
+        const int col_base = kt * 128 + col4 * 4;
+        #pragma unroll
+        for (int r = row_local; r < M_TILE; r += 4) {
+            if (r < m) {
+                const float4 v = __ldg(reinterpret_cast<const float4*>(x + size_t(r) * cols + col_base));
+                const __nv_bfloat162 p0 = __floats2bfloat162_rn(v.x, v.y);
+                const __nv_bfloat162 p1 = __floats2bfloat162_rn(v.z, v.w);
+                sx[buf][r][col4 * 2] = *reinterpret_cast<const unsigned*>(&p0);
+                sx[buf][r][col4 * 2 + 1] = *reinterpret_cast<const unsigned*>(&p1);
+            } else {
+                sx[buf][r][col4 * 2] = 0u;
+                sx[buf][r][col4 * 2 + 1] = 0u;
+            }
+        }
+    };
+
+    const int rt = (blockIdx.x * blockDim.x + tid) >> 5;
+    const int num_row_tiles = rows >> 3;
+    const bool active = rt < num_row_tiles;
+
+    const int lane = tid & 31;
+    const int group_id = lane >> 2;
+    const int t_ig = lane & 3;
+    const int row0 = rt * 8 + 2 * t_ig;
+    const int row1 = row0 + 1;
+    const int tok0 = group_id;
+    const bool has_tok0 = tok0 < m;
+    const int tok1 = group_id + 8;
+    [[maybe_unused]] const bool has_tok1 = M_GT_8 && (tok1 < m);
+
+    const unsigned level_bf16 = unsigned(__bfloat16_as_ushort(__float2bfloat16_rn(levels[lane & 15])));
+    const int groups = cols >> 6;
+    const uint4* gate_strip = gate_codes4 + size_t(active ? rt : 0) * num_k_tiles * 32;
+    const uint4* up_strip = up_codes4 + size_t(active ? rt : 0) * num_k_tiles * 32;
+    const bool s_lane_active = active && (lane < 16);
+    const B* s_base = (lane < 8) ? gate_scales : up_scales;
+    const int s_row = rt * 8 + (lane & 7);
+    const unsigned* s_row_pair_ptr = s_lane_active
+        ? reinterpret_cast<const unsigned*>(s_base + size_t(s_row) * groups)
+        : nullptr;
+
+    float acc_g[M_GT_8 ? 4 : 2];
+    float acc_u[M_GT_8 ? 4 : 2];
+    #pragma unroll
+    for (int i = 0; i < (M_GT_8 ? 4 : 2); ++i) {
+        acc_g[i] = 0.f;
+        acc_u[i] = 0.f;
+    }
+
+    load_x_tile(0, 0);
+    uint4 cur_g = active ? __ldcs(gate_strip + lane) : make_uint4(0u, 0u, 0u, 0u);
+    uint4 cur_u = active ? __ldcs(up_strip + lane) : make_uint4(0u, 0u, 0u, 0u);
+    unsigned cur_s_pair = s_row_pair_ptr ? __ldg(s_row_pair_ptr) : 0u;
+    __syncthreads();
+
+    auto decode_b = [&](unsigned byte) -> unsigned {
+        return __shfl_sync(0xffffffff, level_bf16, (byte >> 4) & 15u)
+             | (__shfl_sync(0xffffffff, level_bf16, byte & 15u) << 16);
+    };
+
+    auto run_half = [&](int buf, int half_idx, unsigned g0, unsigned g1,
+                        unsigned u0, unsigned u1, unsigned s_pair_word) {
+        const unsigned s_bits = (half_idx == 0) ? (s_pair_word & 0xffffu) : (s_pair_word >> 16);
+        const float s_mine = __bfloat162float(__ushort_as_bfloat16(static_cast<unsigned short>(s_bits)));
+        const float sg0 = __shfl_sync(0xffffffff, s_mine, 2 * t_ig);
+        const float sg1 = __shfl_sync(0xffffffff, s_mine, 2 * t_ig + 1);
+        const float su0 = __shfl_sync(0xffffffff, s_mine, 8 + 2 * t_ig);
+        const float su1 = __shfl_sync(0xffffffff, s_mine, 8 + 2 * t_ig + 1);
+        float dg0 = 0.f, dg1 = 0.f, dg2 = 0.f, dg3 = 0.f;
+        float du0 = 0.f, du1 = 0.f, du2 = 0.f, du3 = 0.f;
+        const int half_off = half_idx * 32;
+        if constexpr (M_GT_8) {
+#if SWAGE_MARLIN_UNROLL_M16 == 4
+            #pragma unroll
+#elif SWAGE_MARLIN_UNROLL_M16 == 2
+            #pragma unroll 2
+#else
+            #pragma unroll 1
+#endif
+            for (int ks = 0; ks < 4; ++ks) {
+                const unsigned shift = (ks & 1) ? 16u : 0u;
+                const int ld_row = lane & 15;
+                const int ld_col = half_off + ks * 8 + ((lane >> 4) * 4);
+                const unsigned smem_addr = static_cast<unsigned>(__cvta_generic_to_shared(&sx[buf][ld_row][ld_col]));
+                unsigned a0, a1, a2, a3;
+                asm volatile(
+                    "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                    : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3)
+                    : "r"(smem_addr));
+                const unsigned pg = (ks < 2) ? g0 : g1;
+                const unsigned bg0 = decode_b((pg >> shift) & 0xffu);
+                const unsigned bg1 = decode_b((pg >> (shift + 8u)) & 0xffu);
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(dg0), "+f"(dg1), "+f"(dg2), "+f"(dg3)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(bg0), "r"(bg1));
+                const unsigned pu = (ks < 2) ? u0 : u1;
+                const unsigned bu0 = decode_b((pu >> shift) & 0xffu);
+                const unsigned bu1 = decode_b((pu >> (shift + 8u)) & 0xffu);
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(du0), "+f"(du1), "+f"(du2), "+f"(du3)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(bu0), "r"(bu1));
+            }
+        } else {
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                const unsigned shift = (ks & 1) ? 16u : 0u;
+                const int ld_row = lane & 7;
+                const int ld_col = half_off + ks * 8 + (((lane >> 3) & 1) * 4);
+                const unsigned smem_addr = static_cast<unsigned>(__cvta_generic_to_shared(&sx[buf][ld_row][ld_col]));
+                unsigned a0, a2;
+                asm volatile(
+                    "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
+                    : "=r"(a0), "=r"(a2)
+                    : "r"(smem_addr));
+                const unsigned pg = (ks < 2) ? g0 : g1;
+                const unsigned bg0 = decode_b((pg >> shift) & 0xffu);
+                const unsigned bg1 = decode_b((pg >> (shift + 8u)) & 0xffu);
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(dg0), "+f"(dg1), "+f"(dg2), "+f"(dg3)
+                    : "r"(a0), "r"(0u), "r"(a2), "r"(0u), "r"(bg0), "r"(bg1));
+                const unsigned pu = (ks < 2) ? u0 : u1;
+                const unsigned bu0 = decode_b((pu >> shift) & 0xffu);
+                const unsigned bu1 = decode_b((pu >> (shift + 8u)) & 0xffu);
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(du0), "+f"(du1), "+f"(du2), "+f"(du3)
+                    : "r"(a0), "r"(0u), "r"(a2), "r"(0u), "r"(bu0), "r"(bu1));
+            }
+        }
+        acc_g[0] = fmaf(dg0, sg0, acc_g[0]);
+        acc_g[1] = fmaf(dg1, sg1, acc_g[1]);
+        acc_u[0] = fmaf(du0, su0, acc_u[0]);
+        acc_u[1] = fmaf(du1, su1, acc_u[1]);
+        if constexpr (M_GT_8) {
+            acc_g[2] = fmaf(dg2, sg0, acc_g[2]);
+            acc_g[3] = fmaf(dg3, sg1, acc_g[3]);
+            acc_u[2] = fmaf(du2, su0, acc_u[2]);
+            acc_u[3] = fmaf(du3, su1, acc_u[3]);
+        }
+    };
+
+    for (int kt = 0; kt < num_k_tiles; ++kt) {
+        const int cur_buf = kt & 1;
+        const int next_buf = cur_buf ^ 1;
+        const bool has_next = (kt + 1) < num_k_tiles;
+        const uint4 next_g = (has_next && active)
+            ? __ldcs(gate_strip + size_t(kt + 1) * 32 + lane)
+            : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 next_u = (has_next && active)
+            ? __ldcs(up_strip + size_t(kt + 1) * 32 + lane)
+            : make_uint4(0u, 0u, 0u, 0u);
+        const unsigned next_s_pair = (has_next && s_row_pair_ptr) ? __ldg(s_row_pair_ptr + (kt + 1)) : 0u;
+        if (has_next) {
+            load_x_tile(next_buf, kt + 1);
+        }
+        run_half(cur_buf, 0, cur_g.x, cur_g.y, cur_u.x, cur_u.y, cur_s_pair);
+        run_half(cur_buf, 1, cur_g.z, cur_g.w, cur_u.z, cur_u.w, cur_s_pair);
+        cur_g = next_g;
+        cur_u = next_u;
+        cur_s_pair = next_s_pair;
+        if (has_next) {
+            __syncthreads();
+        }
+    }
+
+    auto silu_mul = [](float g, float u) -> float {
+        const float sig = 1.f / (1.f + expf(-g));
+        return g * sig * u;
+    };
+    if (active && has_tok0) {
+        out[size_t(tok0) * rows + row0] = silu_mul(acc_g[0], acc_u[0]);
+        out[size_t(tok0) * rows + row1] = silu_mul(acc_g[1], acc_u[1]);
+    }
+    if constexpr (M_GT_8) {
+        if (active && has_tok1) {
+            out[size_t(tok1) * rows + row0] = silu_mul(acc_g[2], acc_u[2]);
+            out[size_t(tok1) * rows + row1] = silu_mul(acc_g[3], acc_u[3]);
+        }
+    }
+}
+
+inline void launch_gemm_marlin_gate_up_swiglu(
+    const unsigned* gate_codes, const B* gate_scales,
+    const unsigned* up_codes, const B* up_scales,
+    const float* x, float* out, int m, int rows, int cols, cudaStream_t stream) {
+    const int num_row_tiles = rows >> 3;
+    const int grid = (num_row_tiles + 3) / 4;
+    const uint4* g4 = reinterpret_cast<const uint4*>(gate_codes);
+    const uint4* u4 = reinterpret_cast<const uint4*>(up_codes);
+    for (int offset = 0; offset < m; offset += 16) {
+        const int chunk = (m - offset) < 16 ? (m - offset) : 16;
+        const float* x_chunk = x + size_t(offset) * cols;
+        float* out_chunk = out + size_t(offset) * rows;
+        if (chunk > 8) {
+            gemm_mma_marlin_gate_up_swiglu<true><<<grid, 128, 0, stream>>>(
+                g4, gate_scales, u4, up_scales, x_chunk, out_chunk, chunk, rows, cols);
+        } else {
+            gemm_mma_marlin_gate_up_swiglu<false><<<grid, 128, 0, stream>>>(
+                g4, gate_scales, u4, up_scales, x_chunk, out_chunk, chunk, rows, cols);
         }
     }
 }

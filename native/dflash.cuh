@@ -1659,14 +1659,23 @@ struct DFlashEngine {
                     noise_q_rot.p, k_layer, v_layer, noise_q.p, B, 0, cache_time, heads, kv, d, kv_pos_dev.p);
             }
             infer_matrix(target, noise_q.p, B, layer.o_proj, noise_norm.p);
-            add<<<blocks(bh), threads, 0, s>>>(noise_x.p, noise_norm.p, noise_x.p, bh);
-
-            rms<false><<<B, threads, 0, s>>>(noise_x.p, layer.post_norm.p, noise_norm.p, nullptr, nullptr, nullptr, h, eps);
-            infer_matrix(target, noise_norm.p, B, layer.gate_proj, noise_gate.p);
-            infer_matrix(target, noise_norm.p, B, layer.up_proj, noise_up.p);
-            const int mlp_n = B * ff;
-            swiglu<false><<<blocks(mlp_n), threads, 0, s>>>(
-                noise_gate.p, noise_up.p, noise_gate.p, nullptr, nullptr, nullptr, mlp_n);
+            add_rms<<<B, threads, 0, s>>>(noise_x.p, noise_norm.p, layer.post_norm.p, noise_norm.p, h, eps);
+            const bool can_fuse_mlp = (B >= 2 && B <= Decoder::kMaxVerifyTokens)
+                && layer.gate_proj.codes.p && layer.gate_proj.marlin
+                && layer.up_proj.codes.p && layer.up_proj.marlin
+                && !(lora_enabled && (layer.gate_proj.has_lora || layer.up_proj.has_lora));
+            if (can_fuse_mlp) {
+                nf4::launch_gemm_marlin_gate_up_swiglu(
+                    reinterpret_cast<const unsigned*>(layer.gate_proj.codes.p), layer.gate_proj.absmax.p,
+                    reinterpret_cast<const unsigned*>(layer.up_proj.codes.p), layer.up_proj.absmax.p,
+                    noise_norm.p, noise_gate.p, B, ff, h, s);
+            } else {
+                infer_matrix(target, noise_norm.p, B, layer.gate_proj, noise_gate.p);
+                infer_matrix(target, noise_norm.p, B, layer.up_proj, noise_up.p);
+                const int mlp_n = B * ff;
+                swiglu<false><<<blocks(mlp_n), threads, 0, s>>>(
+                    noise_gate.p, noise_up.p, noise_gate.p, nullptr, nullptr, nullptr, mlp_n);
+            }
             infer_matrix(target, noise_gate.p, B, layer.down_proj, noise_norm.p);
             add<<<blocks(bh), threads, 0, s>>>(noise_x.p, noise_norm.p, noise_x.p, bh);
         }

@@ -101,6 +101,21 @@ __global__ void rms(const In* x, const float* w, Out* y, float* dx,
     }
 }
 
+__global__ void add_rms(float* x, const float* delta, const float* w, float* y, int h, float eps) {
+    int row = blockIdx.x * h;
+    float s = 0.f;
+    for (int j = threadIdx.x; j < h; j += threads) {
+        float v = x[row + j] + delta[row + j];
+        x[row + j] = v;
+        s += v * v;
+    }
+    float inv = rsqrtf(eps + reduce(s) / h);
+    for (int j = threadIdx.x; j < h; j += threads) {
+        int i = row + j;
+        y[i] = x[i] * inv * w[j];
+    }
+}
+
 template<bool Back, class Out, class In>
 __global__ void rms_head(const In* x, const float* w, Out* y, float* dx,
                          float* dw, const float* dy, int count, int d, float eps) {
@@ -321,6 +336,78 @@ __global__ void kv_attention(const float* q, const T* k_cache, const T* v_cache,
 
     float local_max = -FLT_MAX;
     float local_sum = 0.f;
+    if constexpr (std::is_same_v<T, BF>) {
+        if (d == 128) {
+            const float4 qv = __ldg(reinterpret_cast<const float4*>(q_ptr) + lane);
+            float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+            for (int key = warp; key < end; key += 8) {
+                const uint2 kv2 = __ldg(reinterpret_cast<const uint2*>(k_base + size_t(key) * 128) + lane);
+                const float2 k01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kv2.x));
+                const float2 k23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kv2.y));
+                float dot = qv.x * k01.x + qv.y * k01.y + qv.z * k23.x + qv.w * k23.y;
+                #pragma unroll
+                for (int offset = 16; offset > 0; offset >>= 1)
+                    dot += __shfl_xor_sync(0xffffffff, dot, offset);
+                dot *= scale;
+                float next_max = fmaxf(local_max, dot);
+                float rescale = expf(local_max - next_max);
+                float weight = expf(dot - next_max);
+                local_sum = local_sum * rescale + weight;
+                local_max = next_max;
+                const uint2 vv2 = __ldg(reinterpret_cast<const uint2*>(v_base + size_t(key) * 128) + lane);
+                const float2 v01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vv2.x));
+                const float2 v23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vv2.y));
+                a0 = a0 * rescale + weight * v01.x;
+                a1 = a1 * rescale + weight * v01.y;
+                a2 = a2 * rescale + weight * v23.x;
+                a3 = a3 * rescale + weight * v23.y;
+            }
+            if (!lane) {
+                s_max[warp] = local_max;
+                s_sum[warp] = local_sum;
+            }
+            float* acc_row = s_acc + warp * 128 + lane * 4;
+            acc_row[0] = a0;
+            acc_row[1] = a1;
+            acc_row[2] = a2;
+            acc_row[3] = a3;
+            __syncthreads();
+            if (warp == 0) {
+                float global_max = -FLT_MAX;
+                for (int w = 0; w < 8; ++w)
+                    if (s_sum[w] > 0.f) global_max = fmaxf(global_max, s_max[w]);
+                float global_sum = 0.f;
+                float warp_scale[8];
+                for (int w = 0; w < 8; ++w) {
+                    if (s_sum[w] > 0.f) {
+                        float factor = expf(s_max[w] - global_max);
+                        warp_scale[w] = factor;
+                        global_sum += s_sum[w] * factor;
+                    } else {
+                        warp_scale[w] = 0.f;
+                    }
+                }
+                float inv_sum = 1.f / global_sum;
+                float4 out_v = make_float4(0.f, 0.f, 0.f, 0.f);
+                for (int w = 0; w < 8; ++w) {
+                    if (warp_scale[w] != 0.f) {
+                        const float ws = warp_scale[w];
+                        const float* w_row = s_acc + w * 128 + lane * 4;
+                        out_v.x += w_row[0] * ws;
+                        out_v.y += w_row[1] * ws;
+                        out_v.z += w_row[2] * ws;
+                        out_v.w += w_row[3] * ws;
+                    }
+                }
+                out_v.x *= inv_sum;
+                out_v.y *= inv_sum;
+                out_v.z *= inv_sum;
+                out_v.w *= inv_sum;
+                reinterpret_cast<float4*>(out + (size_t(q_row) * heads + head) * 128)[lane] = out_v;
+            }
+            return;
+        }
+    }
     for (int key = warp; key < end; key += 8) {
         const T* k_row = k_base + size_t(key) * d;
         float dot = 0.f;
@@ -2153,10 +2240,12 @@ struct Decoder {
         int p_cursor = 1;
         size_t layer_stride = size_t(kv) * time * d;
         size_t smem_bytes = size_t(16 + 8 * d) * sizeof(float);
+        {
+            const auto& first_norm = params.at(p_cursor++);
+            rms<false><<<m, threads, 0, stream>>>(kv_x.p, first_norm.tensor.x, kv_norm.p, nullptr, nullptr, nullptr, h, eps);
+        }
         for (int layer = 0; layer < depth; ++layer) {
             enter_layer(layer, +1);
-            const auto& in_norm = params.at(p_cursor++);
-            rms<false><<<m, threads, 0, stream>>>(kv_x.p, in_norm.tensor.x, kv_norm.p, nullptr, nullptr, nullptr, h, eps);
 
             infer_project(kv_norm.p, m, h, q_dim, 0, qkv_bias, kv_q.p, p_cursor);
             float* q_src = kv_q.p;
@@ -2190,16 +2279,38 @@ struct Decoder {
                     kv_q_rot.p, k_layer, v_layer, kv_q.p, m, kv_pos, time, heads, kv, d, kv_pos_ptr);
             }
             infer_project(kv_q.p, m, q_dim, h, 3, false, kv_norm.p, p_cursor);
-            add<<<blocks(n), threads, 0, stream>>>(kv_x.p, kv_norm.p, kv_x.p, n);
-
             const auto& post_norm = params.at(p_cursor++);
-            rms<false><<<m, threads, 0, stream>>>(kv_x.p, post_norm.tensor.x, kv_norm.p, nullptr, nullptr, nullptr, h, eps);
-            infer_project(kv_norm.p, m, h, ff, 4, false, kv_gate.p, p_cursor);
-            infer_project(kv_norm.p, m, h, ff, 5, false, kv_up.p, p_cursor);
-            int mlp_n = m * ff;
-            swiglu<false><<<blocks(mlp_n), threads, 0, stream>>>(kv_gate.p, kv_up.p, kv_gate.p, nullptr, nullptr, nullptr, mlp_n);
+            add_rms<<<m, threads, 0, stream>>>(kv_x.p, kv_norm.p, post_norm.tensor.x, kv_norm.p, h, eps);
+
+            const auto& gate_param = params.at(p_cursor);
+            const int up_cursor = p_cursor + (has_lora(4) ? 3 : 1);
+            const auto& up_param = params.at(up_cursor);
+            const bool can_fuse_mlp = (m >= 2 && m <= kMaxVerifyTokens)
+                && gate_param.tensor.codes && gate_param.tensor.marlin
+                && up_param.tensor.codes && up_param.tensor.marlin
+                && (!lora_enabled || (!has_lora(4) && !has_lora(5)));
+            if (can_fuse_mlp) {
+                nf4::launch_gemm_marlin_gate_up_swiglu(
+                    reinterpret_cast<const unsigned*>(gate_param.tensor.codes), gate_param.tensor.absmax,
+                    reinterpret_cast<const unsigned*>(up_param.tensor.codes), up_param.tensor.absmax,
+                    kv_norm.p, kv_gate.p, m, ff, h, stream);
+                p_cursor = up_cursor + (has_lora(5) ? 3 : 1);
+            } else {
+                infer_project(kv_norm.p, m, h, ff, 4, false, kv_gate.p, p_cursor);
+                infer_project(kv_norm.p, m, h, ff, 5, false, kv_up.p, p_cursor);
+                int mlp_n = m * ff;
+                swiglu<false><<<blocks(mlp_n), threads, 0, stream>>>(kv_gate.p, kv_up.p, kv_gate.p, nullptr, nullptr, nullptr, mlp_n);
+            }
             infer_project(kv_gate.p, m, ff, h, 6, false, kv_norm.p, p_cursor);
-            add<<<blocks(n), threads, 0, stream>>>(kv_x.p, kv_norm.p, kv_x.p, n);
+            if (layer + 1 < depth) {
+                const auto& next_in_norm = params.at(p_cursor++);
+                add_rms<<<m, threads, 0, stream>>>(kv_x.p, kv_norm.p, next_in_norm.tensor.x, kv_norm.p, h, eps);
+            } else if (emit_logits_mode == 2) {
+                const auto& final_norm = params.at(p_cursor);
+                add_rms<<<m, threads, 0, stream>>>(kv_x.p, kv_norm.p, final_norm.tensor.x, kv_norm.p, h, eps);
+            } else {
+                add<<<blocks(n), threads, 0, stream>>>(kv_x.p, kv_norm.p, kv_x.p, n);
+            }
             if (!tap_layers.empty()) {
                 const int num_tap = int(tap_layers.size());
                 for (int slot = 0; slot < num_tap; ++slot) {
@@ -2218,7 +2329,6 @@ struct Decoder {
             rms<false><<<1, threads, 0, stream>>>(last_hidden, final_norm.tensor.x, kv_norm.p, nullptr, nullptr, nullptr, h, eps);
             infer_linear(kv_norm.p, 1, h, vocab, head_param, kv_logits.p);
         } else if (emit_logits_mode == 2) {
-            rms<false><<<m, threads, 0, stream>>>(kv_x.p, final_norm.tensor.x, kv_norm.p, nullptr, nullptr, nullptr, h, eps);
             infer_linear(kv_norm.p, m, h, vocab, head_param, kv_logits.p);
         }
     }
