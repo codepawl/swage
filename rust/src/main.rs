@@ -3,6 +3,7 @@
 mod cache;
 mod chat_template;
 mod config;
+mod cuda_runtime;
 mod decoder;
 mod diloco;
 mod ffi;

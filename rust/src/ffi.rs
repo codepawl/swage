@@ -267,6 +267,9 @@ static CUDNN_RUNTIME: OnceLock<Option<CudnnRuntime>> = OnceLock::new();
 static DLL_COOKIES: OnceLock<std::sync::Mutex<Vec<usize>>> = OnceLock::new();
 
 #[cfg(windows)]
+static PRELOADED_CUDA_LIBS: OnceLock<std::sync::Mutex<Vec<Library>>> = OnceLock::new();
+
+#[cfg(windows)]
 fn register_dll_dir(dir: &Path) {
     let cookies = DLL_COOKIES.get_or_init(|| std::sync::Mutex::new(Vec::new()));
     let wide = win32::wide_path(dir);
@@ -276,6 +279,25 @@ fn register_dll_dir(dir: &Path) {
         if !cookie.is_null() {
             if let Ok(mut guard) = cookies.lock() {
                 guard.push(cookie as usize);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn preload_windows_cuda_dir(dir: &Path, libraries: &[String]) {
+    let flags = win32::LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | win32::LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR;
+    let store = PRELOADED_CUDA_LIBS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    for library_name in libraries {
+        let candidate = dir.join(library_name);
+        if !candidate.is_file() {
+            continue;
+        }
+        if let Ok(loaded) =
+            unsafe { libloading::os::windows::Library::load_with_flags(&candidate, flags) }
+        {
+            if let Ok(mut guard) = store.lock() {
+                guard.push(Library::from(loaded));
             }
         }
     }
@@ -300,16 +322,65 @@ fn load_platform_library(path: &Path) -> Result<Library> {
     if let Some(dir) = cuda_bin_dir() {
         register_dll_dir(&dir);
     }
+    let requirement = crate::cuda_runtime::detect_runtime_requirement(path);
+    if let Some(ref req) = requirement {
+        if let Some(cached_dir) = crate::cuda_runtime::cached_runtime_dir(req) {
+            register_dll_dir(&cached_dir);
+        }
+    }
     let flags = win32::LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | win32::LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR;
-    unsafe {
-        libloading::os::windows::Library::load_with_flags(path, flags)
-            .map(Library::from)
-            .with_context(|| {
-                format!(
-                    "Failed to load {}. Place {LIB_FILENAME} beside swage.exe, verify CUDA_PATH points to a matching CUDA Toolkit, and confirm your NVIDIA driver is installed.",
-                    path.display()
-                )
-            })
+    match unsafe { libloading::os::windows::Library::load_with_flags(path, flags) } {
+        Ok(library) => Ok(Library::from(library)),
+        Err(initial_error) => match crate::cuda_runtime::ensure_cuda_runtime(path) {
+            Ok(runtime_dir) => {
+                register_dll_dir(&runtime_dir);
+                if let Some(ref req) = requirement {
+                    preload_windows_cuda_dir(&runtime_dir, &req.libraries);
+                }
+                unsafe { libloading::os::windows::Library::load_with_flags(path, flags) }
+                    .map(Library::from)
+                    .with_context(|| {
+                        format!(
+                            "Failed to load {} even after fetching CUDA runtime into {}. Confirm your NVIDIA driver is installed.",
+                            path.display(),
+                            runtime_dir.display()
+                        )
+                    })
+            }
+            Err(fetch_error) => bail!(
+                "Failed to load {}: {initial_error}. Auto-fetch failed: {fetch_error}. Place {LIB_FILENAME} beside swage.exe, set CUDA_PATH, or unset SWAGE_NO_AUTO_CUDA.",
+                path.display()
+            ),
+        },
+    }
+}
+
+#[cfg(not(windows))]
+fn try_preload_unix_cuda_dir(
+    library_path: &Path,
+    candidate_dir: &Path,
+    sonames: &[String],
+) -> Option<Library> {
+    if !candidate_dir.is_dir() {
+        return None;
+    }
+    let mut preload_handles: Vec<libloading::os::unix::Library> = Vec::new();
+    for soname in sonames {
+        let shared = candidate_dir.join(soname);
+        if shared.exists() {
+            let flags = libloading::os::unix::RTLD_GLOBAL | libloading::os::unix::RTLD_NOW;
+            if let Ok(handle) =
+                unsafe { libloading::os::unix::Library::open(Some(&shared), flags) }
+            {
+                preload_handles.push(handle);
+            }
+        }
+    }
+    if let Ok(library) = unsafe { Library::new(library_path) } {
+        std::mem::forget(preload_handles);
+        Some(library)
+    } else {
+        None
     }
 }
 
@@ -318,6 +389,7 @@ fn load_platform_library(path: &Path) -> Result<Library> {
     match unsafe { Library::new(path) } {
         Ok(library) => Ok(library),
         Err(initial_error) => {
+            let requirement = crate::cuda_runtime::detect_runtime_requirement(path);
             let mut candidates: Vec<PathBuf> = Vec::new();
             for var in ["CUDA_HOME", "CUDA_PATH"] {
                 if let Some(val) = env::var_os(var) {
@@ -325,31 +397,47 @@ fn load_platform_library(path: &Path) -> Result<Library> {
                 }
             }
             candidates.push(PathBuf::from("/usr/local/cuda/lib64"));
-            let mut preload_handles: Vec<libloading::os::unix::Library> = Vec::new();
-            for candidate in candidates {
-                if !candidate.is_dir() {
-                    continue;
+            if let Some(ref req) = requirement {
+                if let Some(cached_dir) = crate::cuda_runtime::cached_runtime_dir(req) {
+                    candidates.push(cached_dir);
                 }
-                for soname in ["libcudart.so", "libcublas.so", "libcublasLt.so"] {
-                    let shared = candidate.join(soname);
-                    if shared.exists() {
-                        let flags = libloading::os::unix::RTLD_GLOBAL
-                            | libloading::os::unix::RTLD_NOW;
-                        if let Ok(handle) =
-                            unsafe { libloading::os::unix::Library::open(Some(&shared), flags) }
-                        {
-                            preload_handles.push(handle);
-                        }
+            }
+            let mut sonames: Vec<String> = vec![
+                "libcudart.so".to_string(),
+                "libcublasLt.so".to_string(),
+                "libcublas.so".to_string(),
+            ];
+            if let Some(ref req) = requirement {
+                for name in &req.libraries {
+                    if !sonames.contains(name) {
+                        sonames.push(name.clone());
                     }
                 }
-                if let Ok(library) = unsafe { Library::new(path) } {
-                    std::mem::forget(preload_handles);
+            }
+            for candidate in candidates {
+                if let Some(library) = try_preload_unix_cuda_dir(path, &candidate, &sonames) {
                     return Ok(library);
                 }
             }
-            bail!(
-                "{initial_error}. Ensure CUDA runtime libraries (libcudart, libcublas, libcublasLt) are on LD_LIBRARY_PATH or set CUDA_HOME."
-            );
+            match crate::cuda_runtime::ensure_cuda_runtime(path) {
+                Ok(runtime_dir) => {
+                    if let Some(ref req) = requirement {
+                        if let Some(library) =
+                            try_preload_unix_cuda_dir(path, &runtime_dir, &req.libraries)
+                        {
+                            return Ok(library);
+                        }
+                    }
+                    bail!(
+                        "{initial_error}. Failed to load {} even after fetching CUDA runtime into {}.",
+                        path.display(),
+                        runtime_dir.display()
+                    );
+                }
+                Err(fetch_error) => bail!(
+                    "{initial_error}. Auto-fetch failed: {fetch_error}. Ensure CUDA runtime libraries (libcudart, libcublas, libcublasLt) are on LD_LIBRARY_PATH, set CUDA_HOME, or unset SWAGE_NO_AUTO_CUDA."
+                ),
+            }
         }
     }
 }

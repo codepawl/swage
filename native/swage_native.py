@@ -12,6 +12,52 @@ import numpy as np
 if sys.platform == "win32" and hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
+if __package__:
+    from .cuda_runtime import (
+        cached_runtime_dir,
+        detect_runtime_requirement,
+        ensure_cuda_runtime,
+    )
+else:
+    from cuda_runtime import (
+        cached_runtime_dir,
+        detect_runtime_requirement,
+        ensure_cuda_runtime,
+    )
+
+_DLL_DIR_HANDLES = []
+_PRELOADED_CUDA_LIBS = []
+
+
+def _register_dll_dir(directory):
+    _DLL_DIR_HANDLES.append(os.add_dll_directory(str(directory)))
+
+
+def _preload_windows_cuda_dir(directory, libraries):
+    for library_name in libraries:
+        candidate = directory / library_name
+        if candidate.is_file():
+            try:
+                _PRELOADED_CUDA_LIBS.append(ct.CDLL(str(candidate)))
+            except OSError:
+                continue
+
+
+def _try_preload_unix_cuda_dir(library_path, candidate_dir, sonames):
+    if not candidate_dir.is_dir():
+        return None
+    for soname in sonames:
+        shared_lib = candidate_dir / soname
+        if shared_lib.exists():
+            try:
+                _PRELOADED_CUDA_LIBS.append(ct.CDLL(str(shared_lib), mode=ct.RTLD_GLOBAL))
+            except OSError:
+                continue
+    try:
+        return ct.CDLL(str(library_path))
+    except OSError:
+        return None
+
 
 def _library():
     directory = Path(__file__).resolve().parent
@@ -24,50 +70,79 @@ def _library():
                 "Place swage_native.dll beside the package or rebuild with native/build.ps1."
             )
         cuda_root = os.environ.get("CUDA_PATH")
-        if not cuda_root:
-            raise OSError(
-                "CUDA_PATH is not set. Install the NVIDIA CUDA Toolkit (or set CUDA_PATH) "
-                "and confirm your GPU driver is up to date."
-            )
-        cuda = Path(cuda_root) / "bin"
+        if cuda_root:
+            cuda_bin = Path(cuda_root) / "bin"
+            cuda_x64 = cuda_bin / "x64"
+            chosen_dir = cuda_x64 if cuda_x64.is_dir() else cuda_bin
+            if chosen_dir.is_dir():
+                _register_dll_dir(chosen_dir)
+        requirement = detect_runtime_requirement(library_file)
+        if requirement is not None:
+            cached_dir = cached_runtime_dir(requirement)
+            if cached_dir is not None:
+                _register_dll_dir(cached_dir)
         try:
-            with os.add_dll_directory(str(cuda / "x64" if (cuda / "x64").exists() else cuda)):
+            lib = ct.CDLL(str(library_file))
+        except OSError as initial_error:
+            try:
+                runtime_dir = ensure_cuda_runtime(library_file)
+            except Exception as fetch_error:
+                raise OSError(
+                    f"Failed to load {library_file}: {initial_error}. Auto-fetch failed: {fetch_error}. "
+                    "Set CUDA_PATH to a matching CUDA Toolkit or unset SWAGE_NO_AUTO_CUDA."
+                ) from fetch_error
+            _register_dll_dir(runtime_dir)
+            if requirement is not None:
+                _preload_windows_cuda_dir(runtime_dir, requirement.libraries)
+            try:
                 lib = ct.CDLL(str(library_file))
-        except OSError as error:
-            raise OSError(
-                f"Failed to load {library_file}: {error}. "
-                "Verify CUDA_PATH points to a matching CUDA Toolkit and rebuild with native/build.ps1 if needed."
-            ) from error
+            except OSError as retry_error:
+                raise OSError(
+                    f"Failed to load {library_file} even after fetching CUDA runtime into {runtime_dir}: {retry_error}."
+                ) from retry_error
     else:
         library_path = path / "libswage_native.so"
         try:
             lib = ct.CDLL(str(library_path))
         except OSError as initial_error:
+            requirement = detect_runtime_requirement(library_path)
             candidates = [
                 Path(os.environ[var]) / "lib64"
                 for var in ("CUDA_HOME", "CUDA_PATH")
                 if os.environ.get(var)
             ]
             candidates.append(Path("/usr/local/cuda/lib64"))
-            loaded = False
+            if requirement is not None:
+                cached_dir = cached_runtime_dir(requirement)
+                if cached_dir is not None:
+                    candidates.append(cached_dir)
+            sonames = ["libcudart.so", "libcublasLt.so", "libcublas.so"]
+            if requirement is not None:
+                for name in requirement.libraries:
+                    if name not in sonames:
+                        sonames.append(name)
+            lib = None
             for candidate in candidates:
-                if not candidate.is_dir():
-                    continue
-                for soname in ("libcudart.so", "libcublas.so", "libcublasLt.so"):
-                    shared_lib = candidate / soname
-                    if shared_lib.exists():
-                        ct.CDLL(str(shared_lib), mode=ct.RTLD_GLOBAL)
-                try:
-                    lib = ct.CDLL(str(library_path))
-                    loaded = True
+                lib = _try_preload_unix_cuda_dir(library_path, candidate, sonames)
+                if lib is not None:
                     break
-                except OSError:
-                    continue
-            if not loaded:
-                raise OSError(
-                    f"{initial_error}. Ensure the CUDA runtime libraries (libcudart, libcublas, libcublasLt) "
-                    "are on LD_LIBRARY_PATH or set CUDA_HOME."
-                ) from initial_error
+            if lib is None:
+                try:
+                    runtime_dir = ensure_cuda_runtime(library_path)
+                except Exception as fetch_error:
+                    raise OSError(
+                        f"{initial_error}. Auto-fetch failed: {fetch_error}. Ensure the CUDA runtime libraries "
+                        "(libcudart, libcublas, libcublasLt) are on LD_LIBRARY_PATH, set CUDA_HOME, or unset SWAGE_NO_AUTO_CUDA."
+                    ) from fetch_error
+                lib = _try_preload_unix_cuda_dir(
+                    library_path,
+                    runtime_dir,
+                    list(requirement.libraries) if requirement is not None else sonames,
+                )
+                if lib is None:
+                    raise OSError(
+                        f"{initial_error}. Failed to load {library_path} even after fetching CUDA runtime into {runtime_dir}."
+                    ) from initial_error
     p, i, f = ct.c_void_p, ct.c_int, ct.c_float
     lib.sw_create.argtypes = [ct.POINTER(p), p, i, i, i, p, i, f, f, i, i, i]
     lib.sw_epoch.argtypes = [p, p, p, i, p]
