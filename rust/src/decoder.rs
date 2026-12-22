@@ -152,7 +152,7 @@ impl Default for DecoderOptions<'_> {
 }
 
 pub struct Decoder {
-    library: Arc<NativeLib>,
+    pub(crate) library: Arc<NativeLib>,
     handle: *mut c_void,
     pub dims: Dims,
     pub targets: Vec<String>,
@@ -1896,6 +1896,135 @@ impl Decoder {
     }
 }
 
+pub const DFLASH_LORA_TARGETS: [&str; 8] = [
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+    "fc",
+];
+
+#[derive(Debug, Clone)]
+pub struct DFlashLoraSpec {
+    pub name: String,
+    pub shape: Vec<usize>,
+    pub offset: usize,
+    pub count: usize,
+    pub is_a: bool,
+}
+
+pub fn resolve_dflash_lora_targets(spec: Option<&str>) -> Result<Vec<String>> {
+    let raw = spec.unwrap_or("all").trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("all") {
+        return Ok(DFLASH_LORA_TARGETS
+            .iter()
+            .map(|target_name| (*target_name).to_string())
+            .collect());
+    }
+    let mut out = Vec::new();
+    for item in raw.split(',') {
+        let name = item.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("attn") {
+            for t in ["q_proj", "k_proj", "v_proj", "o_proj"] {
+                if !out.iter().any(|existing: &String| existing == t) {
+                    out.push(t.to_string());
+                }
+            }
+            continue;
+        }
+        if name.eq_ignore_ascii_case("mlp") {
+            for t in ["gate_proj", "up_proj", "down_proj"] {
+                if !out.iter().any(|existing: &String| existing == t) {
+                    out.push(t.to_string());
+                }
+            }
+            continue;
+        }
+        if !DFLASH_LORA_TARGETS.contains(&name) {
+            bail!(
+                "Unsupported DFlash LoRA target `{name}` (valid: {}, all, attn, mlp)",
+                DFLASH_LORA_TARGETS.join(", ")
+            );
+        }
+        if !out.iter().any(|existing: &String| existing == name) {
+            out.push(name.to_string());
+        }
+    }
+    if out.is_empty() {
+        bail!("No DFlash LoRA targets selected");
+    }
+    Ok(out)
+}
+
+pub fn dflash_target_mask(targets: &[String]) -> i32 {
+    let mut mask = 0i32;
+    for name in targets {
+        if let Some(bit) = DFLASH_LORA_TARGETS.iter().position(|t| *t == name.as_str()) {
+            mask |= 1 << bit;
+        }
+    }
+    mask
+}
+
+pub fn dflash_lora_specs(
+    draft_config: &ModelConfig,
+    num_tap: usize,
+    rank: usize,
+    targets: &[String],
+) -> Vec<DFlashLoraSpec> {
+    let h = draft_config.hidden_size;
+    let head_dim = draft_config
+        .head_dim
+        .unwrap_or(h / draft_config.num_attention_heads);
+    let q_dim = draft_config.num_attention_heads * head_dim;
+    let kv_dim = draft_config.num_key_value_heads * head_dim;
+    let ff = draft_config.intermediate_size;
+    let depth = draft_config.num_hidden_layers;
+    let mask = dflash_target_mask(targets);
+    let mut specs = Vec::new();
+    let mut offset = 0usize;
+    let mut push_pair = |prefix: String, rows: usize, cols: usize, bit: usize| {
+        if ((mask >> bit) & 1) == 0 {
+            return;
+        }
+        let a_count = rank * cols;
+        specs.push(DFlashLoraSpec {
+            name: format!("{prefix}.lora_A.weight"),
+            shape: vec![rank, cols],
+            offset,
+            count: a_count,
+            is_a: true,
+        });
+        offset += a_count;
+        let b_count = rows * rank;
+        specs.push(DFlashLoraSpec {
+            name: format!("{prefix}.lora_B.weight"),
+            shape: vec![rows, rank],
+            offset,
+            count: b_count,
+            is_a: false,
+        });
+        offset += b_count;
+    };
+    push_pair("fc".to_string(), h, num_tap * h, 7);
+    for l in 0..depth {
+        push_pair(format!("layers.{l}.self_attn.q_proj"), q_dim, h, 0);
+        push_pair(format!("layers.{l}.self_attn.k_proj"), kv_dim, h, 1);
+        push_pair(format!("layers.{l}.self_attn.v_proj"), kv_dim, h, 2);
+        push_pair(format!("layers.{l}.self_attn.o_proj"), h, q_dim, 3);
+        push_pair(format!("layers.{l}.mlp.gate_proj"), ff, h, 4);
+        push_pair(format!("layers.{l}.mlp.up_proj"), ff, h, 5);
+        push_pair(format!("layers.{l}.mlp.down_proj"), h, ff, 6);
+    }
+    specs
+}
+
 pub struct DFlashModel {
     library: Arc<NativeLib>,
     handle: *mut c_void,
@@ -1905,6 +2034,11 @@ pub struct DFlashModel {
     #[allow(dead_code)]
     pub block_size: usize,
     pub vocab: usize,
+    pub draft_config: ModelConfig,
+    pub lora_specs: Vec<DFlashLoraSpec>,
+    pub lora_rank: usize,
+    pub lora_alpha: f32,
+    pub lora_targets: Vec<String>,
 }
 
 impl Drop for DFlashModel {
@@ -1975,6 +2109,11 @@ impl DFlashModel {
             target_layer_ids: dflash_cfg.target_layer_ids.clone(),
             block_size: dflash_cfg.block_size,
             vocab: target.vocab,
+            draft_config: draft_config.clone(),
+            lora_specs: Vec::new(),
+            lora_rank: 0,
+            lora_alpha: 0.0,
+            lora_targets: Vec::new(),
         };
         let mut expected: BTreeMap<String, (usize, Vec<usize>)> = BTreeMap::new();
         expected.insert(
@@ -2213,6 +2352,363 @@ impl DFlashModel {
         }
         validate_all_finite(&out_logits, "dflash logits")?;
         Ok(out_logits)
+    }
+
+    pub fn load_with_adapter(
+        target: &Decoder,
+        draft_path: &Path,
+        draft_config: &ModelConfig,
+        dflash_cfg: &crate::config::DFlashConfig,
+        max_time: usize,
+        use_nf4: bool,
+        draft_adapter: Option<&Path>,
+    ) -> Result<Self> {
+        let mut model = Self::load(target, draft_path, draft_config, dflash_cfg, max_time, use_nf4)?;
+        if let Some(adapter_dir) = draft_adapter {
+            model.load_lora_adapter(target, adapter_dir)?;
+        }
+        Ok(model)
+    }
+
+    pub fn lora_count(&self) -> usize {
+        self.library
+            .dflash_lora_count
+            .map(|count_fn| unsafe { count_fn(self.handle).max(0) as usize })
+            .unwrap_or(0)
+    }
+
+    pub fn init_lora(
+        &mut self,
+        target: &Decoder,
+        rank: usize,
+        alpha: f32,
+        targets: &[String],
+        seed: u64,
+    ) -> Result<()> {
+        let init_fn = self
+            .library
+            .dflash_init_lora
+            .context("Rebuild the native library for DFlash LoRA training")?;
+        let slice_fn = self
+            .library
+            .dflash_lora_slice
+            .context("Rebuild the native library for DFlash LoRA training")?;
+        let mask = dflash_target_mask(targets);
+        if mask == 0 {
+            bail!("DFlash LoRA target mask is empty");
+        }
+        unsafe {
+            check_status(init_fn(self.handle, target.handle, rank as i32, alpha, mask))?;
+        }
+        let specs = dflash_lora_specs(&self.draft_config, self.target_layer_ids.len(), rank, targets);
+        let expected_total: usize = specs.iter().map(|spec| spec.count).sum();
+        let actual_total = self.lora_count();
+        if expected_total != actual_total {
+            bail!("DFlash LoRA count mismatch: rust={expected_total} cuda={actual_total}");
+        }
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        for spec in &specs {
+            let mut vals = vec![0.0f32; spec.count];
+            if spec.is_a {
+                let in_features = spec.shape[1] as f64;
+                let std = 1.0 / in_features.sqrt();
+                for v in &mut vals {
+                    let z: f64 = StandardNormal.sample(&mut rng);
+                    *v = (z * std) as f32;
+                }
+            }
+            unsafe {
+                check_status(slice_fn(
+                    self.handle,
+                    target.handle,
+                    spec.offset as i32,
+                    vals.as_mut_ptr(),
+                    spec.count as i32,
+                    0,
+                ))?;
+            }
+        }
+        self.lora_specs = specs;
+        self.lora_rank = rank;
+        self.lora_alpha = alpha;
+        self.lora_targets = targets.to_vec();
+        Ok(())
+    }
+
+    pub fn read_lora_all(&self, target: &Decoder) -> Result<Vec<f32>> {
+        let slice_fn = self
+            .library
+            .dflash_lora_slice
+            .context("Rebuild the native library for DFlash LoRA")?;
+        let count = self.lora_count();
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = vec![0.0f32; count];
+        unsafe {
+            check_status(slice_fn(
+                self.handle,
+                target.handle,
+                0,
+                out.as_mut_ptr(),
+                count as i32,
+                1,
+            ))?;
+        }
+        Ok(out)
+    }
+
+    #[cfg(test)]
+    pub fn read_lora_grads(&self, target: &Decoder) -> Result<Vec<f32>> {
+        let grad_fn = self
+            .library
+            .dflash_lora_grad_slice
+            .context("Rebuild the native library for DFlash LoRA grads")?;
+        let count = self.lora_count();
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = vec![0.0f32; count];
+        unsafe {
+            check_status(grad_fn(
+                self.handle,
+                target.handle,
+                0,
+                out.as_mut_ptr(),
+                count as i32,
+            ))?;
+        }
+        Ok(out)
+    }
+
+    pub fn write_lora_all(&self, target: &Decoder, values: &[f32]) -> Result<()> {
+        let slice_fn = self
+            .library
+            .dflash_lora_slice
+            .context("Rebuild the native library for DFlash LoRA")?;
+        let count = self.lora_count();
+        if values.len() != count {
+            bail!(
+                "DFlash LoRA buffer size mismatch: got {}, expected {count}",
+                values.len()
+            );
+        }
+        let mut copy = values.to_vec();
+        unsafe {
+            check_status(slice_fn(
+                self.handle,
+                target.handle,
+                0,
+                copy.as_mut_ptr(),
+                count as i32,
+                0,
+            ))?;
+        }
+        Ok(())
+    }
+
+    pub fn zero_grad(&self, target: &Decoder) -> Result<()> {
+        let zero_fn = self
+            .library
+            .dflash_zero_grad
+            .context("Rebuild the native library for DFlash LoRA training")?;
+        unsafe {
+            check_status(zero_fn(self.handle, target.handle))?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn train_step(
+        &self,
+        target: &Decoder,
+        ctx_len: usize,
+        anchors: &[i32],
+        block_ids: &[i32],
+        labels: &[i32],
+        weights: &[f32],
+        block_size: usize,
+        grad_scale: f32,
+        do_backward: bool,
+    ) -> Result<(f32, Vec<i32>, Vec<i32>)> {
+        let step_fn = self
+            .library
+            .dflash_train_step
+            .context("Rebuild the native library for DFlash LoRA training")?;
+        let mut loss = 0.0f32;
+        let mut slot_correct = vec![0i32; block_size - 1];
+        let mut slot_total = vec![0i32; block_size - 1];
+        unsafe {
+            check_status(step_fn(
+                self.handle,
+                target.handle,
+                ctx_len as i32,
+                anchors.as_ptr(),
+                anchors.len() as i32,
+                block_ids.as_ptr(),
+                labels.as_ptr(),
+                weights.as_ptr(),
+                block_size as i32,
+                grad_scale,
+                i32::from(do_backward),
+                &mut loss,
+                slot_correct.as_mut_ptr(),
+                slot_total.as_mut_ptr(),
+            ))?;
+        }
+        Ok((loss, slot_correct, slot_total))
+    }
+
+    pub fn optimizer_step(
+        &self,
+        target: &Decoder,
+        lr: f32,
+        wd: f32,
+        clip: f32,
+    ) -> Result<f32> {
+        let opt_fn = self
+            .library
+            .dflash_optimizer_step
+            .context("Rebuild the native library for DFlash LoRA training")?;
+        let mut grad_norm = 0.0f32;
+        unsafe {
+            check_status(opt_fn(
+                self.handle,
+                target.handle,
+                lr,
+                wd,
+                clip,
+                &mut grad_norm,
+            ))?;
+        }
+        Ok(grad_norm)
+    }
+
+    pub fn save_lora_adapter(
+        &self,
+        target: &Decoder,
+        out_dir: &Path,
+        draft_base: &str,
+        target_base: &str,
+    ) -> Result<()> {
+        if self.lora_specs.is_empty() {
+            bail!("No DFlash LoRA adapter initialized");
+        }
+        fs::create_dir_all(out_dir)?;
+        let values = self.read_lora_all(target)?;
+        let mut owned: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::with_capacity(self.lora_specs.len());
+        for spec in &self.lora_specs {
+            let slice = &values[spec.offset..spec.offset + spec.count];
+            let mut raw = Vec::with_capacity(spec.count * 4);
+            for &val in slice {
+                raw.extend_from_slice(&val.to_le_bytes());
+            }
+            owned.push((spec.name.clone(), spec.shape.clone(), raw));
+        }
+        let views: Vec<(String, TensorView<'_>)> = owned
+            .iter()
+            .map(|(name, shape_vec, raw)| {
+                let view = TensorView::new(Dtype::F32, shape_vec.clone(), raw.as_slice())
+                    .expect("valid dflash lora tensor");
+                (name.clone(), view)
+            })
+            .collect();
+        let serialized = safetensors::tensor::serialize(
+            views.iter().map(|(name, view)| (name.as_str(), view.clone())),
+            &None,
+        )?;
+        let weights_path = out_dir.join("adapter_model.safetensors");
+        let tmp_weights = out_dir.join("adapter_model.safetensors.tmp");
+        fs::write(&tmp_weights, serialized)?;
+        fs::rename(&tmp_weights, &weights_path)?;
+
+        let adapter_config = serde_json::json!({
+            "adapter_type": "dflash_lora",
+            "draft_base": draft_base,
+            "target_base": target_base,
+            "r": self.lora_rank,
+            "lora_alpha": self.lora_alpha,
+            "target_modules": self.lora_targets,
+            "target_layer_ids": self.target_layer_ids,
+            "mask_token_id": self.mask_token_id,
+            "block_size": self.block_size,
+        });
+        let cfg_path = out_dir.join("adapter_config.json");
+        let tmp_cfg = out_dir.join("adapter_config.json.tmp");
+        fs::write(&tmp_cfg, serde_json::to_string_pretty(&adapter_config)?)?;
+        fs::rename(&tmp_cfg, &cfg_path)?;
+        Ok(())
+    }
+
+    pub fn load_lora_adapter(&mut self, target: &Decoder, adapter_dir: &Path) -> Result<()> {
+        let cfg_path = adapter_dir.join("adapter_config.json");
+        let weights_path = adapter_dir.join("adapter_model.safetensors");
+        let raw_cfg = fs::read_to_string(&cfg_path)
+            .with_context(|| format!("Failed to read {}", cfg_path.display()))?;
+        let adapter_config: serde_json::Value = serde_json::from_str(&raw_cfg)?;
+        if adapter_config
+            .get("adapter_type")
+            .and_then(serde_json::Value::as_str)
+            != Some("dflash_lora")
+        {
+            bail!("Expected adapter_type=dflash_lora in {}", cfg_path.display());
+        }
+        let rank = adapter_config["r"]
+            .as_u64()
+            .context("Missing r in DFlash adapter_config.json")? as usize;
+        let alpha = adapter_config["lora_alpha"]
+            .as_f64()
+            .context("Missing lora_alpha in DFlash adapter_config.json")? as f32;
+        let targets: Vec<String> = adapter_config["target_modules"]
+            .as_array()
+            .context("Missing target_modules in DFlash adapter_config.json")?
+            .iter()
+            .filter_map(|value| value.as_str().map(str::to_string))
+            .collect();
+        let init_fn = self
+            .library
+            .dflash_init_lora
+            .context("Rebuild the native library for DFlash LoRA")?;
+        let mask = dflash_target_mask(&targets);
+        if mask == 0 {
+            bail!("Empty target_modules in {}", cfg_path.display());
+        }
+        unsafe {
+            check_status(init_fn(self.handle, target.handle, rank as i32, alpha, mask))?;
+        }
+        let specs = dflash_lora_specs(&self.draft_config, self.target_layer_ids.len(), rank, &targets);
+        let file = File::open(&weights_path)
+            .with_context(|| format!("Failed to open {}", weights_path.display()))?;
+        let mmap = unsafe { Mmap::map(&file)? };
+        let tensors = SafeTensors::deserialize(&mmap)?;
+        let total: usize = specs.iter().map(|spec| spec.count).sum();
+        let mut flat = vec![0.0f32; total];
+        for spec in &specs {
+            let view = tensors.tensor(&spec.name).with_context(|| {
+                format!(
+                    "Missing DFlash LoRA tensor `{}` in {}",
+                    spec.name,
+                    weights_path.display()
+                )
+            })?;
+            if view.shape() != spec.shape.as_slice() {
+                bail!(
+                    "Unexpected shape for DFlash LoRA tensor `{}`: expected {:?}, got {:?}",
+                    spec.name,
+                    spec.shape,
+                    view.shape()
+                );
+            }
+            let vals = tensor_to_f32_vec(&view)?;
+            validate_all_finite(&vals, &spec.name)?;
+            flat[spec.offset..spec.offset + spec.count].copy_from_slice(&vals);
+        }
+        self.write_lora_all(target, &flat)?;
+        self.lora_specs = specs;
+        self.lora_rank = rank;
+        self.lora_alpha = alpha;
+        self.lora_targets = targets;
+        Ok(())
     }
 }
 

@@ -59,6 +59,16 @@ Release bundles (`swage-windows-x64.zip` and `swage-linux-x64.tar.gz` with `SHA2
 
    Output streams token by token. Pass `--json` to print timing metrics including `prefill_seconds`, `decode_seconds`, and `decode_tokens_per_second`.
 
+6. Run multi-turn chat with optional speculative decoding or train a DFlash LoRA draft adapter on one 12 GB GPU.
+
+   ```sh
+   swage chat Qwen/Qwen3-8B --draft-model z-lab/Qwen3-8B-DFlash-b16 --no-think
+   swage train-draft Qwen/Qwen3-8B z-lab/Qwen3-8B-DFlash-b16 data/train.jsonl data/valid.jsonl runs/draft-lora \
+     --adapter runs/qwen-all/best --rank 8 --epochs 6 --no-think
+   ```
+
+   On one RTX 3060 12 GB (`Qwen3-8B` NF4 with `z-lab/Qwen3-8B-DFlash-b16`, `--no-think`, `exact=True`), `DFlash` reaches `138.19 tok/s` on `divisors`, `130.76 tok/s` on `json`, and `109.74 tok/s` on `math`. `swage train-draft` peaks at `7.54 GB` VRAM (`3.23M` trainable parameters). On a 24-row QLoRA JSON test (`in_node`), it raises acceptance from `0.17/7` to `2.29/7` (`+2.12` tokens per verify, `32.3` to `42.3 tok/s` vs `48.1 tok/s` vanilla). Pass `--draft-adapter runs/draft-lora` to `swage generate` or `swage chat` to use the adapted draft.
+
 See [native/LLM.md](native/LLM.md) for checkpoint resume, manual offload flags, sequence packing, HuggingFace caching, and JSONL formatting. See [native/BENCHMARKS.md](native/BENCHMARKS.md) to reproduce the engine comparisons.
 
 ### What `swage` includes
@@ -70,8 +80,10 @@ See [native/LLM.md](native/LLM.md) for checkpoint resume, manual offload flags, 
 - Optional `--pack` SFT sequence packing with block-diagonal FlashAttention, RoPE position resets, and `--target-tokens-per-step` dynamic accumulation.
 - Single-GPU `--dpo` alignment (`--beta`, `prompt`/`chosen`/`rejected` JSONL) reusing one frozen base model as the reference.
 - Streaming DiLoCo (`swage coordinator` and `--diloco`) for asynchronous multi-machine training over LAN or Tailscale with BF16 fragment transfers and background I/O overlap.
-- Native KV-cache `generate` with fused `nf4::gemv` decode, live token streaming, and `--chat` / `--system` formatting.
-- Built-in chat templates (`chatml`, `llama3`, `llama2`, `plain`) for `messages` JSONL with assistant-only masking and Llama 3.x multi-EOS.
+- Native KV-cache `generate` and multi-turn `chat` with fused `nf4::gemv` decode, live token streaming, `--chat`, `--system`, and `--no-think`.
+- Speculative decoding with `--speculative suffix`, `--draft-model`, or native `DFlash` NF4+Marlin draft models, adaptive fallback, and `--draft-adapter` LoRA loading.
+- Native single-GPU DFlash LoRA co-adaptation via `swage train-draft` (block-diffusion objective, exponential slot weighting, and best-valid checkpointing).
+- Built-in chat templates (`chatml`, `llama3`, `llama2`, `plain`) for `messages` JSONL with assistant-only masking, `--no-think` SFT alignment, and Llama 3.x multi-EOS.
 - Direct HuggingFace Hub safetensors download and caching with HTTP `Range` resume and LFS SHA-256 verification.
 - Mid-epoch stop and resume with token-weighted gradient accumulation, gradient clipping, warmup, and linear decay.
 

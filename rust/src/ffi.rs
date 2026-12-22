@@ -316,6 +316,32 @@ pub type FnDflashStep = unsafe extern "C" fn(
     *mut i32,
     *mut f32,
 ) -> *const c_char;
+pub type FnDflashInitLora =
+    unsafe extern "C" fn(*mut c_void, *mut c_void, i32, f32, i32) -> *const c_char;
+pub type FnDflashLoraCount = unsafe extern "C" fn(*mut c_void) -> i32;
+pub type FnDflashLoraSlice =
+    unsafe extern "C" fn(*mut c_void, *mut c_void, i32, *mut f32, i32, i32) -> *const c_char;
+pub type FnDflashLoraGradSlice =
+    unsafe extern "C" fn(*mut c_void, *mut c_void, i32, *mut f32, i32) -> *const c_char;
+pub type FnDflashZeroGrad = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const c_char;
+pub type FnDflashTrainStep = unsafe extern "C" fn(
+    *mut c_void,
+    *mut c_void,
+    i32,
+    *const i32,
+    i32,
+    *const i32,
+    *const i32,
+    *const f32,
+    i32,
+    f32,
+    i32,
+    *mut f32,
+    *mut i32,
+    *mut i32,
+) -> *const c_char;
+pub type FnDflashOptimizerStep =
+    unsafe extern "C" fn(*mut c_void, *mut c_void, f32, f32, f32, *mut f32) -> *const c_char;
 pub type FnDflashClose = unsafe extern "C" fn(*mut c_void);
 pub type FnLmLogprob =
     unsafe extern "C" fn(*mut c_void, *const i32, i32, *mut f64) -> *const c_char;
@@ -731,6 +757,14 @@ pub struct NativeLib {
     pub dflash_ingest_ctx: Option<FnDflashIngestCtx>,
     pub dflash_kv_len: Option<FnDflashKvLen>,
     pub dflash_step: Option<FnDflashStep>,
+    pub dflash_init_lora: Option<FnDflashInitLora>,
+    pub dflash_lora_count: Option<FnDflashLoraCount>,
+    pub dflash_lora_slice: Option<FnDflashLoraSlice>,
+    #[allow(dead_code)]
+    pub dflash_lora_grad_slice: Option<FnDflashLoraGradSlice>,
+    pub dflash_zero_grad: Option<FnDflashZeroGrad>,
+    pub dflash_train_step: Option<FnDflashTrainStep>,
+    pub dflash_optimizer_step: Option<FnDflashOptimizerStep>,
     pub dflash_close: Option<FnDflashClose>,
     pub lm_logprob: Option<FnLmLogprob>,
     pub lm_dpo_group: Option<FnLmDpoGroup>,
@@ -819,6 +853,21 @@ impl NativeLib {
                 dflash_ingest_ctx: load_opt!(library, "dflash_ingest_ctx", FnDflashIngestCtx),
                 dflash_kv_len: load_opt!(library, "dflash_kv_len", FnDflashKvLen),
                 dflash_step: load_opt!(library, "dflash_step", FnDflashStep),
+                dflash_init_lora: load_opt!(library, "dflash_init_lora", FnDflashInitLora),
+                dflash_lora_count: load_opt!(library, "dflash_lora_count", FnDflashLoraCount),
+                dflash_lora_slice: load_opt!(library, "dflash_lora_slice", FnDflashLoraSlice),
+                dflash_lora_grad_slice: load_opt!(
+                    library,
+                    "dflash_lora_grad_slice",
+                    FnDflashLoraGradSlice
+                ),
+                dflash_zero_grad: load_opt!(library, "dflash_zero_grad", FnDflashZeroGrad),
+                dflash_train_step: load_opt!(library, "dflash_train_step", FnDflashTrainStep),
+                dflash_optimizer_step: load_opt!(
+                    library,
+                    "dflash_optimizer_step",
+                    FnDflashOptimizerStep
+                ),
                 dflash_close: load_opt!(library, "dflash_close", FnDflashClose),
                 lm_logprob: load_opt!(library, "lm_logprob", FnLmLogprob),
                 lm_dpo_group: load_opt!(library, "lm_dpo_group", FnLmDpoGroup),

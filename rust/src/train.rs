@@ -10,7 +10,9 @@ use serde_json::{json, Value};
 use tokenizers::Tokenizer;
 
 use crate::cache::{fingerprints, WeightSource};
-use crate::chat_template::{detect_chat_template, encode_chat_dpo_pair, encode_chat_sft};
+use crate::chat_template::{
+    detect_chat_template, encode_chat_dpo_pair, encode_chat_sft_with_options,
+};
 use crate::config::{
     attention_budget, is_default_targets, read_config, resolve_lora_alpha, resolve_lora_targets,
     shape, validate_storage,
@@ -59,6 +61,7 @@ pub struct TrainArgs {
     pub dpo: bool,
     pub beta: f64,
     pub chat_template: String,
+    pub no_think: bool,
     pub diloco: Option<String>,
     pub diloco_sync_every: usize,
     pub diloco_fragments: usize,
@@ -282,12 +285,24 @@ fn evaluate_dpo(
     Ok((loss_sum / total, acc_sum / total, margin_sum / total))
 }
 
+#[allow(dead_code)]
 pub fn read_records(
     path: &Path,
     tokenizer: &Tokenizer,
     eos: usize,
     length: usize,
     template_name: &str,
+) -> Result<Vec<(Vec<i32>, Vec<i32>)>> {
+    read_records_with_options(path, tokenizer, eos, length, template_name, false)
+}
+
+pub fn read_records_with_options(
+    path: &Path,
+    tokenizer: &Tokenizer,
+    eos: usize,
+    length: usize,
+    template_name: &str,
+    no_think: bool,
 ) -> Result<Vec<(Vec<i32>, Vec<i32>)>> {
     let raw_content = fs::read_to_string(path)
         .with_context(|| format!("Failed to read dataset {}", path.display()))?;
@@ -307,13 +322,14 @@ pub fn read_records(
             );
         };
         if object.len() == 1 && object.contains_key("messages") {
-            rows.push(encode_chat_sft(
+            rows.push(encode_chat_sft_with_options(
                 &object["messages"],
                 tokenizer,
                 eos,
                 template_name,
                 length,
                 line_number,
+                no_think,
             )?);
             continue;
         }
@@ -994,8 +1010,22 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         (Vec::new(), Vec::new())
     } else {
         (
-            read_records(&args.train, &tokenizer, eos, args.length, &resolved_template)?,
-            read_records(&args.valid, &tokenizer, eos, args.length, &resolved_template)?,
+            read_records_with_options(
+                &args.train,
+                &tokenizer,
+                eos,
+                args.length,
+                &resolved_template,
+                args.no_think,
+            )?,
+            read_records_with_options(
+                &args.valid,
+                &tokenizer,
+                eos,
+                args.length,
+                &resolved_template,
+                args.no_think,
+            )?,
         )
     };
     if used_chat {
@@ -1081,6 +1111,9 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
     );
     if args.chat_template != "auto" || used_chat {
         signature_map.insert("chat_template".into(), json!(resolved_template));
+    }
+    if args.no_think {
+        signature_map.insert("no_think".into(), json!(true));
     }
     let mut signature = canonical_json_string(&signature_map)?;
     let checkpoint_path = args.output.join("last.safetensors");

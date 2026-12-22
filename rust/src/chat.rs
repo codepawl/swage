@@ -37,6 +37,7 @@ pub struct ChatArgs {
     pub quantize_lm_head: bool,
     pub speculative: String,
     pub draft_model: Option<String>,
+    pub draft_adapter: Option<PathBuf>,
     pub draft_tokens: Option<usize>,
     pub system: Option<String>,
     pub no_think: bool,
@@ -216,13 +217,14 @@ pub fn run_chat(args: ChatArgs) -> Result<()> {
             let (draft_path, draft_config, dflash_cfg) = draft_resolved.unwrap();
             let dflash_cfg = dflash_cfg.unwrap();
             let use_nf4 = nf4 && std::env::var("SWAGE_DFLASH_BF16").as_deref() != Ok("1");
-            let dflash_model = DFlashModel::load(
+            let dflash_model = DFlashModel::load_with_adapter(
                 &decoder,
                 &draft_path,
                 &draft_config,
                 &dflash_cfg,
                 total_length,
                 use_nf4,
+                args.draft_adapter.as_deref(),
             )?;
             Some(Box::new(DFlashDrafter::new(dflash_model)))
         }

@@ -937,11 +937,13 @@ struct Decoder {
         const float beta = accum ? 1.f : 0.f;
         auto opx = ta ? CUBLAS_OP_T : CUBLAS_OP_N, opy = tb ? CUBLAS_OP_T : CUBLAS_OP_N;
         if (count == 1)
-            check(cublasSgemm(blas, opx, opy, a, b, k, &gemm_scale, x, ta ? k : a,
-                              y, tb ? b : k, &beta, z, a));
+            check_blas(cublasSgemm(blas, opx, opy, a, b, k, &gemm_scale, x, ta ? k : a,
+                                   y, tb ? b : k, &beta, z, a),
+                       "gemm", a, b, k);
         else
-            check(cublasSgemmStridedBatched(blas, opx, opy, a, b, k, &gemm_scale, x, ta ? k : a,
-                  a*k, y, tb ? b : k, b*k, &beta, z, a, a*b, count));
+            check_blas(cublasSgemmStridedBatched(blas, opx, opy, a, b, k, &gemm_scale, x, ta ? k : a,
+                       a*k, y, tb ? b : k, b*k, &beta, z, a, a*b, count),
+                       "gemm_batched", a, b, k);
         if (flash) mark(StepTrace::Other);
     }
 
@@ -960,9 +962,10 @@ struct Decoder {
             }
         }
         const float one = 1, beta = add ? 1.f : 0.f;
-        check(cublasGemmEx(blas,ta ? CUBLAS_OP_T : CUBLAS_OP_N,tb ? CUBLAS_OP_T : CUBLAS_OP_N,
-                           a,b,k,&one,x,CUDA_R_16BF,ta ? k : a,y,CUDA_R_16BF,tb ? b : k,
-                           &beta,out,CUDA_R_32F,a,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
+        check_blas(cublasGemmEx(blas, ta ? CUBLAS_OP_T : CUBLAS_OP_N, tb ? CUBLAS_OP_T : CUBLAS_OP_N,
+            a, b, k, &one, x, CUDA_R_16BF, ta ? k : a, y, CUDA_R_16BF, tb ? b : k,
+            &beta, out, CUDA_R_32F, a, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+            "mixed_impl", a, b, k);
     }
 
     int tune() {
@@ -1914,7 +1917,7 @@ struct Decoder {
         decode_warmed = false;
     }
 
-    void ensure_tap_buffer(int rows_needed) {
+    void ensure_tap_buffer(int rows_needed, bool preserve = true) {
         if (tap_layers.empty()) return;
         const size_t row_width = tap_layers.size() * size_t(h);
         const int target_rows = std::max(rows_needed, 128);
@@ -1922,7 +1925,7 @@ struct Decoder {
         if (tap_buf.capacity < need) {
             invalidate_decode_graph();
             decode_warmed = false;
-            if (tap_buf.p && tap_last_rows > 0) {
+            if (preserve && tap_buf.p && tap_last_rows > 0) {
                 Buffer<BF> grown;
                 grown.reserve(need);
                 size_t keep_bytes = size_t(tap_last_rows) * row_width * sizeof(BF);
@@ -1951,6 +1954,152 @@ struct Decoder {
             gather_bf16<<<blocks(n), threads, 0, stream>>>(tokens.p, embed_param.tensor.low, dst_mh, n, h);
         } else {
             embed<false><<<blocks(n), threads, 0, stream>>>(tokens.p, embed_param.tensor.x, dst_mh, n, h);
+        }
+    }
+
+    void embed_tokens_batch(const int* ids, int m, float* dst_mh) {
+        require(ids && dst_mh && m >= 1 && m <= 65536, "Invalid embed_tokens_batch args");
+        for (int i = 0; i < m; ++i)
+            require(ids[i] >= 0 && ids[i] < vocab, "Invalid token id");
+        const auto& embed_param = params.at(0);
+        const int chunk_cap = embed_param.tensor.host_table
+            ? std::min(m, 256)
+            : std::max(1, std::min(m, int(tokens.capacity)));
+        if (embed_param.tensor.host_table) {
+            ensure_kv_buffers(chunk_cap, 1);
+            std::ifstream file;
+            if (stream_table) {
+                require(!table_path.empty() && std::filesystem::last_write_time(table_path) == table_time,
+                        "Embedding shard changed during draft training");
+                file.open(table_path, std::ios::binary);
+                require(bool(file), "Cannot reopen embedding shard");
+            }
+            for (int off = 0; off < m; off += chunk_cap) {
+                int c = std::min(chunk_cap, m - off);
+                for (int i = 0; i < c; ++i) {
+                    uint16_t* dst = embedding_rows + size_t(i) * h;
+                    int token = ids[off + i];
+                    if (stream_table) read_rows(file, dst, token, size_t(h) * sizeof(BF));
+                    else std::memcpy(dst, host_table.data() + size_t(token) * h, size_t(h) * sizeof(BF));
+                }
+                int n = c * h;
+                check(cudaMemcpyAsync(kv_in16.p, embedding_rows, size_t(n) * sizeof(BF),
+                                      cudaMemcpyHostToDevice, stream));
+                gather_bf16<<<blocks(n), threads, 0, stream>>>(
+                    nullptr, kv_in16.p, dst_mh + size_t(off) * h, n, h);
+                check(cudaStreamSynchronize(stream));
+            }
+            return;
+        }
+        for (int off = 0; off < m; off += chunk_cap) {
+            int c = std::min(chunk_cap, m - off);
+            int n = c * h;
+            check(cudaMemcpyAsync(tokens.p, ids + off, size_t(c) * sizeof(int),
+                                  cudaMemcpyHostToDevice, stream));
+            float* out_ptr = dst_mh + size_t(off) * h;
+            if (embed_param.tensor.codes) {
+                gather_nf4<<<blocks(n), threads, 0, stream>>>(
+                    tokens.p, embed_param.tensor.codes, embed_param.tensor.absmax, out_ptr, n, h);
+            } else if (embed_param.tensor.low) {
+                gather_bf16<<<blocks(n), threads, 0, stream>>>(
+                    tokens.p, embed_param.tensor.low, out_ptr, n, h);
+            } else {
+                embed<false><<<blocks(n), threads, 0, stream>>>(
+                    tokens.p, embed_param.tensor.x, out_ptr, n, h);
+            }
+        }
+    }
+
+    void lm_head_fwd_chunked(const float* in_f32, int m, float* out_logits, Buffer<BF>& tmp_in16) {
+        require(in_f32 && out_logits && m >= 1, "Invalid lm_head_fwd_chunked args");
+        const auto& head_param = params.at(tied_head ? 0 : params.size() - 1);
+        const auto w = head_param.tensor;
+        if (!bf16) {
+            gemm(true, false, vocab, m, h, w.x, const_cast<float*>(in_f32), out_logits);
+            return;
+        }
+        tmp_in16.reserve(size_t(m) * h);
+        BF* in16 = cast(in_f32, tmp_in16.p, m * h);
+        if (w.low) {
+            mixed_impl(true, false, vocab, m, h, w.low, in16, out_logits);
+            return;
+        }
+        require(w.codes != nullptr, "Missing lm_head weights");
+        int vc = (size_t(vocab) * h <= weight16.capacity)
+            ? vocab
+            : int((weight16.capacity / size_t(h)) & ~size_t(63));
+        require(vc > 0, "weight16 too small for NF4 lm_head chunk");
+        const float one = 1.f, zero = 0.f;
+        for (int v0 = 0; v0 < vocab; v0 += vc) {
+            int cur = std::min(vc, vocab - v0);
+            if (w.marlin) {
+                require((v0 % 8) == 0 && (cur % 8) == 0 && (h % 128) == 0,
+                        "Unaligned Marlin lm_head chunk");
+                nf4::expand_marlin<<<dim3(h >> 7, cur >> 3), 32, 0, stream>>>(
+                    reinterpret_cast<const uint4*>(w.codes) + size_t(v0 >> 3) * (h >> 7) * 32,
+                    w.absmax + size_t(v0) * (h >> 6),
+                    reinterpret_cast<__nv_bfloat162*>(weight16.p), cur, h);
+            } else {
+                size_t elem_off = size_t(v0) * h;
+                size_t elem_n = size_t(cur) * h;
+                require((elem_off % 64) == 0 && (elem_n % 64) == 0, "Unaligned NF4 lm_head chunk");
+                nf4::expand<<<blocks(int(elem_n / 8)), threads, 0, stream>>>(
+                    reinterpret_cast<const unsigned*>(w.codes) + elem_off / 8,
+                    w.absmax + elem_off / 64,
+                    reinterpret_cast<uint4*>(weight16.p), int(elem_n / 8));
+            }
+            check_blas(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, cur, m, h, &one,
+                                    weight16.p, CUDA_R_16BF, h, in16, CUDA_R_16BF, h,
+                                    &zero, out_logits + v0, CUDA_R_32F, vocab,
+                                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+                       "lm_head_fwd_chunked", cur, m, h);
+        }
+    }
+
+    void lm_head_bwd_chunked(const float* dlogits_f32, int m, float* dx_f32, Buffer<BF>& tmp_dy16) {
+        require(dlogits_f32 && dx_f32 && m >= 1, "Invalid lm_head_bwd_chunked args");
+        const auto& head_param = params.at(tied_head ? 0 : params.size() - 1);
+        const auto w = head_param.tensor;
+        if (!bf16) {
+            gemm(false, false, h, m, vocab, w.x, const_cast<float*>(dlogits_f32), dx_f32);
+            return;
+        }
+        tmp_dy16.reserve(size_t(m) * vocab);
+        BF* dy16_ptr = cast(dlogits_f32, tmp_dy16.p, m * vocab);
+        if (w.low) {
+            mixed_impl(false, false, h, m, vocab, w.low, dy16_ptr, dx_f32);
+            return;
+        }
+        require(w.codes != nullptr, "Missing lm_head weights");
+        int vc = (size_t(vocab) * h <= weight16.capacity)
+            ? vocab
+            : int((weight16.capacity / size_t(h)) & ~size_t(63));
+        require(vc > 0, "weight16 too small for NF4 lm_head chunk");
+        const float one = 1.f;
+        for (int v0 = 0; v0 < vocab; v0 += vc) {
+            int cur = std::min(vc, vocab - v0);
+            if (w.marlin) {
+                require((v0 % 8) == 0 && (cur % 8) == 0 && (h % 128) == 0,
+                        "Unaligned Marlin lm_head chunk");
+                nf4::expand_marlin<<<dim3(h >> 7, cur >> 3), 32, 0, stream>>>(
+                    reinterpret_cast<const uint4*>(w.codes) + size_t(v0 >> 3) * (h >> 7) * 32,
+                    w.absmax + size_t(v0) * (h >> 6),
+                    reinterpret_cast<__nv_bfloat162*>(weight16.p), cur, h);
+            } else {
+                size_t elem_off = size_t(v0) * h;
+                size_t elem_n = size_t(cur) * h;
+                require((elem_off % 64) == 0 && (elem_n % 64) == 0, "Unaligned NF4 lm_head chunk");
+                nf4::expand<<<blocks(int(elem_n / 8)), threads, 0, stream>>>(
+                    reinterpret_cast<const unsigned*>(w.codes) + elem_off / 8,
+                    w.absmax + elem_off / 64,
+                    reinterpret_cast<uint4*>(weight16.p), int(elem_n / 8));
+            }
+            const float beta = (v0 == 0) ? 0.f : 1.f;
+            check_blas(cublasGemmEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, h, m, cur, &one,
+                                    weight16.p, CUDA_R_16BF, h, dy16_ptr + v0, CUDA_R_16BF, vocab,
+                                    &beta, dx_f32, CUDA_R_32F, h,
+                                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+                       "lm_head_bwd_chunked", h, m, cur);
         }
     }
 
@@ -2057,7 +2206,7 @@ struct Decoder {
             require(input[i] >= 0 && input[i] < vocab, "Invalid token id");
         const int chunk_cap = std::min(time, 256);
         ensure_kv_buffers(chunk_cap);
-        ensure_tap_buffer(count);
+        ensure_tap_buffer(count, false);
         kv_len = 0;
         for (int pos = 0; pos < count; pos += chunk_cap) {
             int m = std::min(chunk_cap, count - pos);
@@ -2085,7 +2234,7 @@ struct Decoder {
         const int base_pos = kv_len;
         const int chunk_cap = std::min(time, 256);
         ensure_kv_buffers(chunk_cap);
-        ensure_tap_buffer(count);
+        ensure_tap_buffer(count, false);
         for (int pos = 0; pos < count; pos += chunk_cap) {
             int m = std::min(chunk_cap, count - pos);
             bool last = (pos + m) == count;
@@ -2983,6 +3132,55 @@ API const char* dflash_step(void* dflash_handle,void* target_handle,int ctx_len,
     return guarded([&] {
         static_cast<DFlashEngine*>(dflash_handle)->step(
             *static_cast<Decoder*>(target_handle),ctx_len,block_ids,block_size,out_tokens,out_logits);
+    });
+}
+API const char* dflash_init_lora(void* dflash_handle,void* target_handle,
+                                 int rank,float alpha,int target_mask) {
+    return guarded([&] {
+        static_cast<DFlashEngine*>(dflash_handle)->init_lora(
+            *static_cast<Decoder*>(target_handle),rank,alpha,target_mask);
+    });
+}
+API int dflash_lora_count(void* dflash_handle) {
+    return static_cast<DFlashEngine*>(dflash_handle)->lora_count;
+}
+API const char* dflash_lora_slice(void* dflash_handle,void* target_handle,
+                                  int offset,float* data,int count,int read) {
+    return guarded([&] {
+        static_cast<DFlashEngine*>(dflash_handle)->lora_slice(
+            *static_cast<Decoder*>(target_handle),offset,data,count,read);
+    });
+}
+API const char* dflash_lora_grad_slice(void* dflash_handle,void* target_handle,
+                                       int offset,float* data,int count) {
+    return guarded([&] {
+        static_cast<DFlashEngine*>(dflash_handle)->lora_grad_slice(
+            *static_cast<Decoder*>(target_handle),offset,data,count);
+    });
+}
+API const char* dflash_zero_grad(void* dflash_handle,void* target_handle) {
+    return guarded([&] {
+        static_cast<DFlashEngine*>(dflash_handle)->zero_grad(
+            *static_cast<Decoder*>(target_handle));
+    });
+}
+API const char* dflash_train_step(void* dflash_handle,void* target_handle,int ctx_len,
+                                  const int* anchors,int num_anchors,
+                                  const int* block_ids,const int* labels,const float* weights,
+                                  int block_size,float grad_scale,int do_backward,
+                                  float* out_loss,int* out_slot_correct,int* out_slot_total) {
+    return guarded([&] {
+        static_cast<DFlashEngine*>(dflash_handle)->train_step(
+            *static_cast<Decoder*>(target_handle),ctx_len,anchors,num_anchors,
+            block_ids,labels,weights,block_size,grad_scale,do_backward!=0,
+            out_loss,out_slot_correct,out_slot_total);
+    });
+}
+API const char* dflash_optimizer_step(void* dflash_handle,void* target_handle,
+                                      float lr,float wd,float clip,float* out_grad_norm) {
+    return guarded([&] {
+        static_cast<DFlashEngine*>(dflash_handle)->optimizer_step(
+            *static_cast<Decoder*>(target_handle),lr,wd,clip,out_grad_norm);
     });
 }
 API void dflash_close(void* dflash_handle) { delete static_cast<DFlashEngine*>(dflash_handle); }

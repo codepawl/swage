@@ -59,6 +59,16 @@ Gói release (`swage-windows-x64.zip` và `swage-linux-x64.tar.gz` kèm `SHA256S
 
    Chữ được in theo từng token ngay khi sinh. Thêm `--json` để xem `prefill_seconds`, `decode_seconds` và `decode_tokens_per_second`.
 
+6. Chat nhiều lượt với `DFlash` hoặc tinh chỉnh LoRA cho draft trên 1 card 12 GB.
+
+   ```sh
+   swage chat Qwen/Qwen3-8B --draft-model z-lab/Qwen3-8B-DFlash-b16 --no-think
+   swage train-draft Qwen/Qwen3-8B z-lab/Qwen3-8B-DFlash-b16 data/train.jsonl data/valid.jsonl runs/draft-lora \
+     --adapter runs/qwen-all/best --rank 8 --epochs 6 --no-think
+   ```
+
+   Trên RTX 3060 12 GB (`Qwen3-8B` NF4 kèm `z-lab/Qwen3-8B-DFlash-b16`, `--no-think`, `exact=True`), `DFlash` đạt `138.19 tok/s` ở `divisors`, `130.76 tok/s` ở `json` và `109.74 tok/s` ở `math`. `swage train-draft` dùng tối đa `7.54 GB` VRAM (`3.23M` tham số trainable). Trên bài thử 24 mẫu JSON sau QLoRA (`in_node`), nó kéo acceptance từ `0.17/7` lên `2.29/7` (`+2.12` token mỗi lượt verify, `32.3` lên `42.3 tok/s` so với `48.1 tok/s` vanilla). Dùng `--draft-adapter runs/draft-lora` với `swage generate` hoặc `swage chat` để nạp adapter draft.
+
 Xem [native/LLM.md](native/LLM.md) cho dừng/tiếp tục giữa epoch, cờ bộ nhớ thủ công, sequence packing, cache HuggingFace và định dạng JSONL. Xem [native/BENCHMARKS.md](native/BENCHMARKS.md) để chạy lại các bài so sánh.
 
 ### Các tính năng chính của `swage`
@@ -70,8 +80,10 @@ Xem [native/LLM.md](native/LLM.md) cho dừng/tiếp tục giữa epoch, cờ b�
 - Hỗ trợ `--pack` đóng gói nhiều mẫu ngắn với block-diagonal FlashAttention, reset vị trí RoPE và `--target-tokens-per-step` tự gom theo ngân sách token.
 - Hỗ trợ `--dpo` trên 1 GPU (`--beta`, JSONL `prompt`/`chosen`/`rejected`) dùng lại đúng 1 bản trọng số NF4 làm reference model.
 - Streaming DiLoCo (`swage coordinator` và `--diloco`) giúp nhiều máy qua LAN hoặc Tailscale train bất đồng bộ bằng mảnh LoRA BF16 chạy nền chồng lấp với bước GPU.
-- Lệnh `generate` có KV-cache, fused `nf4::gemv` khi decode, live streaming và `--chat` / `--system`.
-- Tích hợp sẵn chat template (`chatml`, `llama3`, `llama2`, `plain`) cho dữ liệu `messages` JSONL ở cả SFT và DPO (chỉ tính loss lượt `assistant`, hỗ trợ mảng EOS của Llama 3.x).
+- Lệnh `generate` và `chat` nhiều lượt có KV-cache, fused `nf4::gemv` khi decode, live streaming, `--chat`, `--system` và `--no-think`.
+- Giải mã suy đoán bằng `--speculative suffix`, `--draft-model` hoặc `DFlash` NF4+Marlin gốc, kèm tự lùi (adaptive fallback) và `--draft-adapter`.
+- Huấn luyện LoRA cho `DFlash` trên 1 GPU qua `swage train-draft` (mục tiêu block-diffusion, trọng số theo slot và tự lưu checkpoint `valid` tốt nhất).
+- Tích hợp sẵn chat template (`chatml`, `llama3`, `llama2`, `plain`) cho dữ liệu `messages` JSONL ở cả SFT và DPO (chỉ tính loss lượt `assistant`, có `--no-think` cho SFT và hỗ trợ mảng EOS của Llama 3.x).
 - Tải và cache safetensors trực tiếp từ HuggingFace Hub với resume HTTP `Range` và kiểm tra SHA-256 LFS.
 - Dừng và tiếp tục giữa epoch với tích lũy gradient theo số token có nhãn, giới hạn chuẩn gradient, warmup và giảm tuyến tính.
 

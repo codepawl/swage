@@ -13,6 +13,7 @@ mod hub;
 mod memory_plan;
 mod speculative;
 mod train;
+mod train_draft;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -31,6 +32,7 @@ use crate::generate::{generate_text, GenerateArgs};
 use crate::hub::{download_model, fetch_config_value};
 use crate::memory_plan::{auto_fit, plan, PlanOptions};
 use crate::train::{run_training, TrainArgs};
+use crate::train_draft::{run_train_draft, TrainDraftArgs};
 
 #[derive(Parser)]
 #[command(name = "swage", version, about = "Native CUDA QLoRA trainer and generator without Python or PyTorch")]
@@ -60,6 +62,8 @@ enum Commands {
     Plan(PlanCmd),
     /// Train a local decoder or HuggingFace repo ID
     Train(TrainCmd),
+    /// Co-adapt a DFlash draft model with LoRA against a frozen (or QLoRA-adapted) target
+    TrainDraft(TrainDraftCmd),
     /// Run a Streaming DiLoCo coordinator over LAN or Tailscale
     Coordinator(CoordinatorCmd),
     /// Generate text from a base model or LoRA adapter without PyTorch
@@ -107,6 +111,61 @@ struct PlanCmd {
     dpo: bool,
     #[arg(long, default_value_t = 512)]
     reserve_mib: i64,
+}
+
+#[derive(Args)]
+struct TrainDraftCmd {
+    base: String,
+    draft_model: String,
+    train: PathBuf,
+    valid: PathBuf,
+    output: PathBuf,
+    #[arg(long)]
+    adapter: Option<PathBuf>,
+    #[arg(long, default_value_t = 8)]
+    rank: usize,
+    #[arg(long)]
+    alpha: Option<f64>,
+    #[arg(long, default_value = "all")]
+    targets: String,
+    #[arg(long, default_value_t = 3)]
+    epochs: usize,
+    #[arg(long, default_value_t = 512)]
+    length: usize,
+    #[arg(long, default_value_t = 8)]
+    block_size: usize,
+    #[arg(long, default_value_t = 16)]
+    num_anchors: usize,
+    #[arg(long, default_value_t = 7.0)]
+    gamma: f64,
+    #[arg(long, default_value_t = 4)]
+    accumulate_steps: usize,
+    #[arg(long, default_value_t = 3e-4)]
+    lr: f64,
+    #[arg(long, default_value_t = 0.01)]
+    wd: f64,
+    #[arg(long, default_value_t = 1.0)]
+    max_grad_norm: f64,
+    #[arg(long, default_value_t = 0)]
+    warmup_steps: usize,
+    #[arg(long, default_value_t = 0)]
+    decay_steps: usize,
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    #[arg(long)]
+    no_think: bool,
+    #[arg(long, default_value = "auto")]
+    chat_template: String,
+    #[arg(long)]
+    no_nf4: bool,
+    #[arg(long)]
+    no_quantize_lm_head: bool,
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
+    #[arg(long)]
+    revision: Option<String>,
+    #[arg(long, default_value = "auto")]
+    backend: String,
 }
 
 #[derive(Args)]
@@ -247,6 +306,9 @@ struct TrainCmd {
     lr: f64,
     #[arg(long, default_value_t = 0.01)]
     wd: f64,
+    /// Insert empty <think></think> block before assistant responses for Qwen3 chatml SFT
+    #[arg(long)]
+    no_think: bool,
 }
 
 #[derive(Args)]
@@ -285,6 +347,9 @@ struct GenerateCmd {
     /// Draft model local path or HuggingFace repo ID for speculative decoding
     #[arg(long)]
     draft_model: Option<String>,
+    /// Optional DFlash LoRA draft adapter directory produced by `swage train-draft`
+    #[arg(long)]
+    draft_adapter: Option<PathBuf>,
     /// Number of speculative draft tokens per verification pass (1..=15; defaults to 7 for dflash, 5 otherwise)
     #[arg(long)]
     draft_tokens: Option<usize>,
@@ -358,6 +423,8 @@ struct ChatCmd {
     speculative: String,
     #[arg(long)]
     draft_model: Option<String>,
+    #[arg(long)]
+    draft_adapter: Option<PathBuf>,
     #[arg(long)]
     draft_tokens: Option<usize>,
     #[arg(long)]
@@ -563,6 +630,40 @@ fn dispatch(cli: Cli) -> Result<()> {
                 seed: cmd.seed,
                 lr: cmd.lr,
                 wd: cmd.wd,
+                no_think: cmd.no_think,
+                lib_override,
+            })?;
+        }
+        Commands::TrainDraft(cmd) => {
+            run_train_draft(TrainDraftArgs {
+                base: cmd.base,
+                draft_model: cmd.draft_model,
+                train: cmd.train,
+                valid: cmd.valid,
+                output: cmd.output,
+                adapter: cmd.adapter,
+                rank: cmd.rank,
+                alpha: cmd.alpha,
+                targets: cmd.targets,
+                epochs: cmd.epochs,
+                length: cmd.length,
+                block_size: cmd.block_size,
+                num_anchors: cmd.num_anchors,
+                gamma: cmd.gamma,
+                accumulate_steps: cmd.accumulate_steps,
+                lr: cmd.lr,
+                wd: cmd.wd,
+                max_grad_norm: cmd.max_grad_norm,
+                warmup_steps: cmd.warmup_steps,
+                decay_steps: cmd.decay_steps,
+                seed: cmd.seed,
+                no_think: cmd.no_think,
+                chat_template: cmd.chat_template,
+                nf4: !cmd.no_nf4,
+                quantize_lm_head: !cmd.no_quantize_lm_head,
+                cache_dir: cmd.cache_dir,
+                revision: cmd.revision,
+                backend: cmd.backend,
                 lib_override,
             })?;
         }
@@ -616,6 +717,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 quantize_lm_head: cmd.quantize_lm_head,
                 speculative: cmd.speculative,
                 draft_model: cmd.draft_model,
+                draft_adapter: cmd.draft_adapter,
                 draft_tokens: cmd.draft_tokens,
                 lib_override,
             })?;
@@ -640,6 +742,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 quantize_lm_head: !cmd.no_quantize_lm_head,
                 speculative: cmd.speculative,
                 draft_model: cmd.draft_model,
+                draft_adapter: cmd.draft_adapter,
                 draft_tokens: cmd.draft_tokens,
                 system: cmd.system,
                 no_think: cmd.no_think,

@@ -150,6 +150,7 @@ fn format_turns(
     eos: usize,
     template_name: &str,
     add_generation_prompt: bool,
+    no_think: bool,
 ) -> Result<(Vec<i32>, Vec<bool>)> {
     let mut all_ids = Vec::new();
     let mut supervised = Vec::new();
@@ -159,12 +160,33 @@ fn format_turns(
                 .token_to_id("<|im_end|>")
                 .map(|id| id as i32)
                 .unwrap_or(eos as i32);
+            let think_block = if no_think {
+                if let (Some(open_id), Some(close_id)) = (
+                    tokenizer.token_to_id("<think>"),
+                    tokenizer.token_to_id("</think>"),
+                ) {
+                    let newlines = encode_piece(tokenizer, "\n\n")?;
+                    let mut block = Vec::with_capacity(2 + newlines.len() * 2);
+                    block.push(open_id as i32);
+                    block.extend_from_slice(&newlines);
+                    block.push(close_id as i32);
+                    block.extend_from_slice(&newlines);
+                    block
+                } else {
+                    encode_piece(tokenizer, "<think>\n\n</think>\n\n")?
+                }
+            } else {
+                Vec::new()
+            };
             for (role, content) in messages {
                 let is_assistant = role == "assistant";
                 let header = encode_piece(tokenizer, &format!("<|im_start|>{role}\n"))?;
                 let body = encode_piece(tokenizer, content)?;
                 let newline = encode_piece(tokenizer, "\n")?;
                 append_segment(&mut all_ids, &mut supervised, &header, false);
+                if is_assistant && !think_block.is_empty() && !content.trim_start().starts_with("<think>") {
+                    append_segment(&mut all_ids, &mut supervised, &think_block, false);
+                }
                 append_segment(&mut all_ids, &mut supervised, &body, is_assistant);
                 append_segment(&mut all_ids, &mut supervised, &[turn_end_id], is_assistant);
                 append_segment(&mut all_ids, &mut supervised, &newline, false);
@@ -265,6 +287,7 @@ fn format_turns(
     Ok((all_ids, supervised))
 }
 
+#[allow(dead_code)]
 pub fn encode_chat_sft(
     messages_value: &Value,
     tokenizer: &Tokenizer,
@@ -273,8 +296,29 @@ pub fn encode_chat_sft(
     length: usize,
     line_number: usize,
 ) -> Result<(Vec<i32>, Vec<i32>)> {
+    encode_chat_sft_with_options(
+        messages_value,
+        tokenizer,
+        eos,
+        template_name,
+        length,
+        line_number,
+        false,
+    )
+}
+
+pub fn encode_chat_sft_with_options(
+    messages_value: &Value,
+    tokenizer: &Tokenizer,
+    eos: usize,
+    template_name: &str,
+    length: usize,
+    line_number: usize,
+    no_think: bool,
+) -> Result<(Vec<i32>, Vec<i32>)> {
     let parsed = validate_messages(messages_value, true, line_number)?;
-    let (all_ids, supervised) = format_turns(&parsed, tokenizer, eos, template_name, false)?;
+    let (all_ids, supervised) =
+        format_turns(&parsed, tokenizer, eos, template_name, false, no_think)?;
     if all_ids.len() < 2 {
         bail!("Empty chat conversation at line {line_number}");
     }
@@ -312,7 +356,7 @@ pub fn encode_chat_prompt_with_options(
     no_think: bool,
 ) -> Result<Vec<i32>> {
     let parsed = validate_messages(messages_value, false, 0)?;
-    let (mut all_ids, _) = format_turns(&parsed, tokenizer, eos, template_name, true)?;
+    let (mut all_ids, _) = format_turns(&parsed, tokenizer, eos, template_name, true, false)?;
     if no_think && template_name == "chatml" {
         if let (Some(open_id), Some(close_id)) = (
             tokenizer.token_to_id("<think>"),
