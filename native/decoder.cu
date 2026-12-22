@@ -384,13 +384,15 @@ __global__ void kv_attention(const float* q, const T* k_cache, const T* v_cache,
 }
 
 __global__ void tap_copy_bf16(const float* src, BF* dst, int m, int h,
-                              int row_offset, int slot, int num_tap) {
+                              int row_offset, int slot, int num_tap,
+                              const int* row_offset_dev = nullptr) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     int total = m * h;
     if (i >= total) return;
     int t = i / h;
     int j = i - t * h;
-    dst[(size_t(row_offset + t) * num_tap + slot) * h + j] = __float2bfloat16(src[i]);
+    int base_row = row_offset_dev ? *row_offset_dev : row_offset;
+    dst[(size_t(base_row + t) * num_tap + slot) * h + j] = __float2bfloat16(src[i]);
 }
 
 __global__ void bf16_to_f32(const BF* src, float* dst, int n) {
@@ -773,6 +775,7 @@ struct Decoder {
     int kv_len = 0;
     std::vector<int> tap_layers;
     Buffer<BF> tap_buf;
+    Buffer<int> tap_row_offset_dev;
     int tap_last_rows = 0;
     int tap_row_offset = 0;
     bool has_lora(int bit) const { return rank && ((target_mask >> bit) & 1); }
@@ -1727,7 +1730,8 @@ struct Decoder {
             || kv_k_tmp.capacity < kv_need || kv_v_tmp.capacity < kv_need
             || kv_gate.capacity < ff_need || kv_up.capacity < ff_need
             || (lora_need > 0 && kv_lora.capacity < lora_need)
-            || kv_logits.capacity < logits_need || kv_pos_dev.capacity < 1;
+            || kv_logits.capacity < logits_need || kv_pos_dev.capacity < 1
+            || tap_row_offset_dev.capacity < 1;
         if (will_grow) {
             invalidate_decode_graph();
             decode_warmed = false;
@@ -1751,6 +1755,7 @@ struct Decoder {
         if (rank > 0) kv_lora.reserve(lora_need);
         kv_logits.reserve(logits_need);
         kv_pos_dev.reserve(1);
+        tap_row_offset_dev.reserve(1);
         if (!kv_logits_host || kv_logits_host_rows < logits_rows) {
             if (kv_logits_host) {
                 cudaFreeHost(kv_logits_host);
@@ -1911,11 +1916,22 @@ struct Decoder {
 
     void ensure_tap_buffer(int rows_needed) {
         if (tap_layers.empty()) return;
-        size_t need = size_t(std::max(rows_needed, kMaxVerifyTokens)) * tap_layers.size() * h;
+        const size_t row_width = tap_layers.size() * size_t(h);
+        const int target_rows = std::max(rows_needed, 128);
+        size_t need = size_t(target_rows) * row_width;
         if (tap_buf.capacity < need) {
             invalidate_decode_graph();
             decode_warmed = false;
-            tap_buf.reserve(need);
+            if (tap_buf.p && tap_last_rows > 0) {
+                Buffer<BF> grown;
+                grown.reserve(need);
+                size_t keep_bytes = size_t(tap_last_rows) * row_width * sizeof(BF);
+                check(cudaMemcpyAsync(grown.p, tap_buf.p, keep_bytes, cudaMemcpyDeviceToDevice, stream));
+                check(cudaStreamSynchronize(stream));
+                tap_buf = std::move(grown);
+            } else {
+                tap_buf.reserve(need);
+            }
         }
     }
 
@@ -1946,7 +1962,8 @@ struct Decoder {
         infer_linear(hidden_f32, m, h, vocab, head_param, out_logits);
     }
 
-    void launch_kv_compute(int m, int kv_pos, const int* kv_pos_ptr, int emit_logits_mode) {
+    void launch_kv_compute(int m, int kv_pos, const int* kv_pos_ptr, int emit_logits_mode,
+                           const int* tap_offset_ptr = nullptr) {
         const auto& embed_param = params.at(0);
         int n = m * h;
         if (embed_param.tensor.host_table) {
@@ -2014,7 +2031,7 @@ struct Decoder {
                 for (int slot = 0; slot < num_tap; ++slot) {
                     if (tap_layers[slot] == layer) {
                         tap_copy_bf16<<<blocks(n), threads, 0, stream>>>(
-                            kv_x.p, tap_buf.p, m, h, tap_row_offset, slot, num_tap);
+                            kv_x.p, tap_buf.p, m, h, tap_row_offset, slot, num_tap, tap_offset_ptr);
                     }
                 }
             }
@@ -2058,15 +2075,47 @@ struct Decoder {
         std::memcpy(out_logits, kv_logits_host, size_t(vocab) * sizeof(float));
     }
 
+    void prefill_append(const int* input, int count, float* out_logits) {
+        require(batch == 1, "KV-cache generation requires batch=1");
+        require(input && out_logits && count > 0 && kv_len + count <= time,
+                "Invalid prefill_append input or length exceeds context");
+        for (auto& p : params) require(p.loaded, "Missing parameter");
+        for (int i = 0; i < count; ++i)
+            require(input[i] >= 0 && input[i] < vocab, "Invalid token id");
+        const int base_pos = kv_len;
+        const int chunk_cap = std::min(time, 256);
+        ensure_kv_buffers(chunk_cap);
+        ensure_tap_buffer(count);
+        for (int pos = 0; pos < count; pos += chunk_cap) {
+            int m = std::min(chunk_cap, count - pos);
+            bool last = (pos + m) == count;
+            tap_row_offset = pos;
+            stage_kv_inputs(input + pos, m);
+            launch_kv_compute(m, base_pos + pos, nullptr, last ? 1 : 0, nullptr);
+        }
+        tap_row_offset = 0;
+        tap_last_rows = count;
+        check(cudaMemcpyAsync(kv_logits_host, kv_logits.p, size_t(vocab) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        kv_len = base_pos + count;
+        check(cudaGetLastError());
+        check(cudaStreamSynchronize(stream));
+        std::memcpy(out_logits, kv_logits_host, size_t(vocab) * sizeof(float));
+    }
+
     void decode_step(int token_id, float* out_logits) {
+        decode_step_ex(token_id, false, out_logits);
+    }
+
+    void decode_step_ex(int token_id, bool append_tap, float* out_logits) {
         require(batch == 1, "KV-cache generation requires batch=1");
         require(out_logits && kv_len > 0 && kv_len < time, "Call prefill first and stay within context length");
         require(token_id >= 0 && token_id < vocab, "Invalid token id");
         if (decode_graph && decode_graph_lora != lora_enabled) invalidate_decode_graph();
         if (!tap_layers.empty()) {
-            ensure_tap_buffer(1);
-            tap_row_offset = 0;
-            tap_last_rows = 1;
+            const int row_off = append_tap ? tap_last_rows : 0;
+            ensure_tap_buffer(row_off + 1);
+            check(cudaMemcpyAsync(tap_row_offset_dev.p, &row_off, sizeof(int), cudaMemcpyHostToDevice, stream));
+            tap_last_rows = row_off + 1;
         }
         stage_kv_inputs(&token_id, 1);
         check(cudaMemcpyAsync(kv_pos_dev.p, &kv_len, sizeof(int), cudaMemcpyHostToDevice, stream));
@@ -2074,13 +2123,13 @@ struct Decoder {
             if (decode_graph) {
                 check(cudaGraphLaunch(decode_graph, stream));
             } else if (!decode_warmed) {
-                launch_kv_compute(1, 0, kv_pos_dev.p, 1);
+                launch_kv_compute(1, 0, kv_pos_dev.p, 1, tap_row_offset_dev.p);
                 decode_warmed = true;
             } else {
                 cudaGraph_t recorded = nullptr;
                 check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
                 try {
-                    launch_kv_compute(1, 0, kv_pos_dev.p, 1);
+                    launch_kv_compute(1, 0, kv_pos_dev.p, 1, tap_row_offset_dev.p);
                 } catch (...) {
                     cudaStreamEndCapture(stream, &recorded);
                     if (recorded) cudaGraphDestroy(recorded);
@@ -2094,7 +2143,7 @@ struct Decoder {
                 check(cudaGraphLaunch(decode_graph, stream));
             }
         } else {
-            launch_kv_compute(1, 0, kv_pos_dev.p, 1);
+            launch_kv_compute(1, 0, kv_pos_dev.p, 1, tap_row_offset_dev.p);
         }
         check(cudaMemcpyAsync(kv_logits_host, kv_logits.p, size_t(vocab) * sizeof(float), cudaMemcpyDeviceToHost, stream));
         ++kv_len;
@@ -2116,8 +2165,9 @@ struct Decoder {
         ensure_kv_buffers(std::max(count, 1), count);
         ensure_marlin_weights();
         if (!tap_layers.empty()) {
+            const int zero = 0;
             ensure_tap_buffer(count);
-            tap_row_offset = 0;
+            check(cudaMemcpyAsync(tap_row_offset_dev.p, &zero, sizeof(int), cudaMemcpyHostToDevice, stream));
             tap_last_rows = count;
         }
         if (verify_graphs[count] && verify_graph_lora[count] != lora_enabled) {
@@ -2131,13 +2181,13 @@ struct Decoder {
             if (verify_graphs[count]) {
                 check(cudaGraphLaunch(verify_graphs[count], stream));
             } else if (!verify_warmed[count]) {
-                launch_kv_compute(count, 0, kv_pos_dev.p, 2);
+                launch_kv_compute(count, 0, kv_pos_dev.p, 2, tap_row_offset_dev.p);
                 verify_warmed[count] = true;
             } else {
                 cudaGraph_t recorded = nullptr;
                 check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
                 try {
-                    launch_kv_compute(count, 0, kv_pos_dev.p, 2);
+                    launch_kv_compute(count, 0, kv_pos_dev.p, 2, tap_row_offset_dev.p);
                 } catch (...) {
                     cudaStreamEndCapture(stream, &recorded);
                     if (recorded) cudaGraphDestroy(recorded);
@@ -2151,7 +2201,7 @@ struct Decoder {
                 check(cudaGraphLaunch(verify_graphs[count], stream));
             }
         } else {
-            launch_kv_compute(count, 0, kv_pos_dev.p, 2);
+            launch_kv_compute(count, 0, kv_pos_dev.p, 2, tap_row_offset_dev.p);
         }
         size_t total_floats = size_t(count) * vocab;
         check(cudaMemcpyAsync(kv_logits_host, kv_logits.p, total_floats * sizeof(float), cudaMemcpyDeviceToHost, stream));
@@ -2686,9 +2736,19 @@ API const char* lm_prefill(void* handle,const int* tokens,int count,float* outpu
         static_cast<Decoder*>(handle)->prefill(tokens,count,output);
     });
 }
+API const char* lm_prefill_append(void* handle,const int* tokens,int count,float* output) {
+    return guarded([&] {
+        static_cast<Decoder*>(handle)->prefill_append(tokens,count,output);
+    });
+}
 API const char* lm_decode_step(void* handle,int token_id,float* output) {
     return guarded([&] {
         static_cast<Decoder*>(handle)->decode_step(token_id,output);
+    });
+}
+API const char* lm_decode_step_append_tap(void* handle,int token_id,float* output) {
+    return guarded([&] {
+        static_cast<Decoder*>(handle)->decode_step_ex(token_id,true,output);
     });
 }
 API const char* lm_verify_step(void* handle,const int* tokens,int count,float* output) {
@@ -2907,6 +2967,12 @@ API const char* dflash_load_tensor(void* dflash_handle,void* target_handle,int i
 API const char* dflash_reset(void* dflash_handle) {
     return guarded([&] {
         static_cast<DFlashEngine*>(dflash_handle)->reset();
+    });
+}
+API const char* dflash_ingest_ctx(void* dflash_handle,void* target_handle,int ctx_len) {
+    return guarded([&] {
+        static_cast<DFlashEngine*>(dflash_handle)->ingest_ctx(
+            *static_cast<Decoder*>(target_handle),ctx_len);
     });
 }
 API int dflash_kv_len(void* dflash_handle) {

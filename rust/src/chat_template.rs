@@ -334,6 +334,101 @@ pub fn encode_chat_prompt_with_options(
     Ok(all_ids)
 }
 
+/// Encode only the delta tokens for appending a new user turn to an active KV-cached chat.
+/// When `append_turn_end` is true, closes the previous assistant turn first so the sequence
+/// matches `encode_chat_prompt_with_options` on the full conversation token-for-token.
+pub fn encode_chat_turn_delta(
+    user_message: &str,
+    tokenizer: &Tokenizer,
+    eos: usize,
+    template_name: &str,
+    no_think: bool,
+    append_turn_end: bool,
+) -> Result<Vec<i32>> {
+    let mut delta = Vec::new();
+    match template_name {
+        "chatml" => {
+            if append_turn_end {
+                let turn_end_id = tokenizer
+                    .token_to_id("<|im_end|>")
+                    .map(|id| id as i32)
+                    .unwrap_or(eos as i32);
+                delta.push(turn_end_id);
+                delta.extend_from_slice(&encode_piece(tokenizer, "\n")?);
+            }
+            delta.extend_from_slice(&encode_piece(tokenizer, "<|im_start|>user\n")?);
+            delta.extend_from_slice(&encode_piece(tokenizer, user_message)?);
+            let turn_end_id = tokenizer
+                .token_to_id("<|im_end|>")
+                .map(|id| id as i32)
+                .unwrap_or(eos as i32);
+            delta.push(turn_end_id);
+            delta.extend_from_slice(&encode_piece(tokenizer, "\n<|im_start|>assistant\n")?);
+            if no_think {
+                if let (Some(open_id), Some(close_id)) = (
+                    tokenizer.token_to_id("<think>"),
+                    tokenizer.token_to_id("</think>"),
+                ) {
+                    let newlines = encode_piece(tokenizer, "\n\n")?;
+                    delta.push(open_id as i32);
+                    delta.extend_from_slice(&newlines);
+                    delta.push(close_id as i32);
+                    delta.extend_from_slice(&newlines);
+                } else {
+                    delta.extend_from_slice(&encode_piece(tokenizer, "<think>\n\n</think>\n\n")?);
+                }
+            }
+        }
+        "llama3" => {
+            if append_turn_end {
+                let turn_end_id = tokenizer
+                    .token_to_id("<|eot_id|>")
+                    .map(|id| id as i32)
+                    .unwrap_or(eos as i32);
+                delta.push(turn_end_id);
+            }
+            delta.extend_from_slice(&encode_piece(
+                tokenizer,
+                "<|start_header_id|>user<|end_header_id|>\n\n",
+            )?);
+            delta.extend_from_slice(&encode_piece(tokenizer, user_message)?);
+            let turn_end_id = tokenizer
+                .token_to_id("<|eot_id|>")
+                .map(|id| id as i32)
+                .unwrap_or(eos as i32);
+            delta.push(turn_end_id);
+            delta.extend_from_slice(&encode_piece(
+                tokenizer,
+                "<|start_header_id|>assistant<|end_header_id|>\n\n",
+            )?);
+        }
+        "llama2" => {
+            if append_turn_end {
+                let turn_end_id = tokenizer
+                    .token_to_id("</s>")
+                    .map(|id| id as i32)
+                    .unwrap_or(eos as i32);
+                delta.push(turn_end_id);
+            }
+            if let Some(bos_id) = tokenizer.token_to_id("<s>") {
+                delta.push(bos_id as i32);
+            }
+            delta.extend_from_slice(&encode_piece(
+                tokenizer,
+                &format!("[INST] {user_message} [/INST] "),
+            )?);
+        }
+        "plain" => {
+            if append_turn_end {
+                delta.push(eos as i32);
+            }
+            delta.extend_from_slice(&encode_piece(tokenizer, &format!("User: {user_message}\nAssistant: "))?);
+        }
+        other => bail!("Unsupported chat template: {other}"),
+    }
+    Ok(delta)
+}
+
 fn extract_dpo_response_text(value: &Value, field_name: &str, line_number: usize) -> Result<String> {
     if let Some(text) = value.as_str() {
         if text.is_empty() {
@@ -555,5 +650,48 @@ mod tests {
             .position(|&token_id| token_id == close_think)
             .unwrap();
         assert!(open_pos < close_pos);
+    }
+
+    #[test]
+    fn chat_turn_delta_matches_full_multiturn_prompt() {
+        let cases = [
+            ("chatml", vec!["<|im_start|>", "<|im_end|>", "<think>", "</think>"]),
+            ("llama3", vec!["<|begin_of_text|>", "<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>"]),
+            ("llama2", vec!["<s>", "</s>"]),
+            ("plain", vec![]),
+        ];
+        for (template, specials) in cases {
+            let tokenizer = make_word_tokenizer(&specials);
+            let turn1 = json!([{"role": "user", "content": "hi"}]);
+            let mut incremental =
+                encode_chat_prompt_with_options(&turn1, &tokenizer, 2, template, false).unwrap();
+            let reply_ids = encode_piece(&tokenizer, "ok").unwrap();
+            incremental.extend_from_slice(&reply_ids);
+            let delta = encode_chat_turn_delta(
+                "bye",
+                &tokenizer,
+                2,
+                template,
+                template == "chatml",
+                true,
+            )
+            .unwrap();
+            incremental.extend_from_slice(&delta);
+
+            let full_messages = json!([
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": "bye"}
+            ]);
+            let full = encode_chat_prompt_with_options(
+                &full_messages,
+                &tokenizer,
+                2,
+                template,
+                template == "chatml",
+            )
+            .unwrap();
+            assert_eq!(incremental, full, "template={template} delta mismatch");
+        }
     }
 }

@@ -360,22 +360,12 @@ struct DFlashEngine {
 
     void reset() { kv_len = 0; }
 
-    void step(Decoder& target, int ctx_len, const int* block_ids, int block_size,
-              int* out_tokens, float* out_logits) {
-        check_all_loaded();
-        require(block_ids && block_size >= 2 && block_size <= kMaxB, "Invalid DFlash block_size");
-        require(out_tokens || out_logits, "DFlash step requires an output buffer");
+    void ingest_ctx_locked(Decoder& target, int ctx_len) {
         require(ctx_len >= 0 && ctx_len <= target.tap_last_rows, "Invalid DFlash ctx_len");
-        require(kv_len + ctx_len == target.kv_len, "DFlash KV length out of sync with target");
-        require(target.kv_len + block_size <= cache_time, "DFlash KV cache capacity exceeded");
-        for (int i = 0; i < block_size; ++i)
-            require(block_ids[i] >= 0 && block_ids[i] < target.vocab, "Invalid DFlash block token id");
-
+        require(kv_len + ctx_len <= cache_time, "DFlash KV cache capacity exceeded");
         auto s = target.stream;
         const size_t layer_stride = size_t(kv) * cache_time * d;
         const int tap_width = num_tap * h;
-
-        // Phase 1: fill permanent K_ctx/V_ctx in bounded chunks for all layers.
         for (int off = 0; off < ctx_len; off += kCtxChunk) {
             const int c = std::min(kCtxChunk, ctx_len - off);
             const int ctx_elems = c * tap_width;
@@ -405,6 +395,31 @@ struct DFlashEngine {
             }
         }
         kv_len += ctx_len;
+    }
+
+    void ingest_ctx(Decoder& target, int ctx_len) {
+        check_all_loaded();
+        ingest_ctx_locked(target, ctx_len);
+        check(cudaGetLastError());
+        check(cudaStreamSynchronize(target.stream));
+    }
+
+    void step(Decoder& target, int ctx_len, const int* block_ids, int block_size,
+              int* out_tokens, float* out_logits) {
+        check_all_loaded();
+        require(block_ids && block_size >= 2 && block_size <= kMaxB, "Invalid DFlash block_size");
+        require(out_tokens || out_logits, "DFlash step requires an output buffer");
+        require(ctx_len >= 0 && ctx_len <= target.tap_last_rows, "Invalid DFlash ctx_len");
+        require(kv_len + ctx_len == target.kv_len, "DFlash KV length out of sync with target");
+        require(target.kv_len + block_size <= cache_time, "DFlash KV cache capacity exceeded");
+        for (int i = 0; i < block_size; ++i)
+            require(block_ids[i] >= 0 && block_ids[i] < target.vocab, "Invalid DFlash block token id");
+
+        auto s = target.stream;
+        const size_t layer_stride = size_t(kv) * cache_time * d;
+
+        // Phase 1: fill permanent K_ctx/V_ctx in bounded chunks for all layers.
+        ingest_ctx_locked(target, ctx_len);
 
         // Phase 2: non-causal block-diffusion forward on the B noise tokens.
         const int start = kv_len;

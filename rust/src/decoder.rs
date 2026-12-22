@@ -1675,6 +1675,54 @@ impl Decoder {
         Ok(output)
     }
 
+    pub fn prefill_append(&self, tokens: &[i32]) -> Result<Vec<f32>> {
+        let append_fn = self
+            .library
+            .lm_prefill_append
+            .context("Rebuild the native library for incremental KV prefill")?;
+        if self.dims.batch != 1 {
+            bail!("KV-cache generation requires batch=1");
+        }
+        let vocab_i32 = self.vocab as i32;
+        if tokens.is_empty()
+            || self.kv_len() + tokens.len() > self.dims.length
+            || tokens.iter().any(|token| *token < 0 || *token >= vocab_i32)
+        {
+            bail!("Invalid prefill_append tokens or length exceeds context");
+        }
+        let mut output = vec![0.0f32; self.vocab];
+        unsafe {
+            check_status(append_fn(
+                self.handle,
+                tokens.as_ptr(),
+                tokens.len() as i32,
+                output.as_mut_ptr(),
+            ))?;
+        }
+        validate_all_finite(&output, "logits")?;
+        Ok(output)
+    }
+
+    pub fn decode_step_append_tap(&self, token_id: i32) -> Result<Vec<f32>> {
+        let decode_fn = self
+            .library
+            .lm_decode_step_append_tap
+            .context("Rebuild the native library for DFlash fallback tapping")?;
+        if self.dims.batch != 1 {
+            bail!("KV-cache generation requires batch=1");
+        }
+        let vocab_i32 = self.vocab as i32;
+        if token_id < 0 || token_id >= vocab_i32 {
+            bail!("Token ID out of vocabulary range");
+        }
+        let mut output = vec![0.0f32; self.vocab];
+        unsafe {
+            check_status(decode_fn(self.handle, token_id, output.as_mut_ptr()))?;
+        }
+        validate_all_finite(&output, "logits")?;
+        Ok(output)
+    }
+
     pub fn set_lora_enabled(&self, enabled: bool) -> Result<()> {
         if let Some(toggle_fn) = self.library.lm_set_lora_enabled {
             unsafe {
@@ -2085,6 +2133,17 @@ impl DFlashModel {
             .context("Rebuild the native library for DFlash")?;
         unsafe {
             check_status(reset_fn(self.handle))?;
+        }
+        Ok(())
+    }
+
+    pub fn ingest_ctx(&mut self, target: &Decoder, ctx_len: usize) -> Result<()> {
+        let ingest_fn = self
+            .library
+            .dflash_ingest_ctx
+            .context("Rebuild the native library for DFlash context ingest")?;
+        unsafe {
+            check_status(ingest_fn(self.handle, target.handle, ctx_len as i32))?;
         }
         Ok(())
     }

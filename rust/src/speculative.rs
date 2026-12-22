@@ -1,4 +1,7 @@
-//! Pluggable speculative decoding drafters and lossless verification.
+//! Pluggable speculative decoding drafters, fast sparse sampling, and lossless verification.
+
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 
 use anyhow::{bail, Result};
 use rand::Rng;
@@ -6,11 +9,25 @@ use rand_chacha::ChaCha8Rng;
 
 use crate::decoder::{DFlashModel, Decoder};
 
+const REPEAT_PENALTY_WINDOW: usize = 64;
+
 #[derive(Debug, Clone, Copy)]
 pub struct SamplingParams {
     pub temperature: f64,
     pub top_k: usize,
     pub top_p: f64,
+    pub repeat_penalty: f64,
+}
+
+impl Default for SamplingParams {
+    fn default() -> Self {
+        Self {
+            temperature: 0.0,
+            top_k: 40,
+            top_p: 0.95,
+            repeat_penalty: 1.0,
+        }
+    }
 }
 
 impl SamplingParams {
@@ -18,8 +35,10 @@ impl SamplingParams {
         if self.temperature < 0.0
             || !self.temperature.is_finite()
             || !(self.top_p > 0.0 && self.top_p <= 1.0)
+            || !self.repeat_penalty.is_finite()
+            || self.repeat_penalty < 1.0
         {
-            bail!("Use nonnegative temperature/top_k and 0 < top_p <= 1");
+            bail!("Use nonnegative temperature/top_k, 0 < top_p <= 1, and repeat_penalty >= 1.0");
         }
         Ok(())
     }
@@ -29,15 +48,86 @@ impl SamplingParams {
     }
 }
 
+/// Sparse filtered probability distribution over vocabulary indices.
+#[derive(Debug, Clone)]
+pub struct SparseDist {
+    pub entries: Vec<(usize, f64)>,
+}
+
+impl SparseDist {
+    pub fn prob_of(&self, token_id: usize) -> f64 {
+        for &(index, prob) in &self.entries {
+            if index == token_id {
+                return prob;
+            }
+        }
+        0.0
+    }
+
+    pub fn sample(&self, rng: &mut ChaCha8Rng) -> usize {
+        let threshold: f64 = rng.gen();
+        let mut cumulative = 0.0f64;
+        let mut last_token = self.entries[0].0;
+        for &(index, prob) in &self.entries {
+            if prob > 0.0 {
+                last_token = index;
+                cumulative += prob;
+                if threshold <= cumulative {
+                    return index;
+                }
+            }
+        }
+        last_token
+    }
+
+    #[cfg(test)]
+    pub fn to_dense(&self, vocab: usize) -> Vec<f64> {
+        let mut dense = vec![0.0f64; vocab];
+        for &(index, prob) in &self.entries {
+            dense[index] = prob;
+        }
+        dense
+    }
+}
+
+/// Apply standard HuggingFace-style repetition penalty in place over a recent lookback window.
+pub fn apply_repeat_penalty(logits: &mut [f32], history: &[i32], penalty: f64) {
+    if penalty <= 1.0 || history.is_empty() {
+        return;
+    }
+    let start = history.len().saturating_sub(REPEAT_PENALTY_WINDOW);
+    let penalty_f32 = penalty as f32;
+    let vocab_len = logits.len();
+    let mut seen: Vec<i32> = Vec::with_capacity(history.len() - start);
+    for &token_id in &history[start..] {
+        if token_id < 0 || (token_id as usize) >= vocab_len || seen.contains(&token_id) {
+            continue;
+        }
+        seen.push(token_id);
+        let entry = &mut logits[token_id as usize];
+        if *entry < 0.0 {
+            *entry *= penalty_f32;
+        } else {
+            *entry /= penalty_f32;
+        }
+    }
+}
+
 pub struct DraftProposal {
     pub tokens: Vec<i32>,
-    /// Filtered proposal probabilities `q_i` for each drafted token, or `None`
+    /// Sparse filtered proposal probabilities `q_i` for each drafted token, or `None`
     /// for greedy decoding and deterministic drafters (one-hot `q(d_i) = 1.0`).
-    pub distributions: Option<Vec<Vec<f64>>>,
+    pub distributions: Option<Vec<SparseDist>>,
 }
 
 pub trait Drafter {
     fn mode_name(&self) -> &'static str;
+    fn uses_target_taps(&self) -> bool {
+        false
+    }
+    fn supports_adaptive_fallback(&self) -> bool {
+        false
+    }
     fn prefill(&mut self, prompt_ids: &[i32]) -> Result<()>;
     fn draft(
         &mut self,
@@ -55,6 +145,83 @@ pub trait Drafter {
         drafted_count: usize,
         base_kv_len: usize,
     ) -> Result<()>;
+    fn on_fallback_token(&mut self, _token_id: i32) -> Result<()> {
+        Ok(())
+    }
+    fn flush_before_target_append(&mut self, _target: &Decoder) -> Result<()> {
+        Ok(())
+    }
+    fn on_target_appended(&mut self, _delta_ids: &[i32]) -> Result<()> {
+        Ok(())
+    }
+}
+
+pub struct AdaptiveFallback {
+    enabled: bool,
+    min_ema: f64,
+    streak_threshold: usize,
+    base_pause_tokens: usize,
+    current_pause_tokens: usize,
+    ema_accept: f64,
+    has_sample: bool,
+    low_streak: usize,
+    pause_remaining: usize,
+    pub total_fallback_tokens: usize,
+}
+
+impl AdaptiveFallback {
+    pub fn new(enabled: bool) -> Self {
+        let env_disabled = std::env::var("SWAGE_NO_SPEC_FALLBACK").as_deref() == Ok("1");
+        Self {
+            enabled: enabled && !env_disabled,
+            min_ema: 1.5,
+            streak_threshold: 3,
+            base_pause_tokens: 24,
+            current_pause_tokens: 24,
+            ema_accept: 0.0,
+            has_sample: false,
+            low_streak: 0,
+            pause_remaining: 0,
+            total_fallback_tokens: 0,
+        }
+    }
+
+    pub fn should_bypass(&self) -> bool {
+        self.enabled && self.pause_remaining > 0
+    }
+
+    pub fn consume_bypass_token(&mut self) {
+        if self.pause_remaining > 0 {
+            self.pause_remaining -= 1;
+        }
+        self.total_fallback_tokens += 1;
+    }
+
+    pub fn record_verify(&mut self, accepted_count: usize) {
+        if !self.enabled {
+            return;
+        }
+        let sample = accepted_count as f64;
+        if !self.has_sample {
+            self.ema_accept = sample;
+            self.has_sample = true;
+        } else {
+            self.ema_accept = 0.5 * self.ema_accept + 0.5 * sample;
+        }
+        if accepted_count < 2 && self.ema_accept < self.min_ema {
+            self.low_streak += 1;
+            if self.low_streak >= self.streak_threshold {
+                self.pause_remaining = self.current_pause_tokens;
+                self.current_pause_tokens = (self.current_pause_tokens * 2).min(64);
+                self.low_streak = 0;
+            }
+        } else {
+            self.low_streak = 0;
+            if self.ema_accept >= self.min_ema + 0.5 {
+                self.current_pause_tokens = self.base_pause_tokens;
+            }
+        }
+    }
 }
 
 pub struct SuffixDrafter {
@@ -104,7 +271,6 @@ impl Drafter for SuffixDrafter {
         for ngram_len in (self.min_ngram..=upper).rev() {
             let suffix_start = history.len() - ngram_len;
             let suffix = &history[suffix_start..];
-            // Scan backwards for the most recent earlier match with at least one continuation token.
             for match_start in (0..suffix_start).rev() {
                 if &history[match_start..match_start + ngram_len] == suffix {
                     let cont_start = match_start + ngram_len;
@@ -138,11 +304,24 @@ impl Drafter for SuffixDrafter {
 
 pub struct ModelDrafter {
     decoder: Decoder,
+    deferred_tokens: Vec<i32>,
 }
 
 impl ModelDrafter {
     pub fn new(decoder: Decoder) -> Self {
-        Self { decoder }
+        Self {
+            decoder,
+            deferred_tokens: Vec::new(),
+        }
+    }
+
+    fn flush_deferred(&mut self) -> Result<()> {
+        if self.deferred_tokens.is_empty() {
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut self.deferred_tokens);
+        let _ = self.decoder.prefill_append(&pending)?;
+        Ok(())
     }
 }
 
@@ -151,7 +330,12 @@ impl Drafter for ModelDrafter {
         "draft"
     }
 
+    fn supports_adaptive_fallback(&self) -> bool {
+        true
+    }
+
     fn prefill(&mut self, prompt_ids: &[i32]) -> Result<()> {
+        self.deferred_tokens.clear();
         let _ = self.decoder.prefill(prompt_ids)?;
         Ok(())
     }
@@ -171,26 +355,39 @@ impl Drafter for ModelDrafter {
                 distributions: None,
             });
         }
+        self.flush_deferred()?;
         let mut tokens = Vec::with_capacity(max_tokens);
         let mut distributions = if sampling.is_greedy() {
             None
         } else {
             Some(Vec::with_capacity(max_tokens))
         };
+        let mut local_history: Vec<i32> = if sampling.repeat_penalty > 1.0 {
+            let start = history.len().saturating_sub(REPEAT_PENALTY_WINDOW);
+            history[start..].to_vec()
+        } else {
+            Vec::new()
+        };
         let mut feed_token = *history.last().unwrap();
         for _ in 0..max_tokens {
-            let logits = self.decoder.decode_step(feed_token)?;
+            let mut logits = self.decoder.decode_step(feed_token)?;
+            if sampling.repeat_penalty > 1.0 {
+                apply_repeat_penalty(&mut logits, &local_history, sampling.repeat_penalty);
+            }
             let next_token = if sampling.is_greedy() {
                 argmax(&logits)? as i32
             } else {
-                let probs = sampling_probs(&logits, sampling)?;
-                let drawn = sample_from_probs(&probs, rng) as i32;
+                let dist = sampling_sparse(&logits, sampling)?;
+                let drawn = dist.sample(rng) as i32;
                 if let Some(ref mut dist_list) = distributions {
-                    dist_list.push(probs);
+                    dist_list.push(dist);
                 }
                 drawn
             };
             tokens.push(next_token);
+            if sampling.repeat_penalty > 1.0 {
+                local_history.push(next_token);
+            }
             feed_token = next_token;
         }
         Ok(DraftProposal {
@@ -215,6 +412,22 @@ impl Drafter for ModelDrafter {
         }
         Ok(())
     }
+
+    fn on_fallback_token(&mut self, token_id: i32) -> Result<()> {
+        self.deferred_tokens.push(token_id);
+        Ok(())
+    }
+
+    fn flush_before_target_append(&mut self, _target: &Decoder) -> Result<()> {
+        self.flush_deferred()
+    }
+
+    fn on_target_appended(&mut self, delta_ids: &[i32]) -> Result<()> {
+        if !delta_ids.is_empty() {
+            let _ = self.decoder.prefill_append(delta_ids)?;
+        }
+        Ok(())
+    }
 }
 
 pub struct DFlashDrafter {
@@ -234,6 +447,14 @@ impl DFlashDrafter {
 impl Drafter for DFlashDrafter {
     fn mode_name(&self) -> &'static str {
         "dflash"
+    }
+
+    fn uses_target_taps(&self) -> bool {
+        true
+    }
+
+    fn supports_adaptive_fallback(&self) -> bool {
+        true
     }
 
     fn prefill(&mut self, prompt_ids: &[i32]) -> Result<()> {
@@ -262,28 +483,51 @@ impl Drafter for DFlashDrafter {
         block_ids[0] = *history.last().unwrap();
         let ctx_len = self.pending_ctx_len;
         self.pending_ctx_len = 0;
-        if sampling.is_greedy() {
+        if sampling.is_greedy() && sampling.repeat_penalty <= 1.0 {
             let tokens = self.model.step_greedy(target, ctx_len, &block_ids)?;
             Ok(DraftProposal {
                 tokens,
                 distributions: None,
             })
         } else {
-            let logits = self.model.step_logits(target, ctx_len, &block_ids)?;
+            let mut logits = self.model.step_logits(target, ctx_len, &block_ids)?;
             let draft_n = block_size - 1;
             let vocab = self.model.vocab;
+            let mut local_history: Vec<i32> = if sampling.repeat_penalty > 1.0 {
+                let start = history.len().saturating_sub(REPEAT_PENALTY_WINDOW);
+                history[start..].to_vec()
+            } else {
+                Vec::new()
+            };
             let mut tokens = Vec::with_capacity(draft_n);
-            let mut dists = Vec::with_capacity(draft_n);
-            for i in 0..draft_n {
-                let row = &logits[i * vocab..(i + 1) * vocab];
-                let probs = sampling_probs(row, sampling)?;
-                let drawn = sample_from_probs(&probs, rng) as i32;
+            let mut dists = if sampling.is_greedy() {
+                None
+            } else {
+                Some(Vec::with_capacity(draft_n))
+            };
+            for step_index in 0..draft_n {
+                let row = &mut logits[step_index * vocab..(step_index + 1) * vocab];
+                if sampling.repeat_penalty > 1.0 {
+                    apply_repeat_penalty(row, &local_history, sampling.repeat_penalty);
+                }
+                let drawn = if sampling.is_greedy() {
+                    argmax(row)? as i32
+                } else {
+                    let dist = sampling_sparse(row, sampling)?;
+                    let picked = dist.sample(rng) as i32;
+                    if let Some(ref mut dist_list) = dists {
+                        dist_list.push(dist);
+                    }
+                    picked
+                };
                 tokens.push(drawn);
-                dists.push(probs);
+                if sampling.repeat_penalty > 1.0 {
+                    local_history.push(drawn);
+                }
             }
             Ok(DraftProposal {
                 tokens,
-                distributions: Some(dists),
+                distributions: dists,
             })
         }
     }
@@ -297,6 +541,24 @@ impl Drafter for DFlashDrafter {
         _base_kv_len: usize,
     ) -> Result<()> {
         self.pending_ctx_len = accepted_count + 1;
+        Ok(())
+    }
+
+    fn on_fallback_token(&mut self, _token_id: i32) -> Result<()> {
+        self.pending_ctx_len += 1;
+        Ok(())
+    }
+
+    fn flush_before_target_append(&mut self, target: &Decoder) -> Result<()> {
+        if self.pending_ctx_len > 0 {
+            self.model.ingest_ctx(target, self.pending_ctx_len)?;
+            self.pending_ctx_len = 0;
+        }
+        Ok(())
+    }
+
+    fn on_target_appended(&mut self, delta_ids: &[i32]) -> Result<()> {
+        self.pending_ctx_len = delta_ids.len();
         Ok(())
     }
 }
@@ -317,77 +579,187 @@ pub fn argmax(logits: &[f32]) -> Result<usize> {
     Ok(best_index)
 }
 
-pub fn sampling_probs(logits: &[f32], sampling: SamplingParams) -> Result<Vec<f64>> {
+#[derive(Clone, Copy)]
+struct MinHeapEntry {
+    score: f32,
+    index: usize,
+}
+
+impl PartialEq for MinHeapEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.score == other.score && self.index == other.index
+    }
+}
+
+impl Eq for MinHeapEntry {}
+
+impl PartialOrd for MinHeapEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for MinHeapEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Reversed so BinaryHeap behaves as a min-heap (smallest score / largest index on top).
+        other
+            .score
+            .total_cmp(&self.score)
+            .then_with(|| self.index.cmp(&other.index))
+    }
+}
+
+fn select_top_k_fast(logits: &[f32], top_k: usize) -> Vec<(usize, f32)> {
+    if top_k <= 128 {
+        let mut kept: Vec<(usize, f32)> = Vec::with_capacity(top_k);
+        let mut min_score = f32::INFINITY;
+        let mut min_pos = 0usize;
+        let mut min_index = 0usize;
+        for (index, &score) in logits.iter().enumerate() {
+            if kept.len() < top_k {
+                kept.push((index, score));
+                if score < min_score || (score == min_score && index > min_index) {
+                    min_score = score;
+                    min_index = index;
+                    min_pos = kept.len() - 1;
+                }
+            } else if score > min_score {
+                kept[min_pos] = (index, score);
+                min_score = kept[0].1;
+                min_index = kept[0].0;
+                min_pos = 0;
+                for (pos, &(cand_index, cand_score)) in kept.iter().enumerate().skip(1) {
+                    if cand_score < min_score || (cand_score == min_score && cand_index > min_index) {
+                        min_score = cand_score;
+                        min_index = cand_index;
+                        min_pos = pos;
+                    }
+                }
+            }
+        }
+        kept.sort_by(|left, right| right.1.total_cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+        return kept;
+    }
+
+    let mut heap: BinaryHeap<MinHeapEntry> = BinaryHeap::with_capacity(top_k + 1);
+    for (index, &score) in logits.iter().enumerate() {
+        let entry = MinHeapEntry { score, index };
+        if heap.len() < top_k {
+            heap.push(entry);
+        } else if let Some(&worst) = heap.peek() {
+            if score > worst.score {
+                heap.pop();
+                heap.push(entry);
+            }
+        }
+    }
+    let mut kept: Vec<(usize, f32)> = heap
+        .into_iter()
+        .map(|entry| (entry.index, entry.score))
+        .collect();
+    kept.sort_by(|left, right| right.1.total_cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+    kept
+}
+
+/// Fast O(V) sparse top-k / top-p sampling distribution without full-vocab sorting.
+pub fn sampling_sparse(logits: &[f32], sampling: SamplingParams) -> Result<SparseDist> {
     sampling.validate()?;
     if logits.is_empty() || logits.iter().any(|score| !score.is_finite()) {
         bail!("Expected finite 1D logits");
     }
     if sampling.is_greedy() {
-        let mut one_hot = vec![0.0f64; logits.len()];
-        one_hot[argmax(logits)?] = 1.0;
-        return Ok(one_hot);
+        return Ok(SparseDist {
+            entries: vec![(argmax(logits)?, 1.0)],
+        });
     }
-    let mut pairs: Vec<(usize, f64)> = logits
-        .iter()
-        .enumerate()
-        .map(|(index, &score)| (index, f64::from(score) / sampling.temperature))
-        .collect();
-    pairs.sort_by(|left, right| right.1.total_cmp(&left.1));
-    if sampling.top_k > 0 && sampling.top_k < pairs.len() {
-        pairs.truncate(sampling.top_k);
-    }
+
+    let mut pairs: Vec<(usize, f64)> = if sampling.top_k > 0 && sampling.top_k < logits.len() {
+        select_top_k_fast(logits, sampling.top_k)
+            .into_iter()
+            .map(|(index, score)| (index, f64::from(score) / sampling.temperature))
+            .collect()
+    } else {
+        let max_logit = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let cutoff = max_logit - (20.0 * sampling.temperature) as f32;
+        let mut filtered: Vec<(usize, f64)> = logits
+            .iter()
+            .enumerate()
+            .filter(|(_, &score)| score >= cutoff)
+            .map(|(index, &score)| (index, f64::from(score) / sampling.temperature))
+            .collect();
+        filtered.sort_by(|left, right| right.1.total_cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+        filtered
+    };
+
     let max_score = pairs[0].1;
-    let mut weights: Vec<(usize, f64)> = pairs
-        .into_iter()
-        .map(|(index, score)| (index, (score - max_score).exp()))
-        .collect();
-    let total_weight: f64 = weights.iter().map(|(_, weight)| *weight).sum();
-    for (_, weight) in &mut weights {
-        *weight /= total_weight;
+    for pair in &mut pairs {
+        pair.1 = (pair.1 - max_score).exp();
+    }
+    let total_weight: f64 = pairs.iter().map(|(_, weight)| *weight).sum();
+    for pair in &mut pairs {
+        pair.1 /= total_weight;
     }
     if sampling.top_p < 1.0 {
         let mut cumulative = 0.0f64;
         let mut keep = 0usize;
-        for (_, weight) in &weights {
-            cumulative += *weight;
+        for &(_, weight) in &pairs {
+            cumulative += weight;
             keep += 1;
             if cumulative >= sampling.top_p {
                 break;
             }
         }
-        weights.truncate(keep.max(1));
-        let renorm: f64 = weights.iter().map(|(_, weight)| *weight).sum();
-        for (_, weight) in &mut weights {
-            *weight /= renorm;
+        pairs.truncate(keep.max(1));
+        let renorm: f64 = pairs.iter().map(|(_, weight)| *weight).sum();
+        for pair in &mut pairs {
+            pair.1 /= renorm;
         }
     }
-    let mut probs = vec![0.0f64; logits.len()];
-    for (index, weight) in weights {
-        probs[index] = weight;
-    }
-    Ok(probs)
+    Ok(SparseDist { entries: pairs })
 }
 
-pub fn sample_from_probs(probs: &[f64], rng: &mut ChaCha8Rng) -> usize {
-    let threshold: f64 = rng.gen();
-    let mut cumulative = 0.0f64;
-    let mut last_nonzero = 0usize;
-    for (index, &prob) in probs.iter().enumerate() {
-        if prob > 0.0 {
-            last_nonzero = index;
-            cumulative += prob;
-            if threshold <= cumulative {
-                return index;
-            }
+#[cfg(test)]
+pub fn sampling_probs(logits: &[f32], sampling: SamplingParams) -> Result<Vec<f64>> {
+    Ok(sampling_sparse(logits, sampling)?.to_dense(logits.len()))
+}
+
+fn sample_residual_sparse(
+    target_dist: &SparseDist,
+    draft_dist: Option<&SparseDist>,
+    dropped_onehot: Option<usize>,
+    rng: &mut ChaCha8Rng,
+) -> usize {
+    let mut entries: Vec<(usize, f64)> = Vec::with_capacity(target_dist.entries.len());
+    let mut residual_sum = 0.0f64;
+    for &(token_id, target_prob) in &target_dist.entries {
+        let draft_prob = if let Some(draft) = draft_dist {
+            draft.prob_of(token_id)
+        } else if dropped_onehot == Some(token_id) {
+            1.0
+        } else {
+            0.0
+        };
+        let diff = (target_prob - draft_prob).max(0.0);
+        if diff > 0.0 {
+            entries.push((token_id, diff));
+            residual_sum += diff;
         }
     }
-    last_nonzero
+    if residual_sum > 0.0 {
+        for entry in &mut entries {
+            entry.1 /= residual_sum;
+        }
+        SparseDist { entries }.sample(rng)
+    } else {
+        target_dist.sample(rng)
+    }
 }
 
 pub fn verify_proposal(
     proposal: &DraftProposal,
     all_target_logits: &[f32],
     vocab: usize,
+    history: &[i32],
     sampling: SamplingParams,
     rng: &mut ChaCha8Rng,
 ) -> Result<(usize, i32)> {
@@ -400,76 +772,109 @@ pub fn verify_proposal(
             all_target_logits.len()
         );
     }
+    let use_penalty = sampling.repeat_penalty > 1.0;
+    let mut local_history: Vec<i32> = if use_penalty {
+        let start = history.len().saturating_sub(REPEAT_PENALTY_WINDOW);
+        history[start..].to_vec()
+    } else {
+        Vec::new()
+    };
+    let mut scratch: Vec<f32> = if use_penalty {
+        vec![0.0f32; vocab]
+    } else {
+        Vec::new()
+    };
+
+    let prepare_row = |step_index: usize,
+                       local_history: &[i32],
+                       scratch: &mut Vec<f32>|
+     -> Result<()> {
+        if use_penalty {
+            let row_start = step_index * vocab;
+            scratch.copy_from_slice(&all_target_logits[row_start..row_start + vocab]);
+            apply_repeat_penalty(scratch, local_history, sampling.repeat_penalty);
+        }
+        Ok(())
+    };
+
     if sampling.is_greedy() {
         let mut accepted = 0usize;
         for step_index in 0..drafted_count {
-            let row_start = step_index * vocab;
-            let target_token = argmax(&all_target_logits[row_start..row_start + vocab])? as i32;
+            prepare_row(step_index, &local_history, &mut scratch)?;
+            let row = if use_penalty {
+                scratch.as_slice()
+            } else {
+                let row_start = step_index * vocab;
+                &all_target_logits[row_start..row_start + vocab]
+            };
+            let target_token = argmax(row)? as i32;
             if target_token == proposal.tokens[step_index] {
                 accepted += 1;
+                if use_penalty {
+                    local_history.push(target_token);
+                }
             } else {
                 return Ok((accepted, target_token));
             }
         }
-        let bonus_start = drafted_count * vocab;
-        let bonus_token = argmax(&all_target_logits[bonus_start..bonus_start + vocab])? as i32;
+        prepare_row(drafted_count, &local_history, &mut scratch)?;
+        let bonus_row = if use_penalty {
+            scratch.as_slice()
+        } else {
+            let bonus_start = drafted_count * vocab;
+            &all_target_logits[bonus_start..bonus_start + vocab]
+        };
+        let bonus_token = argmax(bonus_row)? as i32;
         return Ok((accepted, bonus_token));
     }
 
     let mut accepted = 0usize;
     for step_index in 0..drafted_count {
-        let row_start = step_index * vocab;
-        let target_probs = sampling_probs(&all_target_logits[row_start..row_start + vocab], sampling)?;
+        prepare_row(step_index, &local_history, &mut scratch)?;
+        let row = if use_penalty {
+            scratch.as_slice()
+        } else {
+            let row_start = step_index * vocab;
+            &all_target_logits[row_start..row_start + vocab]
+        };
+        let target_dist = sampling_sparse(row, sampling)?;
         let drafted_id = proposal.tokens[step_index] as usize;
         if drafted_id >= vocab {
             bail!("Drafted token ID {drafted_id} exceeds vocab {vocab}");
         }
         let uniform: f64 = rng.gen();
         if let Some(ref draft_dists) = proposal.distributions {
-            let draft_probs = &draft_dists[step_index];
-            let draft_prob = draft_probs[drafted_id];
-            if uniform * draft_prob < target_probs[drafted_id] {
+            let draft_dist = &draft_dists[step_index];
+            let draft_prob = draft_dist.prob_of(drafted_id);
+            let target_prob = target_dist.prob_of(drafted_id);
+            if uniform * draft_prob < target_prob {
                 accepted += 1;
+                if use_penalty {
+                    local_history.push(drafted_id as i32);
+                }
             } else {
-                let mut residual: Vec<f64> = target_probs
-                    .iter()
-                    .zip(draft_probs.iter())
-                    .map(|(p_val, q_val)| (p_val - q_val).max(0.0))
-                    .collect();
-                let residual_sum: f64 = residual.iter().sum();
-                let bonus = if residual_sum > 0.0 {
-                    for value in &mut residual {
-                        *value /= residual_sum;
-                    }
-                    sample_from_probs(&residual, rng) as i32
-                } else {
-                    sample_from_probs(&target_probs, rng) as i32
-                };
+                let bonus = sample_residual_sparse(&target_dist, Some(draft_dist), None, rng) as i32;
                 return Ok((accepted, bonus));
+            }
+        } else if uniform < target_dist.prob_of(drafted_id) {
+            accepted += 1;
+            if use_penalty {
+                local_history.push(drafted_id as i32);
             }
         } else {
-            // Deterministic drafter corresponds to one-hot q(drafted_id) = 1.0.
-            if uniform < target_probs[drafted_id] {
-                accepted += 1;
-            } else {
-                let mut residual = target_probs.clone();
-                residual[drafted_id] = 0.0;
-                let residual_sum: f64 = residual.iter().sum();
-                let bonus = if residual_sum > 0.0 {
-                    for value in &mut residual {
-                        *value /= residual_sum;
-                    }
-                    sample_from_probs(&residual, rng) as i32
-                } else {
-                    sample_from_probs(&target_probs, rng) as i32
-                };
-                return Ok((accepted, bonus));
-            }
+            let bonus = sample_residual_sparse(&target_dist, None, Some(drafted_id), rng) as i32;
+            return Ok((accepted, bonus));
         }
     }
-    let bonus_start = drafted_count * vocab;
-    let bonus_probs = sampling_probs(&all_target_logits[bonus_start..bonus_start + vocab], sampling)?;
-    let bonus_token = sample_from_probs(&bonus_probs, rng) as i32;
+    prepare_row(drafted_count, &local_history, &mut scratch)?;
+    let bonus_row = if use_penalty {
+        scratch.as_slice()
+    } else {
+        let bonus_start = drafted_count * vocab;
+        &all_target_logits[bonus_start..bonus_start + vocab]
+    };
+    let bonus_dist = sampling_sparse(bonus_row, sampling)?;
+    let bonus_token = bonus_dist.sample(rng) as i32;
     Ok((accepted, bonus_token))
 }
 
@@ -508,18 +913,18 @@ mod tests {
         .unwrap();
         let mut drafter = SuffixDrafter::new(2, 6);
         let mut rng = ChaCha8Rng::seed_from_u64(1);
-        let greedy = SamplingParams {
-            temperature: 0.0,
-            top_k: 0,
-            top_p: 1.0,
-        };
+        let greedy = SamplingParams::default();
         let history = vec![10, 20, 30, 40, 10, 20, 50, 60, 20, 30];
-        let proposal = drafter.draft(&target, &history, 4, greedy, &mut rng).unwrap();
+        let proposal = drafter
+            .draft(&target, &history, 4, greedy, &mut rng)
+            .unwrap();
         assert_eq!(proposal.tokens, vec![40, 10, 20, 50]);
         assert!(proposal.distributions.is_none());
 
         let no_match = vec![1, 2, 3, 4, 5];
-        let empty = drafter.draft(&target, &no_match, 4, greedy, &mut rng).unwrap();
+        let empty = drafter
+            .draft(&target, &no_match, 4, greedy, &mut rng)
+            .unwrap();
         assert!(empty.tokens.is_empty());
 
         let recent_history = vec![7, 8, 100, 7, 8, 200, 7, 8];
@@ -530,44 +935,121 @@ mod tests {
     }
 
     #[test]
+    fn sparse_sampling_matches_dense_reference() {
+        let mut rng = ChaCha8Rng::seed_from_u64(99);
+        let logits: Vec<f32> = (0..512).map(|_| rng.gen_range(-8.0f32..8.0f32)).collect();
+        for (top_k, top_p) in [(40usize, 0.95f64), (200, 0.9), (0, 0.9), (0, 1.0)] {
+            let params = SamplingParams {
+                temperature: 0.7,
+                top_k,
+                top_p,
+                repeat_penalty: 1.0,
+            };
+            let sparse = sampling_sparse(&logits, params).unwrap().to_dense(logits.len());
+            let mut pairs: Vec<(usize, f64)> = logits
+                .iter()
+                .enumerate()
+                .map(|(index, &score)| (index, f64::from(score) / params.temperature))
+                .collect();
+            pairs.sort_by(|left, right| right.1.total_cmp(&left.1));
+            if top_k > 0 && top_k < pairs.len() {
+                pairs.truncate(top_k);
+            }
+            let max_score = pairs[0].1;
+            let mut weights: Vec<(usize, f64)> = pairs
+                .into_iter()
+                .map(|(index, score)| (index, (score - max_score).exp()))
+                .collect();
+            let sum: f64 = weights.iter().map(|(_, weight)| *weight).sum();
+            for entry in &mut weights {
+                entry.1 /= sum;
+            }
+            if top_p < 1.0 {
+                let mut cumulative = 0.0;
+                let mut keep = 0;
+                for &(_, weight) in &weights {
+                    cumulative += weight;
+                    keep += 1;
+                    if cumulative >= top_p {
+                        break;
+                    }
+                }
+                weights.truncate(keep.max(1));
+                let renorm: f64 = weights.iter().map(|(_, weight)| *weight).sum();
+                for entry in &mut weights {
+                    entry.1 /= renorm;
+                }
+            }
+            let mut dense = vec![0.0f64; logits.len()];
+            for (index, weight) in weights {
+                dense[index] = weight;
+            }
+            let max_diff = sparse
+                .iter()
+                .zip(dense.iter())
+                .map(|(left, right)| (left - right).abs())
+                .fold(0.0f64, f64::max);
+            assert!(max_diff < 1e-7, "top_k={top_k} top_p={top_p} max_diff={max_diff}");
+        }
+    }
+
+    #[test]
+    fn adaptive_fallback_pauses_and_recovers() {
+        let mut fallback = AdaptiveFallback::new(true);
+        fallback.enabled = true;
+        assert!(!fallback.should_bypass());
+        fallback.record_verify(1);
+        fallback.record_verify(0);
+        assert!(!fallback.should_bypass());
+        fallback.record_verify(1);
+        assert!(fallback.should_bypass());
+        for _ in 0..24 {
+            fallback.consume_bypass_token();
+        }
+        assert!(!fallback.should_bypass());
+        assert_eq!(fallback.total_fallback_tokens, 24);
+        fallback.record_verify(4);
+        fallback.record_verify(5);
+        assert!(!fallback.should_bypass());
+    }
+
+    #[test]
     fn greedy_verify_accepts_partial_and_full_proposals() {
         let mut rng = ChaCha8Rng::seed_from_u64(2);
         let greedy = SamplingParams {
             temperature: 0.0,
             top_k: 0,
             top_p: 1.0,
+            repeat_penalty: 1.0,
         };
         let vocab = 4usize;
         let all_logits = vec![
-            0.0, 5.0, 0.0, 0.0, // argmax 1
-            0.0, 0.0, 5.0, 0.0, // argmax 2
-            0.0, 0.0, 0.0, 5.0, // argmax 3
+            0.0, 5.0, 0.0, 0.0,
+            0.0, 0.0, 5.0, 0.0,
+            0.0, 0.0, 0.0, 5.0,
         ];
-
         let partial = DraftProposal {
             tokens: vec![1, 0],
             distributions: None,
         };
         assert_eq!(
-            verify_proposal(&partial, &all_logits, vocab, greedy, &mut rng).unwrap(),
+            verify_proposal(&partial, &all_logits, vocab, &[], greedy, &mut rng).unwrap(),
             (1, 2)
         );
-
         let none_accepted = DraftProposal {
             tokens: vec![3, 2],
             distributions: None,
         };
         assert_eq!(
-            verify_proposal(&none_accepted, &all_logits, vocab, greedy, &mut rng).unwrap(),
+            verify_proposal(&none_accepted, &all_logits, vocab, &[], greedy, &mut rng).unwrap(),
             (0, 1)
         );
-
         let full = DraftProposal {
             tokens: vec![1, 2],
             distributions: None,
         };
         assert_eq!(
-            verify_proposal(&full, &all_logits, vocab, greedy, &mut rng).unwrap(),
+            verify_proposal(&full, &all_logits, vocab, &[], greedy, &mut rng).unwrap(),
             (2, 3)
         );
     }
@@ -580,9 +1062,10 @@ mod tests {
             temperature: 1.0,
             top_k: 0,
             top_p: 1.0,
+            repeat_penalty: 1.0,
         };
         let target_probs = sampling_probs(&target_logits, sampling).unwrap();
-        let draft_probs = sampling_probs(&draft_logits, sampling).unwrap();
+        let draft_dist = sampling_sparse(&draft_logits, sampling).unwrap();
         let draws = 50_000usize;
         let mut rng = ChaCha8Rng::seed_from_u64(12345);
 
@@ -590,16 +1073,15 @@ mod tests {
         all_logits.extend_from_slice(&target_logits);
         all_logits.extend_from_slice(&target_logits);
 
-        // Full distribution q.
         let mut counts_full = [0usize; 4];
         for _ in 0..draws {
-            let drafted = sample_from_probs(&draft_probs, &mut rng) as i32;
+            let drafted = draft_dist.sample(&mut rng) as i32;
             let proposal = DraftProposal {
                 tokens: vec![drafted],
-                distributions: Some(vec![draft_probs.clone()]),
+                distributions: Some(vec![draft_dist.clone()]),
             };
             let (accepted, bonus) =
-                verify_proposal(&proposal, &all_logits, 4, sampling, &mut rng).unwrap();
+                verify_proposal(&proposal, &all_logits, 4, &[], sampling, &mut rng).unwrap();
             let emitted = if accepted == 1 { drafted } else { bonus };
             counts_full[emitted as usize] += 1;
         }
@@ -609,7 +1091,6 @@ mod tests {
             assert!(error < 0.015, "full q token={token_index} err={error}");
         }
 
-        // One-hot deterministic draft (q = None).
         let mut counts_onehot = [0usize; 4];
         for _ in 0..draws {
             let proposal = DraftProposal {
@@ -617,7 +1098,7 @@ mod tests {
                 distributions: None,
             };
             let (accepted, bonus) =
-                verify_proposal(&proposal, &all_logits, 4, sampling, &mut rng).unwrap();
+                verify_proposal(&proposal, &all_logits, 4, &[], sampling, &mut rng).unwrap();
             let emitted = if accepted == 1 { 1 } else { bonus };
             counts_onehot[emitted as usize] += 1;
         }

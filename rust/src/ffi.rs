@@ -275,7 +275,11 @@ pub type FnLmTrainableSlice =
     unsafe extern "C" fn(*mut c_void, i32, *mut f32, i32, i32) -> *const c_char;
 pub type FnLmPrefill =
     unsafe extern "C" fn(*mut c_void, *const i32, i32, *mut f32) -> *const c_char;
+pub type FnLmPrefillAppend =
+    unsafe extern "C" fn(*mut c_void, *const i32, i32, *mut f32) -> *const c_char;
 pub type FnLmDecodeStep =
+    unsafe extern "C" fn(*mut c_void, i32, *mut f32) -> *const c_char;
+pub type FnLmDecodeStepAppendTap =
     unsafe extern "C" fn(*mut c_void, i32, *mut f32) -> *const c_char;
 pub type FnLmVerifyStep =
     unsafe extern "C" fn(*mut c_void, *const i32, i32, *mut f32) -> *const c_char;
@@ -300,6 +304,8 @@ pub type FnDflashLoadTensor = unsafe extern "C" fn(
     i32,
 ) -> *const c_char;
 pub type FnDflashReset = unsafe extern "C" fn(*mut c_void) -> *const c_char;
+pub type FnDflashIngestCtx =
+    unsafe extern "C" fn(*mut c_void, *mut c_void, i32) -> *const c_char;
 pub type FnDflashKvLen = unsafe extern "C" fn(*mut c_void) -> i32;
 pub type FnDflashStep = unsafe extern "C" fn(
     *mut c_void,
@@ -712,7 +718,9 @@ pub struct NativeLib {
     #[allow(dead_code)]
     pub lm_logits_at: Option<FnLmLogitsAt>,
     pub lm_prefill: Option<FnLmPrefill>,
+    pub lm_prefill_append: Option<FnLmPrefillAppend>,
     pub lm_decode_step: Option<FnLmDecodeStep>,
+    pub lm_decode_step_append_tap: Option<FnLmDecodeStepAppendTap>,
     pub lm_verify_step: Option<FnLmVerifyStep>,
     pub lm_kv_truncate: Option<FnLmKvTruncate>,
     pub lm_kv_len: Option<FnLmKvLen>,
@@ -720,6 +728,7 @@ pub struct NativeLib {
     pub dflash_create: Option<FnDflashCreate>,
     pub dflash_load_tensor: Option<FnDflashLoadTensor>,
     pub dflash_reset: Option<FnDflashReset>,
+    pub dflash_ingest_ctx: Option<FnDflashIngestCtx>,
     pub dflash_kv_len: Option<FnDflashKvLen>,
     pub dflash_step: Option<FnDflashStep>,
     pub dflash_close: Option<FnDflashClose>,
@@ -793,7 +802,13 @@ impl NativeLib {
                 lm_group_packed: load_opt!(library, "lm_group_packed", FnLmGroupV1),
                 lm_logits_at: load_opt!(library, "lm_logits_at", FnLmLogitsAt),
                 lm_prefill: load_opt!(library, "lm_prefill", FnLmPrefill),
+                lm_prefill_append: load_opt!(library, "lm_prefill_append", FnLmPrefillAppend),
                 lm_decode_step: load_opt!(library, "lm_decode_step", FnLmDecodeStep),
+                lm_decode_step_append_tap: load_opt!(
+                    library,
+                    "lm_decode_step_append_tap",
+                    FnLmDecodeStepAppendTap
+                ),
                 lm_verify_step: load_opt!(library, "lm_verify_step", FnLmVerifyStep),
                 lm_kv_truncate: load_opt!(library, "lm_kv_truncate", FnLmKvTruncate),
                 lm_kv_len: load_opt!(library, "lm_kv_len", FnLmKvLen),
@@ -801,6 +816,7 @@ impl NativeLib {
                 dflash_create: load_opt!(library, "dflash_create", FnDflashCreate),
                 dflash_load_tensor: load_opt!(library, "dflash_load_tensor", FnDflashLoadTensor),
                 dflash_reset: load_opt!(library, "dflash_reset", FnDflashReset),
+                dflash_ingest_ctx: load_opt!(library, "dflash_ingest_ctx", FnDflashIngestCtx),
                 dflash_kv_len: load_opt!(library, "dflash_kv_len", FnDflashKvLen),
                 dflash_step: load_opt!(library, "dflash_step", FnDflashStep),
                 dflash_close: load_opt!(library, "dflash_close", FnDflashClose),

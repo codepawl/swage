@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
-use rand::Rng;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use serde::Serialize;
@@ -21,7 +20,8 @@ use crate::decoder::{DFlashModel, Decoder, DecoderOptions};
 use crate::hub::resolve_model;
 use crate::memory_plan::auto_fit;
 use crate::speculative::{
-    verify_proposal, DFlashDrafter, Drafter, ModelDrafter, SamplingParams, SuffixDrafter,
+    apply_repeat_penalty, sampling_sparse, verify_proposal, AdaptiveFallback, DFlashDrafter,
+    Drafter, ModelDrafter, SamplingParams, SuffixDrafter,
 };
 
 #[derive(Debug, Clone)]
@@ -36,6 +36,7 @@ pub struct GenerateArgs {
     pub temperature: f64,
     pub top_k: usize,
     pub top_p: f64,
+    pub repeat_penalty: f64,
     pub seed: u64,
     pub nf4: bool,
     pub bf16: bool,
@@ -89,9 +90,23 @@ pub struct GenerateReport {
     pub total_accepted: usize,
     pub mean_accepted_tokens: f64,
     pub tokens_per_verify: f64,
+    pub fallback_decode_tokens: usize,
     pub torch_imported: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct TurnOutcome {
+    pub generated: Vec<u32>,
+    pub completion: String,
+    pub stop_reason: String,
+    pub decode_seconds: f64,
+    pub verify_steps: usize,
+    pub total_drafted: usize,
+    pub total_accepted: usize,
+    pub fallback_decode_tokens: usize,
+}
+
+#[cfg(test)]
 pub fn sample_next_token(
     logits: &[f32],
     temperature: f64,
@@ -99,68 +114,265 @@ pub fn sample_next_token(
     top_p: f64,
     rng: &mut ChaCha8Rng,
 ) -> Result<usize> {
-    if temperature < 0.0 || !temperature.is_finite() || !(top_p > 0.0 && top_p <= 1.0) {
-        bail!("Use nonnegative temperature/top_k and 0 < top_p <= 1");
+    let sampling = SamplingParams {
+        temperature,
+        top_k,
+        top_p,
+        repeat_penalty: 1.0,
+    };
+    Ok(sampling_sparse(logits, sampling)?.sample(rng))
+}
+
+pub fn sample_next_token_with_history(
+    logits: &[f32],
+    history: &[i32],
+    sampling: SamplingParams,
+    rng: &mut ChaCha8Rng,
+) -> Result<usize> {
+    if sampling.repeat_penalty > 1.0 {
+        let mut adjusted = logits.to_vec();
+        apply_repeat_penalty(&mut adjusted, history, sampling.repeat_penalty);
+        Ok(sampling_sparse(&adjusted, sampling)?.sample(rng))
+    } else {
+        Ok(sampling_sparse(logits, sampling)?.sample(rng))
     }
-    if logits.is_empty() || logits.iter().any(|score| !score.is_finite()) {
-        bail!("Expected finite 1D logits");
-    }
-    if temperature == 0.0 {
-        let mut best_index = 0usize;
-        let mut best_value = f64::from(logits[0]);
-        for (index, &score) in logits.iter().enumerate().skip(1) {
-            let value = f64::from(score);
-            if value > best_value {
-                best_value = value;
-                best_index = index;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_generation_turn(
+    decoder: &Decoder,
+    drafter: Option<&mut Box<dyn Drafter>>,
+    tokenizer: &Tokenizer,
+    initial_logits: Vec<f32>,
+    token_ids: &mut Vec<i32>,
+    limit: usize,
+    total_length: usize,
+    draft_tokens: usize,
+    sampling: SamplingParams,
+    stop_tokens: &[usize],
+    stop_on_eos: bool,
+    stream: bool,
+    rng: &mut ChaCha8Rng,
+) -> Result<TurnOutcome> {
+    sampling.validate()?;
+    let vocab_size = decoder.vocab;
+    let mut generated: Vec<u32> = Vec::new();
+    let mut emitted_text = String::new();
+    let mut stop_reason = "length".to_string();
+    let mut verify_steps = 0usize;
+    let mut total_drafted = 0usize;
+    let mut total_accepted = 0usize;
+    let mut fallback_decode_tokens = 0usize;
+
+    let emit_token = |token_id: usize,
+                      token_ids: &mut Vec<i32>,
+                      generated: &mut Vec<u32>,
+                      emitted_text: &mut String,
+                      stop_reason: &mut String|
+     -> Result<bool> {
+        if stop_on_eos && stop_tokens.contains(&token_id) {
+            *stop_reason = "eos".into();
+            return Ok(true);
+        }
+        token_ids.push(token_id as i32);
+        generated.push(token_id as u32);
+        if stream {
+            let decoded = tokenizer
+                .decode(generated, true)
+                .map_err(|err| anyhow::anyhow!("Decode error: {err}"))?;
+            if let Some(delta) = decoded.strip_prefix(emitted_text.as_str()) {
+                if !delta.is_empty() {
+                    print!("{delta}");
+                    let _ = io::stdout().flush();
+                }
+                *emitted_text = decoded;
             }
         }
-        return Ok(best_index);
-    }
+        Ok(generated.len() >= limit)
+    };
 
-    let mut pairs: Vec<(usize, f64)> = logits
-        .iter()
-        .enumerate()
-        .map(|(index, &score)| (index, f64::from(score) / temperature))
-        .collect();
-    pairs.sort_by(|left, right| right.1.total_cmp(&left.1));
-    if top_k > 0 && top_k < pairs.len() {
-        pairs.truncate(top_k);
-    }
-    let max_score = pairs[0].1;
-    let mut weights: Vec<(usize, f64)> = pairs
-        .into_iter()
-        .map(|(index, score)| (index, (score - max_score).exp()))
-        .collect();
-    let total_weight: f64 = weights.iter().map(|(_, weight)| *weight).sum();
-    for (_, weight) in &mut weights {
-        *weight /= total_weight;
-    }
-    if top_p < 1.0 {
-        let mut cumulative = 0.0f64;
-        let mut keep = 0usize;
-        for (_, weight) in &weights {
-            cumulative += *weight;
-            keep += 1;
-            if cumulative >= top_p {
+    let decode_started = Instant::now();
+    if let Some(active_drafter) = drafter {
+        let mut fallback = AdaptiveFallback::new(active_drafter.supports_adaptive_fallback());
+        let first_token =
+            sample_next_token_with_history(&initial_logits, token_ids, sampling, rng)?;
+        let mut stopped = emit_token(
+            first_token,
+            token_ids,
+            &mut generated,
+            &mut emitted_text,
+            &mut stop_reason,
+        )?;
+        let mut cur_token = first_token as i32;
+
+        while !stopped {
+            let remaining = limit - generated.len();
+            if remaining == 1 || decoder.kv_len() + 1 >= total_length {
+                let final_logits = if active_drafter.uses_target_taps() {
+                    decoder.decode_step_append_tap(cur_token)?
+                } else {
+                    decoder.decode_step(cur_token)?
+                };
+                let final_token =
+                    sample_next_token_with_history(&final_logits, token_ids, sampling, rng)?;
+                let _ = emit_token(
+                    final_token,
+                    token_ids,
+                    &mut generated,
+                    &mut emitted_text,
+                    &mut stop_reason,
+                )?;
+                active_drafter.on_fallback_token(cur_token)?;
                 break;
             }
+
+            if fallback.should_bypass() {
+                let next_logits = if active_drafter.uses_target_taps() {
+                    decoder.decode_step_append_tap(cur_token)?
+                } else {
+                    decoder.decode_step(cur_token)?
+                };
+                let next_token =
+                    sample_next_token_with_history(&next_logits, token_ids, sampling, rng)?;
+                active_drafter.on_fallback_token(cur_token)?;
+                fallback.consume_bypass_token();
+                stopped = emit_token(
+                    next_token,
+                    token_ids,
+                    &mut generated,
+                    &mut emitted_text,
+                    &mut stop_reason,
+                )?;
+                cur_token = next_token as i32;
+                continue;
+            }
+
+            let max_k = draft_tokens
+                .min(remaining - 1)
+                .min(total_length.saturating_sub(decoder.kv_len() + 1));
+            if max_k == 0 {
+                let next_logits = if active_drafter.uses_target_taps() {
+                    decoder.decode_step_append_tap(cur_token)?
+                } else {
+                    decoder.decode_step(cur_token)?
+                };
+                let next_token =
+                    sample_next_token_with_history(&next_logits, token_ids, sampling, rng)?;
+                active_drafter.on_fallback_token(cur_token)?;
+                stopped = emit_token(
+                    next_token,
+                    token_ids,
+                    &mut generated,
+                    &mut emitted_text,
+                    &mut stop_reason,
+                )?;
+                cur_token = next_token as i32;
+                continue;
+            }
+            let base_kv_len = decoder.kv_len();
+            let proposal = active_drafter.draft(decoder, token_ids, max_k, sampling, rng)?;
+            if proposal.tokens.is_empty() {
+                let next_logits = if active_drafter.uses_target_taps() {
+                    decoder.decode_step_append_tap(cur_token)?
+                } else {
+                    decoder.decode_step(cur_token)?
+                };
+                let next_token =
+                    sample_next_token_with_history(&next_logits, token_ids, sampling, rng)?;
+                active_drafter.on_fallback_token(cur_token)?;
+                stopped = emit_token(
+                    next_token,
+                    token_ids,
+                    &mut generated,
+                    &mut emitted_text,
+                    &mut stop_reason,
+                )?;
+                cur_token = next_token as i32;
+                continue;
+            }
+            let drafted_count = proposal.tokens.len();
+            let mut verify_ids = Vec::with_capacity(drafted_count + 1);
+            verify_ids.push(cur_token);
+            verify_ids.extend_from_slice(&proposal.tokens);
+            let all_logits = decoder.verify_step(&verify_ids)?;
+            let (accepted_count, bonus_token) = verify_proposal(
+                &proposal,
+                &all_logits,
+                vocab_size,
+                token_ids,
+                sampling,
+                rng,
+            )?;
+            verify_steps += 1;
+            total_drafted += drafted_count;
+            total_accepted += accepted_count;
+            fallback.record_verify(accepted_count);
+
+            for &accepted_id in &proposal.tokens[..accepted_count] {
+                stopped = emit_token(
+                    accepted_id as usize,
+                    token_ids,
+                    &mut generated,
+                    &mut emitted_text,
+                    &mut stop_reason,
+                )?;
+                if stopped {
+                    break;
+                }
+            }
+            if !stopped {
+                stopped = emit_token(
+                    bonus_token as usize,
+                    token_ids,
+                    &mut generated,
+                    &mut emitted_text,
+                    &mut stop_reason,
+                )?;
+            }
+            decoder.kv_truncate(base_kv_len + 1 + accepted_count)?;
+            active_drafter.on_accept(
+                &proposal.tokens[..accepted_count],
+                bonus_token,
+                accepted_count,
+                drafted_count,
+                base_kv_len,
+            )?;
+            cur_token = bonus_token;
         }
-        weights.truncate(keep.max(1));
-        let renorm: f64 = weights.iter().map(|(_, weight)| *weight).sum();
-        for (_, weight) in &mut weights {
-            *weight /= renorm;
+        fallback_decode_tokens = fallback.total_fallback_tokens;
+    } else {
+        let mut logits = initial_logits;
+        for step_index in 0..limit {
+            let next_token = sample_next_token_with_history(&logits, token_ids, sampling, rng)?;
+            let stopped = emit_token(
+                next_token,
+                token_ids,
+                &mut generated,
+                &mut emitted_text,
+                &mut stop_reason,
+            )?;
+            if stopped {
+                break;
+            }
+            if step_index + 1 < limit && decoder.kv_len() < total_length {
+                logits = decoder.decode_step(next_token as i32)?;
+            }
         }
     }
-    let threshold: f64 = rng.gen();
-    let mut cumulative = 0.0f64;
-    for &(index, weight) in &weights {
-        cumulative += weight;
-        if threshold <= cumulative {
-            return Ok(index);
-        }
-    }
-    Ok(weights.last().unwrap().0)
+    let decode_seconds = decode_started.elapsed().as_secs_f64();
+    let completion = tokenizer
+        .decode(&generated, true)
+        .map_err(|err| anyhow::anyhow!("Decode error: {err}"))?;
+    Ok(TurnOutcome {
+        generated,
+        completion,
+        stop_reason,
+        decode_seconds,
+        verify_steps,
+        total_drafted,
+        total_accepted,
+        fallback_decode_tokens,
+    })
 }
 
 pub fn load_adapter_metadata(adapter_path: &Path) -> Result<(PathBuf, usize, f64, Vec<String>)> {
@@ -433,8 +645,6 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
     let limit = args.max_new_tokens.min(total_length - prompt_ids.len());
     let mut rng = ChaCha8Rng::seed_from_u64(args.seed);
     let mut token_ids = prompt_ids.clone();
-    let mut generated: Vec<u32> = Vec::new();
-    let mut stop_reason = "length".to_string();
 
     let decoder = Decoder::new(
         &config,
@@ -515,231 +725,49 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
 
     let started = Instant::now();
     let prefill_started = Instant::now();
-    let mut logits = decoder.prefill(&prompt_ids)?;
+    let logits = decoder.prefill(&prompt_ids)?;
     if let Some(ref mut active_drafter) = drafter {
         active_drafter.prefill(&prompt_ids)?;
     }
     let prefill_seconds = prefill_started.elapsed().as_secs_f64();
-    let decode_started = Instant::now();
-    let mut emitted_text = String::new();
-    let mut verify_steps = 0usize;
-    let mut total_drafted = 0usize;
-    let mut total_accepted = 0usize;
     let sampling = SamplingParams {
         temperature: args.temperature,
         top_k: args.top_k,
         top_p: args.top_p,
+        repeat_penalty: args.repeat_penalty,
     };
 
-    if let Some(ref mut active_drafter) = drafter {
-        let emit_token = |token_id: usize,
-                              token_ids: &mut Vec<i32>,
-                              generated: &mut Vec<u32>,
-                              emitted_text: &mut String,
-                              stop_reason: &mut String|
-         -> Result<bool> {
-            if args.stop_on_eos && stop_tokens.contains(&token_id) {
-                *stop_reason = "eos".into();
-                return Ok(true);
-            }
-            token_ids.push(token_id as i32);
-            generated.push(token_id as u32);
-            if args.stream {
-                let decoded = tokenizer
-                    .decode(generated, true)
-                    .map_err(|err| anyhow::anyhow!("Decode error: {err}"))?;
-                if let Some(delta) = decoded.strip_prefix(emitted_text.as_str()) {
-                    if !delta.is_empty() {
-                        print!("{delta}");
-                        let _ = io::stdout().flush();
-                    }
-                    *emitted_text = decoded;
-                }
-            }
-            Ok(generated.len() >= limit)
-        };
-
-        let first_token = sample_next_token(
-            &logits,
-            args.temperature,
-            args.top_k,
-            args.top_p,
-            &mut rng,
-        )?;
-        let mut stopped = emit_token(
-            first_token,
-            &mut token_ids,
-            &mut generated,
-            &mut emitted_text,
-            &mut stop_reason,
-        )?;
-        let mut cur_token = first_token as i32;
-
-        while !stopped {
-            let remaining = limit - generated.len();
-            if remaining == 1 {
-                let final_logits = decoder.decode_step(cur_token)?;
-                let final_token = sample_next_token(
-                    &final_logits,
-                    args.temperature,
-                    args.top_k,
-                    args.top_p,
-                    &mut rng,
-                )?;
-                let _ = emit_token(
-                    final_token,
-                    &mut token_ids,
-                    &mut generated,
-                    &mut emitted_text,
-                    &mut stop_reason,
-                )?;
-                break;
-            }
-            let max_k = effective_draft_tokens
-                .min(remaining - 1)
-                .min(total_length.saturating_sub(decoder.kv_len() + 1));
-            if max_k == 0 {
-                let next_logits = decoder.decode_step(cur_token)?;
-                let next_token = sample_next_token(
-                    &next_logits,
-                    args.temperature,
-                    args.top_k,
-                    args.top_p,
-                    &mut rng,
-                )?;
-                stopped = emit_token(
-                    next_token,
-                    &mut token_ids,
-                    &mut generated,
-                    &mut emitted_text,
-                    &mut stop_reason,
-                )?;
-                cur_token = next_token as i32;
-                continue;
-            }
-            let base_kv_len = decoder.kv_len();
-            let proposal = active_drafter.draft(&decoder, &token_ids, max_k, sampling, &mut rng)?;
-            if proposal.tokens.is_empty() {
-                let next_logits = decoder.decode_step(cur_token)?;
-                let next_token = sample_next_token(
-                    &next_logits,
-                    args.temperature,
-                    args.top_k,
-                    args.top_p,
-                    &mut rng,
-                )?;
-                stopped = emit_token(
-                    next_token,
-                    &mut token_ids,
-                    &mut generated,
-                    &mut emitted_text,
-                    &mut stop_reason,
-                )?;
-                cur_token = next_token as i32;
-                continue;
-            }
-            let drafted_count = proposal.tokens.len();
-            let mut verify_ids = Vec::with_capacity(drafted_count + 1);
-            verify_ids.push(cur_token);
-            verify_ids.extend_from_slice(&proposal.tokens);
-            let all_logits = decoder.verify_step(&verify_ids)?;
-            let (accepted_count, bonus_token) = verify_proposal(
-                &proposal,
-                &all_logits,
-                config.vocab_size,
-                sampling,
-                &mut rng,
-            )?;
-            verify_steps += 1;
-            total_drafted += drafted_count;
-            total_accepted += accepted_count;
-
-            for &accepted_id in &proposal.tokens[..accepted_count] {
-                stopped = emit_token(
-                    accepted_id as usize,
-                    &mut token_ids,
-                    &mut generated,
-                    &mut emitted_text,
-                    &mut stop_reason,
-                )?;
-                if stopped {
-                    break;
-                }
-            }
-            if !stopped {
-                stopped = emit_token(
-                    bonus_token as usize,
-                    &mut token_ids,
-                    &mut generated,
-                    &mut emitted_text,
-                    &mut stop_reason,
-                )?;
-            }
-            if stopped {
-                break;
-            }
-            decoder.kv_truncate(base_kv_len + 1 + accepted_count)?;
-            active_drafter.on_accept(
-                &proposal.tokens[..accepted_count],
-                bonus_token,
-                accepted_count,
-                drafted_count,
-                base_kv_len,
-            )?;
-            cur_token = bonus_token;
-        }
-    } else {
-        for step_index in 0..limit {
-            let next_token = sample_next_token(
-                &logits,
-                args.temperature,
-                args.top_k,
-                args.top_p,
-                &mut rng,
-            )?;
-            if args.stop_on_eos && stop_tokens.contains(&next_token) {
-                stop_reason = "eos".into();
-                break;
-            }
-            token_ids.push(next_token as i32);
-            generated.push(next_token as u32);
-            if args.stream {
-                let decoded = tokenizer
-                    .decode(&generated, true)
-                    .map_err(|err| anyhow::anyhow!("Decode error: {err}"))?;
-                if let Some(delta) = decoded.strip_prefix(&emitted_text) {
-                    if !delta.is_empty() {
-                        print!("{delta}");
-                        let _ = io::stdout().flush();
-                    }
-                    emitted_text = decoded;
-                }
-            }
-            if step_index + 1 < limit {
-                logits = decoder.decode_step(next_token as i32)?;
-            }
-        }
-    }
-    let decode_seconds = decode_started.elapsed().as_secs_f64();
+    let outcome = run_generation_turn(
+        &decoder,
+        drafter.as_mut(),
+        &tokenizer,
+        logits,
+        &mut token_ids,
+        limit,
+        total_length,
+        effective_draft_tokens,
+        sampling,
+        &stop_tokens,
+        args.stop_on_eos,
+        args.stream,
+        &mut rng,
+    )?;
     if args.stream {
         println!();
         let _ = io::stdout().flush();
     }
     let elapsed = started.elapsed().as_secs_f64();
-    let completion = tokenizer
-        .decode(&generated, true)
-        .map_err(|err| anyhow::anyhow!("Decode error: {err}"))?;
     let all_u32: Vec<u32> = token_ids.iter().map(|id| *id as u32).collect();
     let full_text = tokenizer
         .decode(&all_u32, true)
         .map_err(|err| anyhow::anyhow!("Decode error: {err}"))?;
-    let mean_accepted_tokens = if verify_steps > 0 {
-        total_accepted as f64 / verify_steps as f64
+    let mean_accepted_tokens = if outcome.verify_steps > 0 {
+        outcome.total_accepted as f64 / outcome.verify_steps as f64
     } else {
         0.0
     };
-    let tokens_per_verify = if verify_steps > 0 {
-        (total_accepted + verify_steps) as f64 / verify_steps as f64
+    let tokens_per_verify = if outcome.verify_steps > 0 {
+        (outcome.total_accepted + outcome.verify_steps) as f64 / outcome.verify_steps as f64
     } else {
         0.0
     };
@@ -748,21 +776,21 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
         base: args.base,
         adapter: args.adapter.map(|path| path.display().to_string()),
         prompt: args.prompt,
-        completion,
+        completion: outcome.completion,
         text: full_text,
         prompt_tokens: prompt_ids.len(),
-        generated_tokens: generated.len(),
-        stop_reason,
+        generated_tokens: outcome.generated.len(),
+        stop_reason: outcome.stop_reason,
         seconds: elapsed,
         prefill_seconds,
-        decode_seconds,
-        decode_tokens_per_second: if decode_seconds > 0.0 {
-            generated.len() as f64 / decode_seconds
+        decode_seconds: outcome.decode_seconds,
+        decode_tokens_per_second: if outcome.decode_seconds > 0.0 {
+            outcome.generated.len() as f64 / outcome.decode_seconds
         } else {
             0.0
         },
         tokens_per_second: if elapsed > 0.0 {
-            generated.len() as f64 / elapsed
+            outcome.generated.len() as f64 / elapsed
         } else {
             0.0
         },
@@ -776,11 +804,12 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
         } else {
             effective_draft_tokens
         },
-        verify_steps,
-        total_drafted,
-        total_accepted,
+        verify_steps: outcome.verify_steps,
+        total_drafted: outcome.total_drafted,
+        total_accepted: outcome.total_accepted,
         mean_accepted_tokens,
         tokens_per_verify,
+        fallback_decode_tokens: outcome.fallback_decode_tokens,
         torch_imported: false,
     })
 }
@@ -887,6 +916,7 @@ mod tests {
             temperature: 0.0,
             top_k: 40,
             top_p: 0.95,
+            repeat_penalty: 1.0,
             seed: 42,
             nf4: true,
             bf16: true,
@@ -1092,6 +1122,7 @@ mod tests {
             temperature,
             top_k: 40,
             top_p: 0.95,
+            repeat_penalty: 1.0,
             seed: 42,
             nf4: true,
             bf16: true,

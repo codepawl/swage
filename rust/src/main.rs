@@ -1,6 +1,7 @@
 //! Unified zero-Python CLI (`swage`) wrapping the native CUDA C ABI.
 
 mod cache;
+mod chat;
 mod chat_template;
 mod config;
 mod cuda_runtime;
@@ -21,6 +22,7 @@ use clap::{Args, Parser, Subcommand};
 use serde_json::json;
 
 use crate::cache::default_kernel_cache_dir;
+use crate::chat::{run_chat, ChatArgs};
 use crate::config::parse_config;
 use crate::decoder::{Decoder, DecoderOptions};
 use crate::diloco::{resolve_token, serve_coordinator, CoordinatorConfig};
@@ -62,6 +64,8 @@ enum Commands {
     Coordinator(CoordinatorCmd),
     /// Generate text from a base model or LoRA adapter without PyTorch
     Generate(GenerateCmd),
+    /// Interactive multi-turn chat REPL keeping KV-cache alive
+    Chat(ChatCmd),
 }
 
 #[derive(Args)]
@@ -265,6 +269,9 @@ struct GenerateCmd {
     top_k: usize,
     #[arg(long, default_value_t = 0.95)]
     top_p: f64,
+    /// Repetition penalty (>= 1.0 disables penalty)
+    #[arg(long, default_value_t = 1.0)]
+    repeat_penalty: f64,
     #[arg(long, default_value_t = 42)]
     seed: u64,
     #[arg(long)]
@@ -318,6 +325,49 @@ struct GenerateCmd {
     chat_template: String,
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Args)]
+struct ChatCmd {
+    base: String,
+    #[arg(long)]
+    adapter: Option<PathBuf>,
+    #[arg(long)]
+    revision: Option<String>,
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
+    #[arg(long, default_value_t = 4096)]
+    length: usize,
+    #[arg(long, default_value_t = 512)]
+    max_new_tokens: usize,
+    #[arg(long, default_value_t = 0.0)]
+    temperature: f64,
+    #[arg(long, default_value_t = 40)]
+    top_k: usize,
+    #[arg(long, default_value_t = 0.95)]
+    top_p: f64,
+    #[arg(long, default_value_t = 1.0)]
+    repeat_penalty: f64,
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    #[arg(long)]
+    no_nf4: bool,
+    #[arg(long)]
+    no_quantize_lm_head: bool,
+    #[arg(long, default_value = "none")]
+    speculative: String,
+    #[arg(long)]
+    draft_model: Option<String>,
+    #[arg(long)]
+    draft_tokens: Option<usize>,
+    #[arg(long)]
+    system: Option<String>,
+    #[arg(long)]
+    no_think: bool,
+    #[arg(long, default_value = "auto")]
+    chat_template: String,
+    #[arg(long, default_value = "auto")]
+    backend: String,
 }
 
 fn run_doctor(lib_override: Option<&std::path::Path>) -> Result<serde_json::Value> {
@@ -543,6 +593,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 temperature: cmd.temperature,
                 top_k: cmd.top_k,
                 top_p: cmd.top_p,
+                repeat_penalty: cmd.repeat_penalty,
                 seed: cmd.seed,
                 nf4: cmd.nf4,
                 bf16: cmd.bf16,
@@ -571,6 +622,31 @@ fn dispatch(cli: Cli) -> Result<()> {
             if cmd.json {
                 println!("{}", serde_json::to_string(&report)?);
             }
+        }
+        Commands::Chat(cmd) => {
+            run_chat(ChatArgs {
+                base: cmd.base,
+                adapter: cmd.adapter,
+                revision: cmd.revision,
+                cache_dir: cmd.cache_dir,
+                length: cmd.length,
+                max_new_tokens: cmd.max_new_tokens,
+                temperature: cmd.temperature,
+                top_k: cmd.top_k,
+                top_p: cmd.top_p,
+                repeat_penalty: cmd.repeat_penalty,
+                seed: cmd.seed,
+                nf4: !cmd.no_nf4,
+                quantize_lm_head: !cmd.no_quantize_lm_head,
+                speculative: cmd.speculative,
+                draft_model: cmd.draft_model,
+                draft_tokens: cmd.draft_tokens,
+                system: cmd.system,
+                no_think: cmd.no_think,
+                chat_template: cmd.chat_template,
+                backend: cmd.backend,
+                lib_override,
+            })?;
         }
     }
     Ok(())
