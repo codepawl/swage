@@ -10,6 +10,7 @@ mod ffi;
 mod generate;
 mod hub;
 mod memory_plan;
+mod speculative;
 mod train;
 
 use std::path::PathBuf;
@@ -271,6 +272,15 @@ struct GenerateCmd {
     /// Quantize lm_head to NF4 during inference to speed up decode and save VRAM
     #[arg(long)]
     quantize_lm_head: bool,
+    /// Speculative decoding mode: none, suffix, or draft
+    #[arg(long, default_value = "none")]
+    speculative: String,
+    /// Draft model local path or HuggingFace repo ID for speculative decoding
+    #[arg(long)]
+    draft_model: Option<String>,
+    /// Number of speculative draft tokens per verification pass (1..=15)
+    #[arg(long, default_value_t = 5)]
+    draft_tokens: usize,
     #[arg(long)]
     bf16: bool,
     #[arg(long)]
@@ -549,6 +559,9 @@ fn dispatch(cli: Cli) -> Result<()> {
                 system: cmd.system,
                 chat_template: cmd.chat_template,
                 quantize_lm_head: cmd.quantize_lm_head,
+                speculative: cmd.speculative,
+                draft_model: cmd.draft_model,
+                draft_tokens: cmd.draft_tokens,
                 lib_override,
             })?;
             if cmd.json {

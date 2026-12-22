@@ -18,6 +18,7 @@ use crate::config::read_config;
 use crate::decoder::{Decoder, DecoderOptions};
 use crate::hub::resolve_model;
 use crate::memory_plan::auto_fit;
+use crate::speculative::{verify_proposal, Drafter, ModelDrafter, SamplingParams, SuffixDrafter};
 
 #[derive(Debug, Clone)]
 pub struct GenerateArgs {
@@ -50,6 +51,9 @@ pub struct GenerateArgs {
     pub system: Option<String>,
     pub chat_template: String,
     pub quantize_lm_head: bool,
+    pub speculative: String,
+    pub draft_model: Option<String>,
+    pub draft_tokens: usize,
     pub lib_override: Option<PathBuf>,
 }
 
@@ -72,6 +76,14 @@ pub struct GenerateReport {
     pub kv_cache: bool,
     pub decode_graph: bool,
     pub quantize_lm_head: bool,
+    pub speculative_mode: Option<String>,
+    pub draft_model: Option<String>,
+    pub draft_tokens: usize,
+    pub verify_steps: usize,
+    pub total_drafted: usize,
+    pub total_accepted: usize,
+    pub mean_accepted_tokens: f64,
+    pub tokens_per_verify: f64,
     pub torch_imported: bool,
 }
 
@@ -203,6 +215,19 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
     if args.quantize_lm_head && !(args.nf4 || args.fit) {
         bail!("--quantize-lm-head requires --nf4 or --fit");
     }
+    let resolved_speculative = match args.speculative.trim().to_ascii_lowercase().as_str() {
+        "none" if args.draft_model.is_some() => "draft",
+        "none" => "none",
+        "suffix" => "suffix",
+        "draft" => "draft",
+        other => bail!("Unsupported --speculative mode `{other}` (use none, suffix, or draft)"),
+    };
+    if resolved_speculative == "draft" && args.draft_model.is_none() {
+        bail!("--speculative draft requires --draft-model <path-or-hf-id>");
+    }
+    if resolved_speculative != "none" && !(1..=15).contains(&args.draft_tokens) {
+        bail!("--draft-tokens must be between 1 and 15");
+    }
     let (resolved_base, _, _) = resolve_model(
         &args.base,
         args.revision.as_deref(),
@@ -210,6 +235,22 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
         None,
     )?;
     let config = read_config(&resolved_base)?;
+    let draft_resolved = if resolved_speculative == "draft" {
+        let spec = args.draft_model.as_deref().unwrap();
+        let (draft_path, _, _) =
+            resolve_model(spec, None, args.cache_dir.as_deref(), None)?;
+        let draft_config = read_config(&draft_path)?;
+        if draft_config.vocab_size != config.vocab_size {
+            bail!(
+                "Draft model vocab_size ({}) does not match target vocab_size ({})",
+                draft_config.vocab_size,
+                config.vocab_size
+            );
+        }
+        Some((draft_path, draft_config))
+    } else {
+        None
+    };
     let mut tokenizer = Tokenizer::from_file(resolved_base.join("tokenizer.json"))
         .map_err(|err| anyhow::anyhow!("Failed to load tokenizer.json: {err}"))?;
     let _ = tokenizer.with_truncation(None);
@@ -247,20 +288,28 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
     if prompt_ids.is_empty() {
         bail!("Prompt tokenized to zero tokens");
     }
-    let total_length = args
-        .length
-        .unwrap_or_else(|| config.max_position_embeddings.min((prompt_ids.len() + args.max_new_tokens).max(32)));
-    if prompt_ids.len() >= config.max_position_embeddings {
+    let max_ctx = match draft_resolved {
+        Some((_, ref draft_config)) => config
+            .max_position_embeddings
+            .min(draft_config.max_position_embeddings),
+        None => config.max_position_embeddings,
+    };
+    let spec_headroom = if resolved_speculative != "none" {
+        args.draft_tokens + 1
+    } else {
+        0
+    };
+    let total_length = args.length.unwrap_or_else(|| {
+        max_ctx.min((prompt_ids.len() + args.max_new_tokens + spec_headroom).max(32))
+    });
+    if prompt_ids.len() >= max_ctx {
         bail!(
-            "Prompt length {} exceeds model max_position_embeddings ({}). Shorten the prompt.",
-            prompt_ids.len(),
-            config.max_position_embeddings
+            "Prompt length {} exceeds model max_position_embeddings ({max_ctx}). Shorten the prompt.",
+            prompt_ids.len()
         );
     }
     if prompt_ids.len() >= total_length {
-        let suggested = config
-            .max_position_embeddings
-            .min(prompt_ids.len() + args.max_new_tokens);
+        let suggested = max_ctx.min(prompt_ids.len() + args.max_new_tokens + spec_headroom);
         bail!(
             "Prompt length {} must be less than context length {total_length}. Pass --length {suggested} or shorten the prompt.",
             prompt_ids.len()
@@ -391,41 +440,245 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
     if dummy_lora {
         decoder.set_lora_enabled(false)?;
     }
+    let mut drafter: Option<Box<dyn Drafter>> = match resolved_speculative {
+        "suffix" => Some(Box::new(SuffixDrafter::default())),
+        "draft" => {
+            let (draft_path, draft_config) = draft_resolved.unwrap();
+            let draft_targets = vec!["q_proj".to_string()];
+            let draft_decoder = Decoder::new(
+                &draft_config,
+                1,
+                total_length,
+                DecoderOptions {
+                    rank: 1,
+                    alpha: Some(1.0),
+                    targets: Some(&draft_targets),
+                    base: Some(&draft_path),
+                    bf16: true,
+                    flash: true,
+                    nf4: true,
+                    checkpoint_blocks: true,
+                    activation_storage: "bf16",
+                    backend: &args.backend,
+                    graph: false,
+                    quantize_lm_head: args.quantize_lm_head,
+                    lib_override: args.lib_override.as_deref(),
+                    ..Default::default()
+                },
+                None,
+            )?;
+            draft_decoder.set_lora_enabled(false)?;
+            Some(Box::new(ModelDrafter::new(draft_decoder)))
+        }
+        _ => None,
+    };
 
     let started = Instant::now();
     let prefill_started = Instant::now();
     let mut logits = decoder.prefill(&prompt_ids)?;
+    if let Some(ref mut active_drafter) = drafter {
+        active_drafter.prefill(&prompt_ids)?;
+    }
     let prefill_seconds = prefill_started.elapsed().as_secs_f64();
     let decode_started = Instant::now();
     let mut emitted_text = String::new();
-    for step_index in 0..limit {
-        let next_token = sample_next_token(
+    let mut verify_steps = 0usize;
+    let mut total_drafted = 0usize;
+    let mut total_accepted = 0usize;
+    let sampling = SamplingParams {
+        temperature: args.temperature,
+        top_k: args.top_k,
+        top_p: args.top_p,
+    };
+
+    if let Some(ref mut active_drafter) = drafter {
+        let emit_token = |token_id: usize,
+                              token_ids: &mut Vec<i32>,
+                              generated: &mut Vec<u32>,
+                              emitted_text: &mut String,
+                              stop_reason: &mut String|
+         -> Result<bool> {
+            if args.stop_on_eos && stop_tokens.contains(&token_id) {
+                *stop_reason = "eos".into();
+                return Ok(true);
+            }
+            token_ids.push(token_id as i32);
+            generated.push(token_id as u32);
+            if args.stream {
+                let decoded = tokenizer
+                    .decode(generated, true)
+                    .map_err(|err| anyhow::anyhow!("Decode error: {err}"))?;
+                if let Some(delta) = decoded.strip_prefix(emitted_text.as_str()) {
+                    if !delta.is_empty() {
+                        print!("{delta}");
+                        let _ = io::stdout().flush();
+                    }
+                    *emitted_text = decoded;
+                }
+            }
+            Ok(generated.len() >= limit)
+        };
+
+        let first_token = sample_next_token(
             &logits,
             args.temperature,
             args.top_k,
             args.top_p,
             &mut rng,
         )?;
-        if args.stop_on_eos && stop_tokens.contains(&next_token) {
-            stop_reason = "eos".into();
-            break;
-        }
-        token_ids.push(next_token as i32);
-        generated.push(next_token as u32);
-        if args.stream {
-            let decoded = tokenizer
-                .decode(&generated, true)
-                .map_err(|err| anyhow::anyhow!("Decode error: {err}"))?;
-            if let Some(delta) = decoded.strip_prefix(&emitted_text) {
-                if !delta.is_empty() {
-                    print!("{delta}");
-                    let _ = io::stdout().flush();
-                }
-                emitted_text = decoded;
+        let mut stopped = emit_token(
+            first_token,
+            &mut token_ids,
+            &mut generated,
+            &mut emitted_text,
+            &mut stop_reason,
+        )?;
+        let mut cur_token = first_token as i32;
+
+        while !stopped {
+            let remaining = limit - generated.len();
+            if remaining == 1 {
+                let final_logits = decoder.decode_step(cur_token)?;
+                let final_token = sample_next_token(
+                    &final_logits,
+                    args.temperature,
+                    args.top_k,
+                    args.top_p,
+                    &mut rng,
+                )?;
+                let _ = emit_token(
+                    final_token,
+                    &mut token_ids,
+                    &mut generated,
+                    &mut emitted_text,
+                    &mut stop_reason,
+                )?;
+                break;
             }
+            let max_k = args
+                .draft_tokens
+                .min(remaining - 1)
+                .min(total_length.saturating_sub(decoder.kv_len() + 1));
+            if max_k == 0 {
+                let next_logits = decoder.decode_step(cur_token)?;
+                let next_token = sample_next_token(
+                    &next_logits,
+                    args.temperature,
+                    args.top_k,
+                    args.top_p,
+                    &mut rng,
+                )?;
+                stopped = emit_token(
+                    next_token,
+                    &mut token_ids,
+                    &mut generated,
+                    &mut emitted_text,
+                    &mut stop_reason,
+                )?;
+                cur_token = next_token as i32;
+                continue;
+            }
+            let base_kv_len = decoder.kv_len();
+            let proposal = active_drafter.draft(&token_ids, max_k, sampling, &mut rng)?;
+            if proposal.tokens.is_empty() {
+                let next_logits = decoder.decode_step(cur_token)?;
+                let next_token = sample_next_token(
+                    &next_logits,
+                    args.temperature,
+                    args.top_k,
+                    args.top_p,
+                    &mut rng,
+                )?;
+                stopped = emit_token(
+                    next_token,
+                    &mut token_ids,
+                    &mut generated,
+                    &mut emitted_text,
+                    &mut stop_reason,
+                )?;
+                cur_token = next_token as i32;
+                continue;
+            }
+            let drafted_count = proposal.tokens.len();
+            let mut verify_ids = Vec::with_capacity(drafted_count + 1);
+            verify_ids.push(cur_token);
+            verify_ids.extend_from_slice(&proposal.tokens);
+            let all_logits = decoder.verify_step(&verify_ids)?;
+            let (accepted_count, bonus_token) = verify_proposal(
+                &proposal,
+                &all_logits,
+                config.vocab_size,
+                sampling,
+                &mut rng,
+            )?;
+            verify_steps += 1;
+            total_drafted += drafted_count;
+            total_accepted += accepted_count;
+
+            for &accepted_id in &proposal.tokens[..accepted_count] {
+                stopped = emit_token(
+                    accepted_id as usize,
+                    &mut token_ids,
+                    &mut generated,
+                    &mut emitted_text,
+                    &mut stop_reason,
+                )?;
+                if stopped {
+                    break;
+                }
+            }
+            if !stopped {
+                stopped = emit_token(
+                    bonus_token as usize,
+                    &mut token_ids,
+                    &mut generated,
+                    &mut emitted_text,
+                    &mut stop_reason,
+                )?;
+            }
+            if stopped {
+                break;
+            }
+            decoder.kv_truncate(base_kv_len + 1 + accepted_count)?;
+            active_drafter.on_accept(
+                &proposal.tokens[..accepted_count],
+                bonus_token,
+                accepted_count,
+                drafted_count,
+                base_kv_len,
+            )?;
+            cur_token = bonus_token;
         }
-        if step_index + 1 < limit {
-            logits = decoder.decode_step(next_token as i32)?;
+    } else {
+        for step_index in 0..limit {
+            let next_token = sample_next_token(
+                &logits,
+                args.temperature,
+                args.top_k,
+                args.top_p,
+                &mut rng,
+            )?;
+            if args.stop_on_eos && stop_tokens.contains(&next_token) {
+                stop_reason = "eos".into();
+                break;
+            }
+            token_ids.push(next_token as i32);
+            generated.push(next_token as u32);
+            if args.stream {
+                let decoded = tokenizer
+                    .decode(&generated, true)
+                    .map_err(|err| anyhow::anyhow!("Decode error: {err}"))?;
+                if let Some(delta) = decoded.strip_prefix(&emitted_text) {
+                    if !delta.is_empty() {
+                        print!("{delta}");
+                        let _ = io::stdout().flush();
+                    }
+                    emitted_text = decoded;
+                }
+            }
+            if step_index + 1 < limit {
+                logits = decoder.decode_step(next_token as i32)?;
+            }
         }
     }
     let decode_seconds = decode_started.elapsed().as_secs_f64();
@@ -441,6 +694,16 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
     let full_text = tokenizer
         .decode(&all_u32, true)
         .map_err(|err| anyhow::anyhow!("Decode error: {err}"))?;
+    let mean_accepted_tokens = if verify_steps > 0 {
+        total_accepted as f64 / verify_steps as f64
+    } else {
+        0.0
+    };
+    let tokens_per_verify = if verify_steps > 0 {
+        (total_accepted + verify_steps) as f64 / verify_steps as f64
+    } else {
+        0.0
+    };
     Ok(GenerateReport {
         ok: true,
         base: args.base,
@@ -467,6 +730,18 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
         kv_cache: true,
         decode_graph: decoder.decode_graph_active(),
         quantize_lm_head: args.quantize_lm_head,
+        speculative_mode: drafter.as_ref().map(|active| active.mode_name().to_string()),
+        draft_model: args.draft_model,
+        draft_tokens: if resolved_speculative == "none" {
+            0
+        } else {
+            args.draft_tokens
+        },
+        verify_steps,
+        total_drafted,
+        total_accepted,
+        mean_accepted_tokens,
+        tokens_per_verify,
         torch_imported: false,
     })
 }
@@ -509,5 +784,109 @@ mod tests {
         assert!(err.contains("adapter_model.safetensors"));
         assert!(err.contains("best"));
         let _ = fs::remove_dir_all(&missing);
+    }
+
+    #[test]
+    fn speculative_suffix_and_draft_match_vanilla_greedy() {
+        let root = std::env::temp_dir().join(format!("swage-spec-parity-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let model_config = crate::config::parse_config(serde_json::json!({
+            "model_type": "qwen3",
+            "tie_word_embeddings": true,
+            "hidden_act": "silu",
+            "hidden_size": 256,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "intermediate_size": 384,
+            "num_hidden_layers": 2,
+            "vocab_size": 64,
+            "rms_norm_eps": 1e-5,
+            "max_position_embeddings": 64,
+            "eos_token_id": 0,
+        }))
+        .unwrap();
+        let mut vocab = serde_json::Map::new();
+        vocab.insert("<eos>".to_string(), serde_json::json!(0));
+        for index in 1..64 {
+            vocab.insert(format!("t{index}"), serde_json::json!(index));
+        }
+        let tokenizer_json = serde_json::json!({
+            "version": "1.0",
+            "model": {
+                "type": "WordLevel",
+                "vocab": vocab,
+                "unk_token": "t1"
+            },
+            "pre_tokenizer": { "type": "Whitespace" },
+            "decoder": { "type": "Sequence", "decoders": [] }
+        });
+        fs::write(root.join("tokenizer.json"), tokenizer_json.to_string()).unwrap();
+        let exporter = Decoder::new(
+            &model_config,
+            1,
+            64,
+            DecoderOptions {
+                seed: 31,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        exporter.export(&root, &model_config, "tiny-spec").unwrap();
+        drop(exporter);
+
+        let make_args = |speculative: &str, draft_model: Option<String>| GenerateArgs {
+            base: root.display().to_string(),
+            prompt: "t2 t3 t4 t5 t2 t3 t4".to_string(),
+            adapter: None,
+            revision: None,
+            cache_dir: None,
+            max_new_tokens: 16,
+            length: Some(48),
+            temperature: 0.0,
+            top_k: 40,
+            top_p: 0.95,
+            seed: 42,
+            nf4: true,
+            bf16: true,
+            flash: true,
+            fit: false,
+            vram_gb: None,
+            ram_gb: None,
+            host_embeddings: false,
+            stream_embeddings: false,
+            host_layers: 0,
+            host_checkpoints: false,
+            async_checkpoints: false,
+            backend: "native".to_string(),
+            stop_on_eos: false,
+            stream: false,
+            chat: false,
+            system: None,
+            chat_template: "auto".to_string(),
+            quantize_lm_head: true,
+            speculative: speculative.to_string(),
+            draft_model,
+            draft_tokens: 5,
+            lib_override: None,
+        };
+
+        let vanilla = generate_text(make_args("none", None)).unwrap();
+        let suffix = generate_text(make_args("suffix", None)).unwrap();
+        let self_draft =
+            generate_text(make_args("draft", Some(root.display().to_string()))).unwrap();
+
+        assert_eq!(suffix.completion, vanilla.completion);
+        assert_eq!(suffix.speculative_mode.as_deref(), Some("suffix"));
+        assert_eq!(self_draft.completion, vanilla.completion);
+        assert_eq!(self_draft.speculative_mode.as_deref(), Some("draft"));
+        assert!(self_draft.verify_steps > 0);
+        assert_eq!(
+            self_draft.total_accepted, self_draft.total_drafted,
+            "self-draft must accept 100% of greedy tokens"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

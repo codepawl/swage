@@ -333,6 +333,15 @@ def _lib():
     if hasattr(lib, "lm_decode_step"):
         lib.lm_decode_step.argtypes = [p, i, p]
         lib.lm_decode_step.restype = ct.c_char_p
+    if hasattr(lib, "lm_verify_step"):
+        lib.lm_verify_step.argtypes = [p, p, i, p]
+        lib.lm_verify_step.restype = ct.c_char_p
+    if hasattr(lib, "lm_kv_truncate"):
+        lib.lm_kv_truncate.argtypes = [p, i]
+        lib.lm_kv_truncate.restype = ct.c_char_p
+    if hasattr(lib, "lm_kv_len"):
+        lib.lm_kv_len.argtypes = [p]
+        lib.lm_kv_len.restype = i
     if hasattr(lib, "lm_logprob"):
         lib.lm_logprob.argtypes = [p, p, i, ct.POINTER(ct.c_double)]
         lib.lm_logprob.restype = ct.c_char_p
@@ -981,6 +990,39 @@ class Decoder:
         if not np.isfinite(output).all():
             raise FloatingPointError("Nonfinite logits")
         return output
+
+    def verify_step(self, token_ids):
+        """Advance the KV cache by 1..16 tokens and return FP32 logits [count, vocab]."""
+        if not hasattr(self._lib, "lm_verify_step"):
+            raise RuntimeError("Rebuild the native library for speculative verify_step")
+        if self.dims[0] != 1:
+            raise ValueError("KV-cache generation requires batch=1")
+        token_array = np.ascontiguousarray(token_ids, dtype=np.int32)
+        if token_array.ndim != 1 or not 1 <= len(token_array) <= 16:
+            raise ValueError("verify_step expects a 1D array of 1 to 16 token IDs")
+        if (token_array < 0).any() or (token_array >= self._vocab).any():
+            raise ValueError("Token ID out of range")
+        count = int(len(token_array))
+        output = np.empty((count, self._vocab), dtype=np.float32)
+        _check(self._lib.lm_verify_step(self._handle(), token_array.ctypes.data, count, output.ctypes.data))
+        if not np.isfinite(output).all():
+            raise FloatingPointError("Nonfinite logits")
+        return output
+
+    def kv_truncate(self, new_len):
+        """Roll back the KV cache length to new_len in O(1)."""
+        if not hasattr(self._lib, "lm_kv_truncate"):
+            raise RuntimeError("Rebuild the native library for KV rollback")
+        if isinstance(new_len, bool) or not isinstance(new_len, (int, np.integer)):
+            raise ValueError("new_len must be an integer")
+        _check(self._lib.lm_kv_truncate(self._handle(), int(new_len)))
+
+    @property
+    def kv_len(self):
+        """Return the current KV-cache token length."""
+        if not hasattr(self._lib, "lm_kv_len"):
+            raise RuntimeError("Rebuild the native library for lm_kv_len")
+        return int(self._lib.lm_kv_len(self._handle()))
 
     def run(self, tokens, targets, *, train=True, last_logits=False, score_slice=None, trace=False,
             positions=None, documents=None):

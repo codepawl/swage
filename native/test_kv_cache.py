@@ -288,6 +288,64 @@ class KvCacheGpuTests(unittest.TestCase):
             expected_text = tokenizer.decode(expected, skip_special_tokens=True)
             self.assertEqual(report["completion"], expected_text)
 
+    def test_verify_step_and_kv_truncate_parity(self):
+        generator = np.random.default_rng(73)
+        prompt = generator.integers(1, 64, size=10, dtype=np.int32)
+        extra = generator.integers(1, 64, size=12, dtype=np.int32)
+        for quantize_lm_head in (False, True):
+            with self.subTest(quantize_lm_head=quantize_lm_head):
+                with Decoder(
+                    QWEN3_HEAD128, 1, 64, seed=29, rank=4, bf16=True, flash=True,
+                    nf4=True, checkpoint_blocks=True, activation_storage="bf16",
+                    quantize_lm_head=quantize_lm_head,
+                ) as engine:
+                    engine.set_lora_enabled(False)
+                    # Build reference logits using sequential decode_step.
+                    engine.prefill(prompt)
+                    self.assertEqual(engine.kv_len, len(prompt))
+                    sequential_rows = []
+                    for token in extra:
+                        sequential_rows.append(engine.decode_step(int(token)))
+                    sequential_logits = np.stack(sequential_rows, axis=0)
+
+                    # Compare verify_step across m = 2, 4, 6, 8, 12 over warm-up, capture, and replay.
+                    for verify_count in (2, 4, 6, 8, 12):
+                        batch = extra[:verify_count]
+                        for pass_index in range(3):
+                            engine.kv_truncate(len(prompt))
+                            self.assertEqual(engine.kv_len, len(prompt))
+                            verified = engine.verify_step(batch)
+                            self.assertEqual(engine.kv_len, len(prompt) + verify_count)
+                            diff = float(np.max(np.abs(verified - sequential_logits[:verify_count])))
+                            self.assertLess(
+                                diff, 2e-2,
+                                f"m={verify_count} pass={pass_index} qhead={quantize_lm_head} diff={diff}",
+                            )
+                            np.testing.assert_array_equal(
+                                np.argmax(verified, axis=-1),
+                                np.argmax(sequential_logits[:verify_count], axis=-1),
+                            )
+
+                    # Validate O(1) rollback matches a clean continuation.
+                    rejected_tail = generator.integers(1, 64, size=5, dtype=np.int32)
+                    replacement = generator.integers(1, 64, size=4, dtype=np.int32)
+                    engine.kv_truncate(len(prompt))
+                    engine.verify_step(rejected_tail)
+                    engine.kv_truncate(len(prompt) + 2)
+                    self.assertEqual(engine.kv_len, len(prompt) + 2)
+                    rollback_logits = engine.verify_step(replacement)
+
+                    engine.prefill(np.concatenate([prompt, rejected_tail[:2]]))
+                    clean_logits = np.stack([engine.decode_step(int(tok)) for tok in replacement], axis=0)
+                    rollback_diff = float(np.max(np.abs(rollback_logits - clean_logits)))
+                    self.assertLess(rollback_diff, 2e-2)
+                    np.testing.assert_array_equal(
+                        np.argmax(rollback_logits, axis=-1),
+                        np.argmax(clean_logits, axis=-1),
+                    )
+                    with self.assertRaises(RuntimeError):
+                        engine.kv_truncate(engine.kv_len + 1)
+
 
 if __name__ == "__main__":
     unittest.main()

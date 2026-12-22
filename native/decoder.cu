@@ -592,17 +592,29 @@ struct Decoder {
     void mark(StepTrace::Kind k) { if (trace) trace->mark(k); }
     cudaStream_t stream = nullptr;
     cublasHandle_t blas = nullptr;
+    static constexpr int kMaxVerifyTokens = 16;
     cudaGraphExec_t graph = nullptr, micro_graph = nullptr, decode_graph = nullptr;
+    cudaGraphExec_t verify_graphs[kMaxVerifyTokens + 1]{};
+    bool verify_warmed[kMaxVerifyTokens + 1]{};
+    bool verify_graph_lora[kMaxVerifyTokens + 1]{};
     bool decode_graph_enabled = true, decode_warmed = false, decode_graph_lora = true;
     bool quantize_lm_head = false;
     Buffer<unsigned char> head_codes;
     Buffer<BF> head_absmax;
     Buffer<int> kv_pos_dev;
     float* kv_logits_host = nullptr;
+    int kv_logits_host_rows = 0;
     void invalidate_decode_graph() {
         if (decode_graph) {
             cudaGraphExecDestroy(decode_graph);
             decode_graph = nullptr;
+        }
+        for (int i = 0; i <= kMaxVerifyTokens; ++i) {
+            if (verify_graphs[i]) {
+                cudaGraphExecDestroy(verify_graphs[i]);
+                verify_graphs[i] = nullptr;
+            }
+            verify_warmed[i] = false;
         }
     }
     Buffer<float> accumulated, dpo_chosen_grad;
@@ -710,6 +722,9 @@ struct Decoder {
         if (graph) cudaGraphExecDestroy(graph);
         if (micro_graph) cudaGraphExecDestroy(micro_graph);
         if (decode_graph) cudaGraphExecDestroy(decode_graph);
+        for (auto& verify_graph : verify_graphs) {
+            if (verify_graph) cudaGraphExecDestroy(verify_graph);
+        }
         if (weights_copy.stream) cudaStreamSynchronize(weights_copy.stream);
         if (residual_copy.stream) cudaStreamSynchronize(residual_copy.stream);
         for (auto event:gathered) if (event) cudaEventDestroy(event);
@@ -1626,7 +1641,7 @@ struct Decoder {
         check(cudaStreamSynchronize(stream));
     }
 
-    void ensure_kv_buffers(int chunk_size) {
+    void ensure_kv_buffers(int chunk_size, int logits_rows = 1) {
         require(d <= 256, "KV-cache attention supports head_dim <= 256");
         size_t cache_elems = size_t(depth) * kv * time * d;
         size_t in16_need = size_t(chunk_size) * std::max(h, std::max(q_dim, ff));
@@ -1635,6 +1650,7 @@ struct Decoder {
         size_t kv_need = size_t(chunk_size) * kv * d;
         size_t ff_need = size_t(chunk_size) * ff;
         size_t lora_need = rank > 0 ? size_t(chunk_size) * rank : 0;
+        size_t logits_need = size_t(logits_rows) * vocab;
         bool will_grow = (bf16 ? (kv_k16.capacity < cache_elems || kv_v16.capacity < cache_elems)
                                : (kv_k32.capacity < cache_elems || kv_v32.capacity < cache_elems))
             || kv_in16.capacity < in16_need || kv_x.capacity < x_need || kv_norm.capacity < x_need
@@ -1642,7 +1658,7 @@ struct Decoder {
             || kv_k_tmp.capacity < kv_need || kv_v_tmp.capacity < kv_need
             || kv_gate.capacity < ff_need || kv_up.capacity < ff_need
             || (lora_need > 0 && kv_lora.capacity < lora_need)
-            || kv_logits.capacity < size_t(vocab) || kv_pos_dev.capacity < 1;
+            || kv_logits.capacity < logits_need || kv_pos_dev.capacity < 1;
         if (will_grow) {
             invalidate_decode_graph();
             decode_warmed = false;
@@ -1664,10 +1680,15 @@ struct Decoder {
         kv_gate.reserve(ff_need);
         kv_up.reserve(ff_need);
         if (rank > 0) kv_lora.reserve(lora_need);
-        kv_logits.reserve(size_t(vocab));
+        kv_logits.reserve(logits_need);
         kv_pos_dev.reserve(1);
-        if (!kv_logits_host) {
-            check(cudaMallocHost(&kv_logits_host, size_t(vocab) * sizeof(float)));
+        if (!kv_logits_host || kv_logits_host_rows < logits_rows) {
+            if (kv_logits_host) {
+                cudaFreeHost(kv_logits_host);
+                kv_logits_host = nullptr;
+            }
+            check(cudaMallocHost(&kv_logits_host, logits_need * sizeof(float)));
+            kv_logits_host_rows = logits_rows;
         }
     }
 
@@ -1683,6 +1704,11 @@ struct Decoder {
                     nf4::gemv<4, false><<<(out_dim + 15) / 16, 128, 0, stream>>>(
                         packed_codes, w.absmax, in, out, out_dim, in_dim);
                 }
+                return;
+            }
+            if (m >= 2 && m <= kMaxVerifyTokens && (in_dim % 64) == 0) {
+                nf4::launch_gemm_small_m(
+                    reinterpret_cast<const unsigned*>(w.codes), w.absmax, in, out, m, out_dim, in_dim, stream);
                 return;
             }
             BF* weights = materialize(w, out_dim * in_dim);
@@ -1740,7 +1766,7 @@ struct Decoder {
         }
     }
 
-    void launch_kv_compute(int m, int kv_pos, const int* kv_pos_ptr, bool emit_logits) {
+    void launch_kv_compute(int m, int kv_pos, const int* kv_pos_ptr, int emit_logits_mode) {
         const auto& embed_param = params.at(0);
         int n = m * h;
         if (embed_param.tensor.host_table) {
@@ -1807,10 +1833,13 @@ struct Decoder {
         const auto& final_norm = params.at(p_cursor++);
         const auto& head_param = tied_head ? params.at(0) : params.at(p_cursor++);
         require(p_cursor == int(params.size()), "KV parameter cursor mismatch");
-        if (emit_logits) {
+        if (emit_logits_mode == 1) {
             const float* last_hidden = kv_x.p + size_t(m - 1) * h;
             rms<false><<<1, threads, 0, stream>>>(last_hidden, final_norm.tensor.x, kv_norm.p, nullptr, nullptr, nullptr, h, eps);
             infer_linear(kv_norm.p, 1, h, vocab, head_param, kv_logits.p);
+        } else if (emit_logits_mode == 2) {
+            rms<false><<<m, threads, 0, stream>>>(kv_x.p, final_norm.tensor.x, kv_norm.p, nullptr, nullptr, nullptr, h, eps);
+            infer_linear(kv_norm.p, m, h, vocab, head_param, kv_logits.p);
         }
     }
 
@@ -1827,7 +1856,7 @@ struct Decoder {
             int m = std::min(chunk_cap, count - pos);
             bool last = (pos + m) == count;
             stage_kv_inputs(input + pos, m);
-            launch_kv_compute(m, pos, nullptr, last);
+            launch_kv_compute(m, pos, nullptr, last ? 1 : 0);
         }
         check(cudaMemcpyAsync(kv_logits_host, kv_logits.p, size_t(vocab) * sizeof(float), cudaMemcpyDeviceToHost, stream));
         kv_len = count;
@@ -1847,13 +1876,13 @@ struct Decoder {
             if (decode_graph) {
                 check(cudaGraphLaunch(decode_graph, stream));
             } else if (!decode_warmed) {
-                launch_kv_compute(1, 0, kv_pos_dev.p, true);
+                launch_kv_compute(1, 0, kv_pos_dev.p, 1);
                 decode_warmed = true;
             } else {
                 cudaGraph_t recorded = nullptr;
                 check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
                 try {
-                    launch_kv_compute(1, 0, kv_pos_dev.p, true);
+                    launch_kv_compute(1, 0, kv_pos_dev.p, 1);
                 } catch (...) {
                     cudaStreamEndCapture(stream, &recorded);
                     if (recorded) cudaGraphDestroy(recorded);
@@ -1867,13 +1896,70 @@ struct Decoder {
                 check(cudaGraphLaunch(decode_graph, stream));
             }
         } else {
-            launch_kv_compute(1, 0, kv_pos_dev.p, true);
+            launch_kv_compute(1, 0, kv_pos_dev.p, 1);
         }
         check(cudaMemcpyAsync(kv_logits_host, kv_logits.p, size_t(vocab) * sizeof(float), cudaMemcpyDeviceToHost, stream));
         ++kv_len;
         check(cudaGetLastError());
         check(cudaStreamSynchronize(stream));
         std::memcpy(out_logits, kv_logits_host, size_t(vocab) * sizeof(float));
+    }
+
+    void verify_step(const int* ids, int count, float* out_logits) {
+        require(batch == 1, "KV-cache generation requires batch=1");
+        require(ids && out_logits && count >= 1 && count <= kMaxVerifyTokens, "Invalid verify_step count");
+        require(kv_len > 0 && kv_len + count <= time, "Call prefill first and stay within context length");
+        for (int i = 0; i < count; ++i)
+            require(ids[i] >= 0 && ids[i] < vocab, "Invalid token id");
+        if (count == 1) {
+            decode_step(ids[0], out_logits);
+            return;
+        }
+        ensure_kv_buffers(std::max(count, 1), count);
+        if (verify_graphs[count] && verify_graph_lora[count] != lora_enabled) {
+            cudaGraphExecDestroy(verify_graphs[count]);
+            verify_graphs[count] = nullptr;
+            verify_warmed[count] = false;
+        }
+        stage_kv_inputs(ids, count);
+        check(cudaMemcpyAsync(kv_pos_dev.p, &kv_len, sizeof(int), cudaMemcpyHostToDevice, stream));
+        if (decode_graph_enabled) {
+            if (verify_graphs[count]) {
+                check(cudaGraphLaunch(verify_graphs[count], stream));
+            } else if (!verify_warmed[count]) {
+                launch_kv_compute(count, 0, kv_pos_dev.p, 2);
+                verify_warmed[count] = true;
+            } else {
+                cudaGraph_t recorded = nullptr;
+                check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+                try {
+                    launch_kv_compute(count, 0, kv_pos_dev.p, 2);
+                } catch (...) {
+                    cudaStreamEndCapture(stream, &recorded);
+                    if (recorded) cudaGraphDestroy(recorded);
+                    throw;
+                }
+                check(cudaStreamEndCapture(stream, &recorded));
+                auto status = cudaGraphInstantiate(&verify_graphs[count], recorded, 0);
+                cudaGraphDestroy(recorded);
+                check(status);
+                verify_graph_lora[count] = lora_enabled;
+                check(cudaGraphLaunch(verify_graphs[count], stream));
+            }
+        } else {
+            launch_kv_compute(count, 0, kv_pos_dev.p, 2);
+        }
+        size_t total_floats = size_t(count) * vocab;
+        check(cudaMemcpyAsync(kv_logits_host, kv_logits.p, total_floats * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        kv_len += count;
+        check(cudaGetLastError());
+        check(cudaStreamSynchronize(stream));
+        std::memcpy(out_logits, kv_logits_host, total_floats * sizeof(float));
+    }
+
+    void kv_truncate(int new_len) {
+        require(new_len >= 0 && new_len <= kv_len, "Invalid kv_truncate length");
+        kv_len = new_len;
     }
 
     void logits_at(const int* input, int position, float* out) {
@@ -2397,6 +2483,19 @@ API const char* lm_decode_step(void* handle,int token_id,float* output) {
     return guarded([&] {
         static_cast<Decoder*>(handle)->decode_step(token_id,output);
     });
+}
+API const char* lm_verify_step(void* handle,const int* tokens,int count,float* output) {
+    return guarded([&] {
+        static_cast<Decoder*>(handle)->verify_step(tokens,count,output);
+    });
+}
+API const char* lm_kv_truncate(void* handle,int new_len) {
+    return guarded([&] {
+        static_cast<Decoder*>(handle)->kv_truncate(new_len);
+    });
+}
+API int lm_kv_len(void* handle) {
+    return static_cast<Decoder*>(handle)->kv_len;
 }
 API const char* lm_scores(void* handle,int start,int count,float* output) {
     return guarded([&] {

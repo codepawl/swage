@@ -1716,6 +1716,56 @@ impl Decoder {
         Ok(output)
     }
 
+    pub fn verify_step(&self, token_ids: &[i32]) -> Result<Vec<f32>> {
+        let verify_fn = self
+            .library
+            .lm_verify_step
+            .context("Rebuild the native library for speculative verify_step")?;
+        if self.dims.batch != 1 {
+            bail!("KV-cache generation requires batch=1");
+        }
+        if token_ids.is_empty() || token_ids.len() > 16 {
+            bail!("verify_step expects 1 to 16 token IDs");
+        }
+        let vocab_i32 = self.vocab as i32;
+        if token_ids
+            .iter()
+            .any(|token_id| *token_id < 0 || *token_id >= vocab_i32)
+        {
+            bail!("Token ID out of vocabulary range");
+        }
+        let mut output = vec![0.0f32; token_ids.len() * self.vocab];
+        unsafe {
+            check_status(verify_fn(
+                self.handle,
+                token_ids.as_ptr(),
+                token_ids.len() as i32,
+                output.as_mut_ptr(),
+            ))?;
+        }
+        validate_all_finite(&output, "logits")?;
+        Ok(output)
+    }
+
+    pub fn kv_truncate(&self, new_len: usize) -> Result<()> {
+        let truncate_fn = self
+            .library
+            .lm_kv_truncate
+            .context("Rebuild the native library for KV rollback")?;
+        unsafe {
+            check_status(truncate_fn(self.handle, new_len as i32))?;
+        }
+        Ok(())
+    }
+
+    pub fn kv_len(&self) -> usize {
+        if let Some(len_fn) = self.library.lm_kv_len {
+            unsafe { len_fn(self.handle).max(0) as usize }
+        } else {
+            0
+        }
+    }
+
     pub fn export(&self, output: &Path, config: &ModelConfig, base_id: &str) -> Result<()> {
         fs::create_dir_all(output)?;
         let (prefix, weights_stem, config_stem, metadata_json) = if self.dims.rank > 0 {
@@ -2165,5 +2215,108 @@ mod tests {
         }
         assert!(quant_engine.decode_graph_active());
         let _ = fs::remove_dir_all(&export_dir);
+    }
+
+    #[test]
+    fn verify_step_and_kv_truncate_gpu_parity() {
+        let config = parse_config(serde_json::json!({
+            "model_type": "qwen3",
+            "tie_word_embeddings": true,
+            "hidden_act": "silu",
+            "hidden_size": 256,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "intermediate_size": 384,
+            "num_hidden_layers": 2,
+            "vocab_size": 64,
+            "rms_norm_eps": 1e-5,
+            "max_position_embeddings": 64,
+        }))
+        .unwrap();
+        let targets = vec!["q_proj".to_string()];
+        let engine = Decoder::new(
+            &config,
+            1,
+            64,
+            DecoderOptions {
+                rank: 4,
+                alpha: Some(1.0),
+                targets: Some(&targets),
+                bf16: true,
+                flash: true,
+                nf4: true,
+                checkpoint_blocks: true,
+                activation_storage: "bf16",
+                backend: "native",
+                graph: false,
+                quantize_lm_head: true,
+                seed: 23,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        engine.set_lora_enabled(false).unwrap();
+        let prompt = vec![1i32, 4, 7, 9, 12, 15];
+        let extra = vec![3i32, 8, 11, 14, 19, 21];
+        engine.prefill(&prompt).unwrap();
+        assert_eq!(engine.kv_len(), prompt.len());
+
+        let mut sequential = Vec::with_capacity(extra.len() * config.vocab_size);
+        for &token_id in &extra {
+            sequential.extend(engine.decode_step(token_id).unwrap());
+        }
+
+        for verify_count in [2usize, 6usize] {
+            engine.kv_truncate(prompt.len()).unwrap();
+            assert_eq!(engine.kv_len(), prompt.len());
+            let verified = engine.verify_step(&extra[..verify_count]).unwrap();
+            assert_eq!(engine.kv_len(), prompt.len() + verify_count);
+            for row in 0..verify_count {
+                let start = row * config.vocab_size;
+                let end = start + config.vocab_size;
+                let max_diff = verified[start..end]
+                    .iter()
+                    .zip(sequential[start..end].iter())
+                    .map(|(left, right)| (left - right).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(max_diff < 2e-2, "verify_count={verify_count} row={row} max_diff={max_diff}");
+                let verify_argmax = verified[start..end]
+                    .iter()
+                    .enumerate()
+                    .max_by(|left, right| left.1.total_cmp(right.1))
+                    .unwrap()
+                    .0;
+                let seq_argmax = sequential[start..end]
+                    .iter()
+                    .enumerate()
+                    .max_by(|left, right| left.1.total_cmp(right.1))
+                    .unwrap()
+                    .0;
+                assert_eq!(verify_argmax, seq_argmax);
+            }
+        }
+
+        let rejected = vec![5i32, 6, 10, 20, 25];
+        let replacement = vec![17i32, 18, 22];
+        engine.kv_truncate(prompt.len()).unwrap();
+        engine.verify_step(&rejected).unwrap();
+        engine.kv_truncate(prompt.len() + 2).unwrap();
+        assert_eq!(engine.kv_len(), prompt.len() + 2);
+        let rollback_logits = engine.verify_step(&replacement).unwrap();
+
+        let mut clean_prefix = prompt.clone();
+        clean_prefix.extend_from_slice(&rejected[..2]);
+        engine.prefill(&clean_prefix).unwrap();
+        let mut clean_logits = Vec::with_capacity(replacement.len() * config.vocab_size);
+        for &token_id in &replacement {
+            clean_logits.extend(engine.decode_step(token_id).unwrap());
+        }
+        let rollback_diff = rollback_logits
+            .iter()
+            .zip(clean_logits.iter())
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        assert!(rollback_diff < 2e-2, "rollback_diff={rollback_diff}");
     }
 }
