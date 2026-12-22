@@ -5,9 +5,9 @@ from pathlib import Path
 import subprocess
 
 if __package__:
-    from .decoder import DEFAULT_LORA_TARGETS, gpu_memory_bytes, resolve_lora_targets, shape
+    from .decoder import DEFAULT_LORA_TARGETS, gpu_memory_bytes, resolve_head_dim, resolve_lora_targets, shape
 else:
-    from decoder import DEFAULT_LORA_TARGETS, gpu_memory_bytes, resolve_lora_targets, shape
+    from decoder import DEFAULT_LORA_TARGETS, gpu_memory_bytes, resolve_head_dim, resolve_lora_targets, shape
 
 
 def detect_system_memory():
@@ -104,7 +104,9 @@ def plan(config, batch, length, rank, *, targets=None, host_embeddings=False, ho
          stream_embeddings=False, async_checkpoints=False, checkpoint_layers=None, accumulate_steps=1, dpo=False,
          reserve_mib=512):
     _, _, width, heads, kv_heads, hidden, vocab, _, layers = shape(config, batch, length, rank)
-    if rank <= 0 or width % 64 or width // heads not in (64, 128) or reserve_mib < 0 or accumulate_steps < 1:
+    head_dim = resolve_head_dim(config)
+    q_width = heads * head_dim
+    if rank <= 0 or width % 64 or q_width % 64 or head_dim not in (64, 128) or reserve_mib < 0 or accumulate_steps < 1:
         raise ValueError("Use BF16 Flash LoRA dimensions, positive rank and accumulation, and nonnegative reserve")
     if dpo and batch != 1:
         raise ValueError("--dpo requires --batch 1 (use --accumulate-steps for larger groups)")
@@ -126,15 +128,16 @@ def plan(config, batch, length, rank, *, targets=None, host_embeddings=False, ho
     if host_layers and ckpt_layers < layers:
         raise ValueError("Host layers require checkpointing all layers")
     rows = batch * length
-    kv_width = kv_heads * (width // heads)
-    projections = layers * width * (2 * width + 2 * kv_width + 3 * hidden)
-    sizes = dict(q_proj=(width, width), k_proj=(kv_width, width), v_proj=(kv_width, width),
-                 o_proj=(width, width), gate_proj=(hidden, width), up_proj=(hidden, width),
+    kv_width = kv_heads * head_dim
+    attn_width = max(width, q_width)
+    projections = layers * width * (2 * q_width + 2 * kv_width + 3 * hidden)
+    sizes = dict(q_proj=(q_width, width), k_proj=(kv_width, width), v_proj=(kv_width, width),
+                 o_proj=(width, q_width), gate_proj=(hidden, width), up_proj=(hidden, width),
                  down_proj=(width, hidden))
     trainable = layers * rank * sum(out + inp for name, (out, inp) in sizes.items() if name in resolved_targets)
     tables = 1 if config["tie_word_embeddings"] or host_embeddings else 2
     tile = min(rows, 256) * vocab
-    expansion = width * max(width, 2 * hidden)
+    expansion = width * max(width, q_width, 2 * hidden)
     shared = (rows > 256 or (vocab >= width and tile % 128 == 0)) and 3 * tile <= expansion
     mlp_in_lora = "gate_proj" in resolved_targets or "up_proj" in resolved_targets
     # Approximate intermediate activations for BF16 checkpoints. Arena rounding,
@@ -143,10 +146,10 @@ def plan(config, batch, length, rank, *, targets=None, host_embeddings=False, ho
     parts = dict(nf4=projections // 2 + projections // 64 * 2, tables=2 * tables * vocab * width,
                  optimizer_and_adapters=trainable * bytes_per_trainable,
                  expanded=2 * expansion, checkpoints=2 * (2 if host_checkpoints else ckpt_layers) * rows * width,
-                 workspaces=rows * (8 * hidden + 28 * width + 8 * rank * len(resolved_targets)),
-                 output=4 * vocab + 2 * rows * width if shared else 4 * tile + 2 * max(rows * width, tile))
+                 workspaces=rows * (8 * hidden + 28 * attn_width + 8 * rank * len(resolved_targets)),
+                 output=4 * vocab + 2 * rows * attn_width if shared else 4 * tile + 2 * max(rows * attn_width, tile))
     if "o_proj" in resolved_targets:
-        parts["workspaces"] += 4 * rows * width
+        parts["workspaces"] += 4 * rows * q_width
     if host_embeddings:
         parts["workspaces"] -= 2 * rows * width
     if hidden >= 2 * width and not mlp_in_lora:
@@ -154,13 +157,13 @@ def plan(config, batch, length, rank, *, targets=None, host_embeddings=False, ho
     if mlp_in_lora:
         parts["workspaces"] += 4 * rows * width
     if config["model_type"] == "qwen3":
-        parts["query_key_norm"] = 8 * rows * (width + kv_width)
+        parts["query_key_norm"] = 8 * rows * (q_width + kv_width)
     if ckpt_layers < layers:
         kept_layer_bytes = (
-            rows * (4 * hidden + 18 * width + 4 * kv_width + 4 * heads + 4 * rank * len(resolved_targets))
-            + (4 * rows * width if "o_proj" in resolved_targets else 0)
+            rows * (4 * hidden + 12 * width + 6 * q_width + 4 * kv_width + 4 * heads + 4 * rank * len(resolved_targets))
+            + (4 * rows * q_width if "o_proj" in resolved_targets else 0)
             + (4 * rows * width if mlp_in_lora else 0)
-            + (4 * rows * (width + kv_width) if config["model_type"] == "qwen3" else 0)
+            + (4 * rows * (q_width + kv_width) if config["model_type"] == "qwen3" else 0)
         )
         parts["kept_activations"] = (layers - ckpt_layers) * kept_layer_bytes
     cache_size = parts["nf4"] + 80

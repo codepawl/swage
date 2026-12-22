@@ -657,6 +657,7 @@ struct Decoder {
     std::vector<Param> params;
     std::vector<std::function<void()>> forward, backward;
     int rows, batch, time, h, heads, kv, d, ff, vocab, rank;
+    int q_dim = 0, head_dim_override = 0;
     int depth = 0;
     bool tied_head = false;
     int target_mask = 5;
@@ -852,7 +853,8 @@ struct Decoder {
         // A single-tile head sharing the NF4 expansion has its own disjoint
         // input/output slices. Do not allocate a second logits tile for tuning.
         const bool shared_head = saved_tail && chunk==rows;
-        const size_t largest = size_t(rows)*std::max(h,chunk<rows || shared_head ? ff : std::max(ff,vocab));
+        const int max_proj = std::max(h, std::max(q_dim, ff));
+        const size_t largest = size_t(rows) * (chunk < rows || shared_head ? max_proj : std::max(max_proj, vocab));
         // The MLP scratch is idle until the first update.
         if (!mlp_grad || largest>size_t(rows)*ff) out.reserve(largest);
         float* dst=out.p ? out.p : mlp_grad;
@@ -1004,8 +1006,8 @@ struct Decoder {
             y.low = reinterpret_cast<BF*>(storage.take(size_t(rows)*groups*d/2));
             int saved_heads=sdpa.plan && sdpa.plan->compact_kv ? groups : heads;
             y.g = grads.take(size_t(rows)*saved_heads*d/(sdpa.plan ? 2 : 1));
-        } else y = tmp(h);
-        int n = rows * h;
+        } else y = tmp(q_dim);
+        int n = rows * q_dim;
         const int* rope_pos = rotate && packed_seq ? pos_ids.p : nullptr;
         forward.emplace_back([=] {
             if (y.low) {
@@ -1044,15 +1046,15 @@ struct Decoder {
     Tensor attention(Tensor input) {
         // Each projection is packed before the next starts. In reverse,
         // unpacking immediately precedes the corresponding projection VJP.
-        auto flat = grads.take(rows*h);
+        auto flat = grads.take(rows*q_dim);
         auto q = pack(query_key(input,heads,has_lora(0),flat),heads,true);
         auto k = pack(query_key(input,kv,has_lora(1),flat),kv,true);
         auto val = pack(project(input,kv*d,has_lora(2),false,qkv_bias,flat), kv, false);
         auto p = tmp(flash ? heads : heads*time);
         // Vendor kernels consume and produce BF16 directly in the layout kernels.
-        auto context = tmp(sdpa.plan ? h/2 : h,!flash);
-        auto y = (rank && !has_lora(3)) ? Tensor{flat,flat,h} : tmp(h);
-        int groups = batch * heads, n = rows*h;
+        auto context = tmp(sdpa.plan ? q_dim/2 : q_dim,!flash);
+        auto y = (rank && !has_lora(3)) ? Tensor{flat,flat,q_dim} : tmp(q_dim);
+        int groups = batch * heads, n = rows*q_dim;
         float factor = 1.f / std::sqrt(float(d));
         const int* attn_docs = packed_seq ? doc_ids.p : nullptr;
         tile::Data data{q.low,k.low,val.low,context.x,p.x,p.g,q.g,k.g,val.g,
@@ -1259,9 +1261,18 @@ struct Decoder {
         ff=shape[5]; vocab=shape[6]; rank=shape[7]; depth=shape[8];
         for (int i=0; i<9; ++i)
             require(shape[i] >= (i==7 ? 0 : 1) && shape[i] <= (1<<20), "Invalid dimension");
-        require(depth<=256 && h%heads==0 && heads%kv==0 && (h/heads)%2==0 &&
+        if (head_dim_override > 0) {
+            d = head_dim_override;
+        } else {
+            require(h % heads == 0, "Invalid decoder shape");
+            d = h / heads;
+        }
+        require(d >= 2 && d <= (1 << 20) && (d % 2) == 0 && int64_t(heads) * d <= (1 << 20), "Invalid decoder shape");
+        q_dim = heads * d;
+        require(depth<=256 && heads%kv==0 &&
                 int64_t(batch)*time <= 65536 && int64_t(heads)*time < INT_MAX &&
-                int64_t(batch)*time*std::max(h,ff) < INT_MAX && train>0 &&
+                int64_t(batch)*time*std::max(h, std::max(ff, q_dim)) < INT_MAX &&
+                int64_t(h)*q_dim < INT_MAX && train>0 &&
                 (rank==0 || frozen>0) && start>=0, "Invalid decoder shape");
         bf16=shape[9]!=0; flash=shape[10]!=0;
         const bool tied = shape[11]!=0;
@@ -1272,7 +1283,7 @@ struct Decoder {
         require(shape[13]>=0 && shape[13]<=2,"Invalid attention projection layout");
         qkv_bias = shape[13]==1;
         qk_norm = shape[13]==2;
-        rows=batch*time; d=h/heads; lr=rate; wd=decay; eps=epsilon; replay=capture; updates=start;
+        rows=batch*time; lr=rate; wd=decay; eps=epsilon; replay=capture; updates=start;
         chunk = rank && bf16 ? std::min(rows,256) : rows;
         require(int64_t(chunk)*vocab < INT_MAX && (flash || int64_t(rows)*time*heads < INT_MAX),
                 "Dense output or attention tensor too large");
@@ -1295,10 +1306,10 @@ struct Decoder {
             four_bit=shape[18]!=0;
             stream_table=shape[18]==5;
             if (four_bit) {
-                require(rank && flash && h%64==0 && int64_t(rows)*ff*2<INT_MAX &&
-                        int64_t(ff)*h*2<INT_MAX && int64_t(h)*h<INT_MAX,
+                require(rank && flash && h%64==0 && q_dim%64==0 && int64_t(rows)*ff*2<INT_MAX &&
+                        int64_t(ff)*h*2<INT_MAX && int64_t(h)*h<INT_MAX && int64_t(h)*q_dim<INT_MAX,
                         "NF4 needs BF16 Flash LoRA with aligned projections");
-                size_t total=size_t(depth)*h*(2*h+2*kv*d+3*ff);
+                size_t total=size_t(depth)*size_t(h)*(2*size_t(q_dim)+2*size_t(kv)*size_t(d)+3*size_t(ff));
                 require(total<=frozen,"NF4 projection count exceeds base");
                 layer_bytes=total/2/depth;
                 require(!host_layers || (host_layers>=3 && host_layers<=depth && checkpoint_layers==depth && (shape[18]<=2 || stream_table)),
@@ -1320,7 +1331,7 @@ struct Decoder {
 #else
                 require(shape[18]<3 || stream_table,"Rebuild with the experimental NF4 gate kernel");
 #endif
-                weight16.reserve(size_t(h)*std::max(h,widest));
+                weight16.reserve(size_t(h)*std::max(h,std::max(q_dim,widest)));
                 if (shape[18]==2 || stream_table) {
                     require(!tied,"Host embedding lookup needs an untied output head");
                     if (!stream_table) host_table.resize(size_t(vocab)*h);
@@ -1524,6 +1535,7 @@ struct Decoder {
     }
 
     void ensure_kv_buffers(int chunk_size) {
+        require(d <= 256, "KV-cache attention supports head_dim <= 256");
         size_t cache_elems = size_t(depth) * kv * time * d;
         if (bf16) {
             kv_k16.reserve(cache_elems);
@@ -1532,11 +1544,11 @@ struct Decoder {
             kv_k32.reserve(cache_elems);
             kv_v32.reserve(cache_elems);
         }
-        kv_in16.reserve(size_t(chunk_size) * std::max(h, ff));
+        kv_in16.reserve(size_t(chunk_size) * std::max(h, std::max(q_dim, ff)));
         kv_x.reserve(size_t(chunk_size) * h);
         kv_norm.reserve(size_t(chunk_size) * h);
-        kv_q.reserve(size_t(chunk_size) * h);
-        kv_q_rot.reserve(size_t(chunk_size) * h);
+        kv_q.reserve(size_t(chunk_size) * q_dim);
+        kv_q_rot.reserve(size_t(chunk_size) * q_dim);
         kv_k_tmp.reserve(size_t(chunk_size) * kv * d);
         kv_v_tmp.reserve(size_t(chunk_size) * kv * d);
         kv_gate.reserve(size_t(chunk_size) * ff);
@@ -1624,7 +1636,7 @@ struct Decoder {
             const auto& in_norm = params.at(p_cursor++);
             rms<false><<<m, threads, 0, stream>>>(kv_x.p, in_norm.tensor.x, kv_norm.p, nullptr, nullptr, nullptr, h, eps);
 
-            infer_project(kv_norm.p, m, h, h, 0, qkv_bias, kv_q.p, p_cursor);
+            infer_project(kv_norm.p, m, h, q_dim, 0, qkv_bias, kv_q.p, p_cursor);
             float* q_src = kv_q.p;
             if (qk_norm) {
                 const auto& q_norm_param = params.at(p_cursor++);
@@ -1655,7 +1667,7 @@ struct Decoder {
                 kv_attention<float><<<dim3(m, heads), threads, smem_bytes, stream>>>(
                     kv_q_rot.p, k_layer, v_layer, kv_q.p, m, kv_pos, time, heads, kv, d);
             }
-            infer_project(kv_q.p, m, h, h, 3, false, kv_norm.p, p_cursor);
+            infer_project(kv_q.p, m, q_dim, h, 3, false, kv_norm.p, p_cursor);
             add<<<blocks(n), threads, 0, stream>>>(kv_x.p, kv_norm.p, kv_x.p, n);
 
             const auto& post_norm = params.at(p_cursor++);
@@ -2004,10 +2016,10 @@ API const char* lm_embedding_source(void* handle,const char* path,int64_t offset
     });
 }
 API int lm_embedding_window_rows() { return 2*Decoder::gather_rows; }
-API const char* lm_create_v11(void** out,const int* shape,size_t frozen,int train,const float* rotary,
+API const char* lm_create_v12(void** out,const int* shape,size_t frozen,int train,const float* rotary,
                            float eps,float lr,float wd,int graph,int start,void* library,
                            int host_layers,int async_copy,int target_mask,float lora_scale,
-                           int packed,int checkpoint_layers) {
+                           int packed,int checkpoint_layers,int head_dim) {
     return guarded([&] {
         auto e=std::make_unique<Decoder>();
         e->host_layers=host_layers;
@@ -2016,9 +2028,17 @@ API const char* lm_create_v11(void** out,const int* shape,size_t frozen,int trai
         e->lora_scale=lora_scale;
         e->packed_seq=packed!=0;
         e->checkpoint_layers=checkpoint_layers;
+        e->head_dim_override=head_dim;
         e->init(shape,frozen,train,rotary,eps,lr,wd,graph,start,library);
         *out=e.release();
     });
+}
+API const char* lm_create_v11(void** out,const int* shape,size_t frozen,int train,const float* rotary,
+                           float eps,float lr,float wd,int graph,int start,void* library,
+                           int host_layers,int async_copy,int target_mask,float lora_scale,
+                           int packed,int checkpoint_layers) {
+    return lm_create_v12(out,shape,frozen,train,rotary,eps,lr,wd,graph,start,library,
+                         host_layers,async_copy,target_mask,lora_scale,packed,checkpoint_layers,0);
 }
 API const char* lm_create_v10(void** out,const int* shape,size_t frozen,int train,const float* rotary,
                            float eps,float lr,float wd,int graph,int start,void* library,

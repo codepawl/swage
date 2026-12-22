@@ -26,24 +26,41 @@ else:
     from packed_cache import PackedCache
 
 
+def resolve_head_dim(config):
+    """Return explicit integer head_dim when set, else hidden_size // num_attention_heads."""
+    if "head_dim" in config and config["head_dim"] is not None:
+        head_dim = config["head_dim"]
+        if type(head_dim) is not int or not 1 <= head_dim <= 2**20:
+            raise ValueError("Invalid dimensions")
+        return head_dim
+    hidden = config["hidden_size"]
+    heads = config["num_attention_heads"]
+    if type(hidden) is not int or type(heads) is not int or heads < 1 or hidden % heads:
+        raise ValueError("Invalid head grouping, length or tensor size")
+    return hidden // heads
+
+
 def shape(config, batch, length, rank):
-    c = config
-    if (c["model_type"] not in ("llama", "qwen2", "qwen3") or type(c.get("tie_word_embeddings")) is not bool
-            or c.get("hidden_act") != "silu" or c.get("attention_bias") or c.get("mlp_bias")
-            or c.get("rope_scaling") or c.get("rope_interleaved") or c.get("attention_dropout")
-            or c.get("rope_parameters") or c.get("use_sliding_window") or c.get("use_mrope")
-            or (c.get("sliding_window") and c.get("use_sliding_window") is not False)
-            or any(t != "full_attention" for t in (c.get("layer_types") or []))):
+    if (config["model_type"] not in ("llama", "qwen2", "qwen3")
+            or type(config.get("tie_word_embeddings")) is not bool
+            or config.get("hidden_act") != "silu" or config.get("attention_bias") or config.get("mlp_bias")
+            or config.get("rope_scaling") or config.get("rope_interleaved") or config.get("attention_dropout")
+            or config.get("rope_parameters") or config.get("use_sliding_window") or config.get("use_mrope")
+            or (config.get("sliding_window") and config.get("use_sliding_window") is not False)
+            or any(layer_type != "full_attention" for layer_type in (config.get("layer_types") or []))):
         raise ValueError("Expected Llama, Qwen2 or Qwen3 with standard RoPE, SiLU and no dropout")
-    h, heads = c["hidden_size"], c["num_attention_heads"]
-    kv = c.get("num_key_value_heads", heads)
-    dims = (batch, length, h, heads, kv, c["intermediate_size"], c["vocab_size"],
-            rank, c["num_hidden_layers"])
-    if any(type(n) is not int or not (0 if i == 7 else 1) <= n <= 2**20 for i, n in enumerate(dims)):
+    hidden_size, heads = config["hidden_size"], config["num_attention_heads"]
+    kv_heads = config.get("num_key_value_heads", heads)
+    dims = (batch, length, hidden_size, heads, kv_heads, config["intermediate_size"], config["vocab_size"],
+            rank, config["num_hidden_layers"])
+    if any(type(value) is not int or not (0 if index == 7 else 1) <= value <= 2**20 for index, value in enumerate(dims)):
         raise ValueError("Invalid dimensions")
-    if (h % heads or heads % kv or (h // heads) % 2 or c.get("head_dim", h // heads) != h // heads
-            or length > c["max_position_embeddings"] or batch * length > 65536
-            or dims[-1] > 256 or batch * length * max(h, dims[5], rank) >= 2**31):
+    head_dim = resolve_head_dim(config)
+    q_dim = heads * head_dim
+    if (heads % kv_heads or head_dim % 2 or q_dim > 2**20
+            or length > config["max_position_embeddings"] or batch * length > 65536
+            or dims[-1] > 256 or batch * length * max(hidden_size, dims[5], rank, q_dim) >= 2**31
+            or hidden_size * q_dim >= 2**31):
         raise ValueError("Invalid head grouping, length or tensor size")
     return dims
 
@@ -95,24 +112,27 @@ def resolve_lora_alpha(alpha, rank):
     return value
 
 
-def specs(dims, tied=True, qkv_bias=False, qk_norm=False, targets=DEFAULT_LORA_TARGETS):
+def specs(dims, tied=True, qkv_bias=False, qk_norm=False, targets=DEFAULT_LORA_TARGETS, head_dim=None):
     """Parameter order matches the CUDA builder."""
     _, _, h, heads, kv, ff, vocab, rank, depth = dims
+    resolved_head_dim = h // heads if head_dim is None else head_dim
+    q_dim = heads * resolved_head_dim
+    kv_dim = kv * resolved_head_dim
     chosen = set(targets) if rank else set()
     yield "model.embed_tokens.weight", (vocab, h)
     for i in range(depth):
         prefix = f"model.layers.{i}."
         yield prefix + "input_layernorm.weight", (h,)
-        for name, out in (("q", h), ("k", kv*h//heads), ("v", kv*h//heads), ("o", h)):
+        for name, out_dim, in_dim in (("q", q_dim, h), ("k", kv_dim, h), ("v", kv_dim, h), ("o", h, q_dim)):
             proj = prefix + f"self_attn.{name}_proj."
-            yield proj + "weight", (out, h)
+            yield proj + "weight", (out_dim, in_dim)
             if qkv_bias and name != "o":
-                yield proj + "bias", (out,)
+                yield proj + "bias", (out_dim,)
             if rank and f"{name}_proj" in chosen:
-                yield proj + "lora_A.weight", (rank, h)
-                yield proj + "lora_B.weight", (out, rank)
+                yield proj + "lora_A.weight", (rank, in_dim)
+                yield proj + "lora_B.weight", (out_dim, rank)
             if qk_norm and name in ("q", "k"):
-                yield prefix + f"self_attn.{name}_norm.weight", (h//heads,)
+                yield prefix + f"self_attn.{name}_norm.weight", (resolved_head_dim,)
         yield prefix + "post_attention_layernorm.weight", (h,)
         for name, out, inp in (("gate", ff, h), ("up", ff, h), ("down", h, ff)):
             proj = prefix + f"mlp.{name}_proj."
@@ -260,6 +280,9 @@ def _lib():
     if hasattr(lib, "lm_create_v11"):
         lib.lm_create_v11.argtypes = lib.lm_create_v7.argtypes + [i, i, i, f, i, i]
         lib.lm_create_v11.restype = ct.c_char_p
+    if hasattr(lib, "lm_create_v12"):
+        lib.lm_create_v12.argtypes = lib.lm_create_v7.argtypes + [i, i, i, f, i, i, i]
+        lib.lm_create_v12.restype = ct.c_char_p
     lib.lm_sdpa.argtypes = [p, i, ct.POINTER(i), ct.POINTER(f), ct.POINTER(f),
                            ct.POINTER(ct.c_size_t), ct.POINTER(ct.c_size_t)]
     lib.lm_sdpa.restype = ct.c_char_p
@@ -383,6 +406,8 @@ class Decoder:
             raise ValueError("Vendor attention requires BF16 and FlashAttention")
         mode = BACKENDS.index(backend) if bf16 and flash else 0
         self._dims = shape(config, batch, length, rank)
+        self.head_dim = resolve_head_dim(config)
+        q_dim = self._dims[3] * self.head_dim
         depth = self._dims[-1]
         resolved_ckpt = (depth if checkpoint_blocks else 0) if checkpoint_layers is None else checkpoint_layers
         if type(resolved_ckpt) is not int or not 0 <= resolved_ckpt <= depth:
@@ -397,10 +422,10 @@ class Decoder:
         lora_scale = self.alpha / rank if rank else 1.
         workspace_mib = attention_budget(workspace_mib, self._dims, nf4, checkpoint_blocks)
         validate_storage(activation_storage, bf16, flash, rank, checkpoint_blocks, self._dims[-1])
-        if flash and self._dims[2] // self._dims[3] not in ((64, 128) if bf16 else (64,)):
+        if flash and self.head_dim not in ((64, 128) if bf16 else (64,)):
             raise ValueError("Flash attention requires head dimension 64 or BF16 with dimension 128")
         self.nf4 = bool(nf4)
-        if nf4 and not (bf16 and flash and rank > 0 and self._dims[2] % 64 == 0):
+        if nf4 and not (bf16 and flash and rank > 0 and self._dims[2] % 64 == 0 and q_dim % 64 == 0):
             raise ValueError("NF4 requires BF16 flash LoRA and a hidden size divisible by 64")
         if stream_embeddings and base is None:
             raise ValueError("Streamed embeddings require BF16 pretrained shards")
@@ -428,20 +453,22 @@ class Decoder:
             raise ValueError("Dense tensor too large. Use BF16 LoRA with FlashAttention.")
         qkv_bias = config["model_type"] == "qwen2"
         qk_norm = config["model_type"] == "qwen3"
-        self._spec = dict(specs(self.dims, config["tie_word_embeddings"], qkv_bias, qk_norm, self.targets))
+        self._spec = dict(specs(
+            self.dims, config["tie_word_embeddings"], qkv_bias, qk_norm, self.targets, head_dim=self.head_dim
+        ))
         self._index = {k: i for i, k in enumerate(self._spec)}
         self.names = tuple(k for k in self._spec if not rank or ".lora_" in k)
         self.count = sum(math.prod(self._spec[k]) for k in self.names)
         frozen = sum(map(math.prod, self._spec.values())) - self.count
-        if any(math.prod(s) >= 2**31 for s in self._spec.values()):
+        if any(math.prod(param_shape) >= 2**31 for param_shape in self._spec.values()):
             raise ValueError("Parameter tensor exceeds native limits")
         if self.count >= 2**31 or frozen >= 2**63 or type(step) is not int or not 0 <= step < 2**31:
             raise ValueError("Parameter count or step exceeds native limits")
-        d = self.dims[2] // self.dims[3]
+        rope_dim = self.head_dim
         theta = config.get("rope_theta", 10000.)
         if not math.isfinite(theta) or theta <= 0:
             raise ValueError("Invalid rope_theta")
-        angles = np.outer(np.arange(length), theta ** (-np.arange(0, d, 2, dtype=np.float64) / d))
+        angles = np.outer(np.arange(length), theta ** (-np.arange(0, rope_dim, 2, dtype=np.float64) / rope_dim))
         rope = np.concatenate([np.cos(angles), np.sin(angles)], axis=1).astype(np.float32)
         layout = np.asarray((*self.dims, int(bf16), int(flash), int(config["tie_word_embeddings"]),
                              int(checkpoint_blocks), 2 if qk_norm else int(qkv_bias), mode, workspace_mib,
@@ -471,13 +498,22 @@ class Decoder:
             cache_key.append(1024)
         if 0 < resolved_ckpt < depth:
             cache_key.extend([2048, resolved_ckpt])
+        if q_dim != self._dims[2]:
+            cache_key.extend([4096, self.head_dim])
         self._cache = KernelCache(kernel_cache, list(identity), cache_key, graph,
                                   [vendor, runtime[0].cudnnGetVersion() if runtime else 0], self._lib._name)
         layout = np.append(layout, np.asarray([self._cache.attention, quant_mode], np.int32))
         self.projection_hits = 0
         custom_lora = bool(rank and (target_mask != 5 or lora_scale != 1.))
         create, extra = self._lib.lm_create_v7, ()
-        if hasattr(self._lib, "lm_create_v11"):
+        if hasattr(self._lib, "lm_create_v12"):
+            create, extra = self._lib.lm_create_v12, (
+                host_layers, int(async_checkpoints), target_mask, lora_scale, int(self.packed),
+                resolved_ckpt, self.head_dim,
+            )
+        elif q_dim != self._dims[2]:
+            raise RuntimeError("Rebuild the native library for decoupled head_dim")
+        elif hasattr(self._lib, "lm_create_v11"):
             create, extra = self._lib.lm_create_v11, (host_layers, int(async_checkpoints), target_mask, lora_scale, int(self.packed), resolved_ckpt)
         elif 0 < resolved_ckpt < depth:
             raise RuntimeError("Rebuild the native library for selective checkpointing")

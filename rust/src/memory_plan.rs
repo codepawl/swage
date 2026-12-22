@@ -152,13 +152,14 @@ pub fn plan(
     let dims = shape(config, batch, length, rank)?;
     let width = dims.hidden;
     let heads = dims.heads;
-    let kv_heads = dims.kv_heads;
     let hidden = dims.intermediate;
     let vocab = dims.vocab;
     let layers = dims.layers;
-    let head_dim = width / heads;
+    let head_dim = dims.head_dim;
+    let q_width = dims.q_dim() as u64;
     if rank == 0
         || width % 64 != 0
+        || q_width % 64 != 0
         || !matches!(head_dim, 64 | 128)
         || opts.reserve_mib < 0
         || opts.accumulate_steps < 1
@@ -198,15 +199,16 @@ pub fn plan(
     let v = vocab as u64;
     let layer_count = layers as u64;
     let rank_u64 = rank as u64;
-    let kv_width = (kv_heads * head_dim) as u64;
-    let projections = layer_count * w * (2 * w + 2 * kv_width + 3 * h);
+    let kv_width = dims.kv_dim() as u64;
+    let attn_width = w.max(q_width);
+    let projections = layer_count * w * (2 * q_width + 2 * kv_width + 3 * h);
     let mut trainable_sum = 0u64;
     for name in &resolved_targets {
         let (out_dim, in_dim) = match name.as_str() {
-            "q_proj" => (w, w),
+            "q_proj" => (q_width, w),
             "k_proj" => (kv_width, w),
             "v_proj" => (kv_width, w),
-            "o_proj" => (w, w),
+            "o_proj" => (w, q_width),
             "gate_proj" => (h, w),
             "up_proj" => (h, w),
             "down_proj" => (w, h),
@@ -221,7 +223,7 @@ pub fn plan(
         2u64
     };
     let tile = rows.min(256) * v;
-    let expansion = w * w.max(2 * h);
+    let expansion = w * w.max(q_width).max(2 * h);
     let shared = (rows > 256 || (v >= w && tile % 128 == 0)) && 3 * tile <= expansion;
     let has_target = |name: &str| resolved_targets.iter().any(|t| t == name);
     let mlp_in_lora = has_target("gate_proj") || has_target("up_proj");
@@ -233,9 +235,10 @@ pub fn plan(
         nf4 -= (opts.host_layers as u64 - 2) * layer_bytes;
     }
 
-    let mut workspaces = rows * (8 * h + 28 * w + 8 * rank_u64 * resolved_targets.len() as u64);
+    let mut workspaces =
+        rows * (8 * h + 28 * attn_width + 8 * rank_u64 * resolved_targets.len() as u64);
     if has_target("o_proj") {
-        workspaces += 4 * rows * w;
+        workspaces += 4 * rows * q_width;
     }
     if host_embeddings {
         workspaces -= 2 * rows * w;
@@ -247,9 +250,9 @@ pub fn plan(
         workspaces += 4 * rows * w;
     }
     let output_bytes = if shared {
-        4 * v + 2 * rows * w
+        4 * v + 2 * rows * attn_width
     } else {
-        4 * tile + 2 * (rows * w).max(tile)
+        4 * tile + 2 * (rows * attn_width).max(tile)
     };
     let checkpoints = 2
         * if opts.host_checkpoints {
@@ -273,19 +276,24 @@ pub fn plan(
     parts.insert("workspaces".to_string(), workspaces);
     parts.insert("output".to_string(), output_bytes);
     if config.model_type == "qwen3" {
-        parts.insert("query_key_norm".to_string(), 8 * rows * (w + kv_width));
+        parts.insert("query_key_norm".to_string(), 8 * rows * (q_width + kv_width));
     }
     if ckpt_layers < layers {
         let mut kept_layer_bytes = rows
-            * (4 * h + 18 * w + 4 * kv_width + 4 * heads as u64 + 4 * rank_u64 * resolved_targets.len() as u64);
+            * (4 * h
+                + 12 * w
+                + 6 * q_width
+                + 4 * kv_width
+                + 4 * heads as u64
+                + 4 * rank_u64 * resolved_targets.len() as u64);
         if has_target("o_proj") {
-            kept_layer_bytes += 4 * rows * w;
+            kept_layer_bytes += 4 * rows * q_width;
         }
         if mlp_in_lora {
             kept_layer_bytes += 4 * rows * w;
         }
         if config.model_type == "qwen3" {
-            kept_layer_bytes += 4 * rows * (w + kv_width);
+            kept_layer_bytes += 4 * rows * (q_width + kv_width);
         }
         parts.insert(
             "kept_activations".to_string(),
@@ -887,5 +895,93 @@ mod tests {
             Some((10500 * mib, total))
         );
         assert_eq!(reconcile_gpu_memory(None, None), None);
+    }
+
+    #[test]
+    fn decoupled_head_dim_qwen3_06b_and_4b_plans() {
+        let qwen3_06b = parse_config(serde_json::json!({
+            "model_type": "qwen3",
+            "tie_word_embeddings": true,
+            "hidden_act": "silu",
+            "hidden_size": 1024,
+            "head_dim": 128,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 8,
+            "intermediate_size": 3072,
+            "num_hidden_layers": 28,
+            "vocab_size": 151936,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 40960
+        }))
+        .unwrap();
+        let qwen3_4b = parse_config(serde_json::json!({
+            "model_type": "qwen3",
+            "tie_word_embeddings": true,
+            "hidden_act": "silu",
+            "hidden_size": 2560,
+            "head_dim": 128,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "intermediate_size": 9728,
+            "num_hidden_layers": 36,
+            "vocab_size": 151936,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 40960
+        }))
+        .unwrap();
+        for (model_config, q_width, kv_width) in [(&qwen3_06b, 2048u64, 1024u64), (&qwen3_4b, 4096u64, 1024u64)] {
+            let hidden = model_config.hidden_size as u64;
+            let intermediate = model_config.intermediate_size as u64;
+            let layers = model_config.num_hidden_layers as u64;
+            let report = plan(
+                model_config,
+                1,
+                2048,
+                4,
+                &PlanOptions {
+                    targets: Some("all"),
+                    host_embeddings: false,
+                    host_checkpoints: false,
+                    host_layers: 0,
+                    stream_embeddings: false,
+                    async_checkpoints: false,
+                    checkpoint_layers: None,
+                    accumulate_steps: 1,
+                    dpo: false,
+                    reserve_mib: 512,
+                },
+            )
+            .unwrap();
+            let expected_trainable = layers
+                * 4
+                * (2 * (q_width + hidden)
+                    + 2 * (kv_width + hidden)
+                    + 3 * (intermediate + hidden));
+            let expected_projections =
+                layers * hidden * (2 * q_width + 2 * kv_width + 3 * intermediate);
+            let expected_nf4 = expected_projections / 2 + expected_projections / 64 * 2;
+            assert_eq!(report.trainable, expected_trainable);
+            assert_eq!(report.components_bytes["nf4"], expected_nf4);
+            assert_eq!(
+                report.components_bytes["query_key_norm"],
+                8 * 2048 * (q_width + kv_width)
+            );
+            let fit_report = auto_fit(
+                model_config,
+                1,
+                2048,
+                4,
+                Some("all"),
+                1,
+                false,
+                512,
+                Some(12_000_000_000),
+                Some(32_000_000_000),
+                None,
+            )
+            .unwrap();
+            assert!(fit_report.fits);
+            assert!(fit_report.plan.budget_bytes <= 12_000_000_000);
+        }
     }
 }

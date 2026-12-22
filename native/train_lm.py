@@ -18,7 +18,7 @@ if __package__:
     from .chat_template import (CHAT_TEMPLATES, detect_chat_template, encode_chat_dpo_pair,
                                 encode_chat_sft, resolve_eos_tokens)
     from .decoder import (ACTIVATION_STORAGE, BACKENDS, DEFAULT_LORA_TARGETS, Decoder, attention_budget,
-                         read_config, resolve_lora_alpha, resolve_lora_targets, shape,
+                         read_config, resolve_head_dim, resolve_lora_alpha, resolve_lora_targets, shape,
                          validate_gate, validate_storage)
     from .diloco import DilocoWorker, model_fingerprint, resolve_token
     from .hub import resolve_model
@@ -29,7 +29,7 @@ else:
                                encode_chat_sft, resolve_eos_tokens)
     from kernel_cache import default_directory
     from decoder import (ACTIVATION_STORAGE, BACKENDS, DEFAULT_LORA_TARGETS, Decoder, attention_budget,
-                         read_config, resolve_lora_alpha, resolve_lora_targets, shape,
+                         read_config, resolve_head_dim, resolve_lora_alpha, resolve_lora_targets, shape,
                          validate_gate, validate_storage)
     from diloco import DilocoWorker, model_fingerprint, resolve_token
     from hub import resolve_model
@@ -548,7 +548,8 @@ def fit(a):
     custom_targets = bool(a.rank and targets != DEFAULT_LORA_TARGETS)
     validate_gate(a.experimental_gate, a.nf4, a.host_embeddings, a.batch * a.length, dims[5], targets)
     validate_storage(a.activation_storage, a.bf16, a.flash, a.rank, a.checkpoint_blocks, dims[-1])
-    if a.flash and dims[2] // dims[3] not in ((64, 128) if a.bf16 else (64,)):
+    head_dim = resolve_head_dim(cfg)
+    if a.flash and head_dim not in ((64, 128) if a.bf16 else (64,)):
         raise ValueError("Flash attention requires head dimension 64 or BF16 with dimension 128")
     eos = resolve_eos_tokens(cfg)[0]
     tokenizer = Tokenizer.from_file(str(a.base / "tokenizer.json"))
@@ -728,7 +729,8 @@ def fit(a):
                 overlap=not a.diloco_no_overlap,
                 token=resolve_token(a.diloco_token),
             )
-            fingerprint = model_fingerprint(dims, targets, alpha)
+            fingerprint_dims = (*dims, head_dim) if head_dim * dims[3] != dims[2] else dims
+            fingerprint = model_fingerprint(fingerprint_dims, targets, alpha)
             auto_shard_index, auto_shard_count = diloco_worker.register(engine, fingerprint)
             if a.shard_count == 0:
                 shard_count = auto_shard_count

@@ -354,14 +354,19 @@ impl Decoder {
             checkpoint_blocks,
             dims.layers,
         )?;
-        let head_dim = dims.hidden / dims.heads;
+        let head_dim = dims.head_dim;
+        let q_dim = dims.q_dim();
         if options.flash
             && !(head_dim == 64 || (options.bf16 && head_dim == 128))
         {
             bail!("Flash attention requires head dimension 64 or BF16 with dimension 128");
         }
         if options.nf4
-            && !(options.bf16 && options.flash && options.rank > 0 && dims.hidden % 64 == 0)
+            && !(options.bf16
+                && options.flash
+                && options.rank > 0
+                && dims.hidden % 64 == 0
+                && q_dim % 64 == 0)
         {
             bail!("NF4 requires BF16 flash LoRA and a hidden size divisible by 64");
         }
@@ -492,6 +497,10 @@ impl Decoder {
             cache_key.push(2048);
             cache_key.push(resolved_ckpt as i32);
         }
+        if q_dim != dims.hidden {
+            cache_key.push(4096);
+            cache_key.push(head_dim as i32);
+        }
         let runtime_key = [
             usize::from(vendor),
             cudnn_pair.map(|(_, version)| version).unwrap_or(0),
@@ -513,7 +522,30 @@ impl Decoder {
         let custom_lora = options.rank > 0 && (target_mask != 5 || lora_scale != 1.0);
         let mut raw_handle: *mut c_void = std::ptr::null_mut();
         unsafe {
-            let status = if let Some(create_v11) = library.lm_create_v11 {
+            let status = if let Some(create_v12) = library.lm_create_v12 {
+                create_v12(
+                    &mut raw_handle,
+                    layout.as_ptr(),
+                    frozen_count,
+                    trainable_count as i32,
+                    rope.as_ptr(),
+                    config.rms_norm_eps,
+                    options.lr,
+                    options.wd,
+                    i32::from(options.graph),
+                    options.step as i32,
+                    cudnn_handle,
+                    options.host_layers as i32,
+                    i32::from(options.async_checkpoints),
+                    target_mask,
+                    lora_scale,
+                    i32::from(options.packed),
+                    resolved_ckpt as i32,
+                    head_dim as i32,
+                )
+            } else if q_dim != dims.hidden {
+                bail!("Rebuild the native library for decoupled head_dim");
+            } else if let Some(create_v11) = library.lm_create_v11 {
                 create_v11(
                     &mut raw_handle,
                     layout.as_ptr(),
@@ -1791,4 +1823,178 @@ pub fn read_safetensors_metadata(path: &Path) -> Result<BTreeMap<String, String>
         }
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::parse_config;
+
+    #[test]
+    fn decoupled_head_dim_gpu_training_kv_and_export() {
+        let configs = [
+            parse_config(serde_json::json!({
+                "model_type": "qwen3",
+                "tie_word_embeddings": true,
+                "hidden_act": "silu",
+                "hidden_size": 128,
+                "head_dim": 128,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "intermediate_size": 192,
+                "num_hidden_layers": 3,
+                "vocab_size": 64,
+                "rms_norm_eps": 1e-6,
+                "max_position_embeddings": 64,
+                "rope_theta": 1000000.0
+            }))
+            .unwrap(),
+            parse_config(serde_json::json!({
+                "model_type": "qwen3",
+                "tie_word_embeddings": true,
+                "hidden_act": "silu",
+                "hidden_size": 256,
+                "head_dim": 64,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "intermediate_size": 384,
+                "num_hidden_layers": 3,
+                "vocab_size": 64,
+                "rms_norm_eps": 1e-6,
+                "max_position_embeddings": 64,
+                "rope_theta": 1000000.0
+            }))
+            .unwrap(),
+        ];
+        let all_targets = vec![
+            "q_proj".to_string(),
+            "k_proj".to_string(),
+            "v_proj".to_string(),
+            "o_proj".to_string(),
+            "gate_proj".to_string(),
+            "up_proj".to_string(),
+            "down_proj".to_string(),
+        ];
+        let tokens: Vec<i32> = (0..16).collect();
+        let targets: Vec<i32> = (1..17).collect();
+        for (case_index, model_config) in configs.iter().enumerate() {
+            let export_dir = std::env::temp_dir()
+                .join(format!("swage-decoupled-test-{}-{case_index}", std::process::id()));
+            let _ = fs::remove_dir_all(&export_dir);
+            let fp32 = Decoder::new(
+                model_config,
+                1,
+                16,
+                DecoderOptions {
+                    graph: false,
+                    seed: 7,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+            fp32.export(&export_dir, model_config, "decoupled-tiny")
+                .unwrap();
+            let loaded_config = crate::config::read_config(&export_dir).unwrap();
+
+            let mut reloaded = Decoder::new(
+                &loaded_config,
+                1,
+                16,
+                DecoderOptions {
+                    base: Some(&export_dir),
+                    graph: false,
+                    seed: 7,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+            let prompt = vec![1i32, 2, 3, 4, 5, 6];
+            let mut buffer = vec![0i32; 16];
+            buffer[..prompt.len()].copy_from_slice(&prompt);
+            let ref_logits = reloaded.logits_at(&buffer, prompt.len() - 1).unwrap();
+            let kv_logits = reloaded.prefill(&prompt).unwrap();
+            let max_prefill_diff = ref_logits
+                .iter()
+                .zip(kv_logits.iter())
+                .map(|(left, right)| (left - right).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_prefill_diff < 1e-4, "prefill diff={max_prefill_diff}");
+            buffer[prompt.len()] = 9;
+            let ref_step = reloaded.logits_at(&buffer, prompt.len()).unwrap();
+            let kv_step = reloaded.decode_step(9).unwrap();
+            let max_step_diff = ref_step
+                .iter()
+                .zip(kv_step.iter())
+                .map(|(left, right)| (left - right).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_step_diff < 1e-4, "step diff={max_step_diff}");
+
+            let mut uncheckpointed = Decoder::new(
+                &loaded_config,
+                1,
+                16,
+                DecoderOptions {
+                    base: Some(&export_dir),
+                    rank: 4,
+                    alpha: Some(8.0),
+                    targets: Some(&all_targets),
+                    bf16: true,
+                    flash: true,
+                    nf4: true,
+                    checkpoint_blocks: false,
+                    backend: "native",
+                    graph: false,
+                    seed: 11,
+                    lr: 5e-4,
+                    wd: 0.0,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+            let mut checkpointed = Decoder::new(
+                &loaded_config,
+                1,
+                16,
+                DecoderOptions {
+                    base: Some(&export_dir),
+                    rank: 4,
+                    alpha: Some(8.0),
+                    targets: Some(&all_targets),
+                    bf16: true,
+                    flash: true,
+                    nf4: true,
+                    checkpoint_blocks: true,
+                    activation_storage: "bf16",
+                    backend: "native",
+                    graph: false,
+                    seed: 11,
+                    lr: 5e-4,
+                    wd: 0.0,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+            let loss_plain = uncheckpointed.run(&tokens, &targets, true).unwrap();
+            let loss_ckpt = checkpointed.run(&tokens, &targets, true).unwrap();
+            assert!((loss_plain - loss_ckpt).abs() < 1e-3, "loss mismatch: {loss_plain} vs {loss_ckpt}");
+            let nf4_ref = checkpointed.logits_at(&buffer, prompt.len()).unwrap();
+            let nf4_kv = {
+                let mut full_prompt = prompt.clone();
+                full_prompt.push(9);
+                checkpointed.prefill(&full_prompt).unwrap()
+            };
+            let max_nf4_diff = nf4_ref
+                .iter()
+                .zip(nf4_kv.iter())
+                .map(|(left, right)| (left - right).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_nf4_diff < 5e-2, "nf4 kv diff={max_nf4_diff}");
+            let _ = reloaded.run(&tokens, &targets, false).unwrap();
+            let _ = fs::remove_dir_all(&export_dir);
+        }
+    }
 }

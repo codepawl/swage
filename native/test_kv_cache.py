@@ -110,6 +110,25 @@ class KvCacheGpuTests(unittest.TestCase):
             host_layers=3, tolerance=5e-2,
         )
 
+    def test_qwen3_decoupled_head_dim_kv_parity(self):
+        wider_attention = dict(
+            QWEN3_HEAD128, hidden_size=128, head_dim=128,
+            num_attention_heads=2, num_key_value_heads=1, intermediate_size=192,
+        )
+        narrower_attention = dict(
+            QWEN3_HEAD128, hidden_size=256, head_dim=64,
+            num_attention_heads=2, num_key_value_heads=1, intermediate_size=384,
+        )
+        self.assert_kv_matches_logits_at(
+            wider_attention, bf16=True, flash=True, nf4=True, rank=4, alpha=8, targets="all",
+            host_layers=3, tolerance=5e-2,
+        )
+        self.assert_kv_matches_logits_at(narrower_attention, tolerance=1e-4)
+        self.assert_kv_matches_logits_at(
+            narrower_attention, bf16=True, flash=True, nf4=True, rank=4, alpha=8, targets="all",
+            tolerance=5e-2,
+        )
+
     def test_chunked_prefill_over_256_tokens(self):
         self.assert_kv_matches_logits_at(
             LLAMA_TIED, length=384, prompt_len=300, decode_steps=4, tolerance=1e-4,

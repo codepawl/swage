@@ -953,7 +953,7 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         args.checkpoint_blocks,
         dims.layers,
     )?;
-    let head_dim = dims.hidden / dims.heads;
+    let head_dim = dims.head_dim;
     if args.flash && !(head_dim == 64 || (args.bf16 && head_dim == 128)) {
         bail!("Flash attention requires head dimension 64 or BF16 with dimension 128");
     }
@@ -1294,18 +1294,11 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
             !args.diloco_no_overlap,
             resolve_token(args.diloco_token.as_deref()),
         )?;
-        let dims_slice = [
-            dims.batch,
-            dims.length,
-            dims.hidden,
-            dims.heads,
-            dims.kv_heads,
-            dims.intermediate,
-            dims.vocab,
-            dims.rank,
-            dims.layers,
-        ];
-        let fingerprint = model_fingerprint(&dims_slice, &targets, alpha);
+        let mut dims_vec = dims.as_array().to_vec();
+        if dims.q_dim() != dims.hidden {
+            dims_vec.push(dims.head_dim);
+        }
+        let fingerprint = model_fingerprint(&dims_vec, &targets, alpha);
         let (auto_shard_index, auto_shard_count) = worker.register(&decoder, &fingerprint)?;
         if args.shard_count == 0 {
             shard_count = auto_shard_count;

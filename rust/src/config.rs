@@ -29,6 +29,7 @@ pub struct ModelConfig {
     pub hidden_size: usize,
     pub num_attention_heads: usize,
     pub num_key_value_heads: usize,
+    pub head_dim: Option<usize>,
     pub intermediate_size: usize,
     pub vocab_size: usize,
     pub num_hidden_layers: usize,
@@ -47,6 +48,7 @@ pub struct Dims {
     pub hidden: usize,
     pub heads: usize,
     pub kv_heads: usize,
+    pub head_dim: usize,
     pub intermediate: usize,
     pub vocab: usize,
     pub rank: usize,
@@ -66,6 +68,14 @@ impl Dims {
             self.rank,
             self.layers,
         ]
+    }
+
+    pub fn q_dim(&self) -> usize {
+        self.heads * self.head_dim
+    }
+
+    pub fn kv_dim(&self) -> usize {
+        self.kv_heads * self.head_dim
     }
 }
 
@@ -154,6 +164,10 @@ pub fn parse_config(raw: Value) -> Result<ModelConfig> {
     } else {
         num_attention_heads
     };
+    let head_dim = match raw.get("head_dim") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(req_usize(&raw, "head_dim")?),
+    };
     let intermediate_size = req_usize(&raw, "intermediate_size")?;
     let vocab_size = req_usize(&raw, "vocab_size")?;
     let num_hidden_layers = req_usize(&raw, "num_hidden_layers")?;
@@ -198,6 +212,7 @@ pub fn parse_config(raw: Value) -> Result<ModelConfig> {
         hidden_size,
         num_attention_heads,
         num_key_value_heads,
+        head_dim,
         intermediate_size,
         vocab_size,
         num_hidden_layers,
@@ -215,31 +230,48 @@ pub fn read_config(folder: &Path) -> Result<ModelConfig> {
 }
 
 pub fn shape(config: &ModelConfig, batch: usize, length: usize, rank: usize) -> Result<Dims> {
-    let dims = Dims {
+    let mut dims = Dims {
         batch,
         length,
         hidden: config.hidden_size,
         heads: config.num_attention_heads,
         kv_heads: config.num_key_value_heads,
+        head_dim: 0,
         intermediate: config.intermediate_size,
         vocab: config.vocab_size,
         rank,
         layers: config.num_hidden_layers,
     };
-    for (idx, val) in dims.as_array().iter().copied().enumerate() {
+    for (idx, value) in dims.as_array().iter().copied().enumerate() {
         let min_val = if idx == 7 { 0 } else { 1 };
-        if val < min_val || val > (1 << 20) {
+        if value < min_val || value > (1 << 20) {
             bail!("Invalid dimensions");
         }
     }
-    let head_dim = dims.hidden / dims.heads;
-    let cfg_head_dim = config
-        .raw
-        .get("head_dim")
-        .and_then(Value::as_u64)
-        .map(|v| v as usize)
-        .unwrap_or(head_dim);
-    let max_inner = dims.hidden.max(dims.intermediate).max(dims.rank);
+    let head_dim = match config.head_dim {
+        Some(value) => {
+            if value < 1 || value > (1 << 20) {
+                bail!("Invalid dimensions");
+            }
+            value
+        }
+        None => {
+            if dims.hidden % dims.heads != 0 {
+                bail!("Invalid head grouping, length or tensor size");
+            }
+            dims.hidden / dims.heads
+        }
+    };
+    dims.head_dim = head_dim;
+    let q_dim = dims
+        .heads
+        .checked_mul(head_dim)
+        .context("Query dimension overflow")?;
+    let proj_elems = dims
+        .hidden
+        .checked_mul(q_dim)
+        .context("Projection element overflow")?;
+    let max_inner = dims.hidden.max(dims.intermediate).max(dims.rank).max(q_dim);
     let rows = dims
         .batch
         .checked_mul(dims.length)
@@ -247,14 +279,14 @@ pub fn shape(config: &ModelConfig, batch: usize, length: usize, rank: usize) -> 
     let tensor_elems = rows
         .checked_mul(max_inner)
         .context("Tensor element overflow")?;
-    if dims.hidden % dims.heads != 0
-        || dims.heads % dims.kv_heads != 0
+    if dims.heads % dims.kv_heads != 0
         || head_dim % 2 != 0
-        || cfg_head_dim != head_dim
+        || q_dim > (1 << 20)
         || dims.length > config.max_position_embeddings
         || rows > 65536
         || dims.layers > 256
         || tensor_elems >= (1usize << 31)
+        || proj_elems >= (1usize << 31)
     {
         bail!("Invalid head grouping, length or tensor size");
     }
@@ -419,8 +451,9 @@ pub fn specs(
     targets: &[String],
 ) -> Vec<ParamSpec> {
     let h = dims.hidden;
-    let head_dim = h / dims.heads;
-    let kv_width = dims.kv_heads * head_dim;
+    let head_dim = dims.head_dim;
+    let q_width = dims.q_dim();
+    let kv_width = dims.kv_dim();
     let ff = dims.intermediate;
     let vocab = dims.vocab;
     let rank = dims.rank;
@@ -441,11 +474,16 @@ pub fn specs(
             name: format!("{prefix}input_layernorm.weight"),
             shape: vec![h],
         });
-        for (short, out_dim) in [("q", h), ("k", kv_width), ("v", kv_width), ("o", h)] {
+        for (short, out_dim, in_dim) in [
+            ("q", q_width, h),
+            ("k", kv_width, h),
+            ("v", kv_width, h),
+            ("o", h, q_width),
+        ] {
             let proj = format!("{prefix}self_attn.{short}_proj.");
             out.push(ParamSpec {
                 name: format!("{proj}weight"),
-                shape: vec![out_dim, h],
+                shape: vec![out_dim, in_dim],
             });
             if qkv_bias && short != "o" {
                 out.push(ParamSpec {
@@ -457,7 +495,7 @@ pub fn specs(
             if rank > 0 && chosen.contains(full.as_str()) {
                 out.push(ParamSpec {
                     name: format!("{proj}lora_A.weight"),
-                    shape: vec![rank, h],
+                    shape: vec![rank, in_dim],
                 });
                 out.push(ParamSpec {
                     name: format!("{proj}lora_B.weight"),
@@ -610,5 +648,108 @@ mod tests {
         .unwrap();
         assert_eq!(array.eos_token_id, Some(128001));
         assert_eq!(array.eos_token_ids, vec![128001, 128009]);
+    }
+
+    #[test]
+    fn decoupled_head_dim_specs_and_validation() {
+        let qwen3_06b = parse_config(serde_json::json!({
+            "model_type": "qwen3",
+            "tie_word_embeddings": true,
+            "hidden_act": "silu",
+            "hidden_size": 1024,
+            "head_dim": 128,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 8,
+            "intermediate_size": 3072,
+            "num_hidden_layers": 28,
+            "vocab_size": 151936,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 40960
+        }))
+        .unwrap();
+        let dims_06b = shape(&qwen3_06b, 1, 2048, 4).unwrap();
+        assert_eq!(dims_06b.head_dim, 128);
+        assert_eq!(dims_06b.q_dim(), 2048);
+        assert_eq!(dims_06b.kv_dim(), 1024);
+        let all_targets = resolve_lora_targets(Some("all"), 4).unwrap();
+        let list_06b = specs(&dims_06b, true, false, true, &all_targets);
+        let lookup = |target_name: &str| {
+            list_06b
+                .iter()
+                .find(|entry| entry.name == target_name)
+                .unwrap()
+                .shape
+                .clone()
+        };
+        assert_eq!(lookup("model.layers.0.self_attn.q_proj.weight"), vec![2048, 1024]);
+        assert_eq!(lookup("model.layers.0.self_attn.q_proj.lora_A.weight"), vec![4, 1024]);
+        assert_eq!(lookup("model.layers.0.self_attn.q_proj.lora_B.weight"), vec![2048, 4]);
+        assert_eq!(lookup("model.layers.0.self_attn.q_norm.weight"), vec![128]);
+        assert_eq!(lookup("model.layers.0.self_attn.k_proj.weight"), vec![1024, 1024]);
+        assert_eq!(lookup("model.layers.0.self_attn.k_norm.weight"), vec![128]);
+        assert_eq!(lookup("model.layers.0.self_attn.o_proj.weight"), vec![1024, 2048]);
+        assert_eq!(lookup("model.layers.0.self_attn.o_proj.lora_A.weight"), vec![4, 2048]);
+        assert_eq!(lookup("model.layers.0.self_attn.o_proj.lora_B.weight"), vec![1024, 4]);
+
+        let qwen3_4b = parse_config(serde_json::json!({
+            "model_type": "qwen3",
+            "tie_word_embeddings": true,
+            "hidden_act": "silu",
+            "hidden_size": 2560,
+            "head_dim": 128,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "intermediate_size": 9728,
+            "num_hidden_layers": 36,
+            "vocab_size": 151936,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 40960
+        }))
+        .unwrap();
+        let dims_4b = shape(&qwen3_4b, 1, 2048, 4).unwrap();
+        assert_eq!(dims_4b.q_dim(), 4096);
+        assert_eq!(dims_4b.kv_dim(), 1024);
+
+        let indivisible = parse_config(serde_json::json!({
+            "model_type": "qwen3",
+            "tie_word_embeddings": true,
+            "hidden_act": "silu",
+            "hidden_size": 18,
+            "head_dim": 6,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "intermediate_size": 28,
+            "num_hidden_layers": 2,
+            "vocab_size": 37,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 64
+        }))
+        .unwrap();
+        assert_eq!(shape(&indivisible, 1, 8, 0).unwrap().q_dim(), 24);
+
+        let mut missing_head_dim = indivisible.clone();
+        missing_head_dim.head_dim = None;
+        assert!(shape(&missing_head_dim, 1, 8, 0).is_err());
+
+        for bad_head_dim in [0usize, 63] {
+            let mut bad_config = qwen3_06b.clone();
+            bad_config.head_dim = Some(bad_head_dim);
+            assert!(shape(&bad_config, 1, 8, 0).is_err());
+        }
+        assert!(parse_config(serde_json::json!({
+            "model_type": "qwen3",
+            "tie_word_embeddings": true,
+            "hidden_act": "silu",
+            "hidden_size": 128,
+            "head_dim": 64.5,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "intermediate_size": 192,
+            "num_hidden_layers": 2,
+            "vocab_size": 37,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 64
+        }))
+        .is_err());
     }
 }
