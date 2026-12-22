@@ -1646,7 +1646,6 @@ impl Decoder {
         validate_all_finite(&output, "logits")?;
         Ok(output)
     }
-
     pub fn prefill(&self, tokens: &[i32]) -> Result<Vec<f32>> {
         let prefill_fn = self
             .library
@@ -1674,7 +1673,6 @@ impl Decoder {
         validate_all_finite(&output, "logits")?;
         Ok(output)
     }
-
     pub fn prefill_append(&self, tokens: &[i32]) -> Result<Vec<f32>> {
         let append_fn = self
             .library
@@ -1702,7 +1700,6 @@ impl Decoder {
         validate_all_finite(&output, "logits")?;
         Ok(output)
     }
-
     pub fn decode_step_append_tap(&self, token_id: i32) -> Result<Vec<f32>> {
         let decode_fn = self
             .library
@@ -1722,7 +1719,6 @@ impl Decoder {
         validate_all_finite(&output, "logits")?;
         Ok(output)
     }
-
     pub fn set_lora_enabled(&self, enabled: bool) -> Result<()> {
         if let Some(toggle_fn) = self.library.lm_set_lora_enabled {
             unsafe {
@@ -1763,7 +1759,6 @@ impl Decoder {
         validate_all_finite(&output, "logits")?;
         Ok(output)
     }
-
     pub fn verify_step(&self, token_ids: &[i32]) -> Result<Vec<f32>> {
         let verify_fn = self
             .library
@@ -1793,6 +1788,40 @@ impl Decoder {
         }
         validate_all_finite(&output, "logits")?;
         Ok(output)
+    }
+
+    pub fn has_verify_step_greedy(&self) -> bool {
+        self.library.lm_verify_step_greedy.is_some()
+    }
+
+    pub fn verify_step_greedy(&self, token_ids: &[i32]) -> Result<Vec<i32>> {
+        let verify_fn = self
+            .library
+            .lm_verify_step_greedy
+            .context("Rebuild the native library for GPU greedy verify_step_greedy")?;
+        if self.dims.batch != 1 {
+            bail!("KV-cache generation requires batch=1");
+        }
+        if token_ids.is_empty() || token_ids.len() > 16 {
+            bail!("verify_step_greedy expects 1 to 16 token IDs");
+        }
+        let vocab_i32 = self.vocab as i32;
+        if token_ids
+            .iter()
+            .any(|token_id| *token_id < 0 || *token_id >= vocab_i32)
+        {
+            bail!("Token ID out of vocabulary range");
+        }
+        let mut out_ids = vec![0i32; token_ids.len()];
+        unsafe {
+            check_status(verify_fn(
+                self.handle,
+                token_ids.as_ptr(),
+                token_ids.len() as i32,
+                out_ids.as_mut_ptr(),
+            ))?;
+        }
+        Ok(out_ids)
     }
 
     pub fn kv_truncate(&self, new_len: usize) -> Result<()> {
@@ -3329,6 +3358,20 @@ mod tests {
                     .unwrap()
                     .0;
                 assert_eq!(verify_argmax, seq_argmax);
+            }
+            engine.kv_truncate(prompt.len()).unwrap();
+            let greedy_ids = engine.verify_step_greedy(&extra[..verify_count]).unwrap();
+            assert_eq!(engine.kv_len(), prompt.len() + verify_count);
+            for row in 0..verify_count {
+                let start = row * config.vocab_size;
+                let end = start + config.vocab_size;
+                let verify_argmax = verified[start..end]
+                    .iter()
+                    .enumerate()
+                    .max_by(|left, right| left.1.total_cmp(right.1))
+                    .unwrap()
+                    .0;
+                assert_eq!(greedy_ids[row] as usize, verify_argmax);
             }
         }
 

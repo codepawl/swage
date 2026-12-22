@@ -1010,7 +1010,8 @@ struct DFlashEngine {
                     reinterpret_cast<const uint4*>(mat.codes.p), mat.absmax.p, in, out, mat.rows, mat.cols);
             } else if (mat.marlin && m >= 2 && m <= Decoder::kMaxVerifyTokens) {
                 nf4::launch_gemm_marlin(
-                    reinterpret_cast<const unsigned*>(mat.codes.p), mat.absmax.p, in, out, m, mat.rows, mat.cols, s);
+                    reinterpret_cast<const unsigned*>(mat.codes.p), mat.absmax.p, in, out, m, mat.rows, mat.cols, s,
+                    target.kv_split_buf.p, target.kv_split_buf.capacity);
             } else if (!mat.marlin && m == 1 && (mat.cols % 64) == 0) {
                 const unsigned* packed = reinterpret_cast<const unsigned*>(mat.codes.p);
                 if (mat.rows > 1024)

@@ -283,6 +283,8 @@ pub type FnLmDecodeStepAppendTap =
     unsafe extern "C" fn(*mut c_void, i32, *mut f32) -> *const c_char;
 pub type FnLmVerifyStep =
     unsafe extern "C" fn(*mut c_void, *const i32, i32, *mut f32) -> *const c_char;
+pub type FnLmVerifyStepGreedy =
+    unsafe extern "C" fn(*mut c_void, *const i32, i32, *mut i32) -> *const c_char;
 pub type FnLmKvTruncate = unsafe extern "C" fn(*mut c_void, i32) -> *const c_char;
 pub type FnLmKvLen = unsafe extern "C" fn(*mut c_void) -> i32;
 pub type FnLmSetTapLayers =
@@ -760,6 +762,7 @@ pub struct NativeLib {
     pub lm_decode_step: Option<FnLmDecodeStep>,
     pub lm_decode_step_append_tap: Option<FnLmDecodeStepAppendTap>,
     pub lm_verify_step: Option<FnLmVerifyStep>,
+    pub lm_verify_step_greedy: Option<FnLmVerifyStepGreedy>,
     pub lm_kv_truncate: Option<FnLmKvTruncate>,
     pub lm_kv_len: Option<FnLmKvLen>,
     pub lm_set_tap_layers: Option<FnLmSetTapLayers>,
@@ -857,6 +860,11 @@ impl NativeLib {
                     FnLmDecodeStepAppendTap
                 ),
                 lm_verify_step: load_opt!(library, "lm_verify_step", FnLmVerifyStep),
+                lm_verify_step_greedy: load_opt!(
+                    library,
+                    "lm_verify_step_greedy",
+                    FnLmVerifyStepGreedy
+                ),
                 lm_kv_truncate: load_opt!(library, "lm_kv_truncate", FnLmKvTruncate),
                 lm_kv_len: load_opt!(library, "lm_kv_len", FnLmKvLen),
                 lm_set_tap_layers: load_opt!(library, "lm_set_tap_layers", FnLmSetTapLayers),

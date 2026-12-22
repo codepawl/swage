@@ -36,7 +36,7 @@ jobs:
       - name: Build shared library and inspect ABI symbols
         run: |
           bash native/build.sh --arch sm_86
-          nm -D build/native/libswage_native.so | grep -E ' (sw_create|lm_create_v9|lm_create_v10|lm_create_v11|lm_create_v12|lm_create_v13|lm_batch_packed|lm_group_packed|lm_logits_at|lm_prefill|lm_prefill_append|lm_decode_step|lm_decode_step_append_tap|lm_verify_step|lm_kv_truncate|lm_set_tap_layers|lm_logprob|lm_dpo_group|lm_trainable_slice|lm_gpu_memory|dflash_create|dflash_load_tensor|dflash_load_tensor_merged|dflash_ingest_ctx|dflash_step|dflash_init_lora|dflash_lora_count|dflash_lora_slice|dflash_lora_grad_slice|dflash_zero_grad|dflash_train_step|dflash_optimizer_step|dflash_close)$'
+          nm -D build/native/libswage_native.so | grep -E ' (sw_create|lm_create_v9|lm_create_v10|lm_create_v11|lm_create_v12|lm_create_v13|lm_batch_packed|lm_group_packed|lm_logits_at|lm_prefill|lm_prefill_append|lm_decode_step|lm_decode_step_append_tap|lm_verify_step|lm_verify_step_greedy|lm_kv_truncate|lm_set_tap_layers|lm_logprob|lm_dpo_group|lm_trainable_slice|lm_gpu_memory|dflash_create|dflash_load_tensor|dflash_load_tensor_merged|dflash_ingest_ctx|dflash_step|dflash_init_lora|dflash_lora_count|dflash_lora_slice|dflash_lora_grad_slice|dflash_zero_grad|dflash_train_step|dflash_optimizer_step|dflash_close)$'
       - name: Build and smoke-test swage-cuda wheel without PyTorch
         run: |
           SWAGE_CUDA_ARCH=sm_86 uv build --wheel native/ --out-dir dist-cuda

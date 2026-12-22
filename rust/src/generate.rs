@@ -295,15 +295,31 @@ pub fn run_generation_turn(
             let mut verify_ids = Vec::with_capacity(drafted_count + 1);
             verify_ids.push(cur_token);
             verify_ids.extend_from_slice(&proposal.tokens);
-            let all_logits = decoder.verify_step(&verify_ids)?;
-            let (accepted_count, bonus_token) = verify_proposal(
-                &proposal,
-                &all_logits,
-                vocab_size,
-                token_ids,
-                sampling,
-                rng,
-            )?;
+            let (accepted_count, bonus_token) = if sampling.temperature <= 0.0
+                && (sampling.repeat_penalty - 1.0).abs() <= 1e-6
+                && decoder.has_verify_step_greedy()
+            {
+                let greedy_ids = decoder.verify_step_greedy(&verify_ids)?;
+                let mut accepted = 0usize;
+                for i in 0..drafted_count {
+                    if greedy_ids[i] == proposal.tokens[i] {
+                        accepted += 1;
+                    } else {
+                        break;
+                    }
+                }
+                (accepted, greedy_ids[accepted])
+            } else {
+                let all_logits = decoder.verify_step(&verify_ids)?;
+                verify_proposal(
+                    &proposal,
+                    &all_logits,
+                    vocab_size,
+                    token_ids,
+                    sampling,
+                    rng,
+                )?
+            };
             verify_steps += 1;
             total_drafted += drafted_count;
             total_accepted += accepted_count;

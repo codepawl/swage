@@ -454,7 +454,9 @@ impl Drafter for DFlashDrafter {
     }
 
     fn supports_adaptive_fallback(&self) -> bool {
-        true
+        // Round 2B Marlin m=8 verify+draft matches m=1 gemv_marlin latency (~21-22 ms),
+        // so bypassing into gemv_marlin fallback slows DFlash down and risks near-tie drift.
+        false
     }
 
     fn prefill(&mut self, prompt_ids: &[i32]) -> Result<()> {
