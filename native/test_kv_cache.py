@@ -346,6 +346,42 @@ class KvCacheGpuTests(unittest.TestCase):
                     with self.assertRaises(RuntimeError):
                         engine.kv_truncate(engine.kv_len + 1)
 
+    def test_marlin_repack_prefill_decode_verify_parity(self):
+        # All projections in QWEN3_HEAD128 satisfy rows % 8 == 0 and cols % 128 == 0.
+        generator = np.random.default_rng(91)
+        prompt = generator.integers(1, 64, size=14, dtype=np.int32)
+        extra = generator.integers(1, 64, size=12, dtype=np.int32)
+        with Decoder(
+            QWEN3_HEAD128, 1, 64, seed=41, rank=4, bf16=True, flash=True,
+            nf4=True, checkpoint_blocks=True, activation_storage="bf16",
+            quantize_lm_head=True,
+        ) as engine:
+            engine.set_lora_enabled(False)
+            ref_prefill = engine.prefill(prompt)
+            ref_steps = np.stack([engine.decode_step(int(tok)) for tok in extra], axis=0)
+
+            # Trigger in-place Marlin 8x128 repacking via verify_step.
+            engine.kv_truncate(len(prompt))
+            for verify_count in (2, 4, 6, 8, 12):
+                engine.kv_truncate(len(prompt))
+                verified = engine.verify_step(extra[:verify_count])
+                self.assertLess(float(np.max(np.abs(verified - ref_steps[:verify_count]))), 2e-2)
+                np.testing.assert_array_equal(
+                    np.argmax(verified, axis=-1),
+                    np.argmax(ref_steps[:verify_count], axis=-1),
+                )
+
+            # Verify expand_marlin (prefill) and gemv_marlin (decode_step) after repack.
+            marlin_prefill = engine.prefill(prompt)
+            self.assertLess(float(np.max(np.abs(marlin_prefill - ref_prefill))), 2e-2)
+            np.testing.assert_equal(int(np.argmax(marlin_prefill)), int(np.argmax(ref_prefill)))
+            marlin_steps = np.stack([engine.decode_step(int(tok)) for tok in extra], axis=0)
+            self.assertLess(float(np.max(np.abs(marlin_steps - ref_steps))), 2e-2)
+            np.testing.assert_array_equal(
+                np.argmax(marlin_steps, axis=-1),
+                np.argmax(ref_steps, axis=-1),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

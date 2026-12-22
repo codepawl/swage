@@ -459,6 +459,7 @@ struct Tensor {
     bool host_table = false;
     int projection = -1;
     unsigned char* host_codes = nullptr;
+    bool marlin = false;
 };
 struct Param { Tensor tensor; int count; bool loaded; bool paired = false; int received = 0; };
 
@@ -599,6 +600,7 @@ struct Decoder {
     bool verify_graph_lora[kMaxVerifyTokens + 1]{};
     bool decode_graph_enabled = true, decode_warmed = false, decode_graph_lora = true;
     bool quantize_lm_head = false;
+    bool marlin_ready = false;
     Buffer<unsigned char> head_codes;
     Buffer<BF> head_absmax;
     Buffer<int> kv_pos_dev;
@@ -1526,6 +1528,7 @@ struct Decoder {
     }
 
     void run(bool training, bool micro=false) {
+        require(!marlin_ready, "Cannot train after Marlin inference repacking");
         require(!training || !quantize_lm_head, "NF4 lm_head is only supported for inference");
         require(!quantize_lm_head, "Use prefill/decode_step/logits_at with NF4 lm_head");
         training_step=training;
@@ -1692,9 +1695,70 @@ struct Decoder {
         }
     }
 
+    void ensure_marlin_weights() {
+        if (marlin_ready || !four_bit) return;
+        const size_t staging_bytes = weight16.capacity * sizeof(BF);
+        if (staging_bytes == 0) return;
+        bool repacked_any = false;
+        for (size_t idx = 0; idx < params.size(); ++idx) {
+            if (tied_head && idx == 0) continue;
+            auto& param = params[idx];
+            auto& w = param.tensor;
+            if (!w.codes || w.host_table || w.host_codes || w.marlin) continue;
+            const bool in_layer_codes = codes.p && w.codes >= codes.p && w.codes < codes.p + codes.capacity;
+            const bool in_head_codes = head_codes.p && w.codes >= head_codes.p && w.codes < head_codes.p + head_codes.capacity;
+            if (!in_layer_codes && !in_head_codes) continue;
+            const int rows = w.width;
+            if (rows <= 0 || (param.count % rows) != 0) continue;
+            const int cols = param.count / rows;
+            if ((rows % 8) != 0 || (cols % 128) != 0) continue;
+            const size_t strip_bytes = size_t(4) * cols;
+            const size_t num_row_tiles = size_t(rows >> 3);
+            const size_t max_strips = std::min(num_row_tiles, staging_bytes / strip_bytes);
+            if (max_strips == 0) continue;
+            for (size_t rt_start = 0; rt_start < num_row_tiles; rt_start += max_strips) {
+                const size_t rt_count = std::min(max_strips, num_row_tiles - rt_start);
+                const size_t chunk_bytes = rt_count * strip_bytes;
+                nf4::repack_to_marlin<<<dim3(cols >> 7, int(rt_count)), 32, 0, stream>>>(
+                    w.codes, reinterpret_cast<uint4*>(weight16.p), int(rt_start), int(rt_count), cols);
+                check(cudaMemcpyAsync(w.codes + rt_start * strip_bytes, weight16.p,
+                                      chunk_bytes, cudaMemcpyDeviceToDevice, stream));
+            }
+            w.marlin = true;
+            if (in_head_codes && !tied_head && head_weight.codes == w.codes) {
+                head_weight.marlin = true;
+            }
+            repacked_any = true;
+        }
+        if (repacked_any) {
+            check(cudaGetLastError());
+            check(cudaStreamSynchronize(stream));
+            invalidate_decode_graph();
+            decode_warmed = false;
+        }
+        marlin_ready = true;
+    }
+
     void infer_linear(const float* in, int m, int in_dim, int out_dim, const Param& param, float* out) {
         auto w = param.tensor;
         if (w.codes) {
+            if (w.marlin) {
+                if (m == 1) {
+                    nf4::gemv_marlin<<<((out_dim >> 3) + 3) / 4, 128, 0, stream>>>(
+                        reinterpret_cast<const uint4*>(w.codes), w.absmax, in, out, out_dim, in_dim);
+                    return;
+                }
+                if (m >= 2 && m <= kMaxVerifyTokens) {
+                    nf4::launch_gemm_marlin(
+                        reinterpret_cast<const unsigned*>(w.codes), w.absmax, in, out, m, out_dim, in_dim, stream);
+                    return;
+                }
+                nf4::expand_marlin<<<dim3(in_dim >> 7, out_dim >> 3), 32, 0, stream>>>(
+                    reinterpret_cast<const uint4*>(w.codes), w.absmax,
+                    reinterpret_cast<__nv_bfloat162*>(weight16.p), out_dim, in_dim);
+                mixed_impl(true, false, out_dim, m, in_dim, weight16.p, cast(in, kv_in16.p, m * in_dim), out);
+                return;
+            }
             if (m == 1 && (in_dim % 64) == 0) {
                 const unsigned* packed_codes = reinterpret_cast<const unsigned*>(w.codes);
                 if (out_dim > 1024) {
@@ -1916,6 +1980,7 @@ struct Decoder {
             return;
         }
         ensure_kv_buffers(std::max(count, 1), count);
+        ensure_marlin_weights();
         if (verify_graphs[count] && verify_graph_lora[count] != lora_enabled) {
             cudaGraphExecDestroy(verify_graphs[count]);
             verify_graphs[count] = nullptr;
@@ -1989,6 +2054,7 @@ struct Decoder {
     }
 
     void process(const int* input, bool training, float* losses, float* last, bool micro=false) {
+        require(!marlin_ready, "Cannot train after Marlin inference repacking");
         require(updates<INT_MAX && input[2*rows]>0, "Invalid step or target count");
         for (auto& p : params) require(p.loaded, "Missing parameter");
         for (int i=0;i<rows;++i) {
@@ -2118,6 +2184,7 @@ struct Decoder {
     }
 
     void eval_logprob(const int* input, bool use_lora, double* out_logprob) {
+        require(!marlin_ready, "Cannot run eval_logprob after Marlin inference repacking");
         require(input && out_logprob, "Invalid logprob arguments");
         require(use_lora || rank > 0, "Reference logprob toggle requires LoRA");
         require(input[2 * rows] > 0, "Invalid target count");
