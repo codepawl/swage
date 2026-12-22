@@ -485,7 +485,22 @@ struct DFlashEngine {
 
     Buffer<BF> tmp_in16;
     Buffer<int> out_tokens_dev;
+    Buffer<int> kv_pos_dev;
+    int kv_pos_stage = 0;
     int* out_tokens_host = nullptr;
+    cudaGraphExec_t step_graphs[kMaxB + 1]{};
+    bool step_warmed[kMaxB + 1]{};
+    bool step_graph_lora[kMaxB + 1]{};
+
+    void invalidate_step_graphs() {
+        for (int i = 0; i <= kMaxB; ++i) {
+            if (step_graphs[i]) {
+                cudaGraphExecDestroy(step_graphs[i]);
+                step_graphs[i] = nullptr;
+            }
+            step_warmed[i] = false;
+        }
+    }
 
     struct TrainState {
         int cap_L = 0;
@@ -633,6 +648,7 @@ struct DFlashEngine {
     std::vector<std::array<bool, 4>> layer_norm_loaded;
 
     ~DFlashEngine() {
+        invalidate_step_graphs();
         if (out_tokens_host) {
             cudaFreeHost(out_tokens_host);
             out_tokens_host = nullptr;
@@ -736,6 +752,7 @@ struct DFlashEngine {
         tmp_in16.reserve(size_t(kCtxChunk) * max_in_cols);
 
         out_tokens_dev.reserve(kMaxB);
+        kv_pos_dev.reserve(1);
         check(cudaMallocHost(&out_tokens_host, size_t(kMaxB) * sizeof(int)));
         check(cudaStreamSynchronize(target.stream));
     }
@@ -1125,6 +1142,7 @@ struct DFlashEngine {
         lora_target_mask = target_mask;
         lora_count = int(total);
         lora_enabled = true;
+        invalidate_step_graphs();
 
         lora_params.reserve(total);
         lora_grads.reserve(total);
@@ -1581,6 +1599,119 @@ struct DFlashEngine {
         check(cudaStreamSynchronize(target.stream));
     }
 
+    void prepare_step_buffers(Decoder& target, int B) {
+        kv_pos_dev.reserve(1);
+        out_tokens_dev.reserve(kMaxB);
+        target.ensure_kv_buffers(std::max(B, 1), std::max(B, 1));
+        target.ensure_marlin_weights();
+        if (target.tokens.capacity < size_t(B)) {
+            target.tokens.reserve(size_t(Decoder::kMaxVerifyTokens));
+        }
+        if (lora_enabled && lora_rank > 0) {
+            lora_mid.reserve(size_t(B) * size_t(lora_rank));
+        }
+        size_t max_in_cols = size_t(std::max(h, std::max(ff, q_dim)));
+        tmp_in16.reserve(size_t(std::max(B, 1)) * max_in_cols);
+    }
+
+    void launch_step_noise_and_head(Decoder& target, int B, bool greedy_argmax) {
+        auto s = target.stream;
+        const size_t layer_stride = size_t(kv) * cache_time * d;
+        const int bh = B * h;
+        const size_t smem_bytes = size_t(16 + 8 * d) * sizeof(float);
+        const auto& embed_param = target.params.at(0);
+        if (embed_param.tensor.codes) {
+            gather_nf4<<<blocks(bh), threads, 0, s>>>(
+                target.tokens.p, embed_param.tensor.codes, embed_param.tensor.absmax, noise_x.p, bh, h);
+        } else if (embed_param.tensor.low) {
+            gather_bf16<<<blocks(bh), threads, 0, s>>>(
+                target.tokens.p, embed_param.tensor.low, noise_x.p, bh, h);
+        } else {
+            embed<false><<<blocks(bh), threads, 0, s>>>(
+                target.tokens.p, embed_param.tensor.x, noise_x.p, bh, h);
+        }
+        for (int l = 0; l < depth; ++l) {
+            const auto& layer = *layers[l];
+            rms<false><<<B, threads, 0, s>>>(noise_x.p, layer.in_norm.p, noise_norm.p, nullptr, nullptr, nullptr, h, eps);
+            infer_matrix(target, noise_norm.p, B, layer.q_proj, noise_q.p);
+            rms_head<false><<<blocks(B * heads * 32), threads, 0, s>>>(
+                noise_q.p, layer.q_norm.p, noise_q.p, nullptr, nullptr, nullptr, B * heads, d, eps);
+            infer_matrix(target, noise_norm.p, B, layer.k_proj, noise_k.p);
+            rms_head<false><<<blocks(B * kv * 32), threads, 0, s>>>(
+                noise_k.p, layer.k_norm.p, noise_k.p, nullptr, nullptr, nullptr, B * kv, d, eps);
+            infer_matrix(target, noise_norm.p, B, layer.v_proj, noise_v.p);
+
+            kv_rotate_q<<<blocks(B * heads * d), threads, 0, s>>>(
+                noise_q.p, noise_q_rot.p, rope.p, B, 0, heads, d, kv_pos_dev.p);
+            if (bf16) {
+                BF* k_layer = kv_k16.p + size_t(l) * layer_stride;
+                BF* v_layer = kv_v16.p + size_t(l) * layer_stride;
+                kv_write_kv<BF><<<blocks(B * kv * d), threads, 0, s>>>(
+                    noise_k.p, noise_v.p, k_layer, v_layer, rope.p, B, 0, cache_time, kv, d, kv_pos_dev.p);
+                kv_attention<BF, false><<<dim3(B, heads), threads, smem_bytes, s>>>(
+                    noise_q_rot.p, k_layer, v_layer, noise_q.p, B, 0, cache_time, heads, kv, d, kv_pos_dev.p);
+            } else {
+                float* k_layer = kv_k32.p + size_t(l) * layer_stride;
+                float* v_layer = kv_v32.p + size_t(l) * layer_stride;
+                kv_write_kv<float><<<blocks(B * kv * d), threads, 0, s>>>(
+                    noise_k.p, noise_v.p, k_layer, v_layer, rope.p, B, 0, cache_time, kv, d, kv_pos_dev.p);
+                kv_attention<float, false><<<dim3(B, heads), threads, smem_bytes, s>>>(
+                    noise_q_rot.p, k_layer, v_layer, noise_q.p, B, 0, cache_time, heads, kv, d, kv_pos_dev.p);
+            }
+            infer_matrix(target, noise_q.p, B, layer.o_proj, noise_norm.p);
+            add<<<blocks(bh), threads, 0, s>>>(noise_x.p, noise_norm.p, noise_x.p, bh);
+
+            rms<false><<<B, threads, 0, s>>>(noise_x.p, layer.post_norm.p, noise_norm.p, nullptr, nullptr, nullptr, h, eps);
+            infer_matrix(target, noise_norm.p, B, layer.gate_proj, noise_gate.p);
+            infer_matrix(target, noise_norm.p, B, layer.up_proj, noise_up.p);
+            const int mlp_n = B * ff;
+            swiglu<false><<<blocks(mlp_n), threads, 0, s>>>(
+                noise_gate.p, noise_up.p, noise_gate.p, nullptr, nullptr, nullptr, mlp_n);
+            infer_matrix(target, noise_gate.p, B, layer.down_proj, noise_norm.p);
+            add<<<blocks(bh), threads, 0, s>>>(noise_x.p, noise_norm.p, noise_x.p, bh);
+        }
+
+        const int draft_n = B - 1;
+        rms<false><<<draft_n, threads, 0, s>>>(
+            noise_x.p + h, final_norm.p, noise_norm.p, nullptr, nullptr, nullptr, h, eps);
+        const auto& head_param = target.params.at(target.tied_head ? 0 : target.params.size() - 1);
+        target.infer_linear(noise_norm.p, draft_n, target.h, target.vocab, head_param, target.kv_logits.p);
+        if (greedy_argmax) {
+            argmax_rows<<<draft_n, threads, 0, s>>>(target.kv_logits.p, out_tokens_dev.p, target.vocab);
+        }
+    }
+
+    void launch_step_greedy_graph(Decoder& target, int B) {
+        auto s = target.stream;
+        if (step_graphs[B] && step_graph_lora[B] != lora_enabled) {
+            cudaGraphExecDestroy(step_graphs[B]);
+            step_graphs[B] = nullptr;
+            step_warmed[B] = false;
+        }
+        if (step_graphs[B]) {
+            check(cudaGraphLaunch(step_graphs[B], s));
+        } else if (!step_warmed[B]) {
+            launch_step_noise_and_head(target, B, true);
+            step_warmed[B] = true;
+        } else {
+            cudaGraph_t recorded = nullptr;
+            check(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+            try {
+                launch_step_noise_and_head(target, B, true);
+            } catch (...) {
+                cudaStreamEndCapture(s, &recorded);
+                if (recorded) cudaGraphDestroy(recorded);
+                throw;
+            }
+            check(cudaStreamEndCapture(s, &recorded));
+            auto status = cudaGraphInstantiate(&step_graphs[B], recorded, 0);
+            cudaGraphDestroy(recorded);
+            check(status);
+            step_graph_lora[B] = lora_enabled;
+            check(cudaGraphLaunch(step_graphs[B], s));
+        }
+    }
+
     void step(Decoder& target, int ctx_len, const int* block_ids, int block_size,
               int* out_tokens, float* out_logits) {
         check_all_loaded();
@@ -1593,6 +1724,25 @@ struct DFlashEngine {
             require(block_ids[i] >= 0 && block_ids[i] < target.vocab, "Invalid DFlash block token id");
 
         auto s = target.stream;
+        const int B = block_size;
+        const int draft_n = B - 1;
+        if (out_tokens && !out_logits && !target.params.at(0).tensor.host_table && target.decode_graph_enabled) {
+            prepare_step_buffers(target, B);
+            ingest_ctx_locked(target, ctx_len);
+            kv_pos_stage = kv_len;
+            check(cudaMemcpyAsync(target.tokens.p, block_ids, size_t(B) * sizeof(int),
+                                  cudaMemcpyHostToDevice, s));
+            check(cudaMemcpyAsync(kv_pos_dev.p, &kv_pos_stage, sizeof(int),
+                                  cudaMemcpyHostToDevice, s));
+            launch_step_greedy_graph(target, B);
+            check(cudaMemcpyAsync(out_tokens_host, out_tokens_dev.p,
+                                  size_t(draft_n) * sizeof(int), cudaMemcpyDeviceToHost, s));
+            check(cudaGetLastError());
+            check(cudaStreamSynchronize(s));
+            std::memcpy(out_tokens, out_tokens_host, size_t(draft_n) * sizeof(int));
+            return;
+        }
+
         const size_t layer_stride = size_t(kv) * cache_time * d;
 
         // Phase 1: fill permanent K_ctx/V_ctx in bounded chunks for all layers.
@@ -1600,7 +1750,6 @@ struct DFlashEngine {
 
         // Phase 2: non-causal block-diffusion forward on the B noise tokens.
         const int start = kv_len;
-        const int B = block_size;
         const int bh = B * h;
         const size_t smem_bytes = size_t(16 + 8 * d) * sizeof(float);
         target.embed_tokens_into(block_ids, B, noise_x.p);
@@ -1647,7 +1796,6 @@ struct DFlashEngine {
 
         // Phase 3: final norm + shared target lm_head on rows 1..B-1.
         // Note: kv_len stays at `start`, discarding noise K/V at start..start+B-1.
-        const int draft_n = B - 1;
         target.ensure_kv_buffers(std::max(draft_n, 1), std::max(draft_n, 1));
         rms<false><<<draft_n, threads, 0, s>>>(
             noise_x.p + h, final_norm.p, noise_norm.p, nullptr, nullptr, nullptr, h, eps);
@@ -1670,5 +1818,70 @@ struct DFlashEngine {
             std::memcpy(out_logits, target.kv_logits_host,
                         size_t(draft_n) * size_t(target.vocab) * sizeof(float));
         }
+    }
+
+    void draft_and_verify_greedy(Decoder& target, int ctx_len, int cur_token, int mask_token_id,
+                                 int block_size, int* out_draft_tokens, int* out_verify_tokens) {
+        check_all_loaded();
+        require(out_draft_tokens && out_verify_tokens, "DFlash draft_and_verify_greedy requires outputs");
+        require(target.batch == 1, "KV-cache generation requires batch=1");
+        require(block_size >= 2 && block_size <= kMaxB, "Invalid DFlash block_size");
+        require(ctx_len >= 0 && ctx_len <= target.tap_last_rows, "Invalid DFlash ctx_len");
+        require(kv_len + ctx_len == target.kv_len, "DFlash KV length out of sync with target");
+        require(target.kv_len > 0 && target.kv_len + block_size <= std::min(cache_time, target.time),
+                "Call prefill first and stay within context length");
+        require(cur_token >= 0 && cur_token < target.vocab, "Invalid cur_token");
+        require(mask_token_id >= 0 && mask_token_id < target.vocab, "Invalid mask_token_id");
+
+        int block_ids[kMaxB];
+        block_ids[0] = cur_token;
+        for (int i = 1; i < block_size; ++i) block_ids[i] = mask_token_id;
+        const int draft_n = block_size - 1;
+
+        if (!target.params.at(0).tensor.host_table && target.decode_graph_enabled) {
+            auto s = target.stream;
+            prepare_step_buffers(target, block_size);
+            target.kv_verify_ids_dev.reserve(Decoder::kMaxVerifyTokens);
+            if (!target.kv_verify_ids_host) {
+                check(cudaMallocHost(&target.kv_verify_ids_host, size_t(Decoder::kMaxVerifyTokens) * sizeof(int)));
+            }
+            if (!target.tap_layers.empty()) {
+                target.ensure_tap_buffer(block_size);
+            }
+            ingest_ctx_locked(target, ctx_len);
+            kv_pos_stage = kv_len;
+            check(cudaMemcpyAsync(target.tokens.p, block_ids, size_t(block_size) * sizeof(int),
+                                  cudaMemcpyHostToDevice, s));
+            check(cudaMemcpyAsync(kv_pos_dev.p, &kv_pos_stage, sizeof(int),
+                                  cudaMemcpyHostToDevice, s));
+            launch_step_greedy_graph(target, block_size);
+            pack_verify_ids_kernel<<<1, 32, 0, s>>>(
+                target.tokens.p, cur_token, out_tokens_dev.p, draft_n);
+            if (!target.tap_layers.empty()) {
+                target.zero_tap_offset_stage = 0;
+                check(cudaMemcpyAsync(target.tap_row_offset_dev.p, &target.zero_tap_offset_stage,
+                                      sizeof(int), cudaMemcpyHostToDevice, s));
+                target.tap_last_rows = block_size;
+            }
+            check(cudaMemcpyAsync(target.kv_pos_dev.p, &target.kv_len, sizeof(int),
+                                  cudaMemcpyHostToDevice, s));
+            target.launch_verify_greedy_graph_or_eager(block_size);
+            target.kv_len += block_size;
+            check(cudaMemcpyAsync(out_tokens_host, out_tokens_dev.p,
+                                  size_t(draft_n) * sizeof(int), cudaMemcpyDeviceToHost, s));
+            check(cudaMemcpyAsync(target.kv_verify_ids_host, target.kv_verify_ids_dev.p,
+                                  size_t(block_size) * sizeof(int), cudaMemcpyDeviceToHost, s));
+            check(cudaGetLastError());
+            check(cudaStreamSynchronize(s));
+            std::memcpy(out_draft_tokens, out_tokens_host, size_t(draft_n) * sizeof(int));
+            std::memcpy(out_verify_tokens, target.kv_verify_ids_host, size_t(block_size) * sizeof(int));
+            return;
+        }
+
+        step(target, ctx_len, block_ids, block_size, out_draft_tokens, nullptr);
+        int verify_ids[kMaxB];
+        verify_ids[0] = cur_token;
+        for (int i = 0; i < draft_n; ++i) verify_ids[1 + i] = out_draft_tokens[i];
+        target.verify_step_greedy(verify_ids, block_size, out_verify_tokens);
     }
 };

@@ -330,6 +330,16 @@ pub type FnDflashStep = unsafe extern "C" fn(
     *mut i32,
     *mut f32,
 ) -> *const c_char;
+pub type FnDflashDraftAndVerifyGreedy = unsafe extern "C" fn(
+    *mut c_void,
+    *mut c_void,
+    i32,
+    i32,
+    i32,
+    i32,
+    *mut i32,
+    *mut i32,
+) -> *const c_char;
 pub type FnDflashInitLora =
     unsafe extern "C" fn(*mut c_void, *mut c_void, i32, f32, i32) -> *const c_char;
 pub type FnDflashLoraCount = unsafe extern "C" fn(*mut c_void) -> i32;
@@ -773,6 +783,7 @@ pub struct NativeLib {
     pub dflash_ingest_ctx: Option<FnDflashIngestCtx>,
     pub dflash_kv_len: Option<FnDflashKvLen>,
     pub dflash_step: Option<FnDflashStep>,
+    pub dflash_draft_and_verify_greedy: Option<FnDflashDraftAndVerifyGreedy>,
     pub dflash_init_lora: Option<FnDflashInitLora>,
     pub dflash_lora_count: Option<FnDflashLoraCount>,
     pub dflash_lora_slice: Option<FnDflashLoraSlice>,
@@ -879,6 +890,11 @@ impl NativeLib {
                 dflash_ingest_ctx: load_opt!(library, "dflash_ingest_ctx", FnDflashIngestCtx),
                 dflash_kv_len: load_opt!(library, "dflash_kv_len", FnDflashKvLen),
                 dflash_step: load_opt!(library, "dflash_step", FnDflashStep),
+                dflash_draft_and_verify_greedy: load_opt!(
+                    library,
+                    "dflash_draft_and_verify_greedy",
+                    FnDflashDraftAndVerifyGreedy
+                ),
                 dflash_init_lora: load_opt!(library, "dflash_init_lora", FnDflashInitLora),
                 dflash_lora_count: load_opt!(library, "dflash_lora_count", FnDflashLoraCount),
                 dflash_lora_slice: load_opt!(library, "dflash_lora_slice", FnDflashLoraSlice),

@@ -271,61 +271,117 @@ pub fn run_generation_turn(
                 continue;
             }
             let base_kv_len = decoder.kv_len();
-            let proposal = active_drafter.draft(decoder, token_ids, max_k, sampling, rng)?;
-            if proposal.tokens.is_empty() {
-                let next_logits = if active_drafter.uses_target_taps() {
-                    decoder.decode_step_append_tap(cur_token)?
-                } else {
-                    decoder.decode_step(cur_token)?
-                };
-                let next_token =
-                    sample_next_token_with_history(&next_logits, token_ids, sampling, rng)?;
-                active_drafter.on_fallback_token(cur_token)?;
-                stopped = emit_token(
-                    next_token,
-                    token_ids,
-                    &mut generated,
-                    &mut emitted_text,
-                    &mut stop_reason,
-                )?;
-                cur_token = next_token as i32;
-                continue;
-            }
-            let drafted_count = proposal.tokens.len();
-            let mut verify_ids = Vec::with_capacity(drafted_count + 1);
-            verify_ids.push(cur_token);
-            verify_ids.extend_from_slice(&proposal.tokens);
-            let (accepted_count, bonus_token) = if sampling.temperature <= 0.0
-                && (sampling.repeat_penalty - 1.0).abs() <= 1e-6
-                && decoder.has_verify_step_greedy()
-            {
-                let greedy_ids = decoder.verify_step_greedy(&verify_ids)?;
-                let mut accepted = 0usize;
-                for i in 0..drafted_count {
-                    if greedy_ids[i] == proposal.tokens[i] {
-                        accepted += 1;
-                    } else {
-                        break;
+            let greedy_no_penalty =
+                sampling.is_greedy() && (sampling.repeat_penalty - 1.0).abs() <= 1e-6;
+            let (drafted_tokens, accepted_count, bonus_token) = if greedy_no_penalty {
+                if let Some((drafted, greedy_ids)) =
+                    active_drafter.draft_and_verify_greedy(decoder, cur_token, max_k)?
+                {
+                    let mut accepted = 0usize;
+                    for i in 0..drafted.len() {
+                        if greedy_ids[i] == drafted[i] {
+                            accepted += 1;
+                        } else {
+                            break;
+                        }
                     }
+                    (drafted, accepted, greedy_ids[accepted])
+                } else {
+                    let proposal = active_drafter.draft(decoder, token_ids, max_k, sampling, rng)?;
+                    if proposal.tokens.is_empty() {
+                        let next_logits = if active_drafter.uses_target_taps() {
+                            decoder.decode_step_append_tap(cur_token)?
+                        } else {
+                            decoder.decode_step(cur_token)?
+                        };
+                        let next_token = sample_next_token_with_history(
+                            &next_logits,
+                            token_ids,
+                            sampling,
+                            rng,
+                        )?;
+                        active_drafter.on_fallback_token(cur_token)?;
+                        stopped = emit_token(
+                            next_token,
+                            token_ids,
+                            &mut generated,
+                            &mut emitted_text,
+                            &mut stop_reason,
+                        )?;
+                        cur_token = next_token as i32;
+                        continue;
+                    }
+                    let drafted_count = proposal.tokens.len();
+                    let mut verify_ids = Vec::with_capacity(drafted_count + 1);
+                    verify_ids.push(cur_token);
+                    verify_ids.extend_from_slice(&proposal.tokens);
+                    let (accepted, bonus) = if decoder.has_verify_step_greedy() {
+                        let greedy_ids = decoder.verify_step_greedy(&verify_ids)?;
+                        let mut count = 0usize;
+                        for i in 0..drafted_count {
+                            if greedy_ids[i] == proposal.tokens[i] {
+                                count += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        (count, greedy_ids[count])
+                    } else {
+                        let all_logits = decoder.verify_step(&verify_ids)?;
+                        verify_proposal(
+                            &proposal,
+                            &all_logits,
+                            vocab_size,
+                            token_ids,
+                            sampling,
+                            rng,
+                        )?
+                    };
+                    (proposal.tokens, accepted, bonus)
                 }
-                (accepted, greedy_ids[accepted])
             } else {
+                let proposal = active_drafter.draft(decoder, token_ids, max_k, sampling, rng)?;
+                if proposal.tokens.is_empty() {
+                    let next_logits = if active_drafter.uses_target_taps() {
+                        decoder.decode_step_append_tap(cur_token)?
+                    } else {
+                        decoder.decode_step(cur_token)?
+                    };
+                    let next_token =
+                        sample_next_token_with_history(&next_logits, token_ids, sampling, rng)?;
+                    active_drafter.on_fallback_token(cur_token)?;
+                    stopped = emit_token(
+                        next_token,
+                        token_ids,
+                        &mut generated,
+                        &mut emitted_text,
+                        &mut stop_reason,
+                    )?;
+                    cur_token = next_token as i32;
+                    continue;
+                }
+                let drafted_count = proposal.tokens.len();
+                let mut verify_ids = Vec::with_capacity(drafted_count + 1);
+                verify_ids.push(cur_token);
+                verify_ids.extend_from_slice(&proposal.tokens);
                 let all_logits = decoder.verify_step(&verify_ids)?;
-                verify_proposal(
+                let (accepted, bonus) = verify_proposal(
                     &proposal,
                     &all_logits,
                     vocab_size,
                     token_ids,
                     sampling,
                     rng,
-                )?
+                )?;
+                (proposal.tokens, accepted, bonus)
             };
+            let drafted_count = drafted_tokens.len();
             verify_steps += 1;
             total_drafted += drafted_count;
             total_accepted += accepted_count;
             fallback.record_verify(accepted_count);
 
-            for &accepted_id in &proposal.tokens[..accepted_count] {
+            for &accepted_id in &drafted_tokens[..accepted_count] {
                 stopped = emit_token(
                     accepted_id as usize,
                     token_ids,
@@ -348,7 +404,7 @@ pub fn run_generation_turn(
             }
             decoder.kv_truncate(base_kv_len + 1 + accepted_count)?;
             active_drafter.on_accept(
-                &proposal.tokens[..accepted_count],
+                &drafted_tokens[..accepted_count],
                 bonus_token,
                 accepted_count,
                 drafted_count,
@@ -1175,6 +1231,58 @@ mod tests {
         assert_eq!(dflash.completion, vanilla.completion);
         assert_eq!(dflash.speculative_mode.as_deref(), Some("dflash"));
         assert!(dflash.verify_steps > 0);
+        // Verify eager (no CUDA Graph) fused draft_and_verify_greedy path too
+        let eager_targets = vec!["q_proj".to_string()];
+        let loaded_target_cfg = crate::config::read_config(&root).unwrap();
+        let target_eager = Decoder::new(
+            &loaded_target_cfg,
+            1,
+            48,
+            DecoderOptions {
+                base: Some(&root),
+                rank: 1,
+                alpha: Some(1.0),
+                targets: Some(&eager_targets),
+                bf16: true,
+                flash: true,
+                nf4: true,
+                checkpoint_blocks: true,
+                activation_storage: "bf16",
+                backend: "native",
+                graph: false,
+                quantize_lm_head: true,
+                seed: 19,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        target_eager.set_lora_enabled(false).unwrap();
+        let draft_cfg = crate::config::read_config(&draft_dir).unwrap();
+        let dflash_meta = crate::config::parse_dflash_config(&draft_cfg, &loaded_target_cfg)
+            .unwrap()
+            .unwrap();
+        let mut eager_model =
+            crate::decoder::DFlashModel::load(&target_eager, &draft_dir, &draft_cfg, &dflash_meta, 48, true)
+                .unwrap();
+        let prompt_ids = vec![1i32, 2, 3, 4, 5];
+        let _ = target_eager.prefill(&prompt_ids).unwrap();
+        let (d_out, v_out) = eager_model
+            .draft_and_verify_greedy(&target_eager, prompt_ids.len(), 5, 4)
+            .unwrap()
+            .expect("fused dflash_draft_and_verify_greedy symbol must be present");
+        assert_eq!(d_out.len(), 3);
+        assert_eq!(v_out.len(), 4);
+        let _ = target_eager.prefill(&prompt_ids).unwrap();
+        eager_model.reset().unwrap();
+        let d_sep = eager_model
+            .step_greedy(&target_eager, prompt_ids.len(), &[5, 31, 31, 31])
+            .unwrap();
+        let mut verify_ids = vec![5i32];
+        verify_ids.extend_from_slice(&d_sep);
+        let v_sep = target_eager.verify_step_greedy(&verify_ids).unwrap();
+        assert_eq!(d_out, d_sep);
+        assert_eq!(v_out, v_sep);
 
         let dflash_sampled =
             generate_text(make_args("dflash", Some(draft_dir.display().to_string()), 0.8)).unwrap();

@@ -129,6 +129,14 @@ pub trait Drafter {
         false
     }
     fn prefill(&mut self, prompt_ids: &[i32]) -> Result<()>;
+    fn draft_and_verify_greedy(
+        &mut self,
+        _target: &Decoder,
+        _cur_token: i32,
+        _max_tokens: usize,
+    ) -> Result<Option<(Vec<i32>, Vec<i32>)>> {
+        Ok(None)
+    }
     fn draft(
         &mut self,
         target: &Decoder,
@@ -463,6 +471,29 @@ impl Drafter for DFlashDrafter {
         self.model.reset()?;
         self.pending_ctx_len = prompt_ids.len();
         Ok(())
+    }
+
+    fn draft_and_verify_greedy(
+        &mut self,
+        target: &Decoder,
+        cur_token: i32,
+        max_tokens: usize,
+    ) -> Result<Option<(Vec<i32>, Vec<i32>)>> {
+        let block_size = (max_tokens + 1).min(16);
+        if block_size < 2 {
+            return Ok(None);
+        }
+        let ctx_len = self.pending_ctx_len;
+        match self
+            .model
+            .draft_and_verify_greedy(target, ctx_len, cur_token, block_size)?
+        {
+            Some(result) => {
+                self.pending_ctx_len = 0;
+                Ok(Some(result))
+            }
+            None => Ok(None),
+        }
     }
 
     fn draft(

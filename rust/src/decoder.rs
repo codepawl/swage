@@ -2538,6 +2538,36 @@ impl DFlashModel {
         Ok(out_tokens)
     }
 
+    pub fn draft_and_verify_greedy(
+        &mut self,
+        target: &Decoder,
+        ctx_len: usize,
+        cur_token: i32,
+        block_size: usize,
+    ) -> Result<Option<(Vec<i32>, Vec<i32>)>> {
+        let Some(fused_fn) = self.library.dflash_draft_and_verify_greedy else {
+            return Ok(None);
+        };
+        if block_size < 2 || block_size > 16 {
+            bail!("DFlash block_size must be 2..=16");
+        }
+        let mut out_draft = vec![0i32; block_size - 1];
+        let mut out_verify = vec![0i32; block_size];
+        unsafe {
+            check_status(fused_fn(
+                self.handle,
+                target.handle,
+                ctx_len as i32,
+                cur_token,
+                self.mask_token_id,
+                block_size as i32,
+                out_draft.as_mut_ptr(),
+                out_verify.as_mut_ptr(),
+            ))?;
+        }
+        Ok(Some((out_draft, out_verify)))
+    }
+
     pub fn step_logits(
         &mut self,
         target: &Decoder,

@@ -400,6 +400,12 @@ __global__ void bf16_to_f32(const BF* src, float* dst, int n) {
     if (i < n) dst[i] = __bfloat162float(src[i]);
 }
 
+__global__ void pack_verify_ids_kernel(int* dst_tokens, int cur_token, const int* draft_tokens, int draft_n) {
+    const int i = threadIdx.x;
+    if (i == 0) dst_tokens[0] = cur_token;
+    if (i < draft_n) dst_tokens[1 + i] = draft_tokens[i];
+}
+
 __global__ void argmax_rows(const float* logits, int* out_ids, int vocab) {
     __shared__ float s_val[8];
     __shared__ int s_idx[8];
@@ -671,6 +677,7 @@ struct Decoder {
     Buffer<unsigned char> head_codes;
     Buffer<BF> head_absmax;
     Buffer<int> kv_pos_dev;
+    int zero_tap_offset_stage = 0;
     Buffer<int> kv_verify_ids_dev;
     Buffer<float> kv_split_buf;
     float* kv_logits_host = nullptr;
@@ -2378,31 +2385,12 @@ struct Decoder {
         std::memcpy(out_logits, kv_logits_host, total_floats * sizeof(float));
     }
 
-    void verify_step_greedy(const int* ids, int count, int* out_tokens) {
-        require(batch == 1, "KV-cache generation requires batch=1");
-        require(ids && out_tokens && count >= 1 && count <= kMaxVerifyTokens, "Invalid verify_step_greedy count");
-        require(kv_len > 0 && kv_len + count <= time, "Call prefill first and stay within context length");
-        for (int i = 0; i < count; ++i)
-            require(ids[i] >= 0 && ids[i] < vocab, "Invalid token id");
-        ensure_kv_buffers(std::max(count, 1), count);
-        ensure_marlin_weights();
-        kv_verify_ids_dev.reserve(kMaxVerifyTokens);
-        if (!kv_verify_ids_host) {
-            check(cudaMallocHost(&kv_verify_ids_host, size_t(kMaxVerifyTokens) * sizeof(int)));
-        }
-        if (!tap_layers.empty()) {
-            const int zero = 0;
-            ensure_tap_buffer(count);
-            check(cudaMemcpyAsync(tap_row_offset_dev.p, &zero, sizeof(int), cudaMemcpyHostToDevice, stream));
-            tap_last_rows = count;
-        }
+    void launch_verify_greedy_graph_or_eager(int count) {
         if (verify_greedy_graphs[count] && verify_greedy_graph_lora[count] != lora_enabled) {
             cudaGraphExecDestroy(verify_greedy_graphs[count]);
             verify_greedy_graphs[count] = nullptr;
             verify_greedy_warmed[count] = false;
         }
-        stage_kv_inputs(ids, count);
-        check(cudaMemcpyAsync(kv_pos_dev.p, &kv_len, sizeof(int), cudaMemcpyHostToDevice, stream));
         if (decode_graph_enabled) {
             if (verify_greedy_graphs[count]) {
                 check(cudaGraphLaunch(verify_greedy_graphs[count], stream));
@@ -2432,6 +2420,29 @@ struct Decoder {
             launch_kv_compute(count, 0, kv_pos_dev.p, 2, tap_row_offset_dev.p);
             argmax_rows<<<count, threads, 0, stream>>>(kv_logits.p, kv_verify_ids_dev.p, vocab);
         }
+    }
+
+    void verify_step_greedy(const int* ids, int count, int* out_tokens) {
+        require(batch == 1, "KV-cache generation requires batch=1");
+        require(ids && out_tokens && count >= 1 && count <= kMaxVerifyTokens, "Invalid verify_step_greedy count");
+        require(kv_len > 0 && kv_len + count <= time, "Call prefill first and stay within context length");
+        for (int i = 0; i < count; ++i)
+            require(ids[i] >= 0 && ids[i] < vocab, "Invalid token id");
+        ensure_kv_buffers(std::max(count, 1), count);
+        ensure_marlin_weights();
+        kv_verify_ids_dev.reserve(kMaxVerifyTokens);
+        if (!kv_verify_ids_host) {
+            check(cudaMallocHost(&kv_verify_ids_host, size_t(kMaxVerifyTokens) * sizeof(int)));
+        }
+        if (!tap_layers.empty()) {
+            zero_tap_offset_stage = 0;
+            ensure_tap_buffer(count);
+            check(cudaMemcpyAsync(tap_row_offset_dev.p, &zero_tap_offset_stage, sizeof(int), cudaMemcpyHostToDevice, stream));
+            tap_last_rows = count;
+        }
+        stage_kv_inputs(ids, count);
+        check(cudaMemcpyAsync(kv_pos_dev.p, &kv_len, sizeof(int), cudaMemcpyHostToDevice, stream));
+        launch_verify_greedy_graph_or_eager(count);
         check(cudaMemcpyAsync(kv_verify_ids_host, kv_verify_ids_dev.p, size_t(count) * sizeof(int),
                               cudaMemcpyDeviceToHost, stream));
         kv_len += count;
@@ -3231,6 +3242,15 @@ API const char* dflash_step(void* dflash_handle,void* target_handle,int ctx_len,
     return guarded([&] {
         static_cast<DFlashEngine*>(dflash_handle)->step(
             *static_cast<Decoder*>(target_handle),ctx_len,block_ids,block_size,out_tokens,out_logits);
+    });
+}
+API const char* dflash_draft_and_verify_greedy(
+    void* dflash_handle,void* target_handle,int ctx_len,int cur_token,int mask_token_id,
+    int block_size,int* out_draft_tokens,int* out_verify_tokens) {
+    return guarded([&] {
+        static_cast<DFlashEngine*>(dflash_handle)->draft_and_verify_greedy(
+            *static_cast<Decoder*>(target_handle),ctx_len,cur_token,mask_token_id,
+            block_size,out_draft_tokens,out_verify_tokens);
     });
 }
 API const char* dflash_init_lora(void* dflash_handle,void* target_handle,
