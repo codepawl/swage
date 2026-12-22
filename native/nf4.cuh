@@ -354,8 +354,9 @@ __global__ void gemv_marlin(const uint4* codes4, const B* scales, const float* x
 // 0 B shared memory, 0 __syncthreads(), 0 lo/hi shuffles, 100% 512 B coalesced uint4 loads.
 // Grid: ((rows >> 3) + 3) / 4, Block: 128 threads (4 warps; 1 strip of 8 rows per warp).
 template<bool M_GT_8>
-__global__ void gemm_mma_marlin(const uint4* codes4, const B* scales, const float* x,
-                                float* out, int m, int rows, int cols) {
+__global__ __launch_bounds__(128, 4) void gemm_mma_marlin(
+    const uint4* codes4, const B* scales, const float* x,
+    float* out, int m, int rows, int cols) {
     const int rt = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const int num_row_tiles = rows >> 3;
     if (rt >= num_row_tiles) return;
@@ -369,7 +370,7 @@ __global__ void gemm_mma_marlin(const uint4* codes4, const B* scales, const floa
     const int tok0 = group_id;
     const bool has_tok0 = tok0 < m;
     const int tok1 = group_id + 8;
-    const bool has_tok1 = M_GT_8 && (tok1 < m);
+    [[maybe_unused]] const bool has_tok1 = M_GT_8 && (tok1 < m);
 
     const unsigned level_bf16 = unsigned(__bfloat16_as_ushort(__float2bfloat16_rn(levels[lane & 15])));
     const int num_k_tiles = cols >> 7;
@@ -391,26 +392,48 @@ __global__ void gemm_mma_marlin(const uint4* codes4, const B* scales, const floa
         const float s0 = __bfloat162float(__ldg(scales + size_t(row0) * groups + group_idx));
         const float s1 = __bfloat162float(__ldg(scales + size_t(row1) * groups + group_idx));
         float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
-        #pragma unroll
-        for (int ks = 0; ks < 4; ++ks) {
-            const unsigned packed_word = (ks < 2) ? word0 : word1;
-            const unsigned shift = (ks & 1) ? 16u : 0u;
-            const unsigned byte0 = (packed_word >> shift) & 0xffu;
-            const unsigned byte1 = (packed_word >> (shift + 8u)) & 0xffu;
-            const int col0 = group_k_base + ks * 16 + 2 * t_ig;
-            const unsigned a0 = load_a(tok0, has_tok0, col0);
-            const unsigned a2 = load_a(tok0, has_tok0, col0 + 8);
-            const unsigned a1 = M_GT_8 ? load_a(tok1, has_tok1, col0) : 0u;
-            const unsigned a3 = M_GT_8 ? load_a(tok1, has_tok1, col0 + 8) : 0u;
-            const unsigned b0 = __shfl_sync(0xffffffff, level_bf16, (byte0 >> 4) & 15u)
-                              | (__shfl_sync(0xffffffff, level_bf16, byte0 & 15u) << 16);
-            const unsigned b1 = __shfl_sync(0xffffffff, level_bf16, (byte1 >> 4) & 15u)
-                              | (__shfl_sync(0xffffffff, level_bf16, byte1 & 15u) << 16);
-            asm volatile(
-                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-                : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        if constexpr (M_GT_8) {
+            #pragma unroll 1
+            for (int ks = 0; ks < 4; ++ks) {
+                const unsigned packed_word = (ks < 2) ? word0 : word1;
+                const unsigned shift = (ks & 1) ? 16u : 0u;
+                const unsigned byte0 = (packed_word >> shift) & 0xffu;
+                const unsigned byte1 = (packed_word >> (shift + 8u)) & 0xffu;
+                const int col0 = group_k_base + ks * 16 + 2 * t_ig;
+                const unsigned a0 = load_a(tok0, has_tok0, col0);
+                const unsigned a2 = load_a(tok0, has_tok0, col0 + 8);
+                const unsigned a1 = load_a(tok1, has_tok1, col0);
+                const unsigned a3 = load_a(tok1, has_tok1, col0 + 8);
+                const unsigned b0 = __shfl_sync(0xffffffff, level_bf16, (byte0 >> 4) & 15u)
+                                  | (__shfl_sync(0xffffffff, level_bf16, byte0 & 15u) << 16);
+                const unsigned b1 = __shfl_sync(0xffffffff, level_bf16, (byte1 >> 4) & 15u)
+                                  | (__shfl_sync(0xffffffff, level_bf16, byte1 & 15u) << 16);
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+            }
+        } else {
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                const unsigned packed_word = (ks < 2) ? word0 : word1;
+                const unsigned shift = (ks & 1) ? 16u : 0u;
+                const unsigned byte0 = (packed_word >> shift) & 0xffu;
+                const unsigned byte1 = (packed_word >> (shift + 8u)) & 0xffu;
+                const int col0 = group_k_base + ks * 16 + 2 * t_ig;
+                const unsigned a0 = load_a(tok0, has_tok0, col0);
+                const unsigned a2 = load_a(tok0, has_tok0, col0 + 8);
+                const unsigned b0 = __shfl_sync(0xffffffff, level_bf16, (byte0 >> 4) & 15u)
+                                  | (__shfl_sync(0xffffffff, level_bf16, byte0 & 15u) << 16);
+                const unsigned b1 = __shfl_sync(0xffffffff, level_bf16, (byte1 >> 4) & 15u)
+                                  | (__shfl_sync(0xffffffff, level_bf16, byte1 & 15u) << 16);
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                    : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                    : "r"(a0), "r"(0u), "r"(a2), "r"(0u), "r"(b0), "r"(b1));
+            }
         }
         acc[0] = fmaf(d0, s0, acc[0]);
         acc[1] = fmaf(d1, s1, acc[1]);
@@ -444,10 +467,15 @@ inline void launch_gemm_marlin(const unsigned* codes, const B* scales, const flo
                                float* out, int m, int rows, int cols, cudaStream_t stream) {
     const int grid = ((rows >> 3) + 3) / 4;
     const uint4* codes4 = reinterpret_cast<const uint4*>(codes);
-    for (int offset = 0; offset < m; offset += 8) {
-        const int chunk = (m - offset) < 8 ? (m - offset) : 8;
-        gemm_mma_marlin<false><<<grid, 128, 0, stream>>>(
-            codes4, scales, x + size_t(offset) * cols, out + size_t(offset) * rows, chunk, rows, cols);
+    for (int offset = 0; offset < m; offset += 16) {
+        const int chunk = (m - offset) < 16 ? (m - offset) : 16;
+        if (chunk > 8) {
+            gemm_mma_marlin<true><<<grid, 128, 0, stream>>>(
+                codes4, scales, x + size_t(offset) * cols, out + size_t(offset) * rows, chunk, rows, cols);
+        } else {
+            gemm_mma_marlin<false><<<grid, 128, 0, stream>>>(
+                codes4, scales, x + size_t(offset) * cols, out + size_t(offset) * rows, chunk, rows, cols);
+        }
     }
 }
 } // namespace nf4

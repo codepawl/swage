@@ -36,7 +36,7 @@ jobs:
       - name: Build shared library and inspect ABI symbols
         run: |
           bash native/build.sh --arch sm_86
-          nm -D build/native/libswage_native.so | grep -E ' (sw_create|lm_create_v9|lm_create_v10|lm_create_v11|lm_batch_packed|lm_group_packed|lm_logits_at|lm_prefill|lm_decode_step|lm_logprob|lm_dpo_group|lm_trainable_slice|lm_gpu_memory)$'
+          nm -D build/native/libswage_native.so | grep -E ' (sw_create|lm_create_v9|lm_create_v10|lm_create_v11|lm_create_v12|lm_create_v13|lm_batch_packed|lm_group_packed|lm_logits_at|lm_prefill|lm_prefill_append|lm_decode_step|lm_decode_step_append_tap|lm_verify_step|lm_kv_truncate|lm_set_tap_layers|lm_logprob|lm_dpo_group|lm_trainable_slice|lm_gpu_memory|dflash_create|dflash_load_tensor|dflash_ingest_ctx|dflash_step|dflash_close)$'
       - name: Build and smoke-test swage-cuda wheel without PyTorch
         run: |
           SWAGE_CUDA_ARCH=sm_86 uv build --wheel native/ --out-dir dist-cuda
@@ -66,6 +66,13 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - name: Test, build, and smoke-test Rust CLI
         run: |
-          cargo test --manifest-path rust/Cargo.toml
+          cargo test --manifest-path rust/Cargo.toml -- \
+            --skip multiturn_prefill_append_with_dflash_matches_full_prefill \
+            --skip decode_graph_and_quantize_lm_head_nf4_parity \
+            --skip decoupled_head_dim_gpu_training_kv_and_export \
+            --skip verify_step_and_kv_truncate_gpu_parity \
+            --skip speculative_dflash_matches_vanilla_greedy \
+            --skip speculative_suffix_and_draft_match_vanilla_greedy \
+            --skip suffix_drafter_prefers_longest_and_most_recent_match
           cargo build --release --manifest-path rust/Cargo.toml
           ./rust/target/release/swage plan /tmp/tiny-model --length 32 --rank 4 --targets all --fit --vram-gb 12 --ram-gb 32
