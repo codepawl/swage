@@ -2,7 +2,7 @@
 
 **Train and fine-tune language models on everyday hardware.**
 
-swage is an open-source training framework focused on low memory, predictable speed, and reproducible evaluation. Its primary CLI, `swage`, is a standalone Rust binary with a native CUDA backend (`swage_native.dll` or `libswage_native.so`). It fine-tunes Llama, Qwen2, and Qwen3-1.7B on NVIDIA GPUs with zero Python and zero PyTorch at runtime.
+swage is an open-source training framework focused on low memory, predictable speed, and reproducible evaluation. Its primary CLI, `swage`, is a standalone Rust binary with a native CUDA backend (`swage_native.dll` or `libswage_native.so`). It fine-tunes Llama, Qwen2, and Qwen3, and runs Qwen 3.5 Dense inference on NVIDIA GPUs with zero Python or PyTorch.
 
 [Benchmarks](SWAGE-BENCH.md) | [CLI guide](native/LLM.md) | [Platforms](#platforms) | [Tiếng Việt](README.vi.md)
 
@@ -78,6 +78,16 @@ Release bundles (`swage-windows-x64.zip` and `swage-linux-x64.tar.gz` with `SHA2
 
    Greedy held-out math pass rate starts at `13/20` (`65%`) and climbs to `15/20` (`75%`) at step 4. It reaches `18/20` (`90%`) at step 8 and `20/20` (`100%`) at steps 12 and 16. Rollouts average `134.81 tok/s` (`4.99 tokens/verify`) across `268.91s` total (`10` optimizer steps, `6` zero-variance steps skipped). Reloading `best/` with `swage generate --speculative dflash` solves a held-out prompt at `179.31 tok/s` (`5.69 tokens/verify`).
 
+7. Run native `Qwen 3.5` Dense hybrid inference (Gated DeltaNet plus partial-RoPE gated full attention) on one 12 GB GPU.
+
+   ```sh
+   swage generate Qwen/Qwen3.5-9B "Compute 17 * 23. Reply with only the integer." \
+     --fit --nf4 --quantize-lm-head --chat --no-think --max-new-tokens 16
+   swage chat Qwen/Qwen3.5-4B --no-think
+   ```
+
+   On RTX 3060 12 GB with zero Python and zero PyTorch, `Qwen3.5-0.8B` NF4 reaches `219.78 tok/s` decode (`84.78 tok/s` FP32). `Qwen3.5-4B` NF4 uses `3,763 / 12,288 MiB` VRAM and decodes Vietnamese at `74.76 tok/s`. `Qwen3.5-9B` NF4 (untied `lm_head` with `host_embeddings`) uses `5,456 / 12,288 MiB` VRAM and decodes Vietnamese at `44.79 tok/s` (`44.09 tok/s` coding). All three pass 2-turn `swage chat` state checks.
+
 See [native/LLM.md](native/LLM.md) for checkpoint resume, manual offload flags, sequence packing, HuggingFace caching, and JSONL formatting. See [native/BENCHMARKS.md](native/BENCHMARKS.md) to reproduce the engine comparisons.
 
 ### What `swage` includes
@@ -89,6 +99,7 @@ See [native/LLM.md](native/LLM.md) for checkpoint resume, manual offload flags, 
 - Optional `--pack` SFT sequence packing with block-diagonal FlashAttention, RoPE position resets, and `--target-tokens-per-step` dynamic accumulation.
 - Single-GPU `--dpo` alignment (`--beta`, `prompt`/`chosen`/`rejected` JSONL) reusing one frozen base model as the reference.
 - Native single-GPU on-policy `swage grpo` RL (`math`, `json`, `exact`, and `contains` verifiers, PPO clip, Schulman KL, and optional DFlash rollouts) reusing the same Marlin NF4 base.
+- Native `Qwen 3.5` Dense hybrid inference (`0.8B` to `9B`, Gated DeltaNet plus `head_dim=256` partial-RoPE gated attention) with CUDA Graph decode and automatic `host_embeddings` for untied `9B`.
 - Streaming DiLoCo (`swage coordinator` and `--diloco`) for asynchronous multi-machine training over LAN or Tailscale with BF16 fragment transfers and background I/O overlap.
 - Native KV-cache `generate` and multi-turn `chat` with fused `nf4::gemv` decode, live token streaming, `--chat`, `--system`, and `--no-think`.
 - Speculative decoding with `--speculative suffix`, `--draft-model`, or native `DFlash` NF4+Marlin draft models, adaptive fallback, and `--draft-adapter` LoRA loading.
