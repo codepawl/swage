@@ -335,73 +335,158 @@ fn safe_temp_wheel_name(filename: &str) -> Result<String> {
     Ok(format!("{basename}.tmp"))
 }
 
+fn verify_file_sha256(path: &Path, expected_sha256: &str, label: &str) -> Result<()> {
+    let mut file =
+        File::open(path).with_context(|| format!("Failed to open {} for SHA-256", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; STREAM_CHUNK_BYTES];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    let actual_sha256 = hex::encode(hasher.finalize());
+    if actual_sha256 != expected_sha256 {
+        let _ = fs::remove_file(path);
+        bail!(
+            "SHA-256 mismatch for {label}: expected {expected_sha256}, got {actual_sha256}"
+        );
+    }
+    Ok(())
+}
+
 fn download_wheel_with_sha256(
     agent: &ureq::Agent,
     wheel: &SelectedWheel,
     temp_path: &Path,
 ) -> Result<()> {
-    let response = agent
-        .get(&wheel.url)
-        .call()
-        .with_context(|| format!("Failed to download {}", wheel.url))?;
-    let expected_size = response
-        .header("Content-Length")
-        .and_then(|header| header.parse::<u64>().ok())
-        .or(wheel.size);
-    let mut reader = response.into_reader();
-    let mut output = File::create(temp_path)
-        .with_context(|| format!("Failed to create {}", temp_path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; STREAM_CHUNK_BYTES];
-    let mut downloaded: u64 = 0;
-    let mut next_report: u64 = PROGRESS_STEP_BYTES;
-    loop {
-        let count = reader
-            .read(&mut buffer)
-            .with_context(|| format!("Failed while reading {}", wheel.filename))?;
-        if count == 0 {
-            break;
-        }
-        output.write_all(&buffer[..count])?;
-        hasher.update(&buffer[..count]);
-        downloaded += count as u64;
-        if downloaded >= next_report {
-            let done_mb = downloaded as f64 / (1024.0 * 1024.0);
-            if let Some(total) = expected_size.filter(|value| *value > 0) {
-                let total_mb = total as f64 / (1024.0 * 1024.0);
-                let percent = (downloaded as f64 * 100.0) / (total as f64);
-                let _ = writeln!(
-                    io::stderr(),
-                    "[swage] Downloading {}: {:.1} / {:.1} MB ({:.0}%)",
-                    wheel.filename,
-                    done_mb,
-                    total_mb,
-                    percent
-                );
-            } else {
-                let _ = writeln!(
-                    io::stderr(),
-                    "[swage] Downloading {}: {:.1} MB",
-                    wheel.filename,
-                    done_mb
-                );
+    const MAX_ATTEMPTS: usize = 4;
+    let mut last_error: Option<anyhow::Error> = None;
+    for attempt in 1..=MAX_ATTEMPTS {
+        let existing_bytes = fs::metadata(temp_path).map(|meta| meta.len()).unwrap_or(0);
+        if let Some(expected_total) = wheel.size.filter(|value| *value > 0) {
+            if existing_bytes == expected_total {
+                verify_file_sha256(temp_path, &wheel.sha256, &wheel.filename)?;
+                return Ok(());
             }
-            next_report = downloaded.saturating_add(PROGRESS_STEP_BYTES);
+            if existing_bytes > expected_total {
+                let _ = fs::remove_file(temp_path);
+            }
         }
+        let resume_offset = fs::metadata(temp_path).map(|meta| meta.len()).unwrap_or(0);
+        let mut request = agent.get(&wheel.url);
+        if resume_offset > 0 {
+            request = request.set("Range", &format!("bytes={resume_offset}-"));
+        }
+        let response = match request.call() {
+            Ok(resp) => resp,
+            Err(error) => {
+                last_error = Some(anyhow::Error::new(error).context(format!(
+                    "Failed to download {} (attempt {attempt}/{MAX_ATTEMPTS})",
+                    wheel.url
+                )));
+                if attempt < MAX_ATTEMPTS {
+                    std::thread::sleep(Duration::from_secs(1u64 << (attempt - 1)));
+                }
+                continue;
+            }
+        };
+        let status = response.status();
+        let append_mode = resume_offset > 0 && status == 206;
+        let expected_total = if append_mode {
+            response
+                .header("Content-Range")
+                .and_then(|header| header.rsplit('/').next())
+                .and_then(|tail| tail.parse::<u64>().ok())
+                .or(wheel.size)
+        } else {
+            response
+                .header("Content-Length")
+                .and_then(|header| header.parse::<u64>().ok())
+                .or(wheel.size)
+        };
+        let mut downloaded = if append_mode { resume_offset } else { 0 };
+        let mut output = if append_mode {
+            fs::OpenOptions::new()
+                .append(true)
+                .open(temp_path)
+                .with_context(|| format!("Failed to append {}", temp_path.display()))?
+        } else {
+            File::create(temp_path)
+                .with_context(|| format!("Failed to create {}", temp_path.display()))?
+        };
+        let mut reader = response.into_reader();
+        let mut buffer = vec![0u8; STREAM_CHUNK_BYTES];
+        let mut next_report: u64 = downloaded.saturating_add(PROGRESS_STEP_BYTES);
+        let mut stream_error: Option<anyhow::Error> = None;
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    output.write_all(&buffer[..count])?;
+                    downloaded += count as u64;
+                    if downloaded >= next_report {
+                        let done_mb = downloaded as f64 / (1024.0 * 1024.0);
+                        if let Some(total) = expected_total.filter(|value| *value > 0) {
+                            let total_mb = total as f64 / (1024.0 * 1024.0);
+                            let percent = (downloaded as f64 * 100.0) / (total as f64);
+                            let _ = writeln!(
+                                io::stderr(),
+                                "[swage] Downloading {}: {:.1} / {:.1} MB ({:.0}%)",
+                                wheel.filename,
+                                done_mb,
+                                total_mb,
+                                percent
+                            );
+                        } else {
+                            let _ = writeln!(
+                                io::stderr(),
+                                "[swage] Downloading {}: {:.1} MB",
+                                wheel.filename,
+                                done_mb
+                            );
+                        }
+                        next_report = downloaded.saturating_add(PROGRESS_STEP_BYTES);
+                    }
+                }
+                Err(error) => {
+                    stream_error = Some(anyhow::Error::new(error).context(format!(
+                        "Failed while reading {} (attempt {attempt}/{MAX_ATTEMPTS})",
+                        wheel.filename
+                    )));
+                    break;
+                }
+            }
+        }
+        output.flush()?;
+        drop(output);
+        if let Some(error) = stream_error {
+            last_error = Some(error);
+            if attempt < MAX_ATTEMPTS {
+                std::thread::sleep(Duration::from_secs(1u64 << (attempt - 1)));
+            }
+            continue;
+        }
+        if let Some(total) = expected_total.filter(|value| *value > 0) {
+            if downloaded < total {
+                last_error = Some(anyhow::anyhow!(
+                    "Truncated download for {} ({downloaded}/{total} bytes, attempt {attempt}/{MAX_ATTEMPTS})",
+                    wheel.filename
+                ));
+                if attempt < MAX_ATTEMPTS {
+                    std::thread::sleep(Duration::from_secs(1u64 << (attempt - 1)));
+                }
+                continue;
+            }
+        }
+        verify_file_sha256(temp_path, &wheel.sha256, &wheel.filename)?;
+        return Ok(());
     }
-    output.flush()?;
-    drop(output);
-    let actual_sha256 = hex::encode(hasher.finalize());
-    if actual_sha256 != wheel.sha256 {
-        let _ = fs::remove_file(temp_path);
-        bail!(
-            "SHA-256 mismatch for {}: expected {}, got {}",
-            wheel.filename,
-            wheel.sha256,
-            actual_sha256
-        );
-    }
-    Ok(())
+    Err(last_error.unwrap_or_else(|| {
+        anyhow::anyhow!("Failed to download {} after {MAX_ATTEMPTS} attempts", wheel.filename)
+    }))
 }
 
 fn extract_wanted_libraries(
@@ -826,6 +911,111 @@ mod tests {
         assert!(!cache_dir.join(format!("{wheel_name}.tmp")).exists());
         assert!(!cache_dir.join("cublas64_13.dll").exists());
         assert!(!cache_dir.join("cublasLt64_13.dll").exists());
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn resumes_truncated_wheel_download_with_range_and_verifies_sha256() {
+        let wheel_bytes = build_wheel_bytes(&[
+            ("nvidia/cu13/bin/x86_64/cublas64_13.dll", b"resumed-cublas-13"),
+            ("nvidia/cu13/bin/x86_64/cublasLt64_13.dll", b"resumed-cublaslt-13"),
+        ]);
+        let wheel_sha = hex::encode(Sha256::digest(&wheel_bytes));
+        let wheel_name = "nvidia_cublas-13.11.0.59-py3-none-win_amd64.whl";
+        let wheel_path = "/packages/nvidia_cublas-13.11.0.59-py3-none-win_amd64.whl";
+        let split_at = wheel_bytes.len() / 2;
+        let server_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_addr = server_listener.local_addr().unwrap();
+        let endpoint = format!("http://{server_addr}");
+        let metadata_body = serde_json::json!({
+            "releases": {
+                "13.11.0.59": [{
+                    "filename": wheel_name,
+                    "packagetype": "bdist_wheel",
+                    "url": format!("{endpoint}{wheel_path}"),
+                    "yanked": false,
+                    "size": wheel_bytes.len(),
+                    "digests": { "sha256": wheel_sha }
+                }]
+            }
+        })
+        .to_string();
+        let range_seen = Arc::new(AtomicUsize::new(0));
+        let range_seen_clone = Arc::clone(&range_seen);
+        let wheel_bytes_clone = wheel_bytes.clone();
+        let server_handle = thread::spawn(move || {
+            for stream_result in server_listener.incoming().take(3) {
+                let Ok(mut stream) = stream_result else {
+                    break;
+                };
+                let mut request_buf = [0u8; 4096];
+                let read_len = stream.read(&mut request_buf).unwrap_or(0);
+                let request_text = String::from_utf8_lossy(&request_buf[..read_len]);
+                let first_line = request_text.lines().next().unwrap_or("");
+                if first_line.contains(wheel_path) {
+                    let range_header = request_text
+                        .lines()
+                        .find(|line| line.to_ascii_lowercase().starts_with("range: bytes="));
+                    if let Some(header_line) = range_header {
+                        range_seen_clone.fetch_add(1, Ordering::SeqCst);
+                        let start_text = header_line
+                            .split('=')
+                            .nth(1)
+                            .unwrap_or("0-")
+                            .trim_end_matches('-')
+                            .trim();
+                        let start: usize = start_text.parse().unwrap_or(0);
+                        let rest = &wheel_bytes_clone[start..];
+                        let end = wheel_bytes_clone.len() - 1;
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            wheel_bytes_clone.len(),
+                            rest.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(rest);
+                    } else {
+                        let first_part = &wheel_bytes_clone[..split_at];
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            wheel_bytes_clone.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(first_part);
+                    }
+                } else {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        metadata_body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(metadata_body.as_bytes());
+                }
+                let _ = stream.flush();
+            }
+        });
+
+        let cache_dir = make_temp_dir("resume");
+        let requirement = RuntimeRequirement {
+            major: 13,
+            libraries: vec![
+                "cublasLt64_13.dll".to_string(),
+                "cublas64_13.dll".to_string(),
+            ],
+        };
+        let resolved = ensure_cuda_runtime_in_dir(&requirement, &cache_dir, &endpoint, true).unwrap();
+        server_handle.join().unwrap();
+        assert_eq!(resolved, cache_dir);
+        assert_eq!(range_seen.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fs::read(cache_dir.join("cublas64_13.dll")).unwrap(),
+            b"resumed-cublas-13"
+        );
+        assert_eq!(
+            fs::read(cache_dir.join("cublasLt64_13.dll")).unwrap(),
+            b"resumed-cublaslt-13"
+        );
+        assert!(!cache_dir.join(format!("{wheel_name}.tmp")).exists());
         let _ = fs::remove_dir_all(&cache_dir);
     }
 }

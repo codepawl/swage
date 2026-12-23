@@ -1196,6 +1196,7 @@ struct Qwen35Engine {
     int kv_len = 0;
     bool decode_graph_enabled = true;
     bool decode_warmed = false;
+    bool decode_graph_lora = false;
     cudaGraphExec_t decode_graph = nullptr;
 
     cudaStream_t stream = nullptr;
@@ -1923,21 +1924,27 @@ struct Qwen35Engine {
                            float* out) {
         linear(in, m, mat, out);
         if (train.lora_enabled && lora.offset_a >= 0) {
-            const float one = 1.f;
-            const float zero = 0.f;
             const float* weight_a = train.lora_params.p + lora.offset_a;
             const float* weight_b = train.lora_params.p + lora.offset_b;
             train.lora_mid.reserve(size_t(m) * train.rank);
-            check_blas(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N,
-                                   train.rank, m, lora.in_dim, &one,
-                                   weight_a, lora.in_dim, in, lora.in_dim,
-                                   &zero, train.lora_mid.p, train.rank),
-                       "qwen35_lora_fwd_a", train.rank, m, lora.in_dim);
-            check_blas(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N,
-                                   lora.out_dim, m, train.rank, &train.scale,
-                                   weight_b, train.rank, train.lora_mid.p, train.rank,
-                                   &one, out, lora.out_dim),
-                       "qwen35_lora_fwd_b", lora.out_dim, m, train.rank);
+            if (m >= 1 && m <= 16 && train.rank >= 1 && train.rank <= 64) {
+                launch_lora_small_m(
+                    in, weight_a, weight_b, train.lora_mid.p, out,
+                    m, lora.in_dim, lora.out_dim, train.rank, train.scale, stream);
+            } else {
+                const float one = 1.f;
+                const float zero = 0.f;
+                check_blas(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                       train.rank, m, lora.in_dim, &one,
+                                       weight_a, lora.in_dim, in, lora.in_dim,
+                                       &zero, train.lora_mid.p, train.rank),
+                           "qwen35_lora_fwd_a", train.rank, m, lora.in_dim);
+                check_blas(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                       lora.out_dim, m, train.rank, &train.scale,
+                                       weight_b, train.rank, train.lora_mid.p, train.rank,
+                                       &one, out, lora.out_dim),
+                           "qwen35_lora_fwd_b", lora.out_dim, m, train.rank);
+            }
         }
     }
 
@@ -2222,17 +2229,16 @@ struct Qwen35Engine {
         check_all_loaded();
         require(out_logits && kv_len > 0 && kv_len < max_time, "Call prefill first and stay within max_time");
         require(token_id >= 0 && token_id < vocab, "Invalid token id");
-        if (has_mtp() || train.lora_enabled) {
-            if (has_mtp()) {
-                run_mtp_forward(&token_id, mtp.last_target_hidden.p, 1, mtp.kv_len, nullptr);
-                ++mtp.kv_len;
-            }
+        if (decode_graph && decode_graph_lora != train.lora_enabled) {
+            invalidate_decode_graph();
+        }
+        if (has_mtp()) {
+            run_mtp_forward(&token_id, mtp.last_target_hidden.p, 1, mtp.kv_len, nullptr);
+            ++mtp.kv_len;
             stage_inputs(&token_id, 1);
             launch_compute(1, kv_len, nullptr, true, false);
-            if (has_mtp()) {
-                check(cudaMemcpyAsync(mtp.last_target_hidden.p, norm_buf.p,
-                                      size_t(h) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
-            }
+            check(cudaMemcpyAsync(mtp.last_target_hidden.p, norm_buf.p,
+                                  size_t(h) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
         } else {
             stage_inputs(&token_id, 1);
             check(cudaMemcpyAsync(pos_dev.p, &kv_len, sizeof(int), cudaMemcpyHostToDevice, stream));
@@ -2256,6 +2262,7 @@ struct Qwen35Engine {
                     auto status = cudaGraphInstantiate(&decode_graph, recorded, 0);
                     cudaGraphDestroy(recorded);
                     check(status);
+                    decode_graph_lora = train.lora_enabled;
                     check(cudaGraphLaunch(decode_graph, stream));
                 }
             } else {
@@ -2526,6 +2533,7 @@ struct Qwen35Engine {
         train.lora_v.reserve(offset);
         train.lora_step_dev.reserve(1);
         train.lora_scale_buf.reserve(2);
+        train.lora_mid.reserve(size_t(Decoder::kMaxVerifyTokens) * size_t(rank));
 
         std::vector<float> host_init(offset, 0.f);
         uint64_t state = seed ? seed : 20261223ULL;

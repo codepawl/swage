@@ -128,4 +128,95 @@ struct Tuning {
         }
     }
 };
+
+__global__ void lora_a_small_m_kernel(
+    const float* __restrict__ in,
+    const float* __restrict__ weight_a,
+    float* __restrict__ mid,
+    int in_dim,
+    int rank) {
+    const int rank_idx = blockIdx.x;
+    const int token_idx = blockIdx.y;
+    const float* in_row = in + size_t(token_idx) * in_dim;
+    const float* a_row = weight_a + size_t(rank_idx) * in_dim;
+    float sum = 0.f;
+    const bool aligned_f4 = ((in_dim & 3) == 0)
+        && ((reinterpret_cast<uintptr_t>(in_row) & 15) == 0)
+        && ((reinterpret_cast<uintptr_t>(a_row) & 15) == 0);
+    if (aligned_f4) {
+        const int vec_count = in_dim >> 2;
+        const float4* in4 = reinterpret_cast<const float4*>(in_row);
+        const float4* a4 = reinterpret_cast<const float4*>(a_row);
+        for (int idx = threadIdx.x; idx < vec_count; idx += 128) {
+            const float4 x_val = __ldg(in4 + idx);
+            const float4 w_val = __ldg(a4 + idx);
+            sum += x_val.x * w_val.x + x_val.y * w_val.y + x_val.z * w_val.z + x_val.w * w_val.w;
+        }
+    } else {
+        for (int idx = threadIdx.x; idx < in_dim; idx += 128) {
+            sum += __ldg(in_row + idx) * __ldg(a_row + idx);
+        }
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sum += __shfl_down_sync(0xffffffff, sum, offset);
+    }
+    __shared__ float warp_sums[4];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) warp_sums[warp] = sum;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        mid[size_t(token_idx) * rank + rank_idx] =
+            warp_sums[0] + warp_sums[1] + warp_sums[2] + warp_sums[3];
+    }
+}
+
+__global__ void lora_b_add_small_m_kernel(
+    const float* __restrict__ mid,
+    const float* __restrict__ weight_b,
+    float* __restrict__ out,
+    int m,
+    int out_dim,
+    int rank,
+    float scale) {
+    __shared__ float shared_mid[1024];
+    const int mid_count = m * rank;
+    for (int idx = threadIdx.x; idx < mid_count; idx += 128) {
+        shared_mid[idx] = mid[idx];
+    }
+    __syncthreads();
+    const int row = blockIdx.x * 128 + threadIdx.x;
+    if (row >= out_dim) return;
+    const float* b_row = weight_b + size_t(row) * rank;
+    float acc[16];
+    #pragma unroll
+    for (int t = 0; t < 16; ++t) acc[t] = 0.f;
+    for (int r = 0; r < rank; ++r) {
+        const float w_val = __ldg(b_row + r);
+        for (int t = 0; t < m; ++t) {
+            acc[t] += w_val * shared_mid[t * rank + r];
+        }
+    }
+    for (int t = 0; t < m; ++t) {
+        out[size_t(t) * out_dim + row] += scale * acc[t];
+    }
+}
+
+inline void launch_lora_small_m(
+    const float* in,
+    const float* weight_a,
+    const float* weight_b,
+    float* mid,
+    float* out,
+    int m,
+    int in_dim,
+    int out_dim,
+    int rank,
+    float scale,
+    cudaStream_t stream) {
+    lora_a_small_m_kernel<<<dim3(rank, m), 128, 0, stream>>>(in, weight_a, mid, in_dim, rank);
+    lora_b_add_small_m_kernel<<<(out_dim + 127) / 128, 128, 0, stream>>>(
+        mid, weight_b, out, m, out_dim, rank, scale);
+}
 } // namespace

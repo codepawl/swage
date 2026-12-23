@@ -2071,8 +2071,14 @@ struct Decoder {
             const auto& lora_a = params.at(p_cursor++);
             const auto& lora_b = params.at(p_cursor++);
             if (lora_enabled) {
-                gemm(true, false, rank, m, in_dim, lora_a.tensor.x, const_cast<float*>(in), kv_lora.p);
-                gemm(true, false, out_dim, m, rank, lora_b.tensor.x, kv_lora.p, out, true, 1, lora_scale);
+                if (m >= 1 && m <= 16 && rank >= 1 && rank <= 64) {
+                    launch_lora_small_m(
+                        in, lora_a.tensor.x, lora_b.tensor.x, kv_lora.p, out,
+                        m, in_dim, out_dim, rank, lora_scale, stream);
+                } else {
+                    gemm(true, false, rank, m, in_dim, lora_a.tensor.x, const_cast<float*>(in), kv_lora.p);
+                    gemm(true, false, out_dim, m, rank, lora_b.tensor.x, kv_lora.p, out, true, 1, lora_scale);
+                }
             }
         }
     }

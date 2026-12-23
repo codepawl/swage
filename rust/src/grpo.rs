@@ -1625,7 +1625,7 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
     } else {
         0.0
     };
-    Ok(GrpoReport {
+    let report = GrpoReport {
         ok: true,
         base: args.base,
         output: args.output.display().to_string(),
@@ -1644,7 +1644,12 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
         total_seconds: started_total.elapsed().as_secs_f64(),
         torch_imported: false,
         python_runtime: false,
-    })
+    };
+    fs::write(
+        args.output.join("summary.json"),
+        serde_json::to_string_pretty(&report)?,
+    )?;
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -1948,6 +1953,11 @@ mod tests {
         assert!(out_dir.join("adapter_model.safetensors").is_file());
         assert!(out_dir.join("adapter_config.json").is_file());
         assert!(out_dir.join("best").join("adapter_model.safetensors").is_file());
+        let summary_path = out_dir.join("summary.json");
+        assert!(summary_path.is_file());
+        let summary_json: Value =
+            serde_json::from_str(&fs::read_to_string(&summary_path).unwrap()).unwrap();
+        assert_eq!(summary_json["ok"], true);
 
         let reloaded = generate_text(GenerateArgs {
             base: base_dir.display().to_string(),
