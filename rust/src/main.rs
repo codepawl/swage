@@ -13,6 +13,7 @@ mod grpo;
 mod hub;
 mod memory_plan;
 mod qwen35;
+mod serve;
 mod speculative;
 mod train;
 mod train_draft;
@@ -34,6 +35,7 @@ use crate::generate::{generate_text, GenerateArgs};
 use crate::grpo::{run_grpo, GrpoArgs};
 use crate::hub::{download_model, fetch_config_value};
 use crate::memory_plan::{auto_fit, plan, PlanOptions};
+use crate::serve::{run_serve, ServeArgs};
 use crate::train::{run_training, TrainArgs};
 use crate::train_draft::{run_train_draft, TrainDraftArgs};
 
@@ -75,6 +77,8 @@ enum Commands {
     Generate(GenerateCmd),
     /// Interactive multi-turn chat REPL keeping KV-cache alive
     Chat(ChatCmd),
+    /// Run an OpenAI-compatible HTTP server with streaming SSE, tool calls, and prefix cache reuse
+    Serve(ServeCmd),
 }
 
 #[derive(Args)]
@@ -547,6 +551,61 @@ struct ChatCmd {
     backend: String,
 }
 
+#[derive(Args)]
+struct ServeCmd {
+    base: String,
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
+    #[arg(long, default_value_t = 8080)]
+    port: u16,
+    /// Require Bearer auth for /v1/* endpoints (falls back to SWAGE_API_KEY env var)
+    #[arg(long)]
+    api_key: Option<String>,
+    /// Override the model ID returned by /v1/models and chat completions
+    #[arg(long)]
+    model_name: Option<String>,
+    #[arg(long)]
+    adapter: Option<PathBuf>,
+    #[arg(long)]
+    revision: Option<String>,
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
+    #[arg(long, default_value_t = 4096)]
+    length: usize,
+    #[arg(long, default_value_t = 512)]
+    max_new_tokens: usize,
+    #[arg(long, default_value_t = 0.7)]
+    temperature: f64,
+    #[arg(long, default_value_t = 40)]
+    top_k: usize,
+    #[arg(long, default_value_t = 0.95)]
+    top_p: f64,
+    #[arg(long, default_value_t = 1.0)]
+    repeat_penalty: f64,
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    #[arg(long)]
+    no_nf4: bool,
+    #[arg(long)]
+    no_quantize_lm_head: bool,
+    #[arg(long, default_value = "none")]
+    speculative: String,
+    #[arg(long)]
+    draft_model: Option<String>,
+    #[arg(long)]
+    draft_adapter: Option<PathBuf>,
+    #[arg(long)]
+    draft_tokens: Option<usize>,
+    #[arg(long)]
+    system: Option<String>,
+    #[arg(long)]
+    no_think: bool,
+    #[arg(long, default_value = "auto")]
+    chat_template: String,
+    #[arg(long, default_value = "auto")]
+    backend: String,
+}
+
 fn run_doctor(lib_override: Option<&std::path::Path>) -> Result<serde_json::Value> {
     let library = NativeLib::load(lib_override)?;
     let identity = library.identity()?;
@@ -896,6 +955,36 @@ fn dispatch(cli: Cli) -> Result<()> {
         Commands::Chat(cmd) => {
             run_chat(ChatArgs {
                 base: cmd.base,
+                adapter: cmd.adapter,
+                revision: cmd.revision,
+                cache_dir: cmd.cache_dir,
+                length: cmd.length,
+                max_new_tokens: cmd.max_new_tokens,
+                temperature: cmd.temperature,
+                top_k: cmd.top_k,
+                top_p: cmd.top_p,
+                repeat_penalty: cmd.repeat_penalty,
+                seed: cmd.seed,
+                nf4: !cmd.no_nf4,
+                quantize_lm_head: !cmd.no_quantize_lm_head,
+                speculative: cmd.speculative,
+                draft_model: cmd.draft_model,
+                draft_adapter: cmd.draft_adapter,
+                draft_tokens: cmd.draft_tokens,
+                system: cmd.system,
+                no_think: cmd.no_think,
+                chat_template: cmd.chat_template,
+                backend: cmd.backend,
+                lib_override,
+            })?;
+        }
+        Commands::Serve(cmd) => {
+            run_serve(ServeArgs {
+                base: cmd.base,
+                host: cmd.host,
+                port: cmd.port,
+                api_key: cmd.api_key,
+                model_name: cmd.model_name,
                 adapter: cmd.adapter,
                 revision: cmd.revision,
                 cache_dir: cmd.cache_dir,

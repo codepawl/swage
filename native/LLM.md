@@ -160,6 +160,26 @@ Built-in verifiers cover `math`, `json`, `exact`, and `contains`. Pass `--format
 
 Pass `--adapter runs/qwen35-sft/best` to `swage generate` or `swage chat` for PEFT reload with or without `--speculative mtp`. On `0.8B`, prefer FP32 when exact greedy parity with vanilla is required. Flags `--pack`, `--dpo`, `--diloco`, and `--resume` are not enabled for `Qwen 3.5` yet.
 
+## OpenAI-compatible HTTP server (`swage serve`)
+
+Serve any loaded base model or PEFT adapter to agent clients over HTTP/1.1 with zero extra Rust crates or Python runtime (`rust/src/serve/http.rs`, `rust/src/serve/openai.rs`, `rust/src/serve/mod.rs`).
+
+```sh
+swage serve Qwen/Qwen3.5-4B --speculative mtp --no-think \
+  --host 127.0.0.1 --port 8080 --api-key local-key --model-name qwen3.5-4b
+```
+
+Endpoints:
+
+| Endpoint | Behavior |
+| --- | --- |
+| `OPTIONS *` | Returns `204` CORS preflight headers |
+| `GET /health` | Returns loaded model ID, template, tool format, speculative mode, and KV state |
+| `GET /v1/models` | Lists the advertised `--model-name` (or repo ID) |
+| `POST /v1/chat/completions` | Supports `stream: false` JSON, `stream: true` SSE with `stream_options.include_usage`, `stop`, `<think>` `reasoning_content`, and dual `<tool_call>` parsing (`qwen35_xml` and `hermes_json`) |
+
+Set `--api-key` or `SWAGE_API_KEY` to enforce Bearer authentication on `/v1/*`. Consecutive turns that share a token prefix reuse the live KV cache (and Gated DeltaNet state on `Qwen 3.5` when appending to the cached prefix) and report hits in `usage.prompt_tokens_details.cached_tokens`.
+
 ## Streaming DiLoCo over LAN or Tailscale
 
 Connect multiple machines without NVLink or InfiniBand using `swage coordinator` (or `swage-cuda coordinator`) and `--diloco`. The coordinator runs pure CPU HTTP/1.1 with Outer Nesterov Momentum, so it can live on a laptop, Mac, or VPS. Workers and coordinators in Rust and Python share the exact same wire protocol, so you can mix them freely.

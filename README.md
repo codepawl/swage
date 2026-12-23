@@ -86,6 +86,7 @@ Release bundles (`swage-windows-x64.zip` and `swage-linux-x64.tar.gz` with `SHA2
    swage generate Qwen/Qwen3.5-9B "Write a binary search function in Python." \
      --fit --nf4 --quantize-lm-head --speculative mtp --chat --no-think --max-new-tokens 128
    swage chat Qwen/Qwen3.5-4B --speculative mtp --no-think
+   swage serve Qwen/Qwen3.5-4B --speculative mtp --no-think --port 8080 --api-key local-key
    swage train Qwen/Qwen3.5-4B data/train.jsonl data/valid.jsonl runs/qwen35-sft \
      --rank 8 --targets all --fit --no-think --epochs 3 --length 256 --lr 0.0002
    swage grpo Qwen/Qwen3.5-4B data/math_train.jsonl runs/qwen35-grpo \
@@ -108,6 +109,7 @@ See [native/LLM.md](native/LLM.md) for checkpoint resume, manual offload flags, 
 ### What `swage` includes
 
 - Single Rust binary (`swage`, ~7.5 MB) linked to `swage_native.dll` or `libswage_native.so` with zero Python and zero PyTorch runtime.
+- OpenAI-compatible HTTP server (`swage serve`) with SSE streaming, Bearer auth, CORS, dual `<tool_call>` support (`Qwen 3.5` XML and Hermes JSON), and KV/DeltaNet prefix cache reuse (`prompt_tokens_details.cached_tokens`).
 - Native 4-bit QLoRA (NF4-64) with BF16 compute and exact BF16 scales.
 - Configurable LoRA targets (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`, or presets `qv`, `attn`, `mlp`, `all`) and `--alpha`.
 - Automatic `--fit` planning, async checkpoint offload, streamed embeddings, RAM-prefetched frozen NF4 layers, and automatic cuBLASLt `--tune` (`--no-tune` opt-out).

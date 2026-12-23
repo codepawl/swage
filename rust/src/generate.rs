@@ -143,6 +143,77 @@ pub fn sample_next_token_with_history(
     }
 }
 
+fn emit_decoded_delta<F>(
+    tokenizer: &Tokenizer,
+    generated: &[u32],
+    emitted_text: &mut String,
+    stop_strings: &[String],
+    stop_reason: &mut String,
+    on_delta: &mut F,
+) -> Result<bool>
+where
+    F: FnMut(&str) -> Result<bool>,
+{
+    let decoded = tokenizer
+        .decode(generated, true)
+        .map_err(|err| anyhow::anyhow!("Decode error: {err}"))?;
+    if !stop_strings.is_empty() {
+        let mut earliest_cut: Option<usize> = None;
+        for stop_text in stop_strings {
+            if stop_text.is_empty() {
+                continue;
+            }
+            if let Some(position) = decoded.find(stop_text.as_str()) {
+                earliest_cut = Some(match earliest_cut {
+                    Some(previous) => previous.min(position),
+                    None => position,
+                });
+            }
+        }
+        if let Some(cut_position) = earliest_cut {
+            if cut_position > emitted_text.len()
+                && decoded.is_char_boundary(emitted_text.len())
+                && decoded.is_char_boundary(cut_position)
+            {
+                let delta = &decoded[emitted_text.len()..cut_position];
+                if !delta.is_empty() {
+                    let _ = on_delta(delta)?;
+                }
+            }
+            *emitted_text = decoded[..cut_position].to_string();
+            *stop_reason = "stop".into();
+            return Ok(true);
+        }
+        let max_stop_bytes = stop_strings
+            .iter()
+            .map(|stop_text| stop_text.len())
+            .max()
+            .unwrap_or(0);
+        let holdback = max_stop_bytes.saturating_sub(1);
+        let mut safe_end = decoded.len().saturating_sub(holdback);
+        while safe_end > emitted_text.len() && !decoded.is_char_boundary(safe_end) {
+            safe_end -= 1;
+        }
+        if safe_end > emitted_text.len() && decoded.is_char_boundary(emitted_text.len()) {
+            let delta = &decoded[emitted_text.len()..safe_end];
+            if !delta.is_empty() && !on_delta(delta)? {
+                *stop_reason = "client_disconnect".into();
+                return Ok(true);
+            }
+            *emitted_text = decoded[..safe_end].to_string();
+        }
+        return Ok(false);
+    }
+    if let Some(delta) = decoded.strip_prefix(emitted_text.as_str()) {
+        if !delta.is_empty() && !on_delta(delta)? {
+            *stop_reason = "client_disconnect".into();
+            return Ok(true);
+        }
+        *emitted_text = decoded;
+    }
+    Ok(false)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_generation_turn(
     decoder: &Decoder,
@@ -159,6 +230,50 @@ pub fn run_generation_turn(
     stream: bool,
     rng: &mut ChaCha8Rng,
 ) -> Result<TurnOutcome> {
+    run_generation_turn_with_callback(
+        decoder,
+        drafter,
+        tokenizer,
+        initial_logits,
+        token_ids,
+        limit,
+        total_length,
+        draft_tokens,
+        sampling,
+        stop_tokens,
+        stop_on_eos,
+        stream,
+        &[],
+        |delta| {
+            print!("{delta}");
+            let _ = io::stdout().flush();
+            Ok(true)
+        },
+        rng,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_generation_turn_with_callback<F>(
+    decoder: &Decoder,
+    drafter: Option<&mut Box<dyn Drafter>>,
+    tokenizer: &Tokenizer,
+    initial_logits: Vec<f32>,
+    token_ids: &mut Vec<i32>,
+    limit: usize,
+    total_length: usize,
+    draft_tokens: usize,
+    sampling: SamplingParams,
+    stop_tokens: &[usize],
+    stop_on_eos: bool,
+    stream: bool,
+    stop_strings: &[String],
+    mut on_delta: F,
+    rng: &mut ChaCha8Rng,
+) -> Result<TurnOutcome>
+where
+    F: FnMut(&str) -> Result<bool>,
+{
     sampling.validate()?;
     let vocab_size = decoder.vocab;
     let mut generated: Vec<u32> = Vec::new();
@@ -169,11 +284,11 @@ pub fn run_generation_turn(
     let mut total_accepted = 0usize;
     let mut fallback_decode_tokens = 0usize;
 
-    let emit_token = |token_id: usize,
-                      token_ids: &mut Vec<i32>,
-                      generated: &mut Vec<u32>,
-                      emitted_text: &mut String,
-                      stop_reason: &mut String|
+    let mut emit_token = |token_id: usize,
+                          token_ids: &mut Vec<i32>,
+                          generated: &mut Vec<u32>,
+                          emitted_text: &mut String,
+                          stop_reason: &mut String|
      -> Result<bool> {
         if stop_on_eos && stop_tokens.contains(&token_id) {
             *stop_reason = "eos".into();
@@ -181,16 +296,16 @@ pub fn run_generation_turn(
         }
         token_ids.push(token_id as i32);
         generated.push(token_id as u32);
-        if stream {
-            let decoded = tokenizer
-                .decode(generated, true)
-                .map_err(|err| anyhow::anyhow!("Decode error: {err}"))?;
-            if let Some(delta) = decoded.strip_prefix(emitted_text.as_str()) {
-                if !delta.is_empty() {
-                    print!("{delta}");
-                    let _ = io::stdout().flush();
-                }
-                *emitted_text = decoded;
+        if stream || !stop_strings.is_empty() {
+            if emit_decoded_delta(
+                tokenizer,
+                generated,
+                emitted_text,
+                stop_strings,
+                stop_reason,
+                &mut on_delta,
+            )? {
+                return Ok(true);
             }
         }
         Ok(generated.len() >= limit)
@@ -437,9 +552,25 @@ pub fn run_generation_turn(
         }
     }
     let decode_seconds = decode_started.elapsed().as_secs_f64();
-    let completion = tokenizer
-        .decode(&generated, true)
-        .map_err(|err| anyhow::anyhow!("Decode error: {err}"))?;
+    let completion = if stop_reason == "stop" {
+        emitted_text
+    } else {
+        let full_text = tokenizer
+            .decode(&generated, true)
+            .map_err(|err| anyhow::anyhow!("Decode error: {err}"))?;
+        if stream
+            && !stop_strings.is_empty()
+            && stop_reason != "client_disconnect"
+            && full_text.len() > emitted_text.len()
+            && full_text.is_char_boundary(emitted_text.len())
+        {
+            let tail = &full_text[emitted_text.len()..];
+            if !tail.is_empty() {
+                let _ = on_delta(tail)?;
+            }
+        }
+        full_text
+    };
     Ok(TurnOutcome {
         generated,
         completion,
@@ -518,6 +649,50 @@ pub fn run_qwen35_turn(
     stream: bool,
     rng: &mut ChaCha8Rng,
 ) -> Result<TurnOutcome> {
+    run_qwen35_turn_with_callback(
+        model,
+        tokenizer,
+        initial_logits,
+        token_ids,
+        limit,
+        total_length,
+        use_mtp,
+        draft_tokens,
+        sampling,
+        stop_tokens,
+        stop_on_eos,
+        stream,
+        &[],
+        |delta| {
+            print!("{delta}");
+            let _ = io::stdout().flush();
+            Ok(true)
+        },
+        rng,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_qwen35_turn_with_callback<F>(
+    model: &Qwen35Model,
+    tokenizer: &Tokenizer,
+    initial_logits: Vec<f32>,
+    token_ids: &mut Vec<i32>,
+    limit: usize,
+    total_length: usize,
+    use_mtp: bool,
+    draft_tokens: usize,
+    sampling: SamplingParams,
+    stop_tokens: &[usize],
+    stop_on_eos: bool,
+    stream: bool,
+    stop_strings: &[String],
+    mut on_delta: F,
+    rng: &mut ChaCha8Rng,
+) -> Result<TurnOutcome>
+where
+    F: FnMut(&str) -> Result<bool>,
+{
     sampling.validate()?;
     let mut generated: Vec<u32> = Vec::new();
     let mut emitted_text = String::new();
@@ -526,11 +701,11 @@ pub fn run_qwen35_turn(
     let mut total_drafted = 0usize;
     let mut total_accepted = 0usize;
 
-    let emit_token = |token_id: usize,
-                      token_ids: &mut Vec<i32>,
-                      generated: &mut Vec<u32>,
-                      emitted_text: &mut String,
-                      stop_reason: &mut String|
+    let mut emit_token = |token_id: usize,
+                          token_ids: &mut Vec<i32>,
+                          generated: &mut Vec<u32>,
+                          emitted_text: &mut String,
+                          stop_reason: &mut String|
      -> Result<bool> {
         if stop_on_eos && stop_tokens.contains(&token_id) {
             *stop_reason = "eos".into();
@@ -538,16 +713,16 @@ pub fn run_qwen35_turn(
         }
         token_ids.push(token_id as i32);
         generated.push(token_id as u32);
-        if stream {
-            let decoded = tokenizer
-                .decode(generated, true)
-                .map_err(|err| anyhow::anyhow!("Decode error: {err}"))?;
-            if let Some(delta) = decoded.strip_prefix(emitted_text.as_str()) {
-                if !delta.is_empty() {
-                    print!("{delta}");
-                    let _ = io::stdout().flush();
-                }
-                *emitted_text = decoded;
+        if stream || !stop_strings.is_empty() {
+            if emit_decoded_delta(
+                tokenizer,
+                generated,
+                emitted_text,
+                stop_strings,
+                stop_reason,
+                &mut on_delta,
+            )? {
+                return Ok(true);
             }
         }
         Ok(generated.len() >= limit)
@@ -673,9 +848,25 @@ pub fn run_qwen35_turn(
         }
     }
     let decode_seconds = decode_started.elapsed().as_secs_f64();
-    let completion = tokenizer
-        .decode(&generated, true)
-        .map_err(|err| anyhow::anyhow!("Decode error: {err}"))?;
+    let completion = if stop_reason == "stop" {
+        emitted_text
+    } else {
+        let full_text = tokenizer
+            .decode(&generated, true)
+            .map_err(|err| anyhow::anyhow!("Decode error: {err}"))?;
+        if stream
+            && !stop_strings.is_empty()
+            && stop_reason != "client_disconnect"
+            && full_text.len() > emitted_text.len()
+            && full_text.is_char_boundary(emitted_text.len())
+        {
+            let tail = &full_text[emitted_text.len()..];
+            if !tail.is_empty() {
+                let _ = on_delta(tail)?;
+            }
+        }
+        full_text
+    };
     Ok(TurnOutcome {
         generated,
         completion,

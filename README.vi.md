@@ -84,6 +84,7 @@ Gói release (`swage-windows-x64.zip` và `swage-linux-x64.tar.gz` kèm `SHA256S
    swage generate Qwen/Qwen3.5-9B "Write a binary search function in Python." \
      --fit --nf4 --quantize-lm-head --speculative mtp --chat --no-think --max-new-tokens 128
    swage chat Qwen/Qwen3.5-4B --speculative mtp --no-think
+   swage serve Qwen/Qwen3.5-4B --speculative mtp --no-think --port 8080 --api-key local-key
    swage train Qwen/Qwen3.5-4B data/train.jsonl data/valid.jsonl runs/qwen35-sft \
      --rank 8 --targets all --fit --no-think --epochs 3 --length 256 --lr 0.0002
    swage grpo Qwen/Qwen3.5-4B data/math_train.jsonl runs/qwen35-grpo \
@@ -106,6 +107,7 @@ Xem [native/LLM.md](native/LLM.md) cho dừng/tiếp tục giữa epoch, cờ b�
 ### Các tính năng chính của `swage`
 
 - Binary Rust duy nhất (`swage`, khoảng 7.5 MB) gọi thẳng `swage_native.dll` hoặc `libswage_native.so`, không cần Python hay PyTorch.
+- Server HTTP tương thích OpenAI (`swage serve`) hỗ trợ stream SSE, xác thực Bearer, CORS, parse cả hai chuẩn `<tool_call>` (`Qwen 3.5` XML và Hermes JSON) và tái dùng KV/DeltaNet prefix cache (`prompt_tokens_details.cached_tokens`).
 - QLoRA 4-bit (NF4-64) tính bằng BF16 và lưu hệ số scale BF16 chính xác.
 - Chọn lớp LoRA linh hoạt (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`, preset `qv`, `attn`, `mlp`, `all`) kèm `--alpha`.
 - Tự căn `--fit`, offload checkpoint bất đồng bộ, stream embedding, nạp trước lớp NF4 đóng băng từ RAM và tự bật `--tune` (`--no-tune` để tắt).
