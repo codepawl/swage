@@ -76,6 +76,22 @@ DFlash slows down slightly on Vietnamese prose (`55.20` vs `56.80 tok/s`, `0.97x
 - **Add retry and resume to Windows `cuBLAS` auto-fetch:** One first-run download dropped at `224/527.5 MB`.
 - **Add `swage serve` (OpenAI-compatible HTTP + SSE + `tool_calls` + prefix cache):** Lets local agents attach directly to `swage` without Python.
 
+### `v0.5.0` follow-up: Batched `Qwen 3.5` GRPO rollouts and DAPO resampling (2026-12-24)
+
+We re-ran the exact `Qwen3.5-4B` / `MATH-num` 4-step protocol (`prompts_per_step=2`, `group_size=4`, `rank=8`, `alpha=8`, `targets=all`, `lr=5e-5`, `beta=0.02`, `max_new_tokens=384`, `length=768`, `seed=42`) after adding `qwen35_batch_fork`, `qwen35_decode_batch` with CUDA Graph replay, lossless small-M LoRA kernels, and `--resample-max-tries`.
+
+| Run | Wall (s) | Rollout tok/s | Opt steps | Skipped | Resampled | Peak VRAM (MiB) | WDDM shared delta (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `swage v0.4.0` No-MTP | 410.79 | 40.12 | 4/4 | 0 | 0 | 7,995 | 156.0 |
+| `swage v0.4.0` MTP `k=2` | 374.35 | 41.77 | 2/4 | 2 | 0 | 9,003 | 309.5 |
+| Unsloth `2026.12.11` + TRL `1.20.0` | 330.65 | 46.94 | n/a | n/a | n/a | 8,681 | 943.2 |
+| `swage v0.5.0` Batched (`B=4`, `--resample-max-tries 0`) | 137.51 | 174.93 | 2/4 | 2 | 0 | 6,219 | 83.2 |
+| `swage v0.5.0` Batched (`B=4`, `--resample-max-tries 3`) | 306.67 | 167.83 | 4/4 | 0 | 12 | 9,363 | 308.9 |
+
+With fixed prompts (`--resample-max-tries 0`), batched `Qwen 3.5` rollouts finished `2.72x` faster than `swage v0.4.0` MTP (`137.51s` vs `374.35s`) and `2.40x` faster than Unsloth + TRL (`137.51s` vs `330.65s`). Rollout throughput rose `4.19x` (`174.93` vs `41.77 tok/s`), peak VRAM dropped `2,462 MiB` below Unsloth (`6,219` vs `8,681 MiB`), and WDDM shared spill dropped `11.3x` (`83.2` vs `943.2 MiB`).
+
+With default `--resample-max-tries 3`, `swage` rescued all `4/4` optimizer steps by resampling 12 zero-variance groups across 20 total groups (80 rollouts). It still finished `23.98s` ahead of Unsloth's 8-group run (`306.67s` vs `330.65s`) with `3.1x` less WDDM shared memory (`308.9` vs `943.2 MiB`).
+
 ## Paired 8K QLoRA across 2.10M tokens
 
 swage beat Unsloth on update speed, wall speed and final test loss on both seeds. Dedicated VRAM stayed at 5.921 GB and worker RAM stayed at 3.857 GB.

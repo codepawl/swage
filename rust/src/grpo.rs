@@ -19,7 +19,9 @@ use crate::config::{
     read_config_value, resolve_lora_alpha, resolve_lora_targets, validate_storage,
 };
 use crate::decoder::{DFlashModel, Decoder, DecoderOptions};
-use crate::generate::{load_adapter_metadata, run_generation_turn, run_qwen35_turn};
+use crate::generate::{
+    load_adapter_metadata, run_generation_turn, run_qwen35_turn, sample_next_token_with_history,
+};
 use crate::hub::resolve_model;
 use crate::memory_plan::auto_fit;
 use crate::qwen35::{resolve_qwen35_lora_targets, Qwen35Model};
@@ -43,6 +45,7 @@ pub struct GrpoArgs {
     pub steps: usize,
     pub prompts_per_step: usize,
     pub group_size: usize,
+    pub resample_max_tries: usize,
     pub grpo_epochs: usize,
     pub max_new_tokens: usize,
     pub length: usize,
@@ -102,6 +105,7 @@ pub struct GrpoReport {
     pub steps: usize,
     pub optimizer_steps: usize,
     pub skipped_steps: usize,
+    pub resampled_groups: usize,
     pub initial_valid_reward: Option<f64>,
     pub initial_valid_pass_rate: Option<f64>,
     pub final_valid_reward: Option<f64>,
@@ -656,6 +660,120 @@ fn evaluate_grpo_valid(
     Ok((reward_sum / count, pass_sum / count))
 }
 
+fn next_prompt_index(
+    order: &mut Vec<usize>,
+    cursor: &mut usize,
+    epoch_index: &mut usize,
+    seed: u64,
+    dataset_len: usize,
+) -> usize {
+    if *cursor >= order.len() {
+        *epoch_index += 1;
+        *order = epoch_order(seed, *epoch_index, dataset_len);
+        *cursor = 0;
+    }
+    let selected = order[*cursor];
+    *cursor += 1;
+    selected
+}
+
+struct BatchedRolloutResult {
+    generated: Vec<u32>,
+    completion: String,
+    stop_reason: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_qwen35_batched_group_rollouts(
+    model: &Qwen35Model,
+    tokenizer: &Tokenizer,
+    prompt_ids: &[i32],
+    group_size: usize,
+    limit: usize,
+    total_length: usize,
+    sampling: SamplingParams,
+    stop_tokens: &[usize],
+    primary_eos: usize,
+    rng: &mut ChaCha8Rng,
+) -> Result<(Vec<BatchedRolloutResult>, f64)> {
+    sampling.validate()?;
+    let decode_started = Instant::now();
+    let initial_logits = model.prefill(prompt_ids)?;
+    if limit == 0 {
+        let empty = (0..group_size)
+            .map(|_| BatchedRolloutResult {
+                generated: Vec::new(),
+                completion: String::new(),
+                stop_reason: "length".to_string(),
+            })
+            .collect();
+        return Ok((empty, decode_started.elapsed().as_secs_f64()));
+    }
+    model.batch_fork(group_size)?;
+    let vocab_size = model.vocab;
+    let mut histories: Vec<Vec<i32>> = vec![prompt_ids.to_vec(); group_size];
+    let mut generated: Vec<Vec<u32>> = vec![Vec::new(); group_size];
+    let mut stop_reasons: Vec<String> = vec!["length".to_string(); group_size];
+    let mut finished: Vec<bool> = vec![false; group_size];
+    let mut current_tokens: Vec<i32> = vec![primary_eos as i32; group_size];
+
+    for slot in 0..group_size {
+        let first_token =
+            sample_next_token_with_history(&initial_logits, &histories[slot], sampling, rng)?;
+        if stop_tokens.contains(&first_token) {
+            stop_reasons[slot] = "eos".to_string();
+            finished[slot] = true;
+            current_tokens[slot] = primary_eos as i32;
+        } else {
+            histories[slot].push(first_token as i32);
+            generated[slot].push(first_token as u32);
+            current_tokens[slot] = first_token as i32;
+        }
+    }
+
+    for step_index in 1..limit {
+        if finished.iter().all(|done| *done) {
+            break;
+        }
+        if prompt_ids.len() + step_index >= total_length {
+            break;
+        }
+        let batch_logits = model.decode_batch(&current_tokens)?;
+        for slot in 0..group_size {
+            if finished[slot] {
+                current_tokens[slot] = primary_eos as i32;
+                continue;
+            }
+            let logits_slice = &batch_logits[slot * vocab_size..(slot + 1) * vocab_size];
+            let next_token =
+                sample_next_token_with_history(logits_slice, &histories[slot], sampling, rng)?;
+            if stop_tokens.contains(&next_token) {
+                stop_reasons[slot] = "eos".to_string();
+                finished[slot] = true;
+                current_tokens[slot] = primary_eos as i32;
+            } else {
+                histories[slot].push(next_token as i32);
+                generated[slot].push(next_token as u32);
+                current_tokens[slot] = next_token as i32;
+            }
+        }
+    }
+
+    let decode_seconds = decode_started.elapsed().as_secs_f64();
+    let mut results = Vec::with_capacity(group_size);
+    for slot in 0..group_size {
+        let completion = tokenizer
+            .decode(&generated[slot], true)
+            .map_err(|error| anyhow::anyhow!("Decode error: {error}"))?;
+        results.push(BatchedRolloutResult {
+            generated: std::mem::take(&mut generated[slot]),
+            completion,
+            stop_reason: std::mem::take(&mut stop_reasons[slot]),
+        });
+    }
+    Ok((results, decode_seconds))
+}
+
 fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<GrpoReport> {
     let started_total = Instant::now();
     let config = parse_qwen35_config(raw_cfg)?;
@@ -746,6 +864,12 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
         None => None,
     };
 
+    let disable_batch_env =
+        std::env::var("SWAGE_QWEN35_NO_BATCH_ROLLOUT").as_deref() == Ok("1");
+    let use_batch_candidate =
+        !disable_batch_env && args.group_size >= 2 && args.group_size <= 16;
+    let load_mtp = !disable_mtp && (!use_batch_candidate || valid_records.is_some());
+
     fs::create_dir_all(&args.output)?;
     let model = Qwen35Model::load(
         base_path,
@@ -754,17 +878,26 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
         use_nf4,
         false,
         use_host_embed,
-        !disable_mtp,
+        load_mtp,
         args.lib_override.as_deref(),
     )?;
-    let mtp_enabled = !disable_mtp && model.has_mtp();
+    let mtp_enabled = load_mtp && model.has_mtp();
+    let use_batch_rollout = use_batch_candidate && model.has_batch_decode();
     if let Some(ref adapter_dir) = adapter_path_opt {
         let _ = model.load_lora_adapter(adapter_dir, &config)?;
     } else {
         model.init_lora(rank, alpha, target_mask, args.seed)?;
     }
+    let rollout_mode = if use_batch_rollout {
+        format!("batched(B={})", args.group_size)
+    } else if mtp_enabled {
+        format!("mtp(k={draft_k})")
+    } else {
+        "single".to_string()
+    };
     eprintln!(
-        "[qwen35-grpo] base={base_label} rank={rank} alpha={alpha} nf4={use_nf4} mtp={mtp_enabled} draft_k={draft_k} params={}",
+        "[qwen35-grpo] base={base_label} rank={rank} alpha={alpha} nf4={use_nf4} mtp={mtp_enabled} rollout_mode={rollout_mode} resample_max_tries={} params={}",
+        args.resample_max_tries,
         model.lora_count(),
     );
 
@@ -839,6 +972,7 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
     let mut order = epoch_order(args.seed, epoch_index, train_records.len());
     let mut optimizer_steps = 0usize;
     let mut skipped_steps = 0usize;
+    let mut resampled_groups = 0usize;
     let mut total_rollout_tokens = 0usize;
     let mut total_rollout_seconds = 0.0f64;
     let mut total_verify_steps = 0usize;
@@ -851,74 +985,134 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
         let mut step_reward_count = 0usize;
         let mut step_pass_count = 0usize;
         let mut step_non_zero_groups = 0usize;
+        let mut step_resampled = 0usize;
 
         for _ in 0..args.prompts_per_step {
-            if order_cursor >= order.len() {
-                epoch_index += 1;
-                order = epoch_order(args.seed, epoch_index, train_records.len());
-                order_cursor = 0;
-            }
-            let record = &train_records[order[order_cursor]];
-            order_cursor += 1;
-            let limit = args
-                .max_new_tokens
-                .min(args.length.saturating_sub(record.prompt_ids.len()));
-            let mut group_seqs: Vec<(Vec<i32>, Vec<i32>)> = Vec::with_capacity(args.group_size);
-            let mut group_rewards: Vec<f32> = Vec::with_capacity(args.group_size);
-            for _ in 0..args.group_size {
-                let initial_logits = model.prefill(&record.prompt_ids)?;
-                let mut ids = record.prompt_ids.clone();
-                let outcome = run_qwen35_turn(
-                    &model,
-                    &tokenizer,
-                    initial_logits,
-                    &mut ids,
-                    limit,
-                    args.length,
-                    mtp_enabled,
-                    draft_k,
-                    rollout_sampling,
-                    &stop_tokens,
-                    true,
-                    false,
-                    &mut rng,
-                )?;
-                total_rollout_tokens += outcome.generated.len();
-                total_rollout_seconds += outcome.decode_seconds;
-                total_verify_steps += outcome.verify_steps;
-                total_accepted += outcome.total_accepted;
-
-                let (reward, passed) = score_completion(&outcome.completion, record, args.format_bonus);
-                step_reward_sum += reward as f64;
-                step_reward_count += 1;
-                if passed {
-                    step_pass_count += 1;
-                }
-                group_rewards.push(reward);
-
-                let mut seq_tokens = record.prompt_ids.clone();
-                for &gen_id in &outcome.generated {
-                    seq_tokens.push(gen_id as i32);
-                }
-                if outcome.stop_reason == "eos" && seq_tokens.len() < args.length {
-                    seq_tokens.push(stop_append_id);
-                }
+            let mut chosen_group: Option<(Vec<(Vec<i32>, Vec<i32>)>, Vec<f32>)> = None;
+            for attempt in 0..=args.resample_max_tries {
+                let record_index = next_prompt_index(
+                    &mut order,
+                    &mut order_cursor,
+                    &mut epoch_index,
+                    args.seed,
+                    train_records.len(),
+                );
+                let record = &train_records[record_index];
+                let limit = args
+                    .max_new_tokens
+                    .min(args.length.saturating_sub(record.prompt_ids.len()));
+                let mut group_seqs: Vec<(Vec<i32>, Vec<i32>)> = Vec::with_capacity(args.group_size);
+                let mut group_rewards: Vec<f32> = Vec::with_capacity(args.group_size);
                 let prompt_len = record.prompt_ids.len();
-                if seq_tokens.len() > prompt_len && seq_tokens.len() >= 2 {
-                    let inputs = seq_tokens[..seq_tokens.len() - 1].to_vec();
-                    let mut labels = vec![-100i32; inputs.len()];
-                    for pos in (prompt_len - 1)..inputs.len() {
-                        labels[pos] = seq_tokens[pos + 1];
+
+                if use_batch_rollout {
+                    let (results, decode_seconds) = run_qwen35_batched_group_rollouts(
+                        &model,
+                        &tokenizer,
+                        &record.prompt_ids,
+                        args.group_size,
+                        limit,
+                        args.length,
+                        rollout_sampling,
+                        &stop_tokens,
+                        primary_eos,
+                        &mut rng,
+                    )?;
+                    total_rollout_seconds += decode_seconds;
+                    for item in results {
+                        total_rollout_tokens += item.generated.len();
+                        let (reward, passed) =
+                            score_completion(&item.completion, record, args.format_bonus);
+                        step_reward_sum += reward as f64;
+                        step_reward_count += 1;
+                        if passed {
+                            step_pass_count += 1;
+                        }
+                        group_rewards.push(reward);
+
+                        let mut seq_tokens = record.prompt_ids.clone();
+                        for &generated_id in &item.generated {
+                            seq_tokens.push(generated_id as i32);
+                        }
+                        if item.stop_reason == "eos" && seq_tokens.len() < args.length {
+                            seq_tokens.push(stop_append_id);
+                        }
+                        if seq_tokens.len() > prompt_len && seq_tokens.len() >= 2 {
+                            let inputs = seq_tokens[..seq_tokens.len() - 1].to_vec();
+                            let mut labels = vec![-100i32; inputs.len()];
+                            for position in (prompt_len - 1)..inputs.len() {
+                                labels[position] = seq_tokens[position + 1];
+                            }
+                            group_seqs.push((inputs, labels));
+                        } else {
+                            group_seqs.push((Vec::new(), Vec::new()));
+                        }
                     }
-                    group_seqs.push((inputs, labels));
                 } else {
-                    group_seqs.push((Vec::new(), Vec::new()));
+                    for _ in 0..args.group_size {
+                        let initial_logits = model.prefill(&record.prompt_ids)?;
+                        let mut ids = record.prompt_ids.clone();
+                        let outcome = run_qwen35_turn(
+                            &model,
+                            &tokenizer,
+                            initial_logits,
+                            &mut ids,
+                            limit,
+                            args.length,
+                            mtp_enabled,
+                            draft_k,
+                            rollout_sampling,
+                            &stop_tokens,
+                            true,
+                            false,
+                            &mut rng,
+                        )?;
+                        total_rollout_tokens += outcome.generated.len();
+                        total_rollout_seconds += outcome.decode_seconds;
+                        total_verify_steps += outcome.verify_steps;
+                        total_accepted += outcome.total_accepted;
+
+                        let (reward, passed) =
+                            score_completion(&outcome.completion, record, args.format_bonus);
+                        step_reward_sum += reward as f64;
+                        step_reward_count += 1;
+                        if passed {
+                            step_pass_count += 1;
+                        }
+                        group_rewards.push(reward);
+
+                        let mut seq_tokens = record.prompt_ids.clone();
+                        for &generated_id in &outcome.generated {
+                            seq_tokens.push(generated_id as i32);
+                        }
+                        if outcome.stop_reason == "eos" && seq_tokens.len() < args.length {
+                            seq_tokens.push(stop_append_id);
+                        }
+                        if seq_tokens.len() > prompt_len && seq_tokens.len() >= 2 {
+                            let inputs = seq_tokens[..seq_tokens.len() - 1].to_vec();
+                            let mut labels = vec![-100i32; inputs.len()];
+                            for position in (prompt_len - 1)..inputs.len() {
+                                labels[position] = seq_tokens[position + 1];
+                            }
+                            group_seqs.push((inputs, labels));
+                        } else {
+                            group_seqs.push((Vec::new(), Vec::new()));
+                        }
+                    }
+                }
+                let (advantages, zero_variance) = compute_group_advantages(&group_rewards);
+                if !zero_variance {
+                    chosen_group = Some((group_seqs, advantages));
+                    break;
+                }
+                if attempt < args.resample_max_tries {
+                    resampled_groups += 1;
+                    step_resampled += 1;
                 }
             }
-            let (advantages, zero_variance) = compute_group_advantages(&group_rewards);
-            if zero_variance {
+            let Some((group_seqs, advantages)) = chosen_group else {
                 continue;
-            }
+            };
             step_non_zero_groups += 1;
             for ((inputs, labels), advantage) in group_seqs.into_iter().zip(advantages) {
                 if inputs.is_empty() || advantage.abs() <= 1e-6 {
@@ -945,7 +1139,7 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
         if active_samples.is_empty() {
             skipped_steps += 1;
             eprintln!(
-                "[qwen35-grpo] step {}/{}: reward={mean_reward:.3} pass={step_pass_count}/{step_reward_count} (skipped zero-variance)",
+                "[qwen35-grpo] step {}/{}: reward={mean_reward:.3} pass={step_pass_count}/{step_reward_count} resampled={step_resampled} (skipped zero-variance)",
                 step + 1,
                 args.steps,
             );
@@ -985,7 +1179,7 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
                 0.0
             };
             eprintln!(
-                "[qwen35-grpo] step {}/{}: reward={mean_reward:.3} pass={step_pass_count}/{step_reward_count} groups={step_non_zero_groups} kl={mean_kl:.5} grad={last_grad_norm:.3} rollout={rollout_tps:.1} tok/s",
+                "[qwen35-grpo] step {}/{}: reward={mean_reward:.3} pass={step_pass_count}/{step_reward_count} groups={step_non_zero_groups} resampled={step_resampled} kl={mean_kl:.5} grad={last_grad_norm:.3} rollout={rollout_tps:.1} tok/s",
                 step + 1,
                 args.steps,
             );
@@ -1032,6 +1226,7 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
         steps: args.steps,
         optimizer_steps,
         skipped_steps,
+        resampled_groups,
         initial_valid_reward: init_eval.map(|pair| pair.0),
         initial_valid_pass_rate: init_eval.map(|pair| pair.1),
         final_valid_reward: last_eval.map(|pair| pair.0),
@@ -1391,6 +1586,7 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
     let mut cursor = 0usize;
     let mut optimizer_steps = 0usize;
     let mut skipped_steps = 0usize;
+    let mut resampled_groups = 0usize;
     let mut total_gen_tokens = 0usize;
     let mut total_decode_seconds = 0.0f64;
     let mut total_verify_steps = 0usize;
@@ -1404,6 +1600,7 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
         let mut step_pass_sum = 0.0f64;
         let mut step_rollout_count = 0usize;
         let mut zero_var_groups = 0usize;
+        let mut step_resampled = 0usize;
         let mut step_gen_tokens = 0usize;
         let mut step_decode_seconds = 0.0f64;
         let mut step_verify_steps = 0usize;
@@ -1411,70 +1608,84 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
 
         decoder.set_lora_enabled(true)?;
         for prompt_slot in 0..args.prompts_per_step {
-            if cursor >= order.len() {
-                epoch_idx += 1;
-                order = epoch_order(args.seed, epoch_idx, train_records.len());
-                cursor = 0;
+            let mut chosen_group: Option<(&GrpoRecord, Vec<Vec<i32>>, Vec<f32>)> = None;
+            for attempt in 0..=args.resample_max_tries {
+                let record_index = next_prompt_index(
+                    &mut order,
+                    &mut cursor,
+                    &mut epoch_idx,
+                    args.seed,
+                    train_records.len(),
+                );
+                let rec = &train_records[record_index];
+
+                let mut rewards = Vec::with_capacity(args.group_size);
+                let mut rollouts = Vec::with_capacity(args.group_size);
+                let limit = args.max_new_tokens.min(args.length - rec.prompt_ids.len());
+
+                for sample_slot in 0..args.group_size {
+                    let mut token_ids = rec.prompt_ids.clone();
+                    let logits = decoder.prefill(&rec.prompt_ids)?;
+                    if let Some(ref mut d) = drafter {
+                        d.prefill(&rec.prompt_ids)?;
+                    }
+                    let rollout_seed = args
+                        .seed
+                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        .wrapping_add((step_idx as u64) * 1009)
+                        .wrapping_add((prompt_slot as u64) * 97)
+                        .wrapping_add((attempt as u64) * 17)
+                        .wrapping_add(sample_slot as u64);
+                    let mut rng = ChaCha8Rng::seed_from_u64(rollout_seed);
+                    let outcome = run_generation_turn(
+                        &decoder,
+                        drafter.as_mut(),
+                        &tokenizer,
+                        logits,
+                        &mut token_ids,
+                        limit,
+                        args.length,
+                        effective_draft_tokens,
+                        sampling,
+                        &stop_tokens,
+                        true,
+                        false,
+                        &mut rng,
+                    )?;
+                    let (reward, passed) = score_completion(&outcome.completion, rec, args.format_bonus);
+                    rewards.push(reward);
+                    step_reward_sum += f64::from(reward);
+                    if passed {
+                        step_pass_sum += 1.0;
+                    }
+                    step_rollout_count += 1;
+                    step_gen_tokens += outcome.generated.len();
+                    step_decode_seconds += outcome.decode_seconds;
+                    step_verify_steps += outcome.verify_steps;
+                    step_accepted += outcome.total_accepted;
+
+                    let mut comp_ids: Vec<i32> = outcome.generated.iter().map(|&id| id as i32).collect();
+                    if outcome.stop_reason == "eos" {
+                        comp_ids.push(stop_append_id);
+                    }
+                    rollouts.push(comp_ids);
+                }
+
+                let (advs, zero_var) = compute_group_advantages(&rewards);
+                if !zero_var {
+                    chosen_group = Some((rec, rollouts, advs));
+                    break;
+                }
+                if attempt < args.resample_max_tries {
+                    resampled_groups += 1;
+                    step_resampled += 1;
+                } else {
+                    zero_var_groups += 1;
+                }
             }
-            let rec = &train_records[order[cursor]];
-            cursor += 1;
-
-            let mut rewards = Vec::with_capacity(args.group_size);
-            let mut rollouts = Vec::with_capacity(args.group_size);
-            let limit = args.max_new_tokens.min(args.length - rec.prompt_ids.len());
-
-            for sample_slot in 0..args.group_size {
-                let mut token_ids = rec.prompt_ids.clone();
-                let logits = decoder.prefill(&rec.prompt_ids)?;
-                if let Some(ref mut d) = drafter {
-                    d.prefill(&rec.prompt_ids)?;
-                }
-                let rollout_seed = args
-                    .seed
-                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                    .wrapping_add((step_idx as u64) * 1009)
-                    .wrapping_add((prompt_slot as u64) * 97)
-                    .wrapping_add(sample_slot as u64);
-                let mut rng = ChaCha8Rng::seed_from_u64(rollout_seed);
-                let outcome = run_generation_turn(
-                    &decoder,
-                    drafter.as_mut(),
-                    &tokenizer,
-                    logits,
-                    &mut token_ids,
-                    limit,
-                    args.length,
-                    effective_draft_tokens,
-                    sampling,
-                    &stop_tokens,
-                    true,
-                    false,
-                    &mut rng,
-                )?;
-                let (reward, passed) = score_completion(&outcome.completion, rec, args.format_bonus);
-                rewards.push(reward);
-                step_reward_sum += f64::from(reward);
-                if passed {
-                    step_pass_sum += 1.0;
-                }
-                step_rollout_count += 1;
-                step_gen_tokens += outcome.generated.len();
-                step_decode_seconds += outcome.decode_seconds;
-                step_verify_steps += outcome.verify_steps;
-                step_accepted += outcome.total_accepted;
-
-                let mut comp_ids: Vec<i32> = outcome.generated.iter().map(|&id| id as i32).collect();
-                if outcome.stop_reason == "eos" {
-                    comp_ids.push(stop_append_id);
-                }
-                rollouts.push(comp_ids);
-            }
-
-            let (advs, zero_var) = compute_group_advantages(&rewards);
-            if zero_var {
-                zero_var_groups += 1;
+            let Some((rec, rollouts, advs)) = chosen_group else {
                 continue;
-            }
+            };
             for (comp_ids, adv) in rollouts.into_iter().zip(advs.into_iter()) {
                 if let Some(seq) = build_grpo_sequence(&rec.prompt_ids, &comp_ids, args.length) {
                     step_seqs.push(seq);
@@ -1558,6 +1769,7 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
                 "mean_reward": mean_reward,
                 "pass_rate": pass_rate,
                 "zero_var_groups": zero_var_groups,
+                "resampled_groups": step_resampled,
                 "active_sequences": step_seqs.len(),
                 "loss": last_loss,
                 "mean_kl": last_kl,
@@ -1632,6 +1844,7 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
         steps: args.steps,
         optimizer_steps,
         skipped_steps,
+        resampled_groups,
         initial_valid_reward,
         initial_valid_pass_rate,
         final_valid_reward,
@@ -1901,6 +2114,7 @@ mod tests {
             steps: 3,
             prompts_per_step: 2,
             group_size: 4,
+            resample_max_tries: 0,
             grpo_epochs: 2,
             max_new_tokens: 8,
             length: 32,
@@ -2002,5 +2216,39 @@ mod tests {
         assert_eq!(reloaded.generated_tokens, 6);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dynamic_prompt_resampling_rescues_zero_variance_and_bounds_retries() {
+        let mut order = epoch_order(7, 0, 4);
+        let mut cursor = 0usize;
+        let mut epoch_index = 0usize;
+        let mut draws = 0usize;
+        let mut rescued = false;
+        for attempt in 0..=3 {
+            let _picked = next_prompt_index(&mut order, &mut cursor, &mut epoch_index, 7, 4);
+            draws += 1;
+            let rewards = if attempt == 0 {
+                vec![1.0, 1.0, 1.0, 1.0]
+            } else {
+                vec![0.0, 1.0, 0.0, 1.0]
+            };
+            let (_, zero_variance) = compute_group_advantages(&rewards);
+            if !zero_variance {
+                rescued = true;
+                break;
+            }
+        }
+        assert!(rescued);
+        assert_eq!(draws, 2);
+
+        let mut bounded_draws = 0usize;
+        for _attempt in 0..=2 {
+            let _picked = next_prompt_index(&mut order, &mut cursor, &mut epoch_index, 7, 4);
+            bounded_draws += 1;
+            let (_, zero_variance) = compute_group_advantages(&[0.0, 0.0, 0.0, 0.0]);
+            assert!(zero_variance);
+        }
+        assert_eq!(bounded_draws, 3);
     }
 }

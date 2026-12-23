@@ -150,7 +150,7 @@ swage grpo Qwen/Qwen3.5-4B data/math_train.jsonl runs/grpo-qwen35 \
   --verifier math --draft-tokens 2 --steps 10 --prompts-per-step 4 --group-size 4 --lr 0.00005
 ```
 
-Built-in verifiers cover `math`, `json`, `exact`, and `contains`. Pass `--format-bonus` to add partial reward for format tags, `--beta` for KL strength, and `--clip-eps` for PPO clipping. Set `--draft-tokens 0` on `Qwen 3.5` to disable built-in MTP rollouts. Zero-variance groups are skipped automatically, and the best held-out adapter saves to `best/`.
+Built-in verifiers cover `math`, `json`, `exact`, and `contains`. Pass `--format-bonus` to add partial reward for format tags, `--beta` for KL strength, and `--clip-eps` for PPO clipping. On `Qwen 3.5`, `swage grpo` batches all `group_size` rollouts in parallel with CUDA Graph replay (`2 <= group_size <= 16`). Set `SWAGE_QWEN35_NO_BATCH_ROLLOUT=1` to fall back to sequential `mtp.*` rollouts, or pass `--draft-tokens 0` to disable MTP eval. By default, `--resample-max-tries 3` draws up to three replacement prompts when a group hits zero reward variance (`0` disables resampling). The best held-out adapter saves to `best/`, and `summary.json` records `optimizer_steps`, `skipped_steps`, and `resampled_groups`.
 
 ## Qwen 3.5 Dense hybrid models
 

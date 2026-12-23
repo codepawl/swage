@@ -113,7 +113,7 @@ Xem [native/LLM.md](native/LLM.md) cho dừng/tiếp tục giữa epoch, cờ b�
 - Tự căn `--fit`, offload checkpoint bất đồng bộ, stream embedding, nạp trước lớp NF4 đóng băng từ RAM và tự bật `--tune` (`--no-tune` để tắt).
 - Hỗ trợ `--pack` đóng gói nhiều mẫu ngắn với block-diagonal FlashAttention, reset vị trí RoPE và `--target-tokens-per-step` tự gom theo ngân sách token.
 - Hỗ trợ `--dpo` trên 1 GPU (`--beta`, JSONL `prompt`/`chosen`/`rejected`) dùng lại đúng 1 bản trọng số NF4 làm reference model.
-- Hỗ trợ RL on-policy `swage grpo` gốc trên 1 GPU (verifier `math`, `json`, `exact`, `contains`, PPO clip, KL Schulman và rollout `DFlash`) dùng chung trọng số NF4 Marlin.
+- Hỗ trợ RL on-policy `swage grpo` gốc trên 1 GPU (verifier `math`, `json`, `exact`, `contains`, PPO clip, KL Schulman, `--resample-max-tries` kiểu DAPO, rollout `DFlash` và rollout gộp batch cho `Qwen 3.5`) dùng chung trọng số NF4 Marlin.
 - Hỗ trợ huấn luyện và inference gốc `Qwen 3.5` Dense hybrid (`0.8B` đến `9B`) với QLoRA SFT, GRPO kèm `--speculative mtp` và `--adapter` PEFT.
 - Streaming DiLoCo (`swage coordinator` và `--diloco`) giúp nhiều máy qua LAN hoặc Tailscale train bất đồng bộ bằng mảnh LoRA BF16 chạy nền chồng lấp với bước GPU.
 - Lệnh `generate` và `chat` nhiều lượt có KV-cache, fused `nf4::gemv` khi decode, live streaming, `--chat`, `--system` và `--no-think`.

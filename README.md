@@ -115,7 +115,7 @@ See [native/LLM.md](native/LLM.md) for checkpoint resume, manual offload flags, 
 - Automatic `--fit` planning, async checkpoint offload, streamed embeddings, RAM-prefetched frozen NF4 layers, and automatic cuBLASLt `--tune` (`--no-tune` opt-out).
 - Optional `--pack` SFT sequence packing with block-diagonal FlashAttention, RoPE position resets, and `--target-tokens-per-step` dynamic accumulation.
 - Single-GPU `--dpo` alignment (`--beta`, `prompt`/`chosen`/`rejected` JSONL) reusing one frozen base model as the reference.
-- Native single-GPU on-policy `swage grpo` RL (`math`, `json`, `exact`, and `contains` verifiers, PPO clip, Schulman KL, and optional DFlash rollouts) reusing the same Marlin NF4 base.
+- Native single-GPU on-policy `swage grpo` RL (`math`, `json`, `exact`, and `contains` verifiers, PPO clip, Schulman KL, DAPO-style `--resample-max-tries`, DFlash rollouts, and batched `Qwen 3.5` rollouts) reusing the same Marlin NF4 base.
 - Native `Qwen 3.5` Dense hybrid engine (`0.8B` to `9B`) with QLoRA SFT, GRPO using `--speculative mtp`, and PEFT `--adapter` reload.
 - Streaming DiLoCo (`swage coordinator` and `--diloco`) for asynchronous multi-machine training over LAN or Tailscale with BF16 fragment transfers and background I/O overlap.
 - Native KV-cache `generate` and multi-turn `chat` with fused `nf4::gemv` decode, live token streaming, `--chat`, `--system`, and `--no-think`.

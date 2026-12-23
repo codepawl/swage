@@ -202,6 +202,9 @@ struct GrpoCmd {
     prompts_per_step: usize,
     #[arg(long, default_value_t = 4)]
     group_size: usize,
+    /// Extra prompt attempts per slot when a group hits zero reward variance (0 disables)
+    #[arg(long, default_value_t = 3)]
+    resample_max_tries: usize,
     #[arg(long, default_value_t = 1)]
     grpo_epochs: usize,
     #[arg(long, default_value_t = 128)]
@@ -851,6 +854,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 steps: cmd.steps,
                 prompts_per_step: cmd.prompts_per_step,
                 group_size: cmd.group_size,
+                resample_max_tries: cmd.resample_max_tries,
                 grpo_epochs: cmd.grpo_epochs,
                 max_new_tokens: cmd.max_new_tokens,
                 length: cmd.length,

@@ -358,6 +358,268 @@ __global__ void qwen35_concat_halves(const float* a, const float* b, float* out,
     out[i] = (col < h) ? a[size_t(row) * h + col] : b[size_t(row) * h + (col - h)];
 }
 
+// Batched single-step partial RoPE where all `batch` sequences share the same position `pos`.
+__global__ void qwen35_partial_rope_batch(const float* in, float* out, const float* rope,
+                                          int batch, int base_pos, int heads, int d,
+                                          int rotary_dim, const int* pos_dev) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = batch * heads * d;
+    if (i >= total) return;
+    int j = i % d;
+    if (j >= rotary_dim) {
+        out[i] = in[i];
+        return;
+    }
+    int pos = (pos_dev ? *pos_dev : base_pos);
+    int half = rotary_dim >> 1;
+    int shift = (j < half) ? half : -half;
+    int j_half = (j < half) ? j : (j - half);
+    float cos_val = rope[size_t(pos) * rotary_dim + j_half];
+    float sin_val = rope[size_t(pos) * rotary_dim + j_half + half] * (shift > 0 ? -1.f : 1.f);
+    out[i] = cos_val * in[i] + sin_val * in[i + shift];
+}
+
+template<class T>
+__global__ void qwen35_kv_write_batch(const float* k_rot, const float* v_in,
+                                      T* k_cache, T* v_cache, int batch, int base_pos,
+                                      int max_time, int kv_heads, int d, const int* pos_dev) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = batch * kv_heads * d;
+    if (i >= total) return;
+    int j = i % d;
+    int head = (i / d) % kv_heads;
+    int slot = i / (kv_heads * d);
+    int pos = (pos_dev ? *pos_dev : base_pos);
+    size_t dst = ((size_t(slot) * kv_heads + head) * max_time + pos) * d + j;
+    if constexpr (std::is_same_v<T, BF>) {
+        k_cache[dst] = __float2bfloat16(k_rot[i]);
+        v_cache[dst] = __float2bfloat16(v_in[i]);
+    } else {
+        k_cache[dst] = k_rot[i];
+        v_cache[dst] = v_in[i];
+    }
+}
+
+template<class T>
+__global__ void qwen35_kv_attention_gated_batch(const float* q, const T* k_cache, const T* v_cache,
+                                                const float* gate, float* out, int base_pos,
+                                                int max_time, int heads, int kv_heads, int d,
+                                                const int* pos_dev) {
+    extern __shared__ float smem[];
+    float* s_max = smem;
+    float* s_sum = smem + 8;
+    float* s_acc = smem + 16;
+
+    const int slot = blockIdx.x;
+    const int head = blockIdx.y;
+    const int kv_head = head / (heads / kv_heads);
+    const int cur_pos = (pos_dev ? *pos_dev : base_pos);
+    const int end = cur_pos + 1;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const float scale = rsqrtf(float(d));
+
+    const float* q_ptr = q + (size_t(slot) * heads + head) * d;
+    const float* g_ptr = gate + (size_t(slot) * heads + head) * d;
+    float* out_ptr = out + (size_t(slot) * heads + head) * d;
+    const T* k_base = k_cache + (size_t(slot) * kv_heads + kv_head) * max_time * d;
+    const T* v_base = v_cache + (size_t(slot) * kv_heads + kv_head) * max_time * d;
+
+    float q_reg[8];
+    float acc_reg[8];
+    const int num_elems = (d + 31) >> 5;
+    for (int e = 0; e < num_elems; ++e) {
+        int col = lane + e * 32;
+        q_reg[e] = (col < d) ? q_ptr[col] : 0.f;
+        acc_reg[e] = 0.f;
+    }
+
+    float max_score = -FLT_MAX;
+    float sum_exp = 0.f;
+    for (int key_pos = warp; key_pos < end; key_pos += 8) {
+        const T* k_row = k_base + size_t(key_pos) * d;
+        float dot = 0.f;
+        for (int e = 0; e < num_elems; ++e) {
+            int col = lane + e * 32;
+            if (col < d) {
+                float kval = std::is_same_v<T, BF> ? __bfloat162float(k_row[col]) : float(k_row[col]);
+                dot = fmaf(q_reg[e], kval, dot);
+            }
+        }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            dot += __shfl_xor_sync(0xffffffff, dot, offset);
+        }
+        float score = dot * scale;
+        float next_max = fmaxf(max_score, score);
+        float alpha = (sum_exp > 0.f) ? expf(max_score - next_max) : 0.f;
+        float weight = expf(score - next_max);
+        max_score = next_max;
+        sum_exp = sum_exp * alpha + weight;
+        const T* v_row = v_base + size_t(key_pos) * d;
+        for (int e = 0; e < num_elems; ++e) {
+            int col = lane + e * 32;
+            if (col < d) {
+                float vval = std::is_same_v<T, BF> ? __bfloat162float(v_row[col]) : float(v_row[col]);
+                acc_reg[e] = fmaf(weight, vval, acc_reg[e] * alpha);
+            }
+        }
+    }
+
+    if (lane == 0) {
+        s_max[warp] = max_score;
+        s_sum[warp] = sum_exp;
+    }
+    for (int e = 0; e < num_elems; ++e) {
+        int col = lane + e * 32;
+        if (col < d) s_acc[warp * d + col] = acc_reg[e];
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float global_max = -FLT_MAX;
+        for (int w = 0; w < 8; ++w) {
+            if (s_sum[w] > 0.f) global_max = fmaxf(global_max, s_max[w]);
+        }
+        float global_sum = 0.f;
+        float factors[8];
+        for (int w = 0; w < 8; ++w) {
+            factors[w] = (s_sum[w] > 0.f) ? expf(s_max[w] - global_max) : 0.f;
+            global_sum += s_sum[w] * factors[w];
+        }
+        float inv_sum = (global_sum > 0.f) ? (1.f / global_sum) : 0.f;
+        for (int e = 0; e < num_elems; ++e) {
+            int col = lane + e * 32;
+            if (col < d) {
+                float total = 0.f;
+                for (int w = 0; w < 8; ++w) total = fmaf(s_acc[w * d + col], factors[w], total);
+                float gate_val = g_ptr[col];
+                float sig = 1.f / (1.f + expf(-gate_val));
+                out_ptr[col] = total * inv_sum * sig;
+            }
+        }
+    }
+}
+
+__global__ void qwen35_causal_conv1d_silu_batch(const float* in, const float* weight,
+                                                float* state_all, float* out, int batch,
+                                                int conv_dim, int lin_idx, size_t conv_layer_elems,
+                                                size_t conv_slot_stride) {
+    int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    int slot = blockIdx.y;
+    if (ch >= conv_dim || slot >= batch) return;
+    float* state = state_all + size_t(slot) * conv_slot_stride +
+                   size_t(lin_idx) * conv_layer_elems + size_t(ch) * 3;
+    float s0 = state[0];
+    float s1 = state[1];
+    float s2 = state[2];
+    float w0 = weight[size_t(ch) * 4 + 0];
+    float w1 = weight[size_t(ch) * 4 + 1];
+    float w2 = weight[size_t(ch) * 4 + 2];
+    float w3 = weight[size_t(ch) * 4 + 3];
+    size_t offset = size_t(slot) * conv_dim + ch;
+    float cur = in[offset];
+    float conv = w0 * s0 + w1 * s1 + w2 * s2 + w3 * cur;
+    float sig = 1.f / (1.f + expf(-conv));
+    out[offset] = conv * sig;
+    state[0] = s1;
+    state[1] = s2;
+    state[2] = cur;
+}
+
+__global__ void qwen35_gated_delta_net_batch(const float* qkv_act, const float* a_in,
+                                             const float* b_in, const float* a_log,
+                                             const float* dt_bias, float* state_all, float* out,
+                                             int batch, int num_k_heads, int num_v_heads,
+                                             int head_k_dim, int head_v_dim, int lin_idx,
+                                             size_t ssm_layer_elems, size_t ssm_slot_stride) {
+    extern __shared__ float smem[];
+    float* s_q = smem;
+    float* s_k = smem + head_k_dim;
+    float* s_red_q = smem + 2 * head_k_dim;
+    float* s_red_k = s_red_q + 8;
+
+    const int hv = blockIdx.x;
+    const int slot = blockIdx.y;
+    const int j = threadIdx.x;
+    if (hv >= num_v_heads || slot >= batch || j >= head_v_dim) return;
+
+    const int group = num_v_heads / num_k_heads;
+    const int hk = hv / group;
+    const int key_dim = num_k_heads * head_k_dim;
+    const int value_dim = num_v_heads * head_v_dim;
+    const int conv_dim = 2 * key_dim + value_dim;
+    const int lane = j & 31;
+    const int warp = j >> 5;
+    const int num_warps = head_v_dim >> 5;
+    const float q_dim_scale = rsqrtf(float(head_k_dim));
+    const float neg_exp_a = -expf(a_log[hv]);
+    const float bias_h = dt_bias[hv];
+    float* state_h = state_all + size_t(slot) * ssm_slot_stride +
+                     size_t(lin_idx) * ssm_layer_elems +
+                     size_t(hv) * size_t(head_k_dim) * size_t(head_v_dim) + j;
+
+    const float* row = qkv_act + size_t(slot) * conv_dim;
+    const float* q_ptr = row + size_t(hk) * head_k_dim;
+    const float* k_ptr = row + key_dim + size_t(hk) * head_k_dim;
+    const float v_val = row[2 * key_dim + size_t(hv) * head_v_dim + j];
+
+    float q_sq = 0.f;
+    float k_sq = 0.f;
+    for (int i = j; i < head_k_dim; i += head_v_dim) {
+        float qv = q_ptr[i];
+        float kv = k_ptr[i];
+        s_q[i] = qv;
+        s_k[i] = kv;
+        q_sq = fmaf(qv, qv, q_sq);
+        k_sq = fmaf(kv, kv, k_sq);
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        q_sq += __shfl_xor_sync(0xffffffff, q_sq, offset);
+        k_sq += __shfl_xor_sync(0xffffffff, k_sq, offset);
+    }
+    if (lane == 0) {
+        s_red_q[warp] = q_sq;
+        s_red_k[warp] = k_sq;
+    }
+    __syncthreads();
+    float total_q = 0.f;
+    float total_k = 0.f;
+    for (int w = 0; w < num_warps; ++w) {
+        total_q += s_red_q[w];
+        total_k += s_red_k[w];
+    }
+    float q_scale = rsqrtf(total_q + 1e-6f) * q_dim_scale;
+    float k_scale = rsqrtf(total_k + 1e-6f);
+    for (int i = j; i < head_k_dim; i += head_v_dim) {
+        s_q[i] *= q_scale;
+        s_k[i] *= k_scale;
+    }
+    __syncthreads();
+
+    float a_val = a_in[size_t(slot) * num_v_heads + hv] + bias_h;
+    float sp = (a_val > 20.f) ? a_val : log1pf(expf(a_val));
+    float decay = expf(neg_exp_a * sp);
+    float b_val = b_in[size_t(slot) * num_v_heads + hv];
+    float beta = 1.f / (1.f + expf(-b_val));
+
+    float kv_mem = 0.f;
+    for (int i = 0; i < head_k_dim; ++i) {
+        float sval = state_h[size_t(i) * head_v_dim] * decay;
+        state_h[size_t(i) * head_v_dim] = sval;
+        kv_mem = fmaf(sval, s_k[i], kv_mem);
+    }
+    float delta = (v_val - kv_mem) * beta;
+    float acc = 0.f;
+    for (int i = 0; i < head_k_dim; ++i) {
+        float sval = fmaf(s_k[i], delta, state_h[size_t(i) * head_v_dim]);
+        state_h[size_t(i) * head_v_dim] = sval;
+        acc = fmaf(sval, s_q[i], acc);
+    }
+    out[(size_t(slot) * num_v_heads + hv) * head_v_dim + j] = acc;
+}
+
 __global__ void qwen35_gather_bf16(const int* ids, const BF* table, float* out, int n, int h) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -1165,6 +1427,7 @@ struct Qwen35Engine {
     static constexpr int kPrefillChunk = 64;
     static constexpr int kMaxMtpDraft = 4;
     static constexpr int kMaxMtpVerify = kMaxMtpDraft + 1;
+    static constexpr int kMaxBatchDecode = Decoder::kMaxVerifyTokens;
 
     int max_time = 0;
     int h = 0;
@@ -1217,6 +1480,8 @@ struct Qwen35Engine {
         bool k_norm_loaded = false;
         Buffer<BF> kv_k16, kv_v16;
         Buffer<float> kv_k32, kv_v32;
+        Buffer<BF> batch_kv_k16, batch_kv_v16;
+        Buffer<float> batch_kv_k32, batch_kv_v32;
 
         // Linear attention (Gated DeltaNet)
         Q35Matrix in_proj_qkv, in_proj_z, in_proj_b, in_proj_a, out_proj;
@@ -1339,13 +1604,35 @@ struct Qwen35Engine {
     Buffer<float> split_buf;
     float* logits_host = nullptr;
 
+    int batch_cap = 0;
+    int batch_active = 0;
+    int batch_kv_len = 0;
+    Buffer<float> batch_conv_state;
+    Buffer<float> batch_ssm_state;
+    Buffer<float> batch_logits_dev;
+    float* batch_logits_host = nullptr;
+    cudaGraphExec_t batch_decode_graph = nullptr;
+    int batch_graph_b = 0;
+    bool batch_graph_warmed = false;
+    bool batch_graph_lora = false;
+
     ~Qwen35Engine() {
         invalidate_decode_graph();
         if (logits_host) cudaFreeHost(logits_host);
+        if (batch_logits_host) cudaFreeHost(batch_logits_host);
         if (embed_stage_host_bf16) cudaFreeHost(embed_stage_host_bf16);
         if (embed_stage_host_f32) cudaFreeHost(embed_stage_host_f32);
         if (blas) cublasDestroy(blas);
         if (stream) cudaStreamDestroy(stream);
+    }
+
+    void invalidate_batch_decode_graph() {
+        if (batch_decode_graph) {
+            cudaGraphExecDestroy(batch_decode_graph);
+            batch_decode_graph = nullptr;
+        }
+        batch_graph_warmed = false;
+        batch_graph_b = 0;
     }
 
     void invalidate_decode_graph() {
@@ -1354,6 +1641,7 @@ struct Qwen35Engine {
             decode_graph = nullptr;
         }
         decode_warmed = false;
+        invalidate_batch_decode_graph();
     }
 
     static bool can_nf4(int rows, int cols) {
@@ -2275,6 +2563,216 @@ struct Qwen35Engine {
         check(cudaGetLastError());
         check(cudaStreamSynchronize(stream));
         std::memcpy(out_logits, logits_host, size_t(vocab) * sizeof(float));
+    }
+
+    void ensure_batch_allocated(int batch_size) {
+        require(batch_size >= 1 && batch_size <= kMaxBatchDecode, "Invalid Qwen 3.5 batch size");
+        if (batch_cap < batch_size) {
+            invalidate_batch_decode_graph();
+            const size_t kv_slot_elems = size_t(kv_heads) * max_time * d;
+            for (int l = 0; l < depth; ++l) {
+                auto& layer = *layers[l];
+                if (!layer.is_linear) {
+                    if (use_nf4) {
+                        layer.batch_kv_k16.reserve(size_t(batch_size) * kv_slot_elems);
+                        layer.batch_kv_v16.reserve(size_t(batch_size) * kv_slot_elems);
+                    } else {
+                        layer.batch_kv_k32.reserve(size_t(batch_size) * kv_slot_elems);
+                        layer.batch_kv_v32.reserve(size_t(batch_size) * kv_slot_elems);
+                    }
+                }
+            }
+            if (num_linear > 0) {
+                batch_conv_state.reserve(size_t(batch_size) * all_conv_state.capacity);
+                batch_ssm_state.reserve(size_t(batch_size) * all_ssm_state.capacity);
+            }
+            batch_logits_dev.reserve(size_t(batch_size) * vocab);
+            if (batch_logits_host) {
+                cudaFreeHost(batch_logits_host);
+                batch_logits_host = nullptr;
+            }
+            check(cudaMallocHost(&batch_logits_host, size_t(batch_size) * vocab * sizeof(float)));
+            batch_cap = batch_size;
+        }
+        if (train.initialized) {
+            train.lora_mid.reserve(size_t(batch_size) * train.rank);
+        }
+    }
+
+    void batch_fork(int batch_size) {
+        check_all_loaded();
+        require(kv_len > 0 && kv_len <= max_time, "Call prefill before batch_fork");
+        ensure_batch_allocated(batch_size);
+        const size_t elem_bytes = use_nf4 ? sizeof(BF) : sizeof(float);
+        const size_t kv_slot_elems = size_t(kv_heads) * max_time * d;
+        const size_t pitch_bytes = size_t(max_time) * d * elem_bytes;
+        const size_t width_bytes = size_t(kv_len) * d * elem_bytes;
+        for (int l = 0; l < depth; ++l) {
+            auto& layer = *layers[l];
+            if (!layer.is_linear) {
+                for (int slot = 0; slot < batch_size; ++slot) {
+                    if (use_nf4) {
+                        check(cudaMemcpy2DAsync(
+                            layer.batch_kv_k16.p + size_t(slot) * kv_slot_elems, pitch_bytes,
+                            layer.kv_k16.p, pitch_bytes, width_bytes, size_t(kv_heads),
+                            cudaMemcpyDeviceToDevice, stream));
+                        check(cudaMemcpy2DAsync(
+                            layer.batch_kv_v16.p + size_t(slot) * kv_slot_elems, pitch_bytes,
+                            layer.kv_v16.p, pitch_bytes, width_bytes, size_t(kv_heads),
+                            cudaMemcpyDeviceToDevice, stream));
+                    } else {
+                        check(cudaMemcpy2DAsync(
+                            layer.batch_kv_k32.p + size_t(slot) * kv_slot_elems, pitch_bytes,
+                            layer.kv_k32.p, pitch_bytes, width_bytes, size_t(kv_heads),
+                            cudaMemcpyDeviceToDevice, stream));
+                        check(cudaMemcpy2DAsync(
+                            layer.batch_kv_v32.p + size_t(slot) * kv_slot_elems, pitch_bytes,
+                            layer.kv_v32.p, pitch_bytes, width_bytes, size_t(kv_heads),
+                            cudaMemcpyDeviceToDevice, stream));
+                    }
+                }
+            }
+        }
+        if (num_linear > 0) {
+            const size_t conv_bytes = all_conv_state.capacity * sizeof(float);
+            const size_t ssm_bytes = all_ssm_state.capacity * sizeof(float);
+            for (int slot = 0; slot < batch_size; ++slot) {
+                check(cudaMemcpyAsync(
+                    batch_conv_state.p + size_t(slot) * all_conv_state.capacity,
+                    all_conv_state.p, conv_bytes, cudaMemcpyDeviceToDevice, stream));
+                check(cudaMemcpyAsync(
+                    batch_ssm_state.p + size_t(slot) * all_ssm_state.capacity,
+                    all_ssm_state.p, ssm_bytes, cudaMemcpyDeviceToDevice, stream));
+            }
+        }
+        batch_active = batch_size;
+        batch_kv_len = kv_len;
+        check(cudaGetLastError());
+        check(cudaStreamSynchronize(stream));
+    }
+
+    void launch_compute_batch(int batch_size, int base_pos, const int* pdev) {
+        const size_t ssm_smem = size_t(2 * lin_kd + 16) * sizeof(float);
+        const size_t attn_smem = size_t(16 + 8 * d) * sizeof(float);
+        const size_t conv_slot_stride = all_conv_state.capacity;
+        const size_t ssm_slot_stride = all_ssm_state.capacity;
+        for (int l = 0; l < depth; ++l) {
+            auto& layer = *layers[l];
+            if (layer.is_linear) {
+                rms<false><<<batch_size, threads, 0, stream>>>(
+                    x.p, layer.in_norm.p, norm_buf.p, nullptr, nullptr, nullptr, h, eps);
+                linear_maybe_lora(norm_buf.p, batch_size, layer.in_proj_qkv, layer.lora_in_qkv, lin_qkv.p);
+                linear_maybe_lora(norm_buf.p, batch_size, layer.in_proj_z, layer.lora_in_z, lin_z.p);
+                linear(norm_buf.p, batch_size, layer.in_proj_a, lin_a.p);
+                linear(norm_buf.p, batch_size, layer.in_proj_b, lin_b.p);
+                qwen35_causal_conv1d_silu_batch<<<dim3(blocks(conv_dim), batch_size), threads, 0, stream>>>(
+                    lin_qkv.p, layer.conv_w.p, batch_conv_state.p, lin_qkv_act.p,
+                    batch_size, conv_dim, layer.linear_idx, conv_layer_elems, conv_slot_stride);
+                qwen35_gated_delta_net_batch<<<dim3(lin_v_heads, batch_size), lin_vd, ssm_smem, stream>>>(
+                    lin_qkv_act.p, lin_a.p, lin_b.p, layer.a_log.p, layer.dt_bias.p,
+                    batch_ssm_state.p, lin_out.p, batch_size, lin_k_heads, lin_v_heads,
+                    lin_kd, lin_vd, layer.linear_idx, ssm_layer_elems, ssm_slot_stride);
+                qwen35_rms_norm_gated<<<dim3(batch_size, lin_v_heads), lin_vd, 0, stream>>>(
+                    lin_out.p, lin_z.p, layer.lin_norm.p, lin_norm_out.p, lin_v_heads, lin_vd, eps);
+                linear_maybe_lora(lin_norm_out.p, batch_size, layer.out_proj, layer.lora_out, delta_buf.p);
+                qwen35_add_inplace<<<blocks(batch_size * h), threads, 0, stream>>>(x.p, delta_buf.p, batch_size * h);
+                run_mlp_block(layer, x.p, batch_size);
+            } else {
+                rms<false><<<batch_size, threads, 0, stream>>>(
+                    x.p, layer.in_norm.p, norm_buf.p, nullptr, nullptr, nullptr, h, eps);
+                linear_maybe_lora(norm_buf.p, batch_size, layer.q_proj, layer.lora_q, q_raw.p);
+                qwen35_split_q_gate<<<blocks(batch_size * q_dim), threads, 0, stream>>>(
+                    q_raw.p, q_buf.p, gate_attn.p, batch_size, heads, d);
+                rms_head<false><<<batch_size * heads, 32, 0, stream>>>(
+                    q_buf.p, layer.q_norm.p, q_buf.p, nullptr, nullptr, nullptr, batch_size * heads, d, eps);
+                qwen35_partial_rope_batch<<<blocks(batch_size * q_dim), threads, 0, stream>>>(
+                    q_buf.p, q_rot.p, rope.p, batch_size, base_pos, heads, d, rotary_dim, pdev);
+                linear_maybe_lora(norm_buf.p, batch_size, layer.k_proj, layer.lora_k, k_buf.p);
+                rms_head<false><<<batch_size * kv_heads, 32, 0, stream>>>(
+                    k_buf.p, layer.k_norm.p, k_buf.p, nullptr, nullptr, nullptr, batch_size * kv_heads, d, eps);
+                qwen35_partial_rope_batch<<<blocks(batch_size * kv_dim), threads, 0, stream>>>(
+                    k_buf.p, k_rot.p, rope.p, batch_size, base_pos, kv_heads, d, rotary_dim, pdev);
+                linear_maybe_lora(norm_buf.p, batch_size, layer.v_proj, layer.lora_v, v_buf.p);
+                if (use_nf4) {
+                    qwen35_kv_write_batch<BF><<<blocks(batch_size * kv_dim), threads, 0, stream>>>(
+                        k_rot.p, v_buf.p, layer.batch_kv_k16.p, layer.batch_kv_v16.p,
+                        batch_size, base_pos, max_time, kv_heads, d, pdev);
+                    qwen35_kv_attention_gated_batch<BF><<<dim3(batch_size, heads), threads, attn_smem, stream>>>(
+                        q_rot.p, layer.batch_kv_k16.p, layer.batch_kv_v16.p, gate_attn.p, attn_out.p,
+                        base_pos, max_time, heads, kv_heads, d, pdev);
+                } else {
+                    qwen35_kv_write_batch<float><<<blocks(batch_size * kv_dim), threads, 0, stream>>>(
+                        k_rot.p, v_buf.p, layer.batch_kv_k32.p, layer.batch_kv_v32.p,
+                        batch_size, base_pos, max_time, kv_heads, d, pdev);
+                    qwen35_kv_attention_gated_batch<float><<<dim3(batch_size, heads), threads, attn_smem, stream>>>(
+                        q_rot.p, layer.batch_kv_k32.p, layer.batch_kv_v32.p, gate_attn.p, attn_out.p,
+                        base_pos, max_time, heads, kv_heads, d, pdev);
+                }
+                linear_maybe_lora(attn_out.p, batch_size, layer.o_proj, layer.lora_o, delta_buf.p);
+                qwen35_add_inplace<<<blocks(batch_size * h), threads, 0, stream>>>(x.p, delta_buf.p, batch_size * h);
+                run_mlp_block(layer, x.p, batch_size);
+            }
+        }
+        rms<false><<<batch_size, threads, 0, stream>>>(
+            x.p, final_norm.p, norm_buf.p, nullptr, nullptr, nullptr, h, eps);
+        const Q35Matrix& head_mat = tied ? embed_weight : head_weight;
+        linear(norm_buf.p, batch_size, head_mat, batch_logits_dev.p);
+    }
+
+    void decode_batch(const int* token_ids, int batch_size, float* out_logits) {
+        check_all_loaded();
+        require(token_ids && out_logits && batch_size == batch_active &&
+                batch_size >= 1 && batch_size <= kMaxBatchDecode,
+                "Invalid Qwen 3.5 decode_batch arguments");
+        require(batch_kv_len > 0 && batch_kv_len < max_time,
+                "Call batch_fork first and stay within max_time");
+        for (int slot = 0; slot < batch_size; ++slot) {
+            require(token_ids[slot] >= 0 && token_ids[slot] < vocab, "Invalid token id");
+        }
+        if (train.initialized) {
+            train.lora_mid.reserve(size_t(batch_size) * train.rank);
+        }
+        if (batch_decode_graph &&
+            (batch_graph_b != batch_size || batch_graph_lora != train.lora_enabled)) {
+            invalidate_batch_decode_graph();
+        }
+        stage_inputs(token_ids, batch_size);
+        check(cudaMemcpyAsync(pos_dev.p, &batch_kv_len, sizeof(int), cudaMemcpyHostToDevice, stream));
+        if (decode_graph_enabled) {
+            if (batch_decode_graph) {
+                check(cudaGraphLaunch(batch_decode_graph, stream));
+            } else if (!batch_graph_warmed || batch_graph_b != batch_size) {
+                launch_compute_batch(batch_size, 0, pos_dev.p);
+                batch_graph_warmed = true;
+                batch_graph_b = batch_size;
+            } else {
+                cudaGraph_t recorded = nullptr;
+                check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+                try {
+                    launch_compute_batch(batch_size, 0, pos_dev.p);
+                } catch (...) {
+                    cudaStreamEndCapture(stream, &recorded);
+                    if (recorded) cudaGraphDestroy(recorded);
+                    throw;
+                }
+                check(cudaStreamEndCapture(stream, &recorded));
+                auto status = cudaGraphInstantiate(&batch_decode_graph, recorded, 0);
+                cudaGraphDestroy(recorded);
+                check(status);
+                batch_graph_b = batch_size;
+                batch_graph_lora = train.lora_enabled;
+                check(cudaGraphLaunch(batch_decode_graph, stream));
+            }
+        } else {
+            launch_compute_batch(batch_size, 0, pos_dev.p);
+        }
+        check(cudaMemcpyAsync(batch_logits_host, batch_logits_dev.p,
+                              size_t(batch_size) * vocab * sizeof(float),
+                              cudaMemcpyDeviceToHost, stream));
+        ++batch_kv_len;
+        check(cudaGetLastError());
+        check(cudaStreamSynchronize(stream));
+        std::memcpy(out_logits, batch_logits_host, size_t(batch_size) * vocab * sizeof(float));
     }
 
     void mtp_commit_internal(const int* accepted_draft_ids, int accepted, int draft_k) {

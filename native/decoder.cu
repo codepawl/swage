@@ -3699,6 +3699,16 @@ API const char* qwen35_decode_step(void* handle,int token_id,float* out_logits) 
         static_cast<Qwen35Engine*>(handle)->decode_step(token_id,out_logits);
     });
 }
+API const char* qwen35_batch_fork(void* handle,int batch_size) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->batch_fork(batch_size);
+    });
+}
+API const char* qwen35_decode_batch(void* handle,const int* token_ids,int batch_size,float* out_logits) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->decode_batch(token_ids,batch_size,out_logits);
+    });
+}
 API int qwen35_kv_len(void* handle) {
     return static_cast<Qwen35Engine*>(handle)->kv_len;
 }

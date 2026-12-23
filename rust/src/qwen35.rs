@@ -375,6 +375,48 @@ impl Qwen35Model {
         Ok(output)
     }
 
+    pub fn has_batch_decode(&self) -> bool {
+        self.library.qwen35_batch_fork.is_some() && self.library.qwen35_decode_batch.is_some()
+    }
+
+    pub fn batch_fork(&self, batch_size: usize) -> Result<()> {
+        let fork_fn = self
+            .library
+            .qwen35_batch_fork
+            .context("Rebuild the native library for Qwen 3.5 batched decode support")?;
+        if !(1..=16).contains(&batch_size) {
+            bail!("Qwen 3.5 batch_fork size must be between 1 and 16, got {batch_size}");
+        }
+        unsafe {
+            check_status(fork_fn(self.handle, batch_size as i32))?;
+        }
+        Ok(())
+    }
+
+    pub fn decode_batch(&self, token_ids: &[i32]) -> Result<Vec<f32>> {
+        let decode_fn = self
+            .library
+            .qwen35_decode_batch
+            .context("Rebuild the native library for Qwen 3.5 batched decode support")?;
+        let batch_size = token_ids.len();
+        if !(1..=16).contains(&batch_size) {
+            bail!("Qwen 3.5 decode_batch size must be between 1 and 16, got {batch_size}");
+        }
+        let mut output = vec![0.0f32; batch_size * self.vocab];
+        unsafe {
+            check_status(decode_fn(
+                self.handle,
+                token_ids.as_ptr(),
+                batch_size as i32,
+                output.as_mut_ptr(),
+            ))?;
+        }
+        if output.iter().any(|entry| !entry.is_finite()) {
+            bail!("Nonfinite Qwen 3.5 batched decode logits");
+        }
+        Ok(output)
+    }
+
     pub fn kv_len(&self) -> usize {
         self.library
             .qwen35_kv_len
@@ -2117,6 +2159,7 @@ mod tests {
             steps: 4,
             prompts_per_step: 2,
             group_size: 4,
+            resample_max_tries: 0,
             grpo_epochs: 1,
             max_new_tokens: 16,
             length: 32,
@@ -2172,6 +2215,77 @@ mod tests {
         let _ = reload.load_lora_adapter(&output_dir.join("best"), &config).unwrap();
         let logits = reload.prefill(&[1, 2]).unwrap();
         assert!(logits.iter().all(|entry| entry.is_finite()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn qwen35_batch_decode_matches_single_sequence_parity() {
+        let root = std::env::temp_dir().join(format!("swage-qwen35-batch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let config = write_tiny_qwen35_dir(&root, false);
+        let prompt = vec![1i32, 3, 5, 7];
+        let trajectories = [
+            vec![2i32, 4, 6, 8],
+            vec![9i32, 11, 13, 15],
+            vec![12i32, 1, 14, 3],
+        ];
+        for (use_nf4, with_lora, tolerance) in [
+            (false, false, 1e-4f32),
+            (false, true, 1e-4f32),
+            (true, true, 5e-2f32),
+        ] {
+            let model = Qwen35Model::load(&root, &config, 32, use_nf4, false, false, false, None).unwrap();
+            assert!(model.has_batch_decode());
+            if with_lora {
+                let (_, mask) = resolve_qwen35_lora_targets(Some("all")).unwrap();
+                model.init_lora(4, 8.0, mask, 17).unwrap();
+                model.set_lora_enabled(true).unwrap();
+            }
+            let _ = model.prefill(&prompt).unwrap();
+            model.batch_fork(3).unwrap();
+            let mut batch_outputs = Vec::with_capacity(4);
+            for step in 0..4 {
+                let step_tokens = [
+                    trajectories[0][step],
+                    trajectories[1][step],
+                    trajectories[2][step],
+                ];
+                batch_outputs.push(model.decode_batch(&step_tokens).unwrap());
+            }
+
+            let vocab = config.vocab_size;
+            let mut max_diff = 0.0f32;
+            let mut dot = 0.0f64;
+            let mut norm_single = 0.0f64;
+            let mut norm_batch = 0.0f64;
+            for slot in 0..3 {
+                let _ = model.prefill(&prompt).unwrap();
+                for step in 0..4 {
+                    let single_logits = model.decode_step(trajectories[slot][step]).unwrap();
+                    let batch_slice = &batch_outputs[step][slot * vocab..(slot + 1) * vocab];
+                    for index in 0..vocab {
+                        let single_value = single_logits[index];
+                        let batch_value = batch_slice[index];
+                        let diff = (single_value - batch_value).abs();
+                        if diff > max_diff {
+                            max_diff = diff;
+                        }
+                        dot += f64::from(single_value) * f64::from(batch_value);
+                        norm_single += f64::from(single_value) * f64::from(single_value);
+                        norm_batch += f64::from(batch_value) * f64::from(batch_value);
+                    }
+                }
+            }
+            let cosine = dot / (norm_single.sqrt() * norm_batch.sqrt()).max(1e-12);
+            assert!(
+                cosine > 0.999,
+                "batch_decode cosine mismatch (nf4={use_nf4}, lora={with_lora}): cosine={cosine}"
+            );
+            assert!(
+                max_diff < tolerance,
+                "batch_decode mismatch (nf4={use_nf4}, lora={with_lora}): max_diff={max_diff} >= {tolerance}"
+            );
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }
