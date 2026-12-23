@@ -22,6 +22,41 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::decoder::Decoder;
+use crate::qwen35::Qwen35Model;
+
+pub trait TrainableParamStore {
+    fn trainable_count(&self) -> usize;
+    fn read_trainable_slice(&self, offset: usize, count: usize) -> Result<Vec<f32>>;
+    fn write_trainable_slice(&self, offset: usize, data: &[f32]) -> Result<()>;
+}
+
+impl TrainableParamStore for Decoder {
+    fn trainable_count(&self) -> usize {
+        self.trainable_count
+    }
+
+    fn read_trainable_slice(&self, offset: usize, count: usize) -> Result<Vec<f32>> {
+        Decoder::read_trainable_slice(self, offset, count)
+    }
+
+    fn write_trainable_slice(&self, offset: usize, data: &[f32]) -> Result<()> {
+        Decoder::write_trainable_slice(self, offset, data)
+    }
+}
+
+impl TrainableParamStore for Qwen35Model {
+    fn trainable_count(&self) -> usize {
+        self.lora_count()
+    }
+
+    fn read_trainable_slice(&self, offset: usize, count: usize) -> Result<Vec<f32>> {
+        self.read_lora_slice(offset, count)
+    }
+
+    fn write_trainable_slice(&self, offset: usize, data: &[f32]) -> Result<()> {
+        self.write_lora_slice(offset, data)
+    }
+}
 
 const MAX_BODY_BYTES: usize = 256 * 1024 * 1024;
 
@@ -944,9 +979,13 @@ impl DilocoWorker {
         })
     }
 
-    pub fn register(&mut self, decoder: &Decoder, fingerprint: &str) -> Result<(usize, usize)> {
-        self.trainable_count = decoder.trainable_count;
-        let initial = decoder.read_trainable_slice(0, self.trainable_count)?;
+    pub fn register<M: TrainableParamStore>(
+        &mut self,
+        model: &M,
+        fingerprint: &str,
+    ) -> Result<(usize, usize)> {
+        self.trainable_count = model.trainable_count();
+        let initial = model.read_trainable_slice(0, self.trainable_count)?;
         let payload = encode_tensor(&initial, &self.quant)?;
         let mut request = self
             .agent
@@ -994,7 +1033,7 @@ impl DilocoWorker {
         let mut response_body = Vec::new();
         response.into_reader().read_to_end(&mut response_body)?;
         let canonical = decode_tensor(&response_body, self.trainable_count, &self.quant)?;
-        decoder.write_trainable_slice(0, &canonical)?;
+        model.write_trainable_slice(0, &canonical)?;
         self.anchors.clear();
         for fragment_index in 0..self.fragments {
             let (offset, length) =
@@ -1049,9 +1088,9 @@ impl DilocoWorker {
         self.fragments
     }
 
-    fn apply_outcome(
+    fn apply_outcome<M: TrainableParamStore>(
         &mut self,
-        decoder: &Decoder,
+        model: &M,
         current_step: usize,
         outcome: SyncOutcome,
     ) -> Result<()> {
@@ -1062,7 +1101,7 @@ impl DilocoWorker {
             fragment_range(self.trainable_count, self.fragments, fragment_index)?;
         let overlapped = current_step > outcome.submitted_step;
         if overlapped && self.alpha < 1.0 {
-            let current_slice = decoder.read_trainable_slice(offset, length)?;
+            let current_slice = model.read_trainable_slice(offset, length)?;
             let alpha = self.alpha as f32;
             let one_minus = 1.0 - alpha;
             let blended: Vec<f32> = current_slice
@@ -1070,9 +1109,9 @@ impl DilocoWorker {
                 .zip(response.updated_global.iter())
                 .map(|(&local_val, &global_val)| one_minus * local_val + alpha * global_val)
                 .collect();
-            decoder.write_trainable_slice(offset, &blended)?;
+            model.write_trainable_slice(offset, &blended)?;
         } else {
-            decoder.write_trainable_slice(offset, &response.updated_global)?;
+            model.write_trainable_slice(offset, &response.updated_global)?;
         }
         self.anchors[fragment_index] = response.updated_global;
         self.versions[fragment_index] = response.new_version;
@@ -1086,7 +1125,11 @@ impl DilocoWorker {
         Ok(())
     }
 
-    fn harvest_ready(&mut self, decoder: &Decoder, current_step: usize) -> Result<()> {
+    fn harvest_ready<M: TrainableParamStore>(
+        &mut self,
+        model: &M,
+        current_step: usize,
+    ) -> Result<()> {
         loop {
             let maybe_outcome = match self.result_rx.as_ref() {
                 Some(rx) => rx.try_recv().ok(),
@@ -1095,32 +1138,36 @@ impl DilocoWorker {
             let Some(outcome) = maybe_outcome else {
                 return Ok(());
             };
-            self.apply_outcome(decoder, current_step, outcome)?;
+            self.apply_outcome(model, current_step, outcome)?;
         }
     }
 
-    fn wait_one(&mut self, decoder: &Decoder, current_step: usize) -> Result<()> {
+    fn wait_one<M: TrainableParamStore>(&mut self, model: &M, current_step: usize) -> Result<()> {
         let outcome = self
             .result_rx
             .as_ref()
             .context("Background result channel missing")?
             .recv()
             .context("Background sync thread stopped unexpectedly")?;
-        self.apply_outcome(decoder, current_step, outcome)
+        self.apply_outcome(model, current_step, outcome)
     }
 
-    pub fn after_step(&mut self, decoder: &Decoder, local_step: usize) -> Result<()> {
-        self.harvest_ready(decoder, local_step)?;
+    pub fn after_step<M: TrainableParamStore>(
+        &mut self,
+        model: &M,
+        local_step: usize,
+    ) -> Result<()> {
+        self.harvest_ready(model, local_step)?;
         let Some(fragment_index) = trigger_fragment(local_step, self.sync_every, self.fragments)
         else {
             return Ok(());
         };
         while self.in_flight.contains(&fragment_index) {
-            self.wait_one(decoder, local_step)?;
+            self.wait_one(model, local_step)?;
         }
         let (offset, length) =
             fragment_range(self.trainable_count, self.fragments, fragment_index)?;
-        let local_slice = decoder.read_trainable_slice(offset, length)?;
+        let local_slice = model.read_trainable_slice(offset, length)?;
         let delta: Vec<f32> = self.anchors[fragment_index]
             .iter()
             .zip(local_slice.iter())
@@ -1154,7 +1201,7 @@ impl DilocoWorker {
                 &job,
             );
             self.apply_outcome(
-                decoder,
+                model,
                 local_step,
                 SyncOutcome {
                     fragment_index,
@@ -1166,9 +1213,9 @@ impl DilocoWorker {
         Ok(())
     }
 
-    pub fn flush(&mut self, decoder: &Decoder, current_step: usize) -> Result<Value> {
+    pub fn flush<M: TrainableParamStore>(&mut self, model: &M, current_step: usize) -> Result<Value> {
         while !self.in_flight.is_empty() {
-            self.wait_one(decoder, current_step)?;
+            self.wait_one(model, current_step)?;
         }
         Ok(self.summary())
     }

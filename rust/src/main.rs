@@ -194,6 +194,15 @@ struct GrpoCmd {
     draft_tokens: Option<usize>,
     #[arg(long, default_value = "math")]
     verifier: String,
+    /// Shell command for --verifier cmd (receives JSON on stdin, prints reward JSON or float)
+    #[arg(long)]
+    verifier_cmd: Option<String>,
+    /// HTTP endpoint for --verifier http (POST JSON, returns reward JSON or float)
+    #[arg(long)]
+    verifier_url: Option<String>,
+    /// Timeout in milliseconds for external cmd/http verifiers
+    #[arg(long, default_value_t = 10_000)]
+    verifier_timeout_ms: u64,
     #[arg(long, default_value_t = 0.0)]
     format_bonus: f32,
     #[arg(long, default_value_t = 20)]
@@ -561,6 +570,9 @@ struct ServeCmd {
     host: String,
     #[arg(long, default_value_t = 8080)]
     port: u16,
+    /// Maximum waiting generation requests before returning HTTP 503
+    #[arg(long, default_value_t = 8)]
+    max_queue: usize,
     /// Require Bearer auth for /v1/* endpoints (falls back to SWAGE_API_KEY env var)
     #[arg(long)]
     api_key: Option<String>,
@@ -850,6 +862,9 @@ fn dispatch(cli: Cli) -> Result<()> {
                 draft_adapter: cmd.draft_adapter,
                 draft_tokens: cmd.draft_tokens,
                 verifier: cmd.verifier,
+                verifier_cmd: cmd.verifier_cmd,
+                verifier_url: cmd.verifier_url,
+                verifier_timeout_ms: cmd.verifier_timeout_ms,
                 format_bonus: cmd.format_bonus,
                 steps: cmd.steps,
                 prompts_per_step: cmd.prompts_per_step,
@@ -987,6 +1002,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 base: cmd.base,
                 host: cmd.host,
                 port: cmd.port,
+                max_queue: cmd.max_queue,
                 api_key: cmd.api_key,
                 model_name: cmd.model_name,
                 adapter: cmd.adapter,

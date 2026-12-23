@@ -418,6 +418,20 @@ pub type FnQwen35TrainSftStep = unsafe extern "C" fn(
     *mut f32,
     *mut i32,
 ) -> *const c_char;
+pub type FnQwen35TrainSftStepPacked = unsafe extern "C" fn(
+    *mut c_void,
+    *const i32,
+    *const i32,
+    *const i32,
+    *const i32,
+    i32,
+    f32,
+    i32,
+    *mut f32,
+    *mut i32,
+) -> *const c_char;
+pub type FnQwen35OptimState =
+    unsafe extern "C" fn(*mut c_void, *mut f32, *mut f32, i32, *mut i32, i32) -> *const c_char;
 pub type FnQwen35TokenLogprobs =
     unsafe extern "C" fn(*mut c_void, *const i32, *const i32, i32, *mut f32) -> *const c_char;
 pub type FnQwen35TrainGrpoSeq = unsafe extern "C" fn(
@@ -903,6 +917,8 @@ pub struct NativeLib {
     pub qwen35_lora_grad_slice: Option<FnQwen35LoraGradSlice>,
     pub qwen35_zero_grad: Option<FnQwen35ZeroGrad>,
     pub qwen35_train_sft_step: Option<FnQwen35TrainSftStep>,
+    pub qwen35_train_sft_step_packed: Option<FnQwen35TrainSftStepPacked>,
+    pub qwen35_optim_state: Option<FnQwen35OptimState>,
     pub qwen35_token_logprobs: Option<FnQwen35TokenLogprobs>,
     pub qwen35_train_grpo_seq: Option<FnQwen35TrainGrpoSeq>,
     pub qwen35_optimizer_step: Option<FnQwen35OptimizerStep>,
@@ -1079,6 +1095,16 @@ impl NativeLib {
                     library,
                     "qwen35_train_sft_step",
                     FnQwen35TrainSftStep
+                ),
+                qwen35_train_sft_step_packed: load_opt!(
+                    library,
+                    "qwen35_train_sft_step_packed",
+                    FnQwen35TrainSftStepPacked
+                ),
+                qwen35_optim_state: load_opt!(
+                    library,
+                    "qwen35_optim_state",
+                    FnQwen35OptimState
                 ),
                 qwen35_token_logprobs: load_opt!(
                     library,

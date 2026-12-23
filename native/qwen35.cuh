@@ -36,7 +36,7 @@ __global__ void qwen35_split_q_gate(const float* q_raw, float* q_out, float* gat
 
 __global__ void qwen35_partial_rope(const float* in, float* out, const float* rope,
                                     int m, int base_pos, int heads, int d, int rotary_dim,
-                                    const int* pos_dev) {
+                                    const int* pos_dev, const int* positions_arr = nullptr) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     int total = m * heads * d;
     if (i >= total) return;
@@ -46,7 +46,7 @@ __global__ void qwen35_partial_rope(const float* in, float* out, const float* ro
         return;
     }
     int row = i / (heads * d);
-    int pos = (pos_dev ? *pos_dev : base_pos) + row;
+    int pos = positions_arr ? positions_arr[row] : ((pos_dev ? *pos_dev : base_pos) + row);
     int half = rotary_dim >> 1;
     int shift = (j < half) ? half : -half;
     int j_half = (j < half) ? j : (j - half);
@@ -183,7 +183,8 @@ __global__ void qwen35_kv_attention_gated(const float* q, const T* k_cache, cons
 // When state_snap is non-null, writes post-token-t state for t in [0, m - 2] into snapshot slots.
 __global__ void qwen35_causal_conv1d_silu(const float* in, const float* weight, float* state,
                                           float* out, int m, int conv_dim,
-                                          float* state_snap = nullptr, size_t snap_stride = 0) {
+                                          float* state_snap = nullptr, size_t snap_stride = 0,
+                                          const int* seg_ids = nullptr) {
     int ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= conv_dim) return;
     float s0 = state[size_t(ch) * 3 + 0];
@@ -194,6 +195,11 @@ __global__ void qwen35_causal_conv1d_silu(const float* in, const float* weight, 
     float w2 = weight[size_t(ch) * 4 + 2];
     float w3 = weight[size_t(ch) * 4 + 3];
     for (int t = 0; t < m; ++t) {
+        if (t > 0 && seg_ids && seg_ids[t] != seg_ids[t - 1]) {
+            s0 = 0.f;
+            s1 = 0.f;
+            s2 = 0.f;
+        }
         size_t offset = size_t(t) * conv_dim + ch;
         float cur = in[offset];
         float conv = w0 * s0 + w1 * s1 + w2 * s2 + w3 * cur;
@@ -222,7 +228,8 @@ __global__ void qwen35_gated_delta_net(const float* qkv_act, const float* a_in, 
                                        const float* a_log, const float* dt_bias, float* state,
                                        float* out, int m, int num_k_heads, int num_v_heads,
                                        int head_k_dim, int head_v_dim,
-                                       float* state_snap = nullptr, size_t snap_stride = 0) {
+                                       float* state_snap = nullptr, size_t snap_stride = 0,
+                                       const int* seg_ids = nullptr) {
     extern __shared__ float smem[];
     float* s_q = smem;
     float* s_k = smem + head_k_dim;
@@ -247,6 +254,9 @@ __global__ void qwen35_gated_delta_net(const float* qkv_act, const float* a_in, 
     float* state_h = state + size_t(hv) * size_t(head_k_dim) * size_t(head_v_dim) + j;
 
     for (int t = 0; t < m; ++t) {
+        if (t > 0 && seg_ids && seg_ids[t] != seg_ids[t - 1]) {
+            for (int i = 0; i < head_k_dim; ++i) state_h[size_t(i) * head_v_dim] = 0.f;
+        }
         const float* row = qkv_act + size_t(t) * conv_dim;
         const float* q_ptr = row + size_t(hk) * head_k_dim;
         const float* k_ptr = row + key_dim + size_t(hk) * head_k_dim;
@@ -655,7 +665,8 @@ __global__ void qwen35_split_q_gate_bwd(const float* dq, const float* dgate, flo
 }
 
 __global__ void qwen35_partial_rope_bwd(const float* dout, float* din, const float* rope,
-                                        int m, int base_pos, int heads, int d, int rotary_dim) {
+                                        int m, int base_pos, int heads, int d, int rotary_dim,
+                                        const int* positions_arr = nullptr) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     int total = m * heads * d;
     if (i >= total) return;
@@ -665,7 +676,7 @@ __global__ void qwen35_partial_rope_bwd(const float* dout, float* din, const flo
         return;
     }
     int row = i / (heads * d);
-    int pos = base_pos + row;
+    int pos = positions_arr ? positions_arr[row] : (base_pos + row);
     int half = rotary_dim >> 1;
     int shift = (j < half) ? half : -half;
     int j_half = (j < half) ? j : (j - half);
@@ -676,7 +687,8 @@ __global__ void qwen35_partial_rope_bwd(const float* dout, float* din, const flo
 
 __global__ void qwen35_attn_fwd_train(const float* q, const float* k, const float* v,
                                       const float* gate, float* attn_raw, float* attn_out,
-                                      float* lse, int T, int heads, int kv_heads, int d) {
+                                      float* lse, int T, int heads, int kv_heads, int d,
+                                      const int* seg_ids = nullptr) {
     extern __shared__ float smem[];
     float* s_max = smem;
     float* s_sum = smem + 8;
@@ -706,7 +718,9 @@ __global__ void qwen35_attn_fwd_train(const float* q, const float* k, const floa
 
     float max_score = -FLT_MAX;
     float sum_exp = 0.f;
+    const int q_seg = seg_ids ? seg_ids[q_row] : 0;
     for (int key_pos = warp; key_pos < end; key_pos += 8) {
+        if (seg_ids && seg_ids[key_pos] != q_seg) continue;
         const float* k_row = k + (size_t(key_pos) * kv_heads + kv_head) * d;
         float dot = 0.f;
         for (int e = 0; e < num_elems; ++e) {
@@ -780,7 +794,8 @@ __global__ void qwen35_attn_gate_bwd(const float* d_out, const float* attn_raw, 
 
 __global__ void qwen35_attn_dq(const float* q, const float* k, const float* v,
                                const float* attn_raw, const float* lse, const float* d_raw,
-                               float* dq, float* D_out, int T, int heads, int kv_heads, int d) {
+                               float* dq, float* D_out, int T, int heads, int kv_heads, int d,
+                               const int* seg_ids = nullptr) {
     extern __shared__ float smem[];
     float* s_acc = smem + 8;
 
@@ -817,7 +832,9 @@ __global__ void qwen35_attn_dq(const float* q, const float* k, const float* v,
     const float D_val = d_local;
     if (threadIdx.x == 0) D_out[size_t(q_row) * heads + head] = D_val;
 
+    const int q_seg = seg_ids ? seg_ids[q_row] : 0;
     for (int key_pos = warp; key_pos <= q_row; key_pos += 8) {
+        if (seg_ids && seg_ids[key_pos] != q_seg) continue;
         const float* k_row = k + (size_t(key_pos) * kv_heads + kv_head) * d;
         const float* v_row = v + (size_t(key_pos) * kv_heads + kv_head) * d;
         float dot_qk = 0.f;
@@ -860,7 +877,8 @@ __global__ void qwen35_attn_dq(const float* q, const float* k, const float* v,
 
 __global__ void qwen35_attn_dkv(const float* q, const float* k, const float* v,
                                 const float* lse, const float* D_in, const float* d_raw,
-                                float* dk, float* dv, int T, int heads, int kv_heads, int d) {
+                                float* dk, float* dv, int T, int heads, int kv_heads, int d,
+                                const int* seg_ids = nullptr) {
     extern __shared__ float smem[];
     float* s_dk = smem;
     float* s_dv = smem + 8 * d;
@@ -890,9 +908,11 @@ __global__ void qwen35_attn_dkv(const float* q, const float* k, const float* v,
         dv_acc[e] = 0.f;
     }
 
+    const int key_seg = seg_ids ? seg_ids[key_pos] : 0;
     for (int h_off = 0; h_off < group; ++h_off) {
         const int head = kv_head * group + h_off;
         for (int q_row = key_pos + warp; q_row < T; q_row += 8) {
+            if (seg_ids && seg_ids[q_row] != key_seg) continue;
             const float* q_row_ptr = q + (size_t(q_row) * heads + head) * d;
             const float* dr_row_ptr = d_raw + (size_t(q_row) * heads + head) * d;
             float dot_qk = 0.f;
@@ -995,7 +1015,8 @@ __global__ void qwen35_rms_norm_gated_bwd(const float* x, const float* z, const 
 }
 
 __global__ void qwen35_conv1d_silu_bwd_du(const float* in, const float* weight, const float* dout,
-                                          float* du, int T, int conv_dim) {
+                                          float* du, int T, int conv_dim,
+                                          const int* seg_ids = nullptr) {
     int ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= conv_dim) return;
     float w0 = weight[size_t(ch) * 4 + 0];
@@ -1004,6 +1025,11 @@ __global__ void qwen35_conv1d_silu_bwd_du(const float* in, const float* weight, 
     float w3 = weight[size_t(ch) * 4 + 3];
     float s0 = 0.f, s1 = 0.f, s2 = 0.f;
     for (int t = 0; t < T; ++t) {
+        if (t > 0 && seg_ids && seg_ids[t] != seg_ids[t - 1]) {
+            s0 = 0.f;
+            s1 = 0.f;
+            s2 = 0.f;
+        }
         size_t offset = size_t(t) * conv_dim + ch;
         float cur = in[offset];
         float conv = w0 * s0 + w1 * s1 + w2 * s2 + w3 * cur;
@@ -1017,7 +1043,7 @@ __global__ void qwen35_conv1d_silu_bwd_du(const float* in, const float* weight, 
 }
 
 __global__ void qwen35_conv1d_silu_bwd_dx(const float* du, const float* weight, float* din,
-                                          int T, int conv_dim) {
+                                          int T, int conv_dim, const int* seg_ids = nullptr) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     int total = T * conv_dim;
     if (i >= total) return;
@@ -1027,10 +1053,14 @@ __global__ void qwen35_conv1d_silu_bwd_dx(const float* du, const float* weight, 
     float w1 = weight[size_t(ch) * 4 + 1];
     float w2 = weight[size_t(ch) * 4 + 2];
     float w3 = weight[size_t(ch) * 4 + 3];
+    const int my_seg = seg_ids ? seg_ids[t] : 0;
     float sum = w3 * du[i];
-    if (t + 1 < T) sum = fmaf(w2, du[size_t(t + 1) * conv_dim + ch], sum);
-    if (t + 2 < T) sum = fmaf(w1, du[size_t(t + 2) * conv_dim + ch], sum);
-    if (t + 3 < T) sum = fmaf(w0, du[size_t(t + 3) * conv_dim + ch], sum);
+    if (t + 1 < T && (!seg_ids || seg_ids[t + 1] == my_seg))
+        sum = fmaf(w2, du[size_t(t + 1) * conv_dim + ch], sum);
+    if (t + 2 < T && (!seg_ids || seg_ids[t + 2] == my_seg))
+        sum = fmaf(w1, du[size_t(t + 2) * conv_dim + ch], sum);
+    if (t + 3 < T && (!seg_ids || seg_ids[t + 3] == my_seg))
+        sum = fmaf(w0, du[size_t(t + 3) * conv_dim + ch], sum);
     din[i] = sum;
 }
 
@@ -1038,7 +1068,8 @@ __global__ void qwen35_gated_delta_net_fwd_ckpt(
     const float* qkv_act, const float* a_in, const float* b_in,
     const float* a_log, const float* dt_bias, float* state, float* out,
     float* state_ckpts, size_t ckpt_stride, int ckpt_every,
-    int T, int num_k_heads, int num_v_heads, int head_k_dim, int head_v_dim) {
+    int T, int num_k_heads, int num_v_heads, int head_k_dim, int head_v_dim,
+    const int* seg_ids = nullptr) {
     extern __shared__ float smem[];
     float* s_q = smem;
     float* s_k = smem + head_k_dim;
@@ -1066,6 +1097,9 @@ __global__ void qwen35_gated_delta_net_fwd_ckpt(
     for (int i = 0; i < head_k_dim; ++i) state_h[size_t(i) * head_v_dim] = 0.f;
 
     for (int t = 0; t < T; ++t) {
+        if (t > 0 && seg_ids && seg_ids[t] != seg_ids[t - 1]) {
+            for (int i = 0; i < head_k_dim; ++i) state_h[size_t(i) * head_v_dim] = 0.f;
+        }
         if ((t % ckpt_every) == 0) {
             float* ckpt_h = state_ckpts + size_t(t / ckpt_every) * ckpt_stride + h_base;
             for (int i = 0; i < head_k_dim; ++i) {
@@ -1139,7 +1173,8 @@ __global__ void qwen35_gated_delta_net_bwd(
     const float* d_out, float* S_chunk, float* dS_buf,
     float* d_qkv_act, float* da_out, float* db_out,
     size_t ckpt_stride, int ckpt_every,
-    int T, int num_k_heads, int num_v_heads, int head_k_dim, int head_v_dim) {
+    int T, int num_k_heads, int num_v_heads, int head_k_dim, int head_v_dim,
+    const int* seg_ids = nullptr) {
     extern __shared__ float smem[];
     float* s_q = smem;
     float* s_k = smem + head_k_dim;
@@ -1216,6 +1251,7 @@ __global__ void qwen35_gated_delta_net_bwd(
             const int local = t - t0;
             float* s_cur = S_chunk + size_t(local) * slot_stride + h_base;
             float* s_nxt = S_chunk + size_t(local + 1) * slot_stride + h_base;
+            const bool seg_reset = (t > 0 && seg_ids && seg_ids[t] != seg_ids[t - 1]);
             const float* row = qkv_act + size_t(t) * conv_dim;
             const float* q_ptr = row + size_t(hk) * head_k_dim;
             const float* k_ptr = row + key_dim + size_t(hk) * head_k_dim;
@@ -1244,11 +1280,13 @@ __global__ void qwen35_gated_delta_net_bwd(
 
             float kv_mem = 0.f;
             for (int i = 0; i < head_k_dim; ++i) {
-                kv_mem = fmaf(s_cur[size_t(i) * head_v_dim] * decay, s_k[i], kv_mem);
+                float s_val = seg_reset ? 0.f : s_cur[size_t(i) * head_v_dim];
+                kv_mem = fmaf(s_val * decay, s_k[i], kv_mem);
             }
             float delta = (v_val - kv_mem) * beta;
             for (int i = 0; i < head_k_dim; ++i) {
-                s_nxt[size_t(i) * head_v_dim] = fmaf(s_k[i], delta, s_cur[size_t(i) * head_v_dim] * decay);
+                float s_val = seg_reset ? 0.f : s_cur[size_t(i) * head_v_dim];
+                s_nxt[size_t(i) * head_v_dim] = fmaf(s_k[i], delta, s_val * decay);
             }
             __syncthreads();
         }
@@ -1258,6 +1296,7 @@ __global__ void qwen35_gated_delta_net_bwd(
             const int local = t - t0;
             const float* s_cur = S_chunk + size_t(local) * slot_stride + h_base;
             const float* s_nxt = S_chunk + size_t(local + 1) * slot_stride + h_base;
+            const bool seg_reset = (t > 0 && seg_ids && seg_ids[t] != seg_ids[t - 1]);
             const float* row = qkv_act + size_t(t) * conv_dim;
             const float* q_ptr = row + size_t(hk) * head_k_dim;
             const float* k_ptr = row + key_dim + size_t(hk) * head_k_dim;
@@ -1292,7 +1331,8 @@ __global__ void qwen35_gated_delta_net_bwd(
 
             float kv_mem = 0.f;
             for (int i = 0; i < head_k_dim; ++i) {
-                kv_mem = fmaf(s_cur[size_t(i) * head_v_dim] * decay, s_k[i], kv_mem);
+                float s_cur_val = seg_reset ? 0.f : s_cur[size_t(i) * head_v_dim];
+                kv_mem = fmaf(s_cur_val * decay, s_k[i], kv_mem);
             }
             float diff = v_val - kv_mem;
             float delta = diff * beta;
@@ -1324,7 +1364,7 @@ __global__ void qwen35_gated_delta_net_bwd(
 
             float dg_local = 0.f;
             for (int i = 0; i < head_k_dim; ++i) {
-                float s_cur_val = s_cur[size_t(i) * head_v_dim];
+                float s_cur_val = seg_reset ? 0.f : s_cur[size_t(i) * head_v_dim];
                 float dS_tot = fmaf(s_q[i], do_val, dS_h[size_t(i) * head_v_dim]);
                 float dS_decayed = fmaf(s_k[i], dm_val, dS_tot);
                 dg_local = fmaf(dS_decayed, s_cur_val, dg_local);
@@ -1359,6 +1399,9 @@ __global__ void qwen35_gated_delta_net_bwd(
             for (int i = j; i < head_k_dim; i += head_v_dim) {
                 atomicAdd(dq_out + i, fmaf(q_scale, s_dq[i], -q_corr * q_ptr[i]));
                 atomicAdd(dk_out + i, fmaf(k_scale, s_dk[i], -k_corr * k_ptr[i]));
+            }
+            if (seg_reset) {
+                for (int i = 0; i < head_k_dim; ++i) dS_h[size_t(i) * head_v_dim] = 0.f;
             }
             __syncthreads();
         }
@@ -1542,6 +1585,8 @@ struct Qwen35Engine {
         Buffer<int> chunk_labels_dev;
         Buffer<float> chunk_ref_logp, chunk_old_logp;
         Buffer<float> chunk_loss, chunk_kl, chunk_clipped, chunk_logp;
+        Buffer<int> seg_ids_dev;
+        Buffer<int> positions_dev;
         Buffer<float> dummy_vec_grad;
     };
 
@@ -2978,6 +3023,8 @@ struct Qwen35Engine {
         train.chunk_kl.reserve(kLossChunk);
         train.chunk_clipped.reserve(kLossChunk);
         train.chunk_logp.reserve(kLossChunk);
+        train.seg_ids_dev.reserve(T);
+        train.positions_dev.reserve(T);
         train.dummy_vec_grad.reserve(size_t(std::max(h, d)));
         const int max_train_cols = std::max({h, ff, 2 * q_dim, conv_dim, lin_val_dim});
         tmp_in16.reserve(T * size_t(max_train_cols));
@@ -3133,7 +3180,8 @@ struct Qwen35Engine {
     }
 
     void train_layer_fwd(Layer& layer, const float* in_x, float* out_x, int len,
-                         bool save_ckpt_for_bwd) {
+                         bool save_ckpt_for_bwd,
+                         const int* seg_ids_d = nullptr, const int* positions_d = nullptr) {
         const size_t attn_smem = size_t(16 + 8 * d) * sizeof(float);
         const size_t ssm_smem = size_t(2 * lin_kd + 16) * sizeof(float);
         if (out_x != in_x) {
@@ -3149,17 +3197,19 @@ struct Qwen35Engine {
             linear(train.norm_in.p, len, layer.in_proj_b, train.lin_b.p);
             check(cudaMemsetAsync(all_conv_state.p, 0, conv_layer_elems * sizeof(float), stream));
             qwen35_causal_conv1d_silu<<<blocks(conv_dim), threads, 0, stream>>>(
-                train.lin_qkv.p, layer.conv_w.p, all_conv_state.p, train.lin_qkv_act.p, len, conv_dim);
+                train.lin_qkv.p, layer.conv_w.p, all_conv_state.p, train.lin_qkv_act.p, len, conv_dim,
+                nullptr, 0, seg_ids_d);
             if (save_ckpt_for_bwd) {
                 qwen35_gated_delta_net_fwd_ckpt<<<lin_v_heads, lin_vd, ssm_smem, stream>>>(
                     train.lin_qkv_act.p, train.lin_a.p, train.lin_b.p, layer.a_log.p, layer.dt_bias.p,
                     train.delta_state.p, train.lin_out.p, train.delta_ckpts.p, ssm_layer_elems, kDeltaCkpt,
-                    len, lin_k_heads, lin_v_heads, lin_kd, lin_vd);
+                    len, lin_k_heads, lin_v_heads, lin_kd, lin_vd, seg_ids_d);
             } else {
                 check(cudaMemsetAsync(train.delta_state.p, 0, ssm_layer_elems * sizeof(float), stream));
                 qwen35_gated_delta_net<<<lin_v_heads, lin_vd, ssm_smem, stream>>>(
                     train.lin_qkv_act.p, train.lin_a.p, train.lin_b.p, layer.a_log.p, layer.dt_bias.p,
-                    train.delta_state.p, train.lin_out.p, len, lin_k_heads, lin_v_heads, lin_kd, lin_vd);
+                    train.delta_state.p, train.lin_out.p, len, lin_k_heads, lin_v_heads, lin_kd, lin_vd,
+                    nullptr, 0, seg_ids_d);
             }
             qwen35_rms_norm_gated<<<dim3(len, lin_v_heads), lin_vd, 0, stream>>>(
                 train.lin_out.p, train.lin_z.p, layer.lin_norm.p, train.lin_norm_out.p,
@@ -3173,17 +3223,17 @@ struct Qwen35Engine {
                 train.q_split.p, layer.q_norm.p, train.q_normed.p, nullptr, nullptr, nullptr,
                 len * heads, d, eps);
             qwen35_partial_rope<<<blocks(len * q_dim), threads, 0, stream>>>(
-                train.q_normed.p, train.q_rot.p, rope.p, len, 0, heads, d, rotary_dim, nullptr);
+                train.q_normed.p, train.q_rot.p, rope.p, len, 0, heads, d, rotary_dim, nullptr, positions_d);
             linear_maybe_lora(train.norm_in.p, len, layer.k_proj, layer.lora_k, train.k_raw.p);
             rms_head<false><<<len * kv_heads, 32, 0, stream>>>(
                 train.k_raw.p, layer.k_norm.p, train.k_normed.p, nullptr, nullptr, nullptr,
                 len * kv_heads, d, eps);
             qwen35_partial_rope<<<blocks(len * kv_dim), threads, 0, stream>>>(
-                train.k_normed.p, train.k_rot.p, rope.p, len, 0, kv_heads, d, rotary_dim, nullptr);
+                train.k_normed.p, train.k_rot.p, rope.p, len, 0, kv_heads, d, rotary_dim, nullptr, positions_d);
             linear_maybe_lora(train.norm_in.p, len, layer.v_proj, layer.lora_v, train.v_buf.p);
             qwen35_attn_fwd_train<<<dim3(len, heads), threads, attn_smem, stream>>>(
                 train.q_rot.p, train.k_rot.p, train.v_buf.p, train.gate_attn.p,
-                train.attn_raw.p, train.attn_out.p, train.attn_lse.p, len, heads, kv_heads, d);
+                train.attn_raw.p, train.attn_out.p, train.attn_lse.p, len, heads, kv_heads, d, seg_ids_d);
             linear_maybe_lora(train.attn_out.p, len, layer.o_proj, layer.lora_o, train.delta.p);
         }
         qwen35_add_inplace<<<blocks(len * h), threads, 0, stream>>>(out_x, train.delta.p, len * h);
@@ -3197,13 +3247,14 @@ struct Qwen35Engine {
         qwen35_add_inplace<<<blocks(len * h), threads, 0, stream>>>(out_x, train.delta.p, len * h);
     }
 
-    void train_layer_bwd(Layer& layer, int len, const float* dy_in, float* dx_out) {
+    void train_layer_bwd(Layer& layer, int len, const float* dy_in, float* dx_out,
+                         const int* seg_ids_d = nullptr, const int* positions_d = nullptr) {
         // Recompute layer forward into train.* buffers (train.layer_in already holds input).
         const size_t dq_smem = size_t(8 + 8 * d) * sizeof(float);
         const size_t dkv_smem = size_t(16 * d) * sizeof(float);
         const size_t ssm_bwd_smem = size_t(4 * lin_kd + 16) * sizeof(float);
 
-        train_layer_fwd(layer, train.layer_in.p, train.x.p, len, true);
+        train_layer_fwd(layer, train.layer_in.p, train.x.p, len, true, seg_ids_d, positions_d);
         // Save post-attention residual into train.delta before recomputing MLP norm.
         // We already have MLP input norm in train.norm_in, and pre-MLP residual is (train.x - delta_mlp).
         // Even cleaner: recompute mid_x = train.x - train.delta? Wait: train.delta still holds MLP output!
@@ -3252,11 +3303,12 @@ struct Qwen35Engine {
                 train.lin_qkv_act.p, train.lin_a.p, train.lin_b.p, layer.a_log.p, layer.dt_bias.p,
                 train.delta_ckpts.p, train.d_lin_out.p, train.delta_s_chunk.p, train.delta_ds.p,
                 train.d_qkv_act.p, train.d_lin_a.p, train.d_lin_b.p, ssm_layer_elems, kDeltaCkpt,
-                len, lin_k_heads, lin_v_heads, lin_kd, lin_vd);
+                len, lin_k_heads, lin_v_heads, lin_kd, lin_vd, seg_ids_d);
             qwen35_conv1d_silu_bwd_du<<<blocks(conv_dim), threads, 0, stream>>>(
-                train.lin_qkv.p, layer.conv_w.p, train.d_qkv_act.p, train.lin_d_conv_u.p, len, conv_dim);
+                train.lin_qkv.p, layer.conv_w.p, train.d_qkv_act.p, train.lin_d_conv_u.p, len, conv_dim,
+                seg_ids_d);
             qwen35_conv1d_silu_bwd_dx<<<blocks(len * conv_dim), threads, 0, stream>>>(
-                train.lin_d_conv_u.p, layer.conv_w.p, train.d_lin_qkv.p, len, conv_dim);
+                train.lin_d_conv_u.p, layer.conv_w.p, train.d_lin_qkv.p, len, conv_dim, seg_ids_d);
             linear_bwd(train.norm_in.p, train.d_lin_qkv.p, len, layer.in_proj_qkv, layer.lora_in_qkv, train.d_norm_in.p);
             linear_bwd(train.norm_in.p, train.d_lin_z.p, len, layer.in_proj_z, layer.lora_in_z, train.d_norm_in.p);
             linear_bwd(train.norm_in.p, train.d_lin_a.p, len, layer.in_proj_a, Q35Lora{}, train.d_norm_in.p);
@@ -3270,15 +3322,15 @@ struct Qwen35Engine {
             qwen35_attn_dq<<<dim3(len, heads), threads, dq_smem, stream>>>(
                 train.q_rot.p, train.k_rot.p, train.v_buf.p, train.attn_raw.p,
                 train.attn_lse.p, train.d_attn_raw.p, train.dq_rot.p, train.attn_d.p,
-                len, heads, kv_heads, d);
+                len, heads, kv_heads, d, seg_ids_d);
             qwen35_attn_dkv<<<dim3(len, kv_heads), threads, dkv_smem, stream>>>(
                 train.q_rot.p, train.k_rot.p, train.v_buf.p, train.attn_lse.p,
                 train.attn_d.p, train.d_attn_raw.p, train.dk_rot.p, train.dv_buf.p,
-                len, heads, kv_heads, d);
+                len, heads, kv_heads, d, seg_ids_d);
             qwen35_partial_rope_bwd<<<blocks(len * q_dim), threads, 0, stream>>>(
-                train.dq_rot.p, train.dq_normed.p, rope.p, len, 0, heads, d, rotary_dim);
+                train.dq_rot.p, train.dq_normed.p, rope.p, len, 0, heads, d, rotary_dim, positions_d);
             qwen35_partial_rope_bwd<<<blocks(len * kv_dim), threads, 0, stream>>>(
-                train.dk_rot.p, train.dk_normed.p, rope.p, len, 0, kv_heads, d, rotary_dim);
+                train.dk_rot.p, train.dk_normed.p, rope.p, len, 0, kv_heads, d, rotary_dim, positions_d);
             check(cudaMemsetAsync(train.dq_split.p, 0, size_t(len) * q_dim * sizeof(float), stream));
             check(cudaMemsetAsync(train.dk_raw.p, 0, size_t(len) * kv_dim * sizeof(float), stream));
             rms_head<true, float><<<blocks(len * heads * 32), threads, 0, stream>>>(
@@ -3372,7 +3424,8 @@ struct Qwen35Engine {
         }
     }
 
-    void run_train_backbone_bwd(int len) {
+    void run_train_backbone_bwd(int len, const int* seg_ids_d = nullptr,
+                                const int* positions_d = nullptr) {
         check(cudaMemsetAsync(train.dx.p, 0, size_t(len) * h * sizeof(float), stream));
         rms<true, float><<<len, threads, 0, stream>>>(
             train.x.p, final_norm.p, nullptr, train.dx.p, nullptr, train.d_final_h.p, h, eps);
@@ -3385,14 +3438,36 @@ struct Qwen35Engine {
                 qwen35_bf16_to_f32_copy<<<blocks(len * h), threads, 0, stream>>>(
                     train.layer_ckpt.p + size_t(l) * ckpt_stride, train.layer_in.p, len * h);
             }
-            train_layer_bwd(*layers[l], len, train.dx.p, train.d_layer_in.p);
+            train_layer_bwd(*layers[l], len, train.dx.p, train.d_layer_in.p, seg_ids_d, positions_d);
             std::swap(train.dx.p, train.d_layer_in.p);
         }
     }
 
-    void train_sft_step(const int* inputs, const int* labels, int len,
-                        float grad_scale, bool do_backward,
-                        float* out_loss, int* out_valid_tokens) {
+    void optim_state(float* m_buf, float* v_buf, int count, int* step_ptr, int read) {
+        require(train.initialized && m_buf && v_buf && step_ptr && count == train.lora_count,
+                "Invalid Qwen 3.5 optim_state arguments");
+        if (read) {
+            check(cudaMemcpyAsync(m_buf, train.lora_m.p, size_t(count) * sizeof(float),
+                                  cudaMemcpyDeviceToHost, stream));
+            check(cudaMemcpyAsync(v_buf, train.lora_v.p, size_t(count) * sizeof(float),
+                                  cudaMemcpyDeviceToHost, stream));
+            check(cudaMemcpyAsync(step_ptr, train.lora_step_dev.p, sizeof(int),
+                                  cudaMemcpyDeviceToHost, stream));
+        } else {
+            check(cudaMemcpyAsync(train.lora_m.p, m_buf, size_t(count) * sizeof(float),
+                                  cudaMemcpyHostToDevice, stream));
+            check(cudaMemcpyAsync(train.lora_v.p, v_buf, size_t(count) * sizeof(float),
+                                  cudaMemcpyHostToDevice, stream));
+            check(cudaMemcpyAsync(train.lora_step_dev.p, step_ptr, sizeof(int),
+                                  cudaMemcpyHostToDevice, stream));
+        }
+        check(cudaStreamSynchronize(stream));
+    }
+
+    void train_sft_step_packed(const int* inputs, const int* labels,
+                               const int* seg_ids, const int* positions, int len,
+                               float grad_scale, bool do_backward,
+                               float* out_loss, int* out_valid_tokens) {
         require(train.initialized, "Qwen 3.5 LoRA not initialized");
         require(inputs && labels && out_loss && out_valid_tokens && len > 0 && len <= max_time,
                 "Invalid Qwen 3.5 train_sft_step arguments");
@@ -3404,11 +3479,26 @@ struct Qwen35Engine {
                 require(labels[i] < vocab, "Invalid label token id");
                 ++valid;
             }
+            if (positions) {
+                require(positions[i] >= 0 && positions[i] < max_time, "Invalid packed position");
+            }
         }
         *out_valid_tokens = valid;
         if (valid == 0) {
             *out_loss = 0.f;
             return;
+        }
+        const int* seg_ids_d = nullptr;
+        const int* positions_d = nullptr;
+        if (seg_ids) {
+            check(cudaMemcpyAsync(train.seg_ids_dev.p, seg_ids, size_t(len) * sizeof(int),
+                                  cudaMemcpyHostToDevice, stream));
+            seg_ids_d = train.seg_ids_dev.p;
+        }
+        if (positions) {
+            check(cudaMemcpyAsync(train.positions_dev.p, positions, size_t(len) * sizeof(int),
+                                  cudaMemcpyHostToDevice, stream));
+            positions_d = train.positions_dev.p;
         }
         const float inv_norm = do_backward ? (grad_scale / float(valid)) : 0.f;
         stage_train_inputs(ids_or_ptr(inputs), len);
@@ -3423,7 +3513,7 @@ struct Qwen35Engine {
                         train.x.p, train.layer_ckpt.p + size_t(l) * ckpt_stride, len * h);
                 }
             }
-            train_layer_fwd(*layers[l], train.x.p, train.x.p, len, false);
+            train_layer_fwd(*layers[l], train.x.p, train.x.p, len, false, seg_ids_d, positions_d);
         }
         rms<false><<<len, threads, 0, stream>>>(
             train.x.p, final_norm.p, train.final_h.p, nullptr, nullptr, nullptr, h, eps);
@@ -3454,11 +3544,18 @@ struct Qwen35Engine {
             }
         }
         if (do_backward) {
-            run_train_backbone_bwd(len);
+            run_train_backbone_bwd(len, seg_ids_d, positions_d);
         }
         check(cudaGetLastError());
         check(cudaStreamSynchronize(stream));
         *out_loss = float(loss_sum / double(valid));
+    }
+
+    void train_sft_step(const int* inputs, const int* labels, int len,
+                        float grad_scale, bool do_backward,
+                        float* out_loss, int* out_valid_tokens) {
+        train_sft_step_packed(inputs, labels, nullptr, nullptr, len,
+                              grad_scale, do_backward, out_loss, out_valid_tokens);
     }
 
     static const int* ids_or_ptr(const int* ptr) { return ptr; }

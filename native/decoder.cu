@@ -3779,6 +3779,22 @@ API const char* qwen35_train_sft_step(void* handle,const int* inputs,const int* 
             inputs,labels,len,grad_scale,do_backward!=0,out_loss,out_valid_tokens);
     });
 }
+API const char* qwen35_train_sft_step_packed(void* handle,const int* inputs,const int* labels,
+                                             const int* seg_ids,const int* positions,int len,
+                                             float grad_scale,int do_backward,float* out_loss,
+                                             int* out_valid_tokens) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->train_sft_step_packed(
+            inputs,labels,seg_ids,positions,len,grad_scale,do_backward!=0,
+            out_loss,out_valid_tokens);
+    });
+}
+API const char* qwen35_optim_state(void* handle,float* m_buf,float* v_buf,int count,
+                                   int* step_ptr,int read) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->optim_state(m_buf,v_buf,count,step_ptr,read);
+    });
+}
 API const char* qwen35_token_logprobs(void* handle,const int* inputs,const int* labels,int len,
                                       float* out_logprobs) {
     return guarded([&] {

@@ -10,11 +10,11 @@ The current preview runs on one NVIDIA GPU per worker process.
 
 - Windows x64: verified on an RTX 3060 12 GB with CUDA 13.5 and Python 3.13.
 - Linux x64: verified on Ubuntu 24.04.1 with CUDA 12.8 and an NVIDIA L4 (`sm_89`). All `58/58` Rust GPU tests passed.
-- Supported models: Llama, Qwen2 (Q/K/V biases), Qwen3 (per-head RMSNorm and decoupled `head_dim`), `Qwen 3.5` Dense (`0.8B` to `9B`, Gated DeltaNet, `head_dim=256`, built-in `mtp.*`), and `DFlash` drafts.
+- Supported models: Llama, Mistral (when `--length <= sliding_window`), Qwen2 (Q/K/V biases), Qwen3 (per-head RMSNorm and decoupled `head_dim`), `Qwen 3.5` Dense (`0.8B` to `9B`, Gated DeltaNet, `head_dim=256`, built-in `mtp.*`), and `DFlash` drafts.
 - Weight formats: local `model.safetensors`, sharded `model.safetensors.index.json`, or a HuggingFace repo ID.
 - CUDA runtime: `swage` fetches missing `cublas` and `cublasLt` wheels from PyPI automatically on first run. Set `SWAGE_NO_AUTO_CUDA=1` or `HF_HUB_OFFLINE=1` to disable it.
 
-Sliding-window attention, MoE, GGUF, and prequantized checkpoints are outside this preview.
+Sliding-window overflow beyond `sliding_window`, MoE, GGUF, and prequantized checkpoints are outside this preview.
 
 ## Install `swage` and `swage-cuda`
 
@@ -150,7 +150,9 @@ swage grpo Qwen/Qwen3.5-4B data/math_train.jsonl runs/grpo-qwen35 \
   --verifier math --draft-tokens 2 --steps 10 --prompts-per-step 4 --group-size 4 --lr 0.00005
 ```
 
-Built-in verifiers cover `math`, `json`, `exact`, and `contains`. Pass `--format-bonus` to add partial reward for format tags, `--beta` for KL strength, and `--clip-eps` for PPO clipping. On `Qwen 3.5`, `swage grpo` batches all `group_size` rollouts in parallel with CUDA Graph replay (`2 <= group_size <= 16`). Set `SWAGE_QWEN35_NO_BATCH_ROLLOUT=1` to fall back to sequential `mtp.*` rollouts, or pass `--draft-tokens 0` to disable MTP eval. By default, `--resample-max-tries 3` draws up to three replacement prompts when a group hits zero reward variance (`0` disables resampling). The best held-out adapter saves to `best/`, and `summary.json` records `optimizer_steps`, `skipped_steps`, and `resampled_groups`.
+Built-in verifiers cover `math`, `json`, `exact`, and `contains`. You can also plug in external scorers with `--verifier cmd --verifier-cmd "<command>"` or `--verifier http --verifier-url "<url>"` and `--verifier-timeout-ms` (default `10000`). External verifiers receive JSON (`prompt`, `completion`, `answer`, `verifier`, `required_keys`, `pattern`, `metadata`) and return a float or JSON object with `reward`, `score`, or `passed`. Pass `--format-bonus` to add partial reward for format tags, `--beta` for KL strength, and `--clip-eps` for PPO clipping.
+
+On `Qwen 3.5`, `swage grpo` batches all `group_size` rollouts in parallel with CUDA Graph replay (`2 <= group_size <= 16`). Set `SWAGE_QWEN35_NO_BATCH_ROLLOUT=1` to fall back to sequential `mtp.*` rollouts, or pass `--draft-tokens 0` to disable MTP eval. By default, `--resample-max-tries 3` draws up to three replacement prompts when a group hits zero reward variance (`0` disables resampling). The best held-out adapter saves to `best/`, and `summary.json` records `optimizer_steps`, `skipped_steps`, and `resampled_groups`.
 
 ## Qwen 3.5 Dense hybrid models
 
@@ -158,7 +160,7 @@ Built-in verifiers cover `math`, `json`, `exact`, and `contains`. Pass `--format
 
 `--fit` enables `host_embeddings` automatically for untied `9B` checkpoints so training and inference fit inside 12 GB VRAM. QLoRA supports ten linear targets: `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`, `in_proj_qkv`, `in_proj_z`, and `out_proj`. Use presets `qv`, `attn`, `mlp`, or `all`, or pass a comma-separated list.
 
-Pass `--adapter runs/qwen35-sft/best` to `swage generate` or `swage chat` for PEFT reload with or without `--speculative mtp`. On `0.8B`, prefer FP32 when exact greedy parity with vanilla is required. Flags `--pack`, `--dpo`, `--diloco`, and `--resume` are not enabled for `Qwen 3.5` yet.
+Pass `--adapter runs/qwen35-sft/best` to `swage generate` or `swage chat` for PEFT reload with or without `--speculative mtp`. On `0.8B`, prefer FP32 when exact greedy parity with vanilla is required. `Qwen 3.5` now supports `--pack`, `--target-tokens-per-step`, `--dpo` (reusing one frozen base), `--diloco` (via the shared `TrainableParamStore` trait), and `--resume` (`qwen35_checkpoint.json` and `qwen35_checkpoint.bin` storing LoRA weights, AdamW moments, and step).
 
 ## OpenAI-compatible HTTP server (`swage serve`)
 
@@ -166,19 +168,21 @@ Serve any loaded base model or PEFT adapter to agent clients over HTTP/1.1 with 
 
 ```sh
 swage serve Qwen/Qwen3.5-4B --speculative mtp --no-think \
-  --host 127.0.0.1 --port 8080 --api-key local-key --model-name qwen3.5-4b
+  --host 127.0.0.1 --port 8080 --max-queue 8 --api-key local-key --model-name qwen3.5-4b
 ```
 
 Endpoints:
 
 | Endpoint | Behavior |
 | --- | --- |
-| `OPTIONS *` | Returns `204` CORS preflight headers |
-| `GET /health` | Returns loaded model ID, template, tool format, speculative mode, and KV state |
-| `GET /v1/models` | Lists the advertised `--model-name` (or repo ID) |
+| `OPTIONS *` | Returns `204` CORS preflight headers without waiting on the GPU worker |
+| `GET /health` | Returns loaded model ID, template, tool format, speculative mode, `kv_len`, `active_requests`, and `queued_requests` without blocking |
+| `GET /v1/models` | Lists the advertised `--model-name` (or repo ID) without blocking |
+| `GET /v1/models/{id}` | Returns metadata for the loaded model (`200`) or `404` for unknown IDs |
+| `POST /v1/completions` | Supports `stream: false` JSON, `stream: true` SSE with `stream_options.include_usage`, `stop`, and `cached_tokens` |
 | `POST /v1/chat/completions` | Supports `stream: false` JSON, `stream: true` SSE with `stream_options.include_usage`, `stop`, `<think>` `reasoning_content`, and dual `<tool_call>` parsing (`qwen35_xml` and `hermes_json`) |
 
-Set `--api-key` or `SWAGE_API_KEY` to enforce Bearer authentication on `/v1/*`. Consecutive turns that share a token prefix reuse the live KV cache (and Gated DeltaNet state on `Qwen 3.5` when appending to the cached prefix) and report hits in `usage.prompt_tokens_details.cached_tokens`.
+A dedicated GPU worker thread owns the model so metadata endpoints stay responsive under active generation. Generation requests over `--max-queue` (default `8`) receive `503 Service Unavailable`. Sockets enforce a 30-second read timeout. Set `--api-key` or `SWAGE_API_KEY` to enforce Bearer authentication on `/v1/*`. Consecutive turns that share a token prefix reuse the live KV cache (and Gated DeltaNet state on `Qwen 3.5` when appending to the cached prefix, preserving raw multi-parameter tool-call order) and report hits in `usage.prompt_tokens_details.cached_tokens`.
 
 ## Streaming DiLoCo over LAN or Tailscale
 

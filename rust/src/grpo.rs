@@ -1,8 +1,11 @@
 //! Native single-GPU on-policy GRPO RL trainer with optional DFlash rollouts.
 
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use rand::SeedableRng;
@@ -28,7 +31,24 @@ use crate::qwen35::{resolve_qwen35_lora_targets, Qwen35Model};
 use crate::speculative::{DFlashDrafter, Drafter, SamplingParams};
 use crate::train::{epoch_order, rate_at};
 
-const VALID_VERIFIERS: [&str; 4] = ["math", "json", "exact", "contains"];
+const VALID_VERIFIERS: [&str; 6] = ["math", "json", "exact", "contains", "cmd", "http"];
+
+#[derive(Debug, Clone)]
+pub struct ExternalVerifierConfig {
+    pub command: Option<String>,
+    pub url: Option<String>,
+    pub timeout_ms: u64,
+}
+
+impl Default for ExternalVerifierConfig {
+    fn default() -> Self {
+        Self {
+            command: None,
+            url: None,
+            timeout_ms: 10_000,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct GrpoArgs {
@@ -41,6 +61,9 @@ pub struct GrpoArgs {
     pub draft_adapter: Option<PathBuf>,
     pub draft_tokens: Option<usize>,
     pub verifier: String,
+    pub verifier_cmd: Option<String>,
+    pub verifier_url: Option<String>,
+    pub verifier_timeout_ms: u64,
     pub format_bonus: f32,
     pub steps: usize,
     pub prompts_per_step: usize,
@@ -91,10 +114,12 @@ pub struct GrpoArgs {
 #[derive(Debug, Clone)]
 pub struct GrpoRecord {
     pub prompt_ids: Vec<i32>,
+    pub prompt_text: String,
     pub answer: Option<String>,
     pub verifier: String,
     pub required_keys: Vec<String>,
     pub pattern: Option<String>,
+    pub metadata: Value,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -163,7 +188,7 @@ pub fn read_grpo_records(
             );
         };
 
-        let prompt_ids: Vec<i32> = if let Some(messages_val) = object.get("messages") {
+        let (prompt_ids, prompt_text): (Vec<i32>, String) = if let Some(messages_val) = object.get("messages") {
             let Some(entries) = messages_val.as_array() else {
                 bail!("Expected messages array at line {line_number}");
             };
@@ -177,18 +202,26 @@ pub fn read_grpo_records(
                 }
             }
             full_messages.extend(entries.iter().cloned());
-            encode_chat_prompt_with_options(
-                &Value::Array(full_messages),
+            let encoded = encode_chat_prompt_with_options(
+                &Value::Array(full_messages.clone()),
                 tokenizer,
                 eos,
                 template_name,
                 no_think,
-            )?
+            )?;
+            let last_user_text = entries
+                .iter()
+                .rev()
+                .find(|entry| entry.get("role").and_then(Value::as_str) == Some("user"))
+                .and_then(|entry| entry.get("content"))
+                .map(value_to_string)
+                .unwrap_or_else(|| serde_json::to_string(&Value::Array(full_messages)).unwrap_or_default());
+            (encoded, last_user_text)
         } else if let Some(prompt_val) = object.get("prompt") {
             let Some(prompt_text) = prompt_val.as_str() else {
                 bail!("Expected string prompt at line {line_number}");
             };
-            if chat || default_system.is_some() {
+            let encoded = if chat || default_system.is_some() {
                 let mut messages = Vec::new();
                 if let Some(sys_text) = default_system {
                     messages.push(json!({"role": "system", "content": sys_text}));
@@ -209,7 +242,8 @@ pub fn read_grpo_records(
                     .iter()
                     .map(|id| *id as i32)
                     .collect()
-            }
+            };
+            (encoded, prompt_text.to_string())
         } else {
             bail!(
                 "Expected `prompt` or `messages` at {}:{line_number}",
@@ -267,12 +301,16 @@ pub fn read_grpo_records(
             None => Vec::new(),
         };
 
+        let metadata = object.get("metadata").cloned().unwrap_or(Value::Null);
+
         records.push(GrpoRecord {
             prompt_ids,
+            prompt_text,
             answer,
             verifier,
             required_keys,
             pattern,
+            metadata,
         });
     }
 
@@ -461,6 +499,257 @@ fn extract_json_candidate(completion: &str) -> String {
     }
 }
 
+pub fn parse_verifier_output(raw_output: &str) -> Result<(f32, bool)> {
+    let trimmed = raw_output.trim();
+    if trimmed.is_empty() {
+        bail!("External verifier returned empty output");
+    }
+    if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+        match parsed {
+            Value::Number(number) => {
+                let reward = number
+                    .as_f64()
+                    .context("Verifier numeric reward out of range")? as f32;
+                if !reward.is_finite() {
+                    bail!("Verifier returned non-finite reward");
+                }
+                return Ok((reward, reward > 0.0));
+            }
+            Value::Bool(flag) => {
+                return Ok((if flag { 1.0 } else { 0.0 }, flag));
+            }
+            Value::Object(map) => {
+                let passed_opt = map.get("passed").and_then(Value::as_bool);
+                let reward_opt = map
+                    .get("reward")
+                    .or_else(|| map.get("score"))
+                    .and_then(Value::as_f64)
+                    .map(|value| value as f32);
+                let reward = match (reward_opt, passed_opt) {
+                    (Some(value), _) => value,
+                    (None, Some(flag)) => if flag { 1.0 } else { 0.0 },
+                    (None, None) => bail!("Verifier JSON object missing `reward`, `score`, or `passed`"),
+                };
+                if !reward.is_finite() {
+                    bail!("Verifier returned non-finite reward");
+                }
+                let passed = passed_opt.unwrap_or(reward > 0.0);
+                return Ok((reward, passed));
+            }
+            _ => {}
+        }
+    }
+    let last_line = trimmed.lines().last().unwrap_or(trimmed).trim();
+    let reward: f32 = last_line
+        .parse()
+        .with_context(|| format!("Could not parse external verifier output `{last_line}`"))?;
+    if !reward.is_finite() {
+        bail!("Verifier returned non-finite reward");
+    }
+    Ok((reward, reward > 0.0))
+}
+
+fn build_verifier_payload(completion: &str, record: &GrpoRecord) -> Value {
+    json!({
+        "prompt": record.prompt_text,
+        "completion": completion,
+        "answer": record.answer,
+        "verifier": record.verifier,
+        "required_keys": record.required_keys,
+        "pattern": record.pattern,
+        "metadata": record.metadata,
+    })
+}
+
+fn kill_process_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        let pid = child.id().to_string();
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+pub fn run_cmd_verifier(command: &str, payload: &Value, timeout_ms: u64) -> (f32, bool) {
+    let body = match serde_json::to_vec(payload) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("[grpo-verifier] failed to serialize payload: {error}");
+            return (0.0, false);
+        }
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let mut proc_cmd = Command::new("cmd");
+        proc_cmd.arg("/C").raw_arg(command);
+        proc_cmd
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut proc_cmd = Command::new("sh");
+        proc_cmd.args(["-c", command]);
+        proc_cmd
+    };
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(proc_handle) => proc_handle,
+        Err(error) => {
+            eprintln!("[grpo-verifier] failed to spawn cmd verifier: {error}");
+            return (0.0, false);
+        }
+    };
+
+    if let Some(mut stdin_pipe) = child.stdin.take() {
+        let _ = stdin_pipe.write_all(&body);
+    }
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = thread::spawn(move || {
+        let mut buffer = String::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_string(&mut buffer);
+        }
+        buffer
+    });
+    let stderr_reader = thread::spawn(move || {
+        let mut buffer = String::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_string(&mut buffer);
+        }
+        buffer
+    });
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
+    let exit_status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    kill_process_tree(&mut child);
+                    eprintln!("[grpo-verifier] cmd verifier timed out after {timeout_ms}ms");
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => {
+                eprintln!("[grpo-verifier] cmd verifier wait error: {error}");
+                kill_process_tree(&mut child);
+                break None;
+            }
+        }
+    };
+
+    let stdout_text = stdout_reader.join().unwrap_or_default();
+    let stderr_text = stderr_reader.join().unwrap_or_default();
+    let Some(status) = exit_status else {
+        return (0.0, false);
+    };
+    if !status.success() {
+        eprintln!(
+            "[grpo-verifier] cmd verifier exited with status={status}: {}",
+            stderr_text.trim()
+        );
+        return (0.0, false);
+    }
+    match parse_verifier_output(&stdout_text) {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!("[grpo-verifier] invalid cmd verifier output: {error}");
+            (0.0, false)
+        }
+    }
+}
+
+pub fn run_http_verifier(url: &str, payload: &Value, timeout_ms: u64) -> (f32, bool) {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_millis(timeout_ms.max(1)))
+        .build();
+    let response = match agent.post(url).send_json(payload.clone()) {
+        Ok(resp) => resp,
+        Err(error) => {
+            eprintln!("[grpo-verifier] http verifier request failed: {error}");
+            return (0.0, false);
+        }
+    };
+    let text = match response.into_string() {
+        Ok(body) => body,
+        Err(error) => {
+            eprintln!("[grpo-verifier] http verifier read failed: {error}");
+            return (0.0, false);
+        }
+    };
+    match parse_verifier_output(&text) {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!("[grpo-verifier] invalid http verifier output: {error}");
+            (0.0, false)
+        }
+    }
+}
+
+pub fn score_completion_with_external(
+    completion: &str,
+    record: &GrpoRecord,
+    format_bonus: f32,
+    external: &ExternalVerifierConfig,
+) -> (f32, bool) {
+    match record.verifier.as_str() {
+        "cmd" => {
+            let Some(ref command) = external.command else {
+                eprintln!("[grpo-verifier] missing --verifier-cmd for cmd verifier");
+                return (0.0, false);
+            };
+            let payload = build_verifier_payload(completion, record);
+            run_cmd_verifier(command, &payload, external.timeout_ms)
+        }
+        "http" => {
+            let Some(ref url) = external.url else {
+                eprintln!("[grpo-verifier] missing --verifier-url for http verifier");
+                return (0.0, false);
+            };
+            let payload = build_verifier_payload(completion, record);
+            run_http_verifier(url, &payload, external.timeout_ms)
+        }
+        _ => score_completion(completion, record, format_bonus),
+    }
+}
+
+fn validate_external_verifier_config(
+    default_verifier: &str,
+    train_records: &[GrpoRecord],
+    valid_records: Option<&[GrpoRecord]>,
+    external: &ExternalVerifierConfig,
+) -> Result<()> {
+    let uses_cmd = default_verifier == "cmd"
+        || train_records.iter().any(|record| record.verifier == "cmd")
+        || valid_records
+            .map(|records| records.iter().any(|record| record.verifier == "cmd"))
+            .unwrap_or(false);
+    let uses_http = default_verifier == "http"
+        || train_records.iter().any(|record| record.verifier == "http")
+        || valid_records
+            .map(|records| records.iter().any(|record| record.verifier == "http"))
+            .unwrap_or(false);
+    if uses_cmd && external.command.as_deref().unwrap_or("").trim().is_empty() {
+        bail!("--verifier cmd requires a non-empty --verifier-cmd");
+    }
+    if uses_http && external.url.as_deref().unwrap_or("").trim().is_empty() {
+        bail!("--verifier http requires a non-empty --verifier-url");
+    }
+    if (uses_cmd || uses_http) && external.timeout_ms == 0 {
+        bail!("--verifier-timeout-ms must be greater than 0");
+    }
+    Ok(())
+}
+
 pub fn score_completion(completion: &str, record: &GrpoRecord, format_bonus: f32) -> (f32, bool) {
     match record.verifier.as_str() {
         "math" => {
@@ -615,6 +904,7 @@ fn evaluate_grpo_valid(
     repeat_penalty: f64,
     stop_tokens: &[usize],
     format_bonus: f32,
+    external_verifier: &ExternalVerifierConfig,
     seed: u64,
 ) -> Result<(f64, f64)> {
     decoder.set_lora_enabled(true)?;
@@ -650,7 +940,8 @@ fn evaluate_grpo_valid(
             false,
             &mut rng,
         )?;
-        let (reward, passed) = score_completion(&outcome.completion, rec, format_bonus);
+        let (reward, passed) =
+            score_completion_with_external(&outcome.completion, rec, format_bonus, external_verifier);
         reward_sum += f64::from(reward);
         if passed {
             pass_sum += 1.0;
@@ -864,11 +1155,35 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
         None => None,
     };
 
+    let external_verifier = ExternalVerifierConfig {
+        command: args.verifier_cmd.clone(),
+        url: args.verifier_url.clone(),
+        timeout_ms: args.verifier_timeout_ms,
+    };
+    validate_external_verifier_config(
+        &args.verifier,
+        &train_records,
+        valid_records.as_deref(),
+        &external_verifier,
+    )?;
+
     let disable_batch_env =
         std::env::var("SWAGE_QWEN35_NO_BATCH_ROLLOUT").as_deref() == Ok("1");
     let use_batch_candidate =
         !disable_batch_env && args.group_size >= 2 && args.group_size <= 16;
     let load_mtp = !disable_mtp && (!use_batch_candidate || valid_records.is_some());
+
+    let external_verifier = ExternalVerifierConfig {
+        command: args.verifier_cmd.clone(),
+        url: args.verifier_url.clone(),
+        timeout_ms: args.verifier_timeout_ms,
+    };
+    validate_external_verifier_config(
+        &args.verifier,
+        &train_records,
+        valid_records.as_deref(),
+        &external_verifier,
+    )?;
 
     fs::create_dir_all(&args.output)?;
     let model = Qwen35Model::load(
@@ -940,7 +1255,12 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
                 false,
                 eval_rng,
             )?;
-            let (reward, passed) = score_completion(&outcome.completion, record, args.format_bonus);
+            let (reward, passed) = score_completion_with_external(
+                &outcome.completion,
+                record,
+                args.format_bonus,
+                &external_verifier,
+            );
             reward_sum += reward as f64;
             if passed {
                 pass_sum += 1;
@@ -1021,8 +1341,12 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
                     total_rollout_seconds += decode_seconds;
                     for item in results {
                         total_rollout_tokens += item.generated.len();
-                        let (reward, passed) =
-                            score_completion(&item.completion, record, args.format_bonus);
+                        let (reward, passed) = score_completion_with_external(
+                            &item.completion,
+                            record,
+                            args.format_bonus,
+                            &external_verifier,
+                        );
                         step_reward_sum += reward as f64;
                         step_reward_count += 1;
                         if passed {
@@ -1072,8 +1396,12 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
                         total_verify_steps += outcome.verify_steps;
                         total_accepted += outcome.total_accepted;
 
-                        let (reward, passed) =
-                            score_completion(&outcome.completion, record, args.format_bonus);
+                        let (reward, passed) = score_completion_with_external(
+                            &outcome.completion,
+                            record,
+                            args.format_bonus,
+                            &external_verifier,
+                        );
                         step_reward_sum += reward as f64;
                         step_reward_count += 1;
                         if passed {
@@ -1482,6 +1810,18 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
         None => None,
     };
 
+    let external_verifier = ExternalVerifierConfig {
+        command: args.verifier_cmd.clone(),
+        url: args.verifier_url.clone(),
+        timeout_ms: args.verifier_timeout_ms,
+    };
+    validate_external_verifier_config(
+        &args.verifier,
+        &train_records,
+        valid_records.as_deref(),
+        &external_verifier,
+    )?;
+
     fs::create_dir_all(&args.output)?;
     let mut decoder = Decoder::new(
         &config,
@@ -1552,6 +1892,7 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
             args.repeat_penalty,
             &stop_tokens,
             args.format_bonus,
+            &external_verifier,
             args.seed.wrapping_add(1_000_000),
         )?;
         initial_valid_reward = Some(val_rew);
@@ -1652,7 +1993,12 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
                         false,
                         &mut rng,
                     )?;
-                    let (reward, passed) = score_completion(&outcome.completion, rec, args.format_bonus);
+                    let (reward, passed) = score_completion_with_external(
+                        &outcome.completion,
+                        rec,
+                        args.format_bonus,
+                        &external_verifier,
+                    );
                     rewards.push(reward);
                     step_reward_sum += f64::from(reward);
                     if passed {
@@ -1797,6 +2143,7 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
                     args.repeat_penalty,
                     &stop_tokens,
                     args.format_bonus,
+                    &external_verifier,
                     args.seed.wrapping_add(1_000_000),
                 )?;
                 final_valid_reward = Some(val_rew);
@@ -1875,10 +2222,12 @@ mod tests {
     fn make_record(verifier: &str, answer: Option<&str>, keys: &[&str], pattern: Option<&str>) -> GrpoRecord {
         GrpoRecord {
             prompt_ids: vec![1, 2, 3],
+            prompt_text: "prompt".to_string(),
             answer: answer.map(String::from),
             verifier: verifier.to_string(),
             required_keys: keys.iter().map(|key_name| (*key_name).to_string()).collect(),
             pattern: pattern.map(String::from),
+            metadata: Value::Null,
         }
     }
 
@@ -2110,6 +2459,9 @@ mod tests {
             draft_adapter: None,
             draft_tokens: Some(3),
             verifier: "contains".to_string(),
+            verifier_cmd: None,
+            verifier_url: None,
+            verifier_timeout_ms: 10_000,
             format_bonus: 0.0,
             steps: 3,
             prompts_per_step: 2,
@@ -2250,5 +2602,105 @@ mod tests {
             assert!(zero_variance);
         }
         assert_eq!(bounded_draws, 3);
+    }
+
+    #[test]
+    fn external_cmd_verifier_scores_json_float_and_timeout() {
+        let json_rec = make_record("cmd", Some("42"), &[], None);
+        let float_rec = make_record("cmd", Some("42"), &[], None);
+        #[cfg(windows)]
+        let (json_cmd, float_cmd, timeout_cmd) = (
+            "echo {\"reward\": 0.75, \"passed\": true}",
+            "echo 0.25",
+            "ping -n 5 127.0.0.1 >nul",
+        );
+        #[cfg(not(windows))]
+        let (json_cmd, float_cmd, timeout_cmd) = (
+            "printf '{\"reward\": 0.75, \"passed\": true}'",
+            "printf '0.25'",
+            "sleep 5",
+        );
+        let json_cfg = ExternalVerifierConfig {
+            command: Some(json_cmd.to_string()),
+            url: None,
+            timeout_ms: 5_000,
+        };
+        assert_eq!(
+            score_completion_with_external("42", &json_rec, 0.0, &json_cfg),
+            (0.75, true)
+        );
+        let float_cfg = ExternalVerifierConfig {
+            command: Some(float_cmd.to_string()),
+            url: None,
+            timeout_ms: 5_000,
+        };
+        assert_eq!(
+            score_completion_with_external("42", &float_rec, 0.0, &float_cfg),
+            (0.25, true)
+        );
+        let timeout_cfg = ExternalVerifierConfig {
+            command: Some(timeout_cmd.to_string()),
+            url: None,
+            timeout_ms: 150,
+        };
+        assert_eq!(
+            score_completion_with_external("42", &json_rec, 0.0, &timeout_cfg),
+            (0.0, false)
+        );
+    }
+
+    #[test]
+    fn external_http_verifier_scores_via_local_server() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request_bytes = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let read_len = stream.read(&mut chunk).unwrap();
+                if read_len == 0 {
+                    break;
+                }
+                request_bytes.extend_from_slice(&chunk[..read_len]);
+                let snapshot = String::from_utf8_lossy(&request_bytes);
+                if let Some((headers, body)) = snapshot.split_once("\r\n\r\n") {
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            if name.trim().eq_ignore_ascii_case("content-length") {
+                                value.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    if body.len() >= content_length {
+                        break;
+                    }
+                }
+            }
+            let request_text = String::from_utf8_lossy(&request_bytes);
+            assert!(request_text.contains("\"completion\":\"\\\\boxed{42}\"") || request_text.contains("42"));
+            let body = "{\"reward\": 1.0, \"passed\": true}";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        let http_rec = make_record("http", Some("42"), &[], None);
+        let http_cfg = ExternalVerifierConfig {
+            command: None,
+            url: Some(format!("http://127.0.0.1:{port}/verify")),
+            timeout_ms: 5_000,
+        };
+        assert_eq!(
+            score_completion_with_external("\\boxed{42}", &http_rec, 0.0, &http_cfg),
+            (1.0, true)
+        );
+        server.join().unwrap();
     }
 }

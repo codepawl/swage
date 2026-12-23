@@ -614,6 +614,102 @@ impl Qwen35Model {
         Ok(())
     }
 
+    pub fn read_lora_slice(&self, offset: usize, count: usize) -> Result<Vec<f32>> {
+        let slice_fn = self
+            .library
+            .qwen35_lora_slice
+            .context("Rebuild the native library for Qwen 3.5 QLoRA support")?;
+        let total = self.lora_count();
+        if count == 0 || offset + count > total {
+            bail!("Invalid Qwen 3.5 read_lora_slice ({offset}..+{count}, total={total})");
+        }
+        let mut weights = vec![0.0f32; count];
+        unsafe {
+            check_status(slice_fn(
+                self.handle,
+                offset as i32,
+                weights.as_mut_ptr(),
+                count as i32,
+                1,
+            ))?;
+        }
+        Ok(weights)
+    }
+
+    pub fn write_lora_slice(&self, offset: usize, weights: &[f32]) -> Result<()> {
+        let slice_fn = self
+            .library
+            .qwen35_lora_slice
+            .context("Rebuild the native library for Qwen 3.5 QLoRA support")?;
+        let total = self.lora_count();
+        let count = weights.len();
+        if count == 0 || offset + count > total {
+            bail!("Invalid Qwen 3.5 write_lora_slice ({offset}..+{count}, total={total})");
+        }
+        let mut copy = weights.to_vec();
+        unsafe {
+            check_status(slice_fn(
+                self.handle,
+                offset as i32,
+                copy.as_mut_ptr(),
+                count as i32,
+                0,
+            ))?;
+        }
+        Ok(())
+    }
+
+    pub fn read_optim_state(&self) -> Result<(Vec<f32>, Vec<f32>, i32)> {
+        let state_fn = self
+            .library
+            .qwen35_optim_state
+            .context("Rebuild the native library for Qwen 3.5 resume support")?;
+        let count = self.lora_count();
+        let mut first_moment = vec![0.0f32; count];
+        let mut second_moment = vec![0.0f32; count];
+        let mut step = 0i32;
+        unsafe {
+            check_status(state_fn(
+                self.handle,
+                first_moment.as_mut_ptr(),
+                second_moment.as_mut_ptr(),
+                count as i32,
+                &mut step,
+                1,
+            ))?;
+        }
+        Ok((first_moment, second_moment, step))
+    }
+
+    pub fn write_optim_state(&self, first_moment: &[f32], second_moment: &[f32], step: i32) -> Result<()> {
+        let state_fn = self
+            .library
+            .qwen35_optim_state
+            .context("Rebuild the native library for Qwen 3.5 resume support")?;
+        let count = self.lora_count();
+        if first_moment.len() != count || second_moment.len() != count {
+            bail!(
+                "Expected {count} Qwen 3.5 optimizer moments, got ({}, {})",
+                first_moment.len(),
+                second_moment.len()
+            );
+        }
+        let mut first_copy = first_moment.to_vec();
+        let mut second_copy = second_moment.to_vec();
+        let mut step_copy = step;
+        unsafe {
+            check_status(state_fn(
+                self.handle,
+                first_copy.as_mut_ptr(),
+                second_copy.as_mut_ptr(),
+                count as i32,
+                &mut step_copy,
+                0,
+            ))?;
+        }
+        Ok(())
+    }
+
     pub fn train_sft_step(
         &self,
         inputs: &[i32],
@@ -636,6 +732,52 @@ impl Qwen35Model {
                 inputs.as_ptr(),
                 labels.as_ptr(),
                 inputs.len() as i32,
+                grad_scale,
+                i32::from(do_backward),
+                &mut loss,
+                &mut valid_tokens,
+            ))?;
+        }
+        Ok((loss, valid_tokens.max(0) as usize))
+    }
+
+    pub fn train_sft_step_packed(
+        &self,
+        inputs: &[i32],
+        labels: &[i32],
+        seg_ids: &[i32],
+        positions: &[i32],
+        grad_scale: f32,
+        do_backward: bool,
+    ) -> Result<(f32, usize)> {
+        let step_fn = self
+            .library
+            .qwen35_train_sft_step_packed
+            .context("Rebuild the native library for Qwen 3.5 packed SFT support")?;
+        let length = inputs.len();
+        if length == 0
+            || labels.len() != length
+            || seg_ids.len() != length
+            || positions.len() != length
+            || length > self.max_time
+        {
+            bail!(
+                "Invalid Qwen 3.5 train_sft_step_packed lengths ({length}, {}, {}, {})",
+                labels.len(),
+                seg_ids.len(),
+                positions.len()
+            );
+        }
+        let mut loss = 0.0f32;
+        let mut valid_tokens = 0i32;
+        unsafe {
+            check_status(step_fn(
+                self.handle,
+                inputs.as_ptr(),
+                labels.as_ptr(),
+                seg_ids.as_ptr(),
+                positions.as_ptr(),
+                length as i32,
                 grad_scale,
                 i32::from(do_backward),
                 &mut loss,
@@ -2155,6 +2297,9 @@ mod tests {
             draft_adapter: None,
             draft_tokens: Some(2),
             verifier: "contains".into(),
+            verifier_cmd: None,
+            verifier_url: None,
+            verifier_timeout_ms: 10_000,
             format_bonus: 0.0,
             steps: 4,
             prompts_per_step: 2,
@@ -2286,6 +2431,306 @@ mod tests {
                 "batch_decode mismatch (nf4={use_nf4}, lora={with_lora}): max_diff={max_diff} >= {tolerance}"
             );
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn qwen35_packed_sft_matches_unpacked_gradients() {
+        let root = std::env::temp_dir().join(format!("swage-qwen35-pack-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let config = write_tiny_qwen35_dir(&root, false);
+        let model = Qwen35Model::load(&root, &config, 32, false, false, false, false, None).unwrap();
+        let (_, mask) = resolve_qwen35_lora_targets(Some("all")).unwrap();
+        model.init_lora(4, 8.0, mask, 23).unwrap();
+
+        let seq_a_in = vec![1i32, 2, 3, 4, 5];
+        let seq_a_lbl = vec![-100i32, 2, 3, 4, 6];
+        let seq_b_in = vec![7i32, 8, 9, 10];
+        let seq_b_lbl = vec![-100i32, 8, 9, 11];
+
+        let mut packed_in = seq_a_in.clone();
+        packed_in.extend_from_slice(&seq_b_in);
+        let mut packed_lbl = seq_a_lbl.clone();
+        packed_lbl.extend_from_slice(&seq_b_lbl);
+        let mut seg_ids = vec![0i32; seq_a_in.len()];
+        seg_ids.extend(std::iter::repeat_n(1i32, seq_b_in.len()));
+        let mut positions: Vec<i32> = (0..seq_a_in.len() as i32).collect();
+        positions.extend(0..seq_b_in.len() as i32);
+
+        let valid_a = seq_a_lbl.iter().filter(|&&label| label >= 0).count() as f32;
+        let valid_b = seq_b_lbl.iter().filter(|&&label| label >= 0).count() as f32;
+        let total_valid = valid_a + valid_b;
+
+        model.zero_grad().unwrap();
+        let (loss_a, count_a) = model.train_sft_step(&seq_a_in, &seq_a_lbl, valid_a / total_valid, true).unwrap();
+        let (loss_b, count_b) = model.train_sft_step(&seq_b_in, &seq_b_lbl, valid_b / total_valid, true).unwrap();
+        assert_eq!(count_a + count_b, total_valid as usize);
+        let expected_loss = (loss_a * valid_a + loss_b * valid_b) / total_valid;
+        let expected_grads = model.read_lora_grads().unwrap();
+
+        model.zero_grad().unwrap();
+        let (packed_loss, packed_valid) =
+            model.train_sft_step_packed(&packed_in, &packed_lbl, &seg_ids, &positions, 1.0, true).unwrap();
+        let packed_grads = model.read_lora_grads().unwrap();
+
+        assert_eq!(packed_valid, total_valid as usize);
+        assert!(
+            (packed_loss - expected_loss).abs() < 1e-4,
+            "packed loss mismatch: packed={packed_loss} expected={expected_loss}"
+        );
+        let mut max_grad_diff = 0.0f32;
+        for index in 0..expected_grads.len() {
+            let diff = (packed_grads[index] - expected_grads[index]).abs();
+            if diff > max_grad_diff {
+                max_grad_diff = diff;
+            }
+        }
+        assert!(
+            max_grad_diff < 1e-4,
+            "packed grad mismatch: max_grad_diff={max_grad_diff}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn write_tiny_wordlevel_tokenizer(dir: &Path, vocab_size: usize) {
+        use tokenizers::models::wordlevel::WordLevel;
+        use tokenizers::pre_tokenizers::whitespace::Whitespace;
+        use tokenizers::Tokenizer;
+
+        let wordlevel = WordLevel::builder()
+            .vocab(
+                (0..vocab_size)
+                    .map(|index| (format!("t{index}"), index as u32))
+                    .collect(),
+            )
+            .unk_token("t0".into())
+            .build()
+            .unwrap();
+        let mut tokenizer = Tokenizer::new(wordlevel);
+        tokenizer.with_pre_tokenizer(Some(Whitespace));
+        tokenizer.save(dir.join("tokenizer.json"), false).unwrap();
+    }
+
+    fn default_tiny_train_args(
+        model_dir: &Path,
+        train_path: &Path,
+        valid_path: &Path,
+        out_dir: &Path,
+    ) -> crate::train::TrainArgs {
+        crate::train::TrainArgs {
+            base: model_dir.to_string_lossy().to_string(),
+            train: train_path.to_path_buf(),
+            valid: valid_path.to_path_buf(),
+            output: out_dir.to_path_buf(),
+            scratch: false,
+            host_layers: 0,
+            host_checkpoints: false,
+            fit: false,
+            vram_gb: None,
+            ram_gb: None,
+            async_checkpoints: false,
+            stream_embeddings: false,
+            host_embeddings: false,
+            nf4_cache: None,
+            nf4: false,
+            rank: 4,
+            alpha: Some(8.0),
+            targets: Some("all".into()),
+            base_id: None,
+            revision: None,
+            cache_dir: None,
+            resume: false,
+            bf16: true,
+            kernel_cache: None,
+            tune: false,
+            no_tune: true,
+            flash: false,
+            backend: "native".into(),
+            workspace_mib: None,
+            activation_storage: "gpu".into(),
+            checkpoint_blocks: false,
+            checkpoint_layers: None,
+            pack: false,
+            dpo: false,
+            beta: 0.2,
+            chat_template: "plain".into(),
+            no_think: false,
+            diloco: None,
+            diloco_sync_every: 1,
+            diloco_fragments: 2,
+            diloco_alpha: 0.5,
+            diloco_quant: "fp32".into(),
+            diloco_no_overlap: true,
+            diloco_token: None,
+            shard_index: -1,
+            shard_count: 0,
+            no_graph: true,
+            accumulate_steps: 1,
+            target_tokens_per_step: 0,
+            max_grad_norm: 1.0,
+            warmup_steps: 0,
+            decay_steps: 0,
+            checkpoint_every: 0,
+            stop_after: 0,
+            epochs: 2,
+            length: 32,
+            batch: 1,
+            seed: 42,
+            lr: 2e-2,
+            wd: 0.0,
+            lib_override: None,
+        }
+    }
+
+    #[test]
+    fn qwen35_dpo_train_loss_drops() {
+        let root = std::env::temp_dir().join(format!("swage-qwen35-dpo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let model_dir = root.join("model");
+        let out_dir = root.join("out");
+        let config = write_tiny_qwen35_dir(&model_dir, false);
+        write_tiny_wordlevel_tokenizer(&model_dir, config.vocab_size);
+        let data_path = root.join("pairs.jsonl");
+        fs::write(
+            &data_path,
+            "{\"prompt\":\"t1 t2\",\"chosen\":\" t3 t4 t5\",\"rejected\":\" t6 t7 t8\"}\n\
+             {\"prompt\":\"t2 t3\",\"chosen\":\" t4 t5 t6\",\"rejected\":\" t9 t10 t11\"}\n",
+        )
+        .unwrap();
+
+        let mut args = default_tiny_train_args(&model_dir, &data_path, &data_path, &out_dir);
+        args.dpo = true;
+        args.epochs = 4;
+        args.lr = 1e-2;
+        crate::train::run_training(args).unwrap();
+
+        let summary: Value =
+            serde_json::from_str(&fs::read_to_string(out_dir.join("summary.json")).unwrap())
+                .unwrap();
+        let initial_loss = summary["init_valid_loss"].as_f64().unwrap();
+        let final_loss = summary["best_loss"].as_f64().unwrap();
+        assert!(
+            final_loss < initial_loss - 0.05,
+            "expected Qwen 3.5 DPO loss drop: {initial_loss} -> {final_loss}"
+        );
+        assert!(out_dir.join("best").join("adapter_model.safetensors").is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn qwen35_sft_resume_matches_uninterrupted_training() {
+        let root = std::env::temp_dir().join(format!("swage-qwen35-resume-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let model_dir = root.join("model");
+        let uninterrupted_dir = root.join("uninterrupted");
+        let resumed_dir = root.join("resumed");
+        let config = write_tiny_qwen35_dir(&model_dir, false);
+        write_tiny_wordlevel_tokenizer(&model_dir, config.vocab_size);
+        let data_path = root.join("sft.jsonl");
+        fs::write(
+            &data_path,
+            "{\"prompt\":\"t1 t2\",\"completion\":\" t3 t4 t5\"}\n\
+             {\"prompt\":\"t2 t3\",\"completion\":\" t4 t5 t6\"}\n",
+        )
+        .unwrap();
+
+        let mut full_args = default_tiny_train_args(&model_dir, &data_path, &data_path, &uninterrupted_dir);
+        full_args.epochs = 2;
+        full_args.lr = 5e-3;
+        crate::train::run_training(full_args).unwrap();
+
+        let mut part1_args = default_tiny_train_args(&model_dir, &data_path, &data_path, &resumed_dir);
+        part1_args.epochs = 1;
+        part1_args.lr = 5e-3;
+        crate::train::run_training(part1_args).unwrap();
+        assert!(resumed_dir.join("qwen35_checkpoint.json").is_file());
+        assert!(resumed_dir.join("qwen35_checkpoint.bin").is_file());
+
+        let mut part2_args = default_tiny_train_args(&model_dir, &data_path, &data_path, &resumed_dir);
+        part2_args.epochs = 2;
+        part2_args.lr = 5e-3;
+        part2_args.resume = true;
+        crate::train::run_training(part2_args).unwrap();
+
+        let full_summary: Value =
+            serde_json::from_str(&fs::read_to_string(uninterrupted_dir.join("summary.json")).unwrap())
+                .unwrap();
+        let resumed_summary: Value =
+            serde_json::from_str(&fs::read_to_string(resumed_dir.join("summary.json")).unwrap())
+                .unwrap();
+        let full_loss = full_summary["best_loss"].as_f64().unwrap();
+        let resumed_loss = resumed_summary["best_loss"].as_f64().unwrap();
+        assert!(
+            (full_loss - resumed_loss).abs() < 1e-4,
+            "resume diverged: full={full_loss} resumed={resumed_loss}"
+        );
+        assert_eq!(full_summary["steps"], resumed_summary["steps"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn qwen35_diloco_two_workers_sync_cleanly() {
+        use crate::diloco::{start_coordinator_background, CoordinatorConfig};
+
+        let root = std::env::temp_dir().join(format!("swage-qwen35-diloco-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let model_dir = root.join("model");
+        let out_a = root.join("worker_a");
+        let out_b = root.join("worker_b");
+        let config = write_tiny_qwen35_dir(&model_dir, false);
+        write_tiny_wordlevel_tokenizer(&model_dir, config.vocab_size);
+        let data_path = root.join("sft.jsonl");
+        fs::write(
+            &data_path,
+            "{\"prompt\":\"t1 t2\",\"completion\":\" t3 t4\"}\n\
+             {\"prompt\":\"t2 t3\",\"completion\":\" t4 t5\"}\n\
+             {\"prompt\":\"t3 t4\",\"completion\":\" t5 t6\"}\n\
+             {\"prompt\":\"t4 t5\",\"completion\":\" t6 t7\"}\n",
+        )
+        .unwrap();
+
+        let coord = start_coordinator_background(
+            "127.0.0.1:0",
+            CoordinatorConfig {
+                expected_workers: 2,
+                fragments: 2,
+                outer_lr: 0.7,
+                outer_momentum: 0.5,
+                quorum: 2,
+                staleness_decay: 0.0,
+                token: None,
+                quiet: true,
+            },
+        )
+        .unwrap();
+        let coord_url = coord.url();
+
+        let mut args_a = default_tiny_train_args(&model_dir, &data_path, &data_path, &out_a);
+        args_a.epochs = 1;
+        args_a.diloco = Some(coord_url.clone());
+        args_a.diloco_sync_every = 1;
+        args_a.diloco_fragments = 2;
+
+        let mut args_b = default_tiny_train_args(&model_dir, &data_path, &data_path, &out_b);
+        args_b.epochs = 1;
+        args_b.diloco = Some(coord_url);
+        args_b.diloco_sync_every = 1;
+        args_b.diloco_fragments = 2;
+
+        let handle_a = std::thread::spawn(move || crate::train::run_training(args_a));
+        let handle_b = std::thread::spawn(move || crate::train::run_training(args_b));
+        handle_a.join().unwrap().unwrap();
+        handle_b.join().unwrap().unwrap();
+        coord.shutdown();
+
+        let sum_a: Value =
+            serde_json::from_str(&fs::read_to_string(out_a.join("summary.json")).unwrap()).unwrap();
+        let sum_b: Value =
+            serde_json::from_str(&fs::read_to_string(out_b.join("summary.json")).unwrap()).unwrap();
+        assert_eq!(sum_a["ok"], true);
+        assert_eq!(sum_b["ok"], true);
+        assert!(sum_a["diloco"]["syncs"].as_u64().unwrap_or(0) >= 1);
+        assert!(sum_b["diloco"]["syncs"].as_u64().unwrap_or(0) >= 1);
         let _ = fs::remove_dir_all(&root);
     }
 }

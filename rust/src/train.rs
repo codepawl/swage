@@ -733,18 +733,125 @@ fn build_signature(
     signature
 }
 
+fn write_f32_arrays_atomic(path: &Path, arrays: &[&[f32]]) -> Result<()> {
+    let temp_path = path.with_extension("tmp");
+    let total_floats: usize = arrays.iter().map(|slice| slice.len()).sum();
+    let mut bytes = Vec::with_capacity(total_floats * 4);
+    for slice in arrays {
+        for &value in *slice {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    fs::write(&temp_path, &bytes)?;
+    fs::rename(&temp_path, path)?;
+    Ok(())
+}
+
+fn read_f32_arrays(path: &Path, expected_len: usize) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+    let bytes = fs::read(path)
+        .with_context(|| format!("Failed to read Qwen 3.5 checkpoint {}", path.display()))?;
+    let expected_bytes = expected_len * 3 * 4;
+    if bytes.len() != expected_bytes {
+        bail!(
+            "Qwen 3.5 checkpoint size mismatch: expected {expected_bytes} bytes, got {}",
+            bytes.len()
+        );
+    }
+    let decode = |chunk_index: usize| -> Vec<f32> {
+        let start = chunk_index * expected_len * 4;
+        let end = start + expected_len * 4;
+        bytes[start..end]
+            .chunks_exact(4)
+            .map(|quad| f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]))
+            .collect()
+    };
+    Ok((decode(0), decode(1), decode(2)))
+}
+
+fn qwen35_sum_logprob(model: &Qwen35Model, inputs: &[i32], labels: &[i32]) -> Result<(f64, usize)> {
+    let per_token = model.token_logprobs(inputs, labels)?;
+    let mut sum = 0.0f64;
+    let mut valid = 0usize;
+    for (&logp, &label) in per_token.iter().zip(labels.iter()) {
+        if label >= 0 {
+            sum += f64::from(logp);
+            valid += 1;
+        }
+    }
+    Ok((sum, valid))
+}
+
+fn qwen35_softplus_neg(margin: f64) -> f64 {
+    if margin >= 0.0 {
+        (1.0 + (-margin).exp()).ln()
+    } else {
+        -margin + (1.0 + margin.exp()).ln()
+    }
+}
+
+fn qwen35_save_checkpoint(
+    output_dir: &Path,
+    model: &Qwen35Model,
+    signature: &Value,
+    completed_epoch: usize,
+    global_step: usize,
+    best_valid: f64,
+    total_tokens: usize,
+) -> Result<()> {
+    let weights = model.read_lora_weights()?;
+    let (first_moment, second_moment, optim_step) = model.read_optim_state()?;
+    write_f32_arrays_atomic(
+        &output_dir.join("qwen35_checkpoint.bin"),
+        &[&weights, &first_moment, &second_moment],
+    )?;
+    let meta = json!({
+        "signature": signature,
+        "completed_epoch": completed_epoch,
+        "global_step": global_step,
+        "best_valid": best_valid,
+        "total_tokens": total_tokens,
+        "optim_step": optim_step,
+        "lora_count": weights.len(),
+    });
+    let meta_path = output_dir.join("qwen35_checkpoint.json");
+    let temp_meta = meta_path.with_extension("tmp");
+    fs::write(&temp_meta, serde_json::to_string_pretty(&meta)?)?;
+    fs::rename(&temp_meta, &meta_path)?;
+    Ok(())
+}
+
+fn qwen35_build_groups(
+    order: &[usize],
+    token_counts: &[usize],
+    accumulate: usize,
+    target_tokens_per_step: usize,
+) -> Vec<Vec<usize>> {
+    if target_tokens_per_step == 0 {
+        return order.chunks(accumulate).map(|chunk| chunk.to_vec()).collect();
+    }
+    let mut groups = Vec::new();
+    let mut current = Vec::new();
+    let mut budget = 0usize;
+    for &row_index in order {
+        current.push(row_index);
+        budget += token_counts[row_index];
+        if budget >= target_tokens_per_step {
+            groups.push(std::mem::take(&mut current));
+            budget = 0;
+        }
+    }
+    if !current.is_empty() {
+        groups.push(current);
+    }
+    groups
+}
+
 fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result<()> {
-    if args.dpo {
-        bail!("--dpo is not yet supported for Qwen 3.5 Dense");
+    if args.dpo && args.pack {
+        bail!("--dpo cannot be combined with --pack");
     }
-    if args.diloco.is_some() {
-        bail!("--diloco is not yet supported for Qwen 3.5 Dense");
-    }
-    if args.pack {
-        bail!("--pack is not yet supported for Qwen 3.5 Dense");
-    }
-    if args.resume {
-        bail!("--resume is not yet supported for Qwen 3.5 Dense");
+    if args.diloco.is_some() && args.resume {
+        bail!("--diloco cannot be combined with --resume yet");
     }
     if args.rank == 0 || args.scratch {
         bail!("Qwen 3.5 Dense training requires QLoRA/LoRA with a positive --rank");
@@ -766,25 +873,6 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
     let primary_eos = config.eos_token_id.unwrap_or(0);
     let template_name =
         detect_chat_template(Some(base_path), "qwen3_5", &tokenizer, &args.chat_template)?;
-    let train_rows = read_records_with_options(
-        &args.train,
-        &tokenizer,
-        primary_eos,
-        length,
-        &template_name,
-        args.no_think,
-    )?;
-    let valid_rows = read_records_with_options(
-        &args.valid,
-        &tokenizer,
-        primary_eos,
-        length,
-        &template_name,
-        args.no_think,
-    )?;
-    if train_rows.is_empty() || valid_rows.is_empty() {
-        bail!("Training and validation datasets must be non-empty");
-    }
 
     fs::create_dir_all(&args.output)?;
     let model = Qwen35Model::load(
@@ -800,92 +888,426 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
     model.init_lora(args.rank, alpha, target_mask, args.seed)?;
     let base_label = args.base_id.clone().unwrap_or_else(|| args.base.clone());
     let lora_count = model.lora_count();
-    eprintln!(
-        "[qwen35-train] base={base_label} rank={} alpha={alpha} params={lora_count} nf4={use_nf4} host_emb={use_host_embed} targets={} train={} valid={}",
-        args.rank,
-        target_names.join(","),
-        train_rows.len(),
-        valid_rows.len(),
-    );
 
-    let accumulate = args.accumulate_steps.max(1);
-    let steps_per_epoch = (train_rows.len() + accumulate - 1) / accumulate;
-    let total_steps = steps_per_epoch * args.epochs;
-    let mut global_step = 0usize;
-    let mut final_train_loss = 0.0f64;
-    let mut total_tokens = 0usize;
-    let started = Instant::now();
-
-    let eval_valid = |active_model: &Qwen35Model| -> Result<f64> {
-        let mut loss_sum = 0.0f64;
-        let mut weight_sum = 0usize;
-        for (inputs, labels) in &valid_rows {
-            let (row_loss, valid_count) = active_model.train_sft_step(inputs, labels, 1.0, false)?;
-            loss_sum += row_loss as f64 * valid_count as f64;
-            weight_sum += valid_count;
-        }
-        Ok(if weight_sum > 0 { loss_sum / weight_sum as f64 } else { 0.0 })
-    };
-
-    let init_valid = eval_valid(&model)?;
-    let mut best_valid = init_valid;
-    eprintln!("[qwen35-train] init valid_loss={init_valid:.4}");
-
-    for epoch in 0..args.epochs {
-        let order = epoch_order(args.seed, epoch, train_rows.len());
-        let mut epoch_loss_sum = 0.0f64;
-        let mut epoch_tokens = 0usize;
-        for chunk in order.chunks(accumulate) {
-            model.zero_grad()?;
-            let group_scale = 1.0f32 / (chunk.len() as f32);
-            let mut step_loss = 0.0f64;
-            let mut step_tokens = 0usize;
-            for &row_index in chunk {
-                let (ref inputs, ref labels) = train_rows[row_index];
-                let (row_loss, valid_count) =
-                    model.train_sft_step(inputs, labels, group_scale, true)?;
-                step_loss += row_loss as f64 * valid_count as f64;
-                step_tokens += valid_count;
-            }
-            if step_tokens > 0 {
-                let lr = rate_at(args.lr, args.warmup_steps, args.decay_steps, global_step);
-                let _ = model.optimizer_step(lr as f32, args.wd as f32, args.max_grad_norm as f32)?;
-                epoch_loss_sum += step_loss;
-                epoch_tokens += step_tokens;
-                total_tokens += step_tokens;
-                final_train_loss = step_loss / step_tokens as f64;
-                global_step += 1;
-            }
-        }
-        let train_loss = if epoch_tokens > 0 {
-            epoch_loss_sum / epoch_tokens as f64
+    let mut diloco_worker: Option<DilocoWorker> = None;
+    let mut shard_index = 0usize;
+    let mut shard_count = 1usize;
+    if let Some(ref coordinator_url) = args.diloco {
+        let dims_vec = vec![
+            config.hidden_size,
+            config.num_hidden_layers,
+            length,
+            args.rank,
+        ];
+        let fingerprint = model_fingerprint(&dims_vec, &target_names, alpha);
+        let mut worker = DilocoWorker::new(
+            coordinator_url,
+            args.diloco_sync_every,
+            args.diloco_fragments,
+            args.diloco_alpha,
+            &args.diloco_quant,
+            !args.diloco_no_overlap,
+            resolve_token(args.diloco_token.as_deref()),
+        )?;
+        let (assigned_index, assigned_count) = worker.register(&model, &fingerprint)?;
+        shard_index = if args.shard_index >= 0 {
+            args.shard_index as usize
         } else {
-            0.0
+            assigned_index
         };
-        let valid_loss = eval_valid(&model)?;
-        let elapsed = started.elapsed().as_secs_f64();
-        let tok_s = if elapsed > 0.0 {
-            total_tokens as f64 / elapsed
+        shard_count = if args.shard_count > 0 {
+            args.shard_count
         } else {
-            0.0
+            assigned_count
         };
         eprintln!(
-            "[qwen35-train] epoch {}/{} step {global_step}/{total_steps} train_loss={train_loss:.4} valid_loss={valid_loss:.4} tok/s={tok_s:.1}",
-            epoch + 1,
-            args.epochs,
+            "[qwen35-diloco] Registered worker {}: shard {shard_index}/{shard_count}",
+            worker.worker_id()
         );
-        if valid_loss < best_valid {
-            best_valid = valid_loss;
-            model.save_lora_adapter(
-                &args.output.join("best"),
-                &config,
-                &base_label,
-                args.rank,
-                alpha,
-                &target_names,
-            )?;
+        diloco_worker = Some(worker);
+    }
+
+    let signature = json!({
+        "model_type": "qwen3_5",
+        "hidden_size": config.hidden_size,
+        "num_hidden_layers": config.num_hidden_layers,
+        "length": length,
+        "rank": args.rank,
+        "alpha": alpha,
+        "targets": target_names,
+        "lr": args.lr,
+        "wd": args.wd,
+        "nf4": use_nf4,
+        "pack": args.pack,
+        "dpo": args.dpo,
+        "beta": args.beta,
+        "accumulate_steps": args.accumulate_steps.max(1),
+        "target_tokens_per_step": args.target_tokens_per_step,
+        "seed": args.seed,
+        "train": args.train.to_string_lossy(),
+        "valid": args.valid.to_string_lossy(),
+    });
+
+    let mut start_epoch = 0usize;
+    let mut global_step = 0usize;
+    let mut total_tokens = 0usize;
+    let mut best_valid = f64::INFINITY;
+    let meta_path = args.output.join("qwen35_checkpoint.json");
+    let bin_path = args.output.join("qwen35_checkpoint.bin");
+    if args.resume && meta_path.is_file() && bin_path.is_file() {
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&meta_path)?)?;
+        if saved.get("signature") != Some(&signature) {
+            bail!("Saved Qwen 3.5 checkpoint signature does not match current arguments");
+        }
+        let saved_count = saved["lora_count"].as_u64().unwrap_or(0) as usize;
+        if saved_count != lora_count {
+            bail!("Saved Qwen 3.5 checkpoint lora_count ({saved_count}) != {lora_count}");
+        }
+        let (weights, first_moment, second_moment) = read_f32_arrays(&bin_path, lora_count)?;
+        let optim_step = saved["optim_step"].as_i64().unwrap_or(0) as i32;
+        model.write_lora_weights(&weights)?;
+        model.write_optim_state(&first_moment, &second_moment, optim_step)?;
+        start_epoch = saved["completed_epoch"].as_u64().unwrap_or(0) as usize;
+        global_step = saved["global_step"].as_u64().unwrap_or(0) as usize;
+        best_valid = saved["best_valid"].as_f64().unwrap_or(f64::INFINITY);
+        total_tokens = saved["total_tokens"].as_u64().unwrap_or(0) as usize;
+        eprintln!(
+            "[qwen35-train] Resumed from epoch {start_epoch}, global_step={global_step}, best_valid={best_valid:.4}"
+        );
+    }
+
+    let accumulate = args.accumulate_steps.max(1);
+    let started = Instant::now();
+    let mut final_train_loss = 0.0f64;
+    let init_valid: f64;
+
+    if args.dpo {
+        let mut dpo_train = read_dpo_records(&args.train, &tokenizer, primary_eos, length, &template_name)?;
+        let dpo_valid = read_dpo_records(&args.valid, &tokenizer, primary_eos, length, &template_name)?;
+        if shard_count > 1 {
+            let sharded: Vec<DpoPair> = dpo_train
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| index % shard_count == shard_index)
+                .map(|(_, pair)| pair.clone())
+                .collect();
+            if !sharded.is_empty() {
+                dpo_train = sharded;
+            }
+        }
+        if dpo_train.is_empty() || dpo_valid.is_empty() {
+            bail!("DPO training and validation datasets must be non-empty");
+        }
+        model.set_lora_enabled(false)?;
+        let mut train_refs = Vec::with_capacity(dpo_train.len());
+        for (chosen, rejected) in &dpo_train {
+            let (chosen_ref, _) = qwen35_sum_logprob(&model, &chosen.0, &chosen.1)?;
+            let (rejected_ref, _) = qwen35_sum_logprob(&model, &rejected.0, &rejected.1)?;
+            train_refs.push((chosen_ref, rejected_ref));
+        }
+        let mut valid_refs = Vec::with_capacity(dpo_valid.len());
+        for (chosen, rejected) in &dpo_valid {
+            let (chosen_ref, _) = qwen35_sum_logprob(&model, &chosen.0, &chosen.1)?;
+            let (rejected_ref, _) = qwen35_sum_logprob(&model, &rejected.0, &rejected.1)?;
+            valid_refs.push((chosen_ref, rejected_ref));
+        }
+        model.set_lora_enabled(true)?;
+
+        let eval_dpo = |active_model: &Qwen35Model| -> Result<(f64, f64)> {
+            let mut loss_sum = 0.0f64;
+            let mut wins = 0usize;
+            for ((chosen, rejected), &(chosen_ref, rejected_ref)) in
+                dpo_valid.iter().zip(valid_refs.iter())
+            {
+                let (chosen_pol, _) = qwen35_sum_logprob(active_model, &chosen.0, &chosen.1)?;
+                let (rejected_pol, _) = qwen35_sum_logprob(active_model, &rejected.0, &rejected.1)?;
+                let margin = args.beta * ((chosen_pol - chosen_ref) - (rejected_pol - rejected_ref));
+                loss_sum += qwen35_softplus_neg(margin);
+                if margin > 0.0 {
+                    wins += 1;
+                }
+            }
+            let count = dpo_valid.len() as f64;
+            Ok((loss_sum / count, wins as f64 / count))
+        };
+
+        let (initial_loss, initial_acc) = eval_dpo(&model)?;
+        init_valid = initial_loss;
+        if start_epoch == 0 {
+            best_valid = initial_loss;
+        }
+        eprintln!(
+            "[qwen35-dpo] base={base_label} rank={} beta={} pairs={}/{} init valid_loss={initial_loss:.4} acc={:.1}%",
+            args.rank,
+            args.beta,
+            dpo_train.len(),
+            dpo_valid.len(),
+            initial_acc * 100.0,
+        );
+        for epoch in start_epoch..args.epochs {
+            let order = epoch_order(args.seed, epoch, dpo_train.len());
+            let mut epoch_loss = 0.0f64;
+            let mut epoch_pairs = 0usize;
+            for chunk in order.chunks(accumulate) {
+                model.zero_grad()?;
+                let denom = chunk.len() as f64;
+                let mut batch_loss = 0.0f64;
+                let mut batch_tokens = 0usize;
+                for &pair_index in chunk {
+                    let (ref chosen, ref rejected) = dpo_train[pair_index];
+                    let (chosen_ref, rejected_ref) = train_refs[pair_index];
+                    let (chosen_pol, chosen_valid) = qwen35_sum_logprob(&model, &chosen.0, &chosen.1)?;
+                    let (rejected_pol, rejected_valid) = qwen35_sum_logprob(&model, &rejected.0, &rejected.1)?;
+                    if chosen_valid == 0 || rejected_valid == 0 {
+                        continue;
+                    }
+                    let margin = args.beta * ((chosen_pol - chosen_ref) - (rejected_pol - rejected_ref));
+                    let sigmoid_neg = 1.0 / (1.0 + margin.exp());
+                    let coeff = args.beta * sigmoid_neg / denom;
+                    let _ = model.train_sft_step(
+                        &chosen.0,
+                        &chosen.1,
+                        (coeff * chosen_valid as f64) as f32,
+                        true,
+                    )?;
+                    let _ = model.train_sft_step(
+                        &rejected.0,
+                        &rejected.1,
+                        -(coeff * rejected_valid as f64) as f32,
+                        true,
+                    )?;
+                    batch_loss += qwen35_softplus_neg(margin);
+                    batch_tokens += chosen_valid + rejected_valid;
+                }
+                if batch_tokens > 0 {
+                    let lr = rate_at(args.lr, args.warmup_steps, args.decay_steps, global_step);
+                    let _ = model.optimizer_step(lr as f32, args.wd as f32, args.max_grad_norm as f32)?;
+                    global_step += 1;
+                    total_tokens += batch_tokens;
+                    epoch_loss += batch_loss;
+                    epoch_pairs += chunk.len();
+                    final_train_loss = batch_loss / denom;
+                    if let Some(ref mut worker) = diloco_worker {
+                        worker.after_step(&model, global_step)?;
+                    }
+                }
+            }
+            let train_loss = if epoch_pairs > 0 { epoch_loss / epoch_pairs as f64 } else { 0.0 };
+            let (valid_loss, valid_acc) = eval_dpo(&model)?;
+            eprintln!(
+                "[qwen35-dpo] epoch {}/{} step {global_step} train_loss={train_loss:.4} valid_loss={valid_loss:.4} acc={:.1}%",
+                epoch + 1,
+                args.epochs,
+                valid_acc * 100.0,
+            );
+            if valid_loss < best_valid {
+                best_valid = valid_loss;
+                model.save_lora_adapter(
+                    &args.output.join("best"),
+                    &config,
+                    &base_label,
+                    args.rank,
+                    alpha,
+                    &target_names,
+                )?;
+            }
+            if args.diloco.is_none() {
+                qwen35_save_checkpoint(
+                    &args.output,
+                    &model,
+                    &signature,
+                    epoch + 1,
+                    global_step,
+                    best_valid,
+                    total_tokens,
+                )?;
+            }
+        }
+    } else {
+        let mut train_rows = read_records_with_options(
+            &args.train,
+            &tokenizer,
+            primary_eos,
+            length,
+            &template_name,
+            args.no_think,
+        )?;
+        let valid_rows = read_records_with_options(
+            &args.valid,
+            &tokenizer,
+            primary_eos,
+            length,
+            &template_name,
+            args.no_think,
+        )?;
+        if shard_count > 1 {
+            let sharded: Vec<(Vec<i32>, Vec<i32>)> = train_rows
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| index % shard_count == shard_index)
+                .map(|(_, row)| row.clone())
+                .collect();
+            if !sharded.is_empty() {
+                train_rows = sharded;
+            }
+        }
+        if train_rows.is_empty() || valid_rows.is_empty() {
+            bail!("Training and validation datasets must be non-empty");
+        }
+        let (packed_train, packed_valid) = if args.pack {
+            let (pt, train_stats) = pack_records(&train_rows, length);
+            let (pv, _) = pack_records(&valid_rows, length);
+            eprintln!(
+                "[qwen35-pack] packed {} -> {} rows (ratio={:.2}x, util={:.1}%)",
+                train_stats.unpacked_rows,
+                train_stats.packed_rows,
+                train_stats.pack_ratio,
+                train_stats.token_utilization * 100.0,
+            );
+            (Some(pt), Some(pv))
+        } else {
+            (None, None)
+        };
+        let train_count = packed_train.as_ref().map(Vec::len).unwrap_or(train_rows.len());
+        let token_counts: Vec<usize> = if let Some(ref packed) = packed_train {
+            packed
+                .iter()
+                .map(|row| row.labels.iter().filter(|&&label| label >= 0).count())
+                .collect()
+        } else {
+            train_rows
+                .iter()
+                .map(|(_, labels)| labels.iter().filter(|&&label| label >= 0).count())
+                .collect()
+        };
+        eprintln!(
+            "[qwen35-train] base={base_label} rank={} alpha={alpha} params={lora_count} nf4={use_nf4} pack={} host_emb={use_host_embed} targets={} train={train_count} valid={}",
+            args.rank,
+            args.pack,
+            target_names.join(","),
+            valid_rows.len(),
+        );
+
+        let eval_valid = |active_model: &Qwen35Model| -> Result<f64> {
+            let mut loss_sum = 0.0f64;
+            let mut weight_sum = 0usize;
+            if let Some(ref packed) = packed_valid {
+                for row in packed {
+                    let (row_loss, valid_count) = active_model.train_sft_step_packed(
+                        &row.inputs,
+                        &row.labels,
+                        &row.documents,
+                        &row.positions,
+                        1.0,
+                        false,
+                    )?;
+                    loss_sum += row_loss as f64 * valid_count as f64;
+                    weight_sum += valid_count;
+                }
+            } else {
+                for (inputs, labels) in &valid_rows {
+                    let (row_loss, valid_count) = active_model.train_sft_step(inputs, labels, 1.0, false)?;
+                    loss_sum += row_loss as f64 * valid_count as f64;
+                    weight_sum += valid_count;
+                }
+            }
+            Ok(if weight_sum > 0 { loss_sum / weight_sum as f64 } else { 0.0 })
+        };
+
+        let initial_loss = eval_valid(&model)?;
+        init_valid = initial_loss;
+        if start_epoch == 0 {
+            best_valid = initial_loss;
+        }
+        eprintln!("[qwen35-train] init valid_loss={initial_loss:.4}");
+
+        for epoch in start_epoch..args.epochs {
+            let order = epoch_order(args.seed, epoch, train_count);
+            let groups = qwen35_build_groups(&order, &token_counts, accumulate, args.target_tokens_per_step);
+            let mut epoch_loss_sum = 0.0f64;
+            let mut epoch_tokens = 0usize;
+            for chunk in groups {
+                model.zero_grad()?;
+                let group_scale = 1.0f32 / (chunk.len() as f32);
+                let mut step_loss = 0.0f64;
+                let mut step_tokens = 0usize;
+                for row_index in chunk {
+                    let (row_loss, valid_count) = if let Some(ref packed) = packed_train {
+                        let row = &packed[row_index];
+                        model.train_sft_step_packed(
+                            &row.inputs,
+                            &row.labels,
+                            &row.documents,
+                            &row.positions,
+                            group_scale,
+                            true,
+                        )?
+                    } else {
+                        let (ref inputs, ref labels) = train_rows[row_index];
+                        model.train_sft_step(inputs, labels, group_scale, true)?
+                    };
+                    step_loss += row_loss as f64 * valid_count as f64;
+                    step_tokens += valid_count;
+                }
+                if step_tokens > 0 {
+                    let lr = rate_at(args.lr, args.warmup_steps, args.decay_steps, global_step);
+                    let _ = model.optimizer_step(lr as f32, args.wd as f32, args.max_grad_norm as f32)?;
+                    epoch_loss_sum += step_loss;
+                    epoch_tokens += step_tokens;
+                    total_tokens += step_tokens;
+                    final_train_loss = step_loss / step_tokens as f64;
+                    global_step += 1;
+                    if let Some(ref mut worker) = diloco_worker {
+                        worker.after_step(&model, global_step)?;
+                    }
+                }
+            }
+            let train_loss = if epoch_tokens > 0 {
+                epoch_loss_sum / epoch_tokens as f64
+            } else {
+                0.0
+            };
+            let valid_loss = eval_valid(&model)?;
+            let elapsed = started.elapsed().as_secs_f64();
+            let tok_s = if elapsed > 0.0 {
+                total_tokens as f64 / elapsed
+            } else {
+                0.0
+            };
+            eprintln!(
+                "[qwen35-train] epoch {}/{} step {global_step} train_loss={train_loss:.4} valid_loss={valid_loss:.4} tok/s={tok_s:.1}",
+                epoch + 1,
+                args.epochs,
+            );
+            if valid_loss < best_valid {
+                best_valid = valid_loss;
+                model.save_lora_adapter(
+                    &args.output.join("best"),
+                    &config,
+                    &base_label,
+                    args.rank,
+                    alpha,
+                    &target_names,
+                )?;
+            }
+            if args.diloco.is_none() {
+                qwen35_save_checkpoint(
+                    &args.output,
+                    &model,
+                    &signature,
+                    epoch + 1,
+                    global_step,
+                    best_valid,
+                    total_tokens,
+                )?;
+            }
         }
     }
+
+    let diloco_summary = match diloco_worker.as_mut() {
+        Some(worker) => Some(worker.flush(&model, global_step)?),
+        None => None,
+    };
     if !args.output.join("best").join("adapter_model.safetensors").is_file() {
         model.save_lora_adapter(
             &args.output.join("best"),
@@ -897,7 +1319,7 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
         )?;
     }
     let elapsed = started.elapsed().as_secs_f64();
-    let summary = json!({
+    let mut summary = json!({
         "ok": true,
         "model_type": "qwen3_5",
         "base": base_label,
@@ -906,6 +1328,8 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
         "lora_params": lora_count,
         "lora_targets": target_names,
         "nf4": use_nf4,
+        "pack": args.pack,
+        "dpo": args.dpo,
         "host_embeddings": use_host_embed,
         "epochs": args.epochs,
         "steps": global_step,
@@ -917,6 +1341,9 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
         "best_loss": best_valid,
         "torch_imported": false,
     });
+    if let Some(diloco_value) = diloco_summary {
+        summary["diloco"] = diloco_value;
+    }
     let summary_text = serde_json::to_string(&summary)?;
     fs::write(args.output.join("summary.json"), &summary_text)?;
     println!("{summary_text}");

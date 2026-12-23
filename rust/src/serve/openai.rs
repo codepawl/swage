@@ -127,6 +127,71 @@ pub struct ChatCompletionRequest {
     pub enable_thinking: Option<bool>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct TextCompletionRequest {
+    #[serde(default)]
+    pub model: Option<String>,
+    pub prompt: String,
+    #[serde(default)]
+    pub max_tokens: Option<usize>,
+    #[serde(default)]
+    pub temperature: Option<f64>,
+    #[serde(default)]
+    pub top_p: Option<f64>,
+    #[serde(default)]
+    pub top_k: Option<usize>,
+    #[serde(default)]
+    pub repetition_penalty: Option<f64>,
+    #[serde(default)]
+    pub stream: Option<bool>,
+    #[serde(default)]
+    pub stream_options: Option<StreamOptions>,
+    #[serde(default)]
+    pub stop: Option<StopParam>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+}
+
+fn canonical_json_string(raw: Option<&Value>) -> String {
+    match raw {
+        Some(Value::String(text)) => serde_json::from_str::<Value>(text)
+            .ok()
+            .and_then(|parsed| serde_json::to_string(&parsed).ok())
+            .unwrap_or_else(|| text.clone()),
+        Some(other) => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_string()),
+        None => "{}".to_string(),
+    }
+}
+
+pub fn canonicalize_tool_calls_key(tool_calls: &[Value]) -> Vec<(String, String)> {
+    tool_calls
+        .iter()
+        .filter_map(|tool_call| {
+            let function = tool_call.get("function").unwrap_or(tool_call);
+            let name = function.get("name").and_then(Value::as_str)?.to_string();
+            let canonical_args = canonical_json_string(function.get("arguments"));
+            Some((name, canonical_args))
+        })
+        .collect()
+}
+
+pub fn canonicalize_parsed_tool_calls_key(tool_calls: &[ParsedToolCall]) -> Vec<(String, String)> {
+    tool_calls
+        .iter()
+        .map(|call| {
+            let value = Value::String(call.arguments.clone());
+            (call.name.clone(), canonical_json_string(Some(&value)))
+        })
+        .collect()
+}
+
+pub fn extract_raw_tool_calls_span(raw_completion: &str) -> Option<String> {
+    let start = raw_completion.find("<tool_call>")?;
+    let end_rel = raw_completion[start..].rfind("</tool_call>")?;
+    let end = start + end_rel + "</tool_call>".len();
+    Some(raw_completion[start..end].to_string())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedToolCall {
     pub id: String,
@@ -273,6 +338,7 @@ fn split_embedded_think(raw_content: &str) -> (String, String) {
     }
 }
 
+#[cfg(test)]
 pub fn render_chatml_prompt(
     messages: &[OpenAiMessage],
     tools: Option<&[Value]>,
@@ -280,6 +346,26 @@ pub fn render_chatml_prompt(
     tool_format: ToolFormat,
     default_system: Option<&str>,
     no_think: bool,
+) -> Result<(String, bool)> {
+    render_chatml_prompt_with_override(
+        messages,
+        tools,
+        tool_choice,
+        tool_format,
+        default_system,
+        no_think,
+        None,
+    )
+}
+
+pub fn render_chatml_prompt_with_override(
+    messages: &[OpenAiMessage],
+    tools: Option<&[Value]>,
+    tool_choice: Option<&Value>,
+    tool_format: ToolFormat,
+    default_system: Option<&str>,
+    no_think: bool,
+    raw_tool_turn_override: Option<&(Vec<(String, String)>, String)>,
 ) -> Result<(String, bool)> {
     if messages.is_empty() {
         bail!("messages must not be empty");
@@ -385,19 +471,41 @@ pub fn render_chatml_prompt(
                     prompt.push_str("<|im_start|>assistant\n");
                     prompt.push_str(&body);
                 }
-                for (call_index, tool_call) in tool_calls.iter().enumerate() {
-                    if let Some(rendered_call) = render_assistant_tool_call(tool_call, tool_format) {
-                        if call_index == 0 {
-                            if !body.is_empty() {
-                                prompt.push_str(match tool_format {
-                                    ToolFormat::Qwen35Xml => "\n\n",
-                                    ToolFormat::HermesJson => "\n",
-                                });
-                            }
+                let override_match = if !tool_calls.is_empty() {
+                    raw_tool_turn_override.and_then(|(saved_key, saved_span)| {
+                        let current_key = canonicalize_tool_calls_key(tool_calls);
+                        if !current_key.is_empty() && &current_key == saved_key {
+                            Some(saved_span.as_str())
                         } else {
-                            prompt.push('\n');
+                            None
                         }
-                        prompt.push_str(&rendered_call);
+                    })
+                } else {
+                    None
+                };
+                if let Some(raw_span) = override_match {
+                    if !body.is_empty() {
+                        prompt.push_str(match tool_format {
+                            ToolFormat::Qwen35Xml => "\n\n",
+                            ToolFormat::HermesJson => "\n",
+                        });
+                    }
+                    prompt.push_str(raw_span);
+                } else {
+                    for (call_index, tool_call) in tool_calls.iter().enumerate() {
+                        if let Some(rendered_call) = render_assistant_tool_call(tool_call, tool_format) {
+                            if call_index == 0 {
+                                if !body.is_empty() {
+                                    prompt.push_str(match tool_format {
+                                        ToolFormat::Qwen35Xml => "\n\n",
+                                        ToolFormat::HermesJson => "\n",
+                                    });
+                                }
+                            } else {
+                                prompt.push('\n');
+                            }
+                            prompt.push_str(&rendered_call);
+                        }
                     }
                 }
                 prompt.push_str("<|im_end|>\n");
@@ -432,6 +540,7 @@ pub fn render_chatml_prompt(
     Ok((prompt, expect_think_open))
 }
 
+#[allow(dead_code)]
 pub fn encode_openai_prompt(
     messages: &[OpenAiMessage],
     tools: Option<&[Value]>,
@@ -443,14 +552,42 @@ pub fn encode_openai_prompt(
     eos_token_id: usize,
     no_think: bool,
 ) -> Result<(Vec<i32>, bool)> {
+    encode_openai_prompt_with_override(
+        messages,
+        tools,
+        tool_choice,
+        tool_format,
+        default_system,
+        template_name,
+        tokenizer,
+        eos_token_id,
+        no_think,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_openai_prompt_with_override(
+    messages: &[OpenAiMessage],
+    tools: Option<&[Value]>,
+    tool_choice: Option<&Value>,
+    tool_format: ToolFormat,
+    default_system: Option<&str>,
+    template_name: &str,
+    tokenizer: &Tokenizer,
+    eos_token_id: usize,
+    no_think: bool,
+    raw_tool_turn_override: Option<&(Vec<(String, String)>, String)>,
+) -> Result<(Vec<i32>, bool)> {
     if template_name == "chatml" {
-        let (prompt_text, expect_think_open) = render_chatml_prompt(
+        let (prompt_text, expect_think_open) = render_chatml_prompt_with_override(
             messages,
             tools,
             tool_choice,
             tool_format,
             default_system,
             no_think,
+            raw_tool_turn_override,
         )?;
         let encoded = tokenizer
             .encode(prompt_text.as_str(), false)
@@ -892,5 +1029,77 @@ mod tests {
         assert_eq!(fourth.content, "");
         let flushed = filter.flush();
         assert_eq!(flushed.content, "");
+    }
+
+    #[test]
+    fn turn2_qwen35_multiparam_tool_call_preserves_raw_order_via_override() {
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "unit": {"type": "string"},
+                        "city": {"type": "string"}
+                    }
+                }
+            }
+        })];
+        let turn1_messages = vec![OpenAiMessage {
+            role: "user".to_string(),
+            content: Some(json!("Weather in Hanoi in celsius?")),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }];
+        let (turn1_prompt, _) = render_chatml_prompt(
+            &turn1_messages,
+            Some(&tools),
+            None,
+            ToolFormat::Qwen35Xml,
+            None,
+            true,
+        )
+        .unwrap();
+        let raw_turn1 = "<tool_call>\n<function=get_weather>\n<parameter=unit>\ncelsius\n</parameter>\n<parameter=city>\nHanoi\n</parameter>\n</function>\n</tool_call>";
+        let parsed = parse_assistant_output(raw_turn1, false, "mp1");
+        let saved_override = (
+            canonicalize_parsed_tool_calls_key(&parsed.tool_calls),
+            extract_raw_tool_calls_span(raw_turn1).unwrap(),
+        );
+        let mut turn2_messages = turn1_messages;
+        turn2_messages.push(OpenAiMessage {
+            role: "assistant".to_string(),
+            content: None,
+            reasoning_content: Some(String::new()),
+            tool_calls: Some(vec![parsed.tool_calls[0].to_openai_value()]),
+            tool_call_id: None,
+            name: None,
+        });
+        turn2_messages.push(OpenAiMessage {
+            role: "tool".to_string(),
+            content: Some(json!("{\"temp\":28}")),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: Some(parsed.tool_calls[0].id.clone()),
+            name: None,
+        });
+        let (turn2_prompt, _) = render_chatml_prompt_with_override(
+            &turn2_messages,
+            Some(&tools),
+            None,
+            ToolFormat::Qwen35Xml,
+            None,
+            true,
+            Some(&saved_override),
+        )
+        .unwrap();
+        let expected_prefix = format!("{turn1_prompt}{raw_turn1}<|im_end|>\n");
+        assert!(
+            turn2_prompt.starts_with(&expected_prefix),
+            "multi-param tool call lost raw order:\nEXPECTED:\n{expected_prefix}\nGOT:\n{turn2_prompt}"
+        );
     }
 }

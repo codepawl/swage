@@ -109,14 +109,15 @@ See [native/LLM.md](native/LLM.md) for checkpoint resume, manual offload flags, 
 ### What `swage` includes
 
 - Single Rust binary (`swage`, ~7.5 MB) linked to `swage_native.dll` or `libswage_native.so` with zero Python and zero PyTorch runtime.
-- OpenAI-compatible HTTP server (`swage serve`) with SSE streaming, Bearer auth, CORS, dual `<tool_call>` support (`Qwen 3.5` XML and Hermes JSON), and KV/DeltaNet prefix cache reuse (`prompt_tokens_details.cached_tokens`).
+- OpenAI-compatible HTTP server (`swage serve`) with non-blocking `/health`, `/v1/models`, and `/v1/models/{id}`. It supports SSE completions, `--max-queue` (`503`), Bearer auth, CORS, dual `<tool_call>` formats, and KV/DeltaNet prefix cache reuse.
 - Native 4-bit QLoRA (NF4-64) with BF16 compute and exact BF16 scales.
 - Configurable LoRA targets (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`, or presets `qv`, `attn`, `mlp`, `all`) and `--alpha`.
 - Automatic `--fit` planning, async checkpoint offload, streamed embeddings, RAM-prefetched frozen NF4 layers, and automatic cuBLASLt `--tune` (`--no-tune` opt-out).
 - Optional `--pack` SFT sequence packing with block-diagonal FlashAttention, RoPE position resets, and `--target-tokens-per-step` dynamic accumulation.
 - Single-GPU `--dpo` alignment (`--beta`, `prompt`/`chosen`/`rejected` JSONL) reusing one frozen base model as the reference.
-- Native single-GPU on-policy `swage grpo` RL (`math`, `json`, `exact`, and `contains` verifiers, PPO clip, Schulman KL, DAPO-style `--resample-max-tries`, DFlash rollouts, and batched `Qwen 3.5` rollouts) reusing the same Marlin NF4 base.
-- Native `Qwen 3.5` Dense hybrid engine (`0.8B` to `9B`) with QLoRA SFT, GRPO using `--speculative mtp`, and PEFT `--adapter` reload.
+- Native single-GPU on-policy `swage grpo` RL (`math`, `json`, `exact`, `contains`, `cmd`, and `http` verifiers, PPO clip, Schulman KL, DAPO-style `--resample-max-tries`, DFlash rollouts, and batched `Qwen 3.5` rollouts) reusing the same Marlin NF4 base.
+- Native `Qwen 3.5` Dense hybrid engine (`0.8B` to `9B`). It supports QLoRA SFT, `--pack`, `--target-tokens-per-step`, `--dpo`, `--diloco`, `--resume`, GRPO with `--speculative mtp`, and PEFT `--adapter` reload.
+- `mistral` model support when `--length` fits inside `sliding_window` (no new kernels required).
 - Streaming DiLoCo (`swage coordinator` and `--diloco`) for asynchronous multi-machine training over LAN or Tailscale with BF16 fragment transfers and background I/O overlap.
 - Native KV-cache `generate` and multi-turn `chat` with fused `nf4::gemv` decode, live token streaming, `--chat`, `--system`, and `--no-think`.
 - Speculative decoding with `--speculative suffix`, `--draft-model`, or native `DFlash` NF4+Marlin draft models, adaptive fallback, and `--draft-adapter` LoRA loading.

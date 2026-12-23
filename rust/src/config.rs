@@ -39,6 +39,7 @@ pub struct ModelConfig {
     pub initializer_range: f32,
     pub eos_token_id: Option<usize>,
     pub eos_token_ids: Vec<usize>,
+    pub sliding_window: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -294,9 +295,18 @@ pub fn parse_config(raw: Value) -> Result<ModelConfig> {
         .and_then(Value::as_array)
         .map(|items| items.iter().any(|t| t.as_str() != Some("full_attention")))
         .unwrap_or(false);
-    let sliding_window_bad = is_truthy(raw.get("sliding_window"))
-        && raw.get("use_sliding_window").and_then(Value::as_bool) != Some(false);
-    if !matches!(model_type.as_str(), "llama" | "qwen2" | "qwen3")
+    let sliding_window = match raw.get("sliding_window") {
+        Some(Value::Number(num)) => num
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+            .filter(|&value| value > 0),
+        _ => None,
+    };
+    let use_sliding_window = raw.get("use_sliding_window").and_then(Value::as_bool);
+    let sliding_window_bad = model_type != "mistral"
+        && is_truthy(raw.get("sliding_window"))
+        && use_sliding_window != Some(false);
+    if !matches!(model_type.as_str(), "llama" | "qwen2" | "qwen3" | "mistral")
         || hidden_act != Some("silu")
         || is_truthy(raw.get("attention_bias"))
         || is_truthy(raw.get("mlp_bias"))
@@ -309,7 +319,7 @@ pub fn parse_config(raw: Value) -> Result<ModelConfig> {
         || sliding_window_bad
         || bad_layer
     {
-        bail!("Expected Llama, Qwen2 or Qwen3 with standard RoPE, SiLU and no dropout");
+        bail!("Expected Llama, Qwen2, Qwen3 or Mistral with standard RoPE, SiLU and no dropout");
     }
     let hidden_size = req_usize(&raw, "hidden_size")?;
     let num_attention_heads = req_usize(&raw, "num_attention_heads")?;
@@ -361,7 +371,7 @@ pub fn parse_config(raw: Value) -> Result<ModelConfig> {
     let eos_token_id = eos_token_ids.first().copied();
     Ok(ModelConfig {
         raw,
-        model_type,
+        model_type: model_type.clone(),
         tie_word_embeddings,
         hidden_size,
         num_attention_heads,
@@ -376,6 +386,11 @@ pub fn parse_config(raw: Value) -> Result<ModelConfig> {
         initializer_range,
         eos_token_id,
         eos_token_ids,
+        sliding_window: if model_type == "mistral" {
+            sliding_window
+        } else {
+            None
+        },
     })
 }
 
@@ -490,6 +505,13 @@ pub fn read_config(folder: &Path) -> Result<ModelConfig> {
 }
 
 pub fn shape(config: &ModelConfig, batch: usize, length: usize, rank: usize) -> Result<Dims> {
+    if let Some(window) = config.sliding_window {
+        if length > window {
+            bail!(
+                "Mistral sliding_window ({window}) is smaller than --length {length}; use --length <= {window}"
+            );
+        }
+    }
     let mut dims = Dims {
         batch,
         length,
@@ -1059,5 +1081,31 @@ mod tests {
         assert_eq!(parsed.target_layer_ids, vec![1, 9, 17, 25, 33]);
         assert_eq!(build_target_layer_ids(36, 5), vec![1, 9, 17, 25, 33]);
         assert!(parse_dflash_config(&target, &target).unwrap().is_none());
+    }
+
+    #[test]
+    fn mistral_sliding_window_config_accepts_within_window_and_rejects_larger() {
+        let mistral_config = parse_config(serde_json::json!({
+            "model_type": "mistral",
+            "tie_word_embeddings": false,
+            "hidden_act": "silu",
+            "hidden_size": 4096,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "intermediate_size": 12288,
+            "num_hidden_layers": 36,
+            "vocab_size": 131072,
+            "max_position_embeddings": 131072,
+            "sliding_window": 32768,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 1000000.0
+        }))
+        .unwrap();
+        assert_eq!(mistral_config.sliding_window, Some(32768));
+        assert!(shape(&mistral_config, 1, 8192, 8).is_ok());
+        assert!(shape(&mistral_config, 1, 32768, 8).is_ok());
+        let error = shape(&mistral_config, 1, 40960, 8).unwrap_err().to_string();
+        assert!(error.contains("sliding_window (32768)"), "unexpected error: {error}");
     }
 }
