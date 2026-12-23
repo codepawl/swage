@@ -120,8 +120,9 @@ See [native/LLM.md](native/LLM.md) for checkpoint resume, manual offload flags, 
 
 ### What `swage` includes
 
-- Single Rust binary (`swage`, ~7.5 MB) linked to `swage_native.dll` or `libswage_native.so` with zero Python and zero PyTorch runtime.
-- OpenAI-compatible HTTP server (`swage serve`) with non-blocking `/health`, `/v1/models`, and `/v1/models/{id}`. It supports SSE completions, `--max-queue` (`503`), Bearer auth, CORS, dual `<tool_call>` formats, and KV/DeltaNet prefix cache reuse.
+- Single Rust binary (`swage`, ~10 MB Windows release) linked to `swage_native.dll` or `libswage_native.so` with zero Python and zero PyTorch runtime.
+- Monochrome Telemetry terminal progress (`indicatif` + `OSC 9;4`, `SWAGE_NO_UI=1` opt-out, `--json` on `doctor`/`plan`).
+- OpenAI-compatible HTTP server (`swage serve`) with an embedded local web console at `GET /` (Chat SSE + `<think>`, read-only Runs SVG charts via `--runs-dir <dir>`, API snippets, `--no-ui` opt-out) and non-blocking `/health`, `/v1/models`, and `/v1/models/{id}`. It supports SSE completions, `--max-queue` (`503`), Bearer auth, CORS, dual `<tool_call>` formats, and KV/DeltaNet prefix cache reuse.
 - Native 4-bit QLoRA (NF4-64) with BF16 compute and exact BF16 scales.
 - Configurable LoRA targets (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`, or presets `qv`, `attn`, `mlp`, `all`) and `--alpha`.
 - Automatic `--fit` planning, async checkpoint offload, streamed embeddings, RAM-prefetched frozen NF4 layers, and automatic cuBLASLt `--tune` (`--no-tune` opt-out).

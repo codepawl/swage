@@ -31,6 +31,9 @@ swage serve Qwen/Qwen3.5-4B --speculative mtp --no-think \
 
 | Endpoint | Behavior |
 | --- | --- |
+| `GET /` | Serves the embedded local web console (Chat SSE with `<think>`, read-only Runs SVG charts, and API snippets; pass `--no-ui` to disable) |
+| `GET /ui/runs` | Lists training runs inside `--runs-dir <dir>` (requires Bearer auth when `--api-key` is set) |
+| `GET /ui/runs/{id}` | Returns normalized curves and summary JSON for one run inside `--runs-dir` (rejects traversal and requires Bearer auth when set) |
 | `OPTIONS *` | Returns `204` CORS preflight headers without waiting on the GPU worker |
 | `GET /health` | Returns `status`, `model`, `backend`, `template`, `tool_format`, `speculative`, `context_length`, `kv_len`, `active_requests`, and `queued_requests` without blocking |
 | `GET /v1/models` | Lists the active `--model-name` (or repo ID) without blocking |
@@ -40,9 +43,11 @@ swage serve Qwen/Qwen3.5-4B --speculative mtp --no-think \
 
 ### Runtime details
 
+- Pass `--runs-dir <dir>` to inspect `metrics.jsonl`, `metrics.json`, and `summary.json` read-only in the web console. Pass `--no-ui` to serve API endpoints only.
+- Terminal progress uses Monochrome Telemetry (`indicatif` + `OSC 9;4`). Set `SWAGE_NO_UI=1` to disable ANSI progress or pass `--json` to `doctor`/`plan`.
 - A dedicated GPU worker thread owns the model so metadata routes never block during generation.
 - Generation requests past `--max-queue` (default `8`) immediately return HTTP `503 Service Unavailable`.
 - Sockets enforce a 30-second read timeout.
-- Set `--api-key` or `SWAGE_API_KEY` to require `Authorization: Bearer <key>` on `/v1/*`.
+- Set `--api-key` or `SWAGE_API_KEY` to require `Authorization: Bearer <key>` on `/v1/*` and `/ui/runs*`.
 - Tool calls parse both `qwen35_xml` (`<function=...><parameter=...>`) and `hermes_json` (`{"name":...,"arguments":...}`).
 - Prefix cache hits appear in `usage.prompt_tokens_details.cached_tokens`. On `Qwen 3.5`, the server preserves raw multi-parameter tool-call order across turns so Turn 2+ reuses the cached prefix.

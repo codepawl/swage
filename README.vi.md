@@ -118,8 +118,9 @@ Xem [native/LLM.md](native/LLM.md) cho dừng/tiếp tục giữa epoch, cờ b�
 
 ### Các tính năng chính của `swage`
 
-- Binary Rust duy nhất (`swage`, khoảng 7.5 MB) gọi thẳng `swage_native.dll` hoặc `libswage_native.so`, không cần Python hay PyTorch.
-- Server HTTP tương thích OpenAI (`swage serve`) giữ `/health`, `/v1/models` và `/v1/models/{id}` không bị chặn khi GPU đang sinh. Hỗ trợ `/v1/chat/completions`, `/v1/completions`, `--max-queue` (`503`), Bearer auth, CORS, tool call XML/JSON và prefix cache cho tool nhiều tham số.
+- Binary Rust duy nhất (`swage`, khoảng 10 MB trên Windows release) gọi thẳng `swage_native.dll` hoặc `libswage_native.so`, không cần Python hay PyTorch.
+- Thanh tiến trình terminal Monochrome Telemetry (`indicatif` + `OSC 9;4`, tắt bằng `SWAGE_NO_UI=1`, hỗ trợ `--json` ở `doctor`/`plan`).
+- Server HTTP tương thích OpenAI (`swage serve`) kèm giao diện web cục bộ nhúng sẵn tại `GET /` (Chat SSE + `<think>`, chart SVG chỉ đọc cho training runs qua `--runs-dir <dir>`, mẫu API, tắt bằng `--no-ui`) và giữ `/health`, `/v1/models`, `/v1/models/{id}` không bị chặn khi GPU đang sinh. Hỗ trợ `/v1/chat/completions`, `/v1/completions`, `--max-queue` (`503`), Bearer auth, CORS, tool call XML/JSON và prefix cache cho tool nhiều tham số.
 - QLoRA 4-bit (NF4-64) tính bằng BF16 và lưu hệ số scale BF16 chính xác.
 - Chọn lớp LoRA linh hoạt (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`, preset `qv`, `attn`, `mlp`, `all`) kèm `--alpha`.
 - Tự căn `--fit`, offload checkpoint bất đồng bộ, stream embedding, nạp trước lớp NF4 đóng băng từ RAM và tự bật `--tune` (`--no-tune` để tắt).
