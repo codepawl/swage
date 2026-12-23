@@ -1,6 +1,6 @@
 # Swage benchmark
 
-Measured from 2026-12-19 to 2026-12-21 on one Windows desktop with an RTX 3060. These measurements cover language model updates, native classifier epochs and low-level training loops. They exclude inference and distributed training.
+Measured from 2026-12-19 to 2026-12-23 on one Windows desktop with an RTX 3060 12 GB. These measurements cover QLoRA training, KV-cache inference, speculative decoding (`DFlash` and `Qwen 3.5` MTP), on-policy GRPO, and Streaming DiLoCo overlap.
 
 ## Paired 8K QLoRA across 2.10M tokens
 
@@ -37,6 +37,75 @@ The slowest Unsloth steps occurred at segment restarts (steps 129 and 193). The 
 The [seven-step pilot](results/swage-nf4-s18-mapped-8192-19-1.json) and its [repeat](results/swage-nf4-s18-mappedrepeat-8192-19-1.json) showed small loss drift against the previous build. These results cover two seeds and next-token cross-entropy on Vietnamese Wikipedia only. Chat, instruction following and coding quality remain untested.
 
 See the [paired summary JSON](results/swage-nf4-s18-summary.json) for per-step records and validation blocks. Reproduce each segment with [paired_nf4.py](native/paired_nf4.py) and `--until 64`, `128`, `192` and `256`. Add `--host-layers 12 --stream-embeddings` for swage. Verify all 16 segment files with [report_paired_nf4.py](native/report_paired_nf4.py).
+
+## Inference, speculative decoding, and RL (2026-12-22 to 2026-12-23)
+
+All runs below used the zero-Python `swage` Rust binary on one RTX 3060 12 GB (`CUDA 13.5`). Percentages always pair with absolute counts or raw `tok/s` values.
+
+### Standalone NF4 decode
+
+CUDA Graph decode with fused `nf4::gemv` and `--quantize-lm-head` (`--chat --no-think`):
+
+| Model | Mode | Decode (tok/s) | VRAM (MiB) | Notes |
+| --- | --- | ---: | ---: | --- |
+| `Qwen2.5-7B-Instruct` | NF4 + q-head | 62.60 | < 12,288 | Up from `52.87 tok/s` pre-graph |
+| `Qwen3-8B` | NF4 + q-head | 57.59 | < 12,288 | Up from `46.00 tok/s` pre-graph |
+| `Qwen3-0.6B` | NF4 + q-head | 328.69 | < 12,288 | Decoupled `head_dim`, up from `193.51 tok/s` |
+| `Qwen3.5-0.8B` | NF4 + q-head | 219.78 | < 12,288 | FP32 vanilla: `84.78 tok/s` |
+| `Qwen3.5-4B` | NF4 + q-head | 74.76 | 3,763 | Vietnamese prompt |
+| `Qwen3.5-9B` | NF4 + q-head | 44.79 | 5,456 | Untied `lm_head`, `host_embeddings=true` |
+
+### `Qwen3-8B` NF4 with `DFlash-b16` vs `llama.cpp b13604`
+
+Five prompts (`--no-think`, `fb=0`) comparing `swage` NF4-64 against `llama.cpp b13604` `Q4_K_M` after Marlin Round 3 and Round 4 optimizations. All eight English runs matched vanilla greedy output verbatim (`exact=True`). On `vi 128`, `K=7` and `K=15` matched each other verbatim with one near-tie vs FP32 vanilla.
+
+| Prompt | `swage` `K=7` (tok/s) | `llama.cpp` `K=7` | `swage` `K=15` (tok/s) | `llama.cpp` `K=15` |
+| --- | ---: | ---: | ---: | ---: |
+| `divisors 256` | **247.52** | 230.76 | 283.85 | 292.26 |
+| `json 128` | **218.88** | 186.83 | **294.74** | 236.74 |
+| `math 128` | **188.42** | 167.76 | **249.28** | 247.94 |
+| `coding 128` | 171.92 | 179.82 | 208.17 | 221.27 |
+| `vi 128` | **71.03** | 66.86 | **66.55** | 61.60 |
+
+`swage` beat `llama.cpp` on `4/5` prompts at `K=7` and `3/5` prompts at `K=15`, peaking at `294.74 tok/s` (`5.08x` vanilla `58.01 tok/s`).
+
+### `DFlash` LoRA co-adaptation (`swage train-draft`)
+
+On `Qwen3-8B` with a rank-8 QLoRA target (`--targets all --no-think`), `swage train-draft` adapted `z-lab/Qwen3-8B-DFlash-b16` (`3.23M` params, `7.54 GB` peak VRAM, `95.4s`, `valid_loss` `5.841 -> 2.778`). On the `in_node` JSON prompt (40 tokens), acceptance rose from `0.17/7` to `2.29/7` (`32.3` to `42.3 tok/s` vs `48.1 tok/s` vanilla). With merge-on-load enabled by default (`--draft-adapter`), `json 128` ran at `125.66 tok/s` vs `120.60 tok/s` unmerged (`+5.06 tok/s`, `5.05/7` accepted).
+
+### `Qwen 3.5` Dense built-in `--speculative mtp`
+
+These runs used the built-in 15-tensor `mtp.*` head with contiguous Gated DeltaNet rollback and zero external draft model.
+
+| Model | Prompt | Vanilla (tok/s) | MTP `K=2` (tok/s) | MTP `K=3/K=4` (tok/s) | Accept (`K=2`) | VRAM (MiB) | Exact |
+| --- | --- | ---: | ---: | ---: | ---: | --- | --- |
+| `Qwen3.5-9B` NF4 | `code` | 45.32 | 92.92 (`2.05x`) | **102.24** (`K=3`, `2.26x`) | `83/87` | 6,224 to 6,369 | `12/12` |
+| `Qwen3.5-9B` NF4 | `vi` | 43.99 | **73.66** (`1.67x`) | n/a | `53/84` | 6,224 to 6,369 | `12/12` |
+| `Qwen3.5-9B` NF4 | `math` | 43.67 | **70.65** (`1.62x`) | n/a | `35/56` | 6,224 to 6,369 | `12/12` |
+| `Qwen3.5-4B` NF4 | `vi` | 72.08 | 105.30 (`1.46x`) | **106.57** (`K=3`, `1.48x`) | n/a | 4,130 to 4,498 | `true` (`K=2`) |
+| `Qwen3.5-4B` NF4 | `math` | 73.96 | 106.30 (`1.44x`) | **109.15** (`K=3`, `1.48x`) | n/a | 4,130 to 4,498 | `true` (`K=2`) |
+| `Qwen3.5-4B` NF4 | `code` | 74.27 | 121.30 (`1.63x`) | **126.93** (`K=4`, `1.71x`) | `81/92` | 4,130 to 4,498 | 1 space diff |
+| `Qwen3.5-0.8B` FP32 | `code` | 87.70 | **119.90** (`1.37x`) | n/a | n/a | < 4,096 | `true` |
+| `Qwen3.5-0.8B` FP32 | `vi` | 85.80 | **88.90** (`1.04x`) | n/a | n/a | < 4,096 | `true` |
+| `Qwen3.5-0.8B` FP32 | `math` | 88.20 | **109.00** (`1.24x`) | n/a | n/a | < 4,096 | `true` |
+
+On `Qwen3.5-0.8B` NF4, `code` reached `301.23 tok/s` (`K=2`), but BF16 TensorCore verify rounding flipped close argmax tokens. Use FP32 on `0.8B` when exact parity matters.
+
+### QLoRA SFT and on-policy `swage grpo`
+
+| Run (RTX 3060 12 GB, NF4) | Setup | Result | Peak VRAM | Wall / Speed |
+| --- | --- | --- | ---: | --- |
+| `Qwen3-8B` + `DFlash-b16` GRPO | `40/20` math, `16` steps (`10` updates), `r=8` | Valid pass `13/20` (`65%`) to **`20/20` (`100%`)** | `9,899 MiB` | `268.91s`, `134.81 tok/s` (`4.99 tok/v`) |
+| `Qwen3.5-4B` SFT | `24/8` JSON, `3` epochs, `r=8`, `all` (`15.24M`) | `valid_loss` `0.9940` to **`0.1123`** | `5,732 MiB` | `72.92s` (`33.9 tok/s`) |
+| `Qwen3.5-4B` GRPO (`grpo_v4`) | `40/20` math, `10` steps (`9` updates), `r=8`, `all` | Valid pass `8/20` (`40.0%`) to best **`15/20` (`75.0%`)** (`11/20` final) | `5,612 MiB` | `111.67s`, `59.09` vs `48.74 tok/s` (`1.21x`) |
+| `Qwen3.5-4B` GRPO (`grpo_v2` rollout) | Brief 2-line steps, `temp=0.9`, `max_new=112` | Rollout speedup only (`optimizer_steps=0`) | `6,242 MiB` | `66.57` vs `48.50 tok/s` (`1.37x`) |
+| `Qwen3.5-9B` SFT smoke | `6/2` JSON, `1` epoch, `r=8`, `qv`, `host_emb` | `valid_loss` `1.0073` to **`0.3039`** | `8,366 MiB` | `8.12s` (`25.3 tok/s`) |
+
+Reloading the `Qwen3.5-4B` SFT `best/` adapter with `--speculative mtp` produced exact target JSON at `93.7 tok/s` (`22/24` accepted, `2.83 tok/verify`, `4,376 MiB`). Reloading the `grpo_v4` `best/` adapter solved a held-out prompt at `73.2 tok/s` (`7/8` accepted, `2.75 tok/verify`, `4,307 MiB`).
+
+### Streaming DiLoCo overlap
+
+We measured a 4-layer `Qwen2.5-7B` geometry (`rank=16`, `all` targets, `5,767,168` LoRA params) with a simulated `50 ms` LAN RTT. Splitting updates into four BF16 fragments cut per-sync burst size from `23.07 MB` to `2.88 MB` (`8.0x`). Background overlap cut wall time from `2,019.8 ms` to `1,580.0 ms` (`1.278x`, hiding `83.3%` of simulated network latency).
 
 ## NF4 memory and speed across seeds
 

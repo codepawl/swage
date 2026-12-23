@@ -1,19 +1,20 @@
 # Train and test language models with `swage` and `swage-cuda`
 
-Use the standalone Rust `swage` binary (or the Python `swage-cuda` CLI) to fine-tune Llama, Qwen2, and Qwen3-1.7B models on NVIDIA GPUs without PyTorch. It downloads safetensors checkpoints directly, plans memory for your GPU and RAM, trains LoRA or 4-bit QLoRA adapters, and runs KV-cached prompt generation.
+Use the standalone Rust `swage` binary (or the Python `swage-cuda` CLI) to fine-tune and run Llama, Qwen2, Qwen3, and `Qwen 3.5` Dense models on NVIDIA GPUs without PyTorch. It downloads safetensors checkpoints directly and plans memory for your GPU and RAM. It also trains LoRA or 4-bit QLoRA adapters, runs on-policy GRPO RL, and performs KV-cached speculative generation.
 
-[Install](#install-swage-and-swage-cuda) | [QLoRA](#native-4-bit-qlora) | [Packing](#sequence-packing) | [DPO](#single-gpu-dpo) | [Resume](#stop-and-resume-inside-an-epoch) | [Benchmarks](../SWAGE-BENCH.md) | [Reproduce](BENCHMARKS.md)
+[Install](#install-swage-and-swage-cuda) | [QLoRA](#native-4-bit-qlora) | [Packing](#sequence-packing) | [DPO](#single-gpu-dpo) | [GRPO](#single-gpu-on-policy-grpo-swage-grpo) | [Chat and speculative](#multi-turn-chat-and-speculative-decoding) | [Qwen 3.5](#qwen-35-dense-hybrid-models) | [DiLoCo](#streaming-diloco-over-lan-or-tailscale) | [Benchmarks](../SWAGE-BENCH.md)
 
 ## Requirements
 
-The current preview runs on one NVIDIA GPU per training run.
+The current preview runs on one NVIDIA GPU per worker process.
 
-- Windows x64: verified on an RTX 3060 12 GB with CUDA Toolkit 13.5 and Python 3.13.
-- Linux x64: build path and CPU CI workflow are in place. End-to-end GPU testing is pending.
-- Supported models: bias-free Llama, Qwen2 with Q/K/V biases, and Qwen3-1.7B with per-head RMSNorm before RoPE.
+- Windows x64: verified on an RTX 3060 12 GB with CUDA 13.5 and Python 3.13.
+- Linux x64: build path and Ubuntu 24.04 CPU CI pass. End-to-end GPU testing is pending.
+- Supported models: Llama, Qwen2 (Q/K/V biases), Qwen3 (per-head RMSNorm and decoupled `head_dim`), `Qwen 3.5` Dense (`0.8B` to `9B`, Gated DeltaNet, `head_dim=256`, built-in `mtp.*`), and `DFlash` drafts.
 - Weight formats: local `model.safetensors`, sharded `model.safetensors.index.json`, or a HuggingFace repo ID.
+- CUDA runtime: `swage` fetches missing `cublas` and `cublasLt` wheels from PyPI automatically on first run. Set `SWAGE_NO_AUTO_CUDA=1` or `HF_HUB_OFFLINE=1` to disable it.
 
-Sliding-window attention, scaled RoPE, Qwen3.5, GGUF, prequantized checkpoints, and distributed training are outside this preview.
+Sliding-window attention, MoE, GGUF, and prequantized checkpoints are outside this preview.
 
 ## Install `swage` and `swage-cuda`
 
@@ -112,6 +113,53 @@ swage train Qwen/Qwen2.5-7B data/dpo_train.jsonl data/dpo_valid.jsonl runs/qwen-
 
 `--dpo` requires `--batch 1`, positive `--rank`, and a pretrained base. It does not combine with `--pack` or `--target-tokens-per-step`. Metrics report `train_loss`, `train_reward_acc`, `train_margin`, `valid_loss`, `valid_reward_acc`, and `valid_margin`.
 
+## Multi-turn chat and speculative decoding
+
+Use `swage chat` for interactive multi-turn sessions that keep KV-cache and speculative state across turns. Type `/reset` to clear history, `/stats` to print throughput, or `/quit` to exit.
+
+```sh
+swage chat Qwen/Qwen3-8B --draft-model z-lab/Qwen3-8B-DFlash-b16 --no-think
+swage chat Qwen/Qwen3.5-4B --speculative mtp --no-think
+```
+
+Pass `--quantize-lm-head` to keep the output head in NF4 during decode and cut VRAM. Pass `--speculative` with `suffix`, `draft`, `dflash`, or `mtp` (built-in for `Qwen 3.5` Dense). Set `--draft-tokens K` to tune draft length (default `7` for `dflash`, `2` for `mtp`, `5` otherwise). Pass `--no-think` to append an empty `<think></think>` block on Qwen3 and `Qwen 3.5` chat prompts.
+
+Use `--temperature`, `--top-k`, `--top-p`, and `--repeat-penalty` for sampling. `swage` uses sparse `O(V)` sampling and automatic adaptive fallback for weak draft steps (set `SWAGE_NO_SPEC_FALLBACK=1` to disable fallback).
+
+## DFlash LoRA co-adaptation (`swage train-draft`)
+
+Fine-tuning a target model with QLoRA can lower acceptance on a frozen `DFlash` draft model. Use `swage train-draft` to adapt the draft LoRA directly on the target's hidden states.
+
+```sh
+swage train-draft Qwen/Qwen3-8B z-lab/Qwen3-8B-DFlash-b16 data/train.jsonl data/valid.jsonl runs/draft-lora \
+  --adapter runs/qwen-all/best --rank 8 --epochs 6 --no-think
+```
+
+Match the `--no-think` flag between target SFT and `train-draft` so both models share the same formatting. Pass `--draft-adapter runs/draft-lora` to `swage generate` or `swage chat`. By default `swage` merges LoRA into the draft weights on load with zero runtime LoRA overhead. Set `SWAGE_DFLASH_UNMERGED_LORA=1` to keep the adapter unmerged.
+
+## Single-GPU on-policy GRPO (`swage grpo`)
+
+Run PPO-clipped GRPO with Schulman KL penalty on one GPU without PyTorch. `swage` reuses the frozen NF4 base as the reference model alongside live `DFlash` or `Qwen 3.5` `mtp.*` rollouts.
+
+```sh
+swage grpo Qwen/Qwen3-8B data/math_train.jsonl runs/grpo-qwen3 \
+  --valid data/math_valid.jsonl --draft-model z-lab/Qwen3-8B-DFlash-b16 \
+  --fit --no-think --chat --verifier math --steps 16 --group-size 4 --lr 0.00005
+swage grpo Qwen/Qwen3.5-4B data/math_train.jsonl runs/grpo-qwen35 \
+  --valid data/math_valid.jsonl --rank 8 --targets all --fit --chat --no-think \
+  --verifier math --draft-tokens 2 --steps 10 --prompts-per-step 4 --group-size 4 --lr 0.00005
+```
+
+Built-in verifiers cover `math`, `json`, `exact`, and `contains`. Pass `--format-bonus` to add partial reward for format tags, `--beta` for KL strength, and `--clip-eps` for PPO clipping. Set `--draft-tokens 0` on `Qwen 3.5` to disable built-in MTP rollouts. Zero-variance groups are skipped automatically, and the best held-out adapter saves to `best/`.
+
+## Qwen 3.5 Dense hybrid models
+
+`swage` runs native CUDA inference, QLoRA SFT, and GRPO for `Qwen 3.5` Dense (`0.8B` to `9B`). The engine supports Gated DeltaNet (`conv1d k=4`), `head_dim=256` partial-RoPE gated attention, and built-in 15-tensor `mtp.*` speculative decoding.
+
+`--fit` enables `host_embeddings` automatically for untied `9B` checkpoints so training and inference fit inside 12 GB VRAM. QLoRA supports ten linear targets: `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`, `in_proj_qkv`, `in_proj_z`, and `out_proj`. Use presets `qv`, `attn`, `mlp`, or `all`, or pass a comma-separated list.
+
+Pass `--adapter runs/qwen35-sft/best` to `swage generate` or `swage chat` for PEFT reload with or without `--speculative mtp`. On `0.8B`, prefer FP32 when exact greedy parity with vanilla is required. Flags `--pack`, `--dpo`, `--diloco`, and `--resume` are not enabled for `Qwen 3.5` yet.
+
 ## Streaming DiLoCo over LAN or Tailscale
 
 Connect multiple machines without NVLink or InfiniBand using `swage coordinator` (or `swage-cuda coordinator`) and `--diloco`. The coordinator runs pure CPU HTTP/1.1 with Outer Nesterov Momentum, so it can live on a laptop, Mac, or VPS. Workers and coordinators in Rust and Python share the exact same wire protocol, so you can mix them freely.
@@ -175,10 +223,10 @@ Use `--targets` to choose which linear layers receive adapters. The default is `
 
 | Preset or flag | Modules |
 | --- | --- |
-| `qv` (default) | `q_proj`, `v_proj` |
-| `attn` | `q_proj`, `k_proj`, `v_proj`, `o_proj` |
+| `qv` (default) | `q_proj`, `v_proj` (plus `in_proj_qkv`, `out_proj` on `Qwen 3.5`) |
+| `attn` | `q_proj`, `k_proj`, `v_proj`, `o_proj` (plus `in_proj_qkv`, `in_proj_z`, `out_proj` on `Qwen 3.5`) |
 | `mlp` | `gate_proj`, `up_proj`, `down_proj` |
-| `all` | All seven attention and MLP projections |
+| `all` | All 7 projections (`10` including DeltaNet projections on `Qwen 3.5`) |
 
 You can also pass a comma-separated list such as `--targets q_proj,o_proj,down_proj`. Exported adapters follow the PEFT `adapter_model.safetensors` and `adapter_config.json` layout.
 
