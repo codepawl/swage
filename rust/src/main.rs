@@ -627,6 +627,12 @@ struct ServeCmd {
     chat_template: String,
     #[arg(long, default_value = "auto")]
     backend: String,
+    /// Disable the embedded local web console at GET /
+    #[arg(long)]
+    no_ui: bool,
+    /// Optional directory scanned read-only for training run metrics (metrics.jsonl, metrics.json, summary.json)
+    #[arg(long)]
+    runs_dir: Option<PathBuf>,
 }
 
 fn run_doctor(lib_override: Option<&std::path::Path>) -> Result<serde_json::Value> {
@@ -1063,6 +1069,8 @@ fn dispatch(cli: Cli) -> Result<()> {
                 no_think: cmd.no_think,
                 chat_template: cmd.chat_template,
                 backend: cmd.backend,
+                no_ui: cmd.no_ui,
+                runs_dir: cmd.runs_dir,
                 lib_override,
             })?;
         }

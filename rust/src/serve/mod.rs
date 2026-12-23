@@ -3,6 +3,7 @@
 
 pub mod http;
 pub mod openai;
+pub mod ui;
 
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
@@ -32,7 +33,8 @@ use crate::memory_plan::auto_fit;
 use crate::qwen35::Qwen35Model;
 use crate::serve::http::{
     check_bearer_auth, read_http_request, write_cors_preflight, write_json_response,
-    write_openai_error, write_sse_data, write_sse_done, write_sse_headers, HttpRequest,
+    write_openai_error, write_sse_data, write_sse_done, write_sse_headers, write_static_response,
+    HttpRequest,
 };
 use crate::serve::openai::{
     canonicalize_parsed_tool_calls_key, detect_tool_format, encode_openai_prompt_with_override,
@@ -69,7 +71,24 @@ pub struct ServeArgs {
     pub no_think: bool,
     pub chat_template: String,
     pub backend: String,
+    pub no_ui: bool,
+    pub runs_dir: Option<PathBuf>,
     pub lib_override: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServeOptions {
+    pub ui_enabled: bool,
+    pub runs_dir: Option<PathBuf>,
+}
+
+impl Default for ServeOptions {
+    fn default() -> Self {
+        Self {
+            ui_enabled: true,
+            runs_dir: None,
+        }
+    }
 }
 
 pub struct CompletionResult {
@@ -220,6 +239,8 @@ struct SharedServeState {
     meta: Arc<ServerMeta>,
     api_key: Option<String>,
     max_queue: usize,
+    ui_enabled: bool,
+    runs_dir: Option<PathBuf>,
     created_at: u64,
     counter: AtomicU64,
 }
@@ -271,6 +292,87 @@ fn handle_request(
 
     if request.method == "GET" && request.path == "/health" {
         return write_json_response(stream, 200, "OK", &state.meta.health_json());
+    }
+
+    if state.ui_enabled && request.method == "GET" {
+        match request.path.as_str() {
+            "/" | "/index.html" => {
+                return write_static_response(
+                    stream,
+                    200,
+                    "OK",
+                    "text/html; charset=utf-8",
+                    ui::INDEX_HTML.as_bytes(),
+                );
+            }
+            "/ui/app.css" => {
+                return write_static_response(
+                    stream,
+                    200,
+                    "OK",
+                    "text/css; charset=utf-8",
+                    ui::APP_CSS.as_bytes(),
+                );
+            }
+            "/ui/app.js" => {
+                return write_static_response(
+                    stream,
+                    200,
+                    "OK",
+                    "application/javascript; charset=utf-8",
+                    ui::APP_JS.as_bytes(),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    if request.method == "GET" && request.path == "/ui/runs" {
+        if !check_bearer_auth(&request.headers, api_key) {
+            return write_openai_error(
+                stream,
+                401,
+                "Unauthorized",
+                "Missing or invalid Bearer API key",
+                "authentication_error",
+            );
+        }
+        let payload = ui::list_runs(state.runs_dir.as_deref());
+        return write_json_response(stream, 200, "OK", &payload);
+    }
+
+    if request.method == "GET" && request.path.starts_with("/ui/runs/") {
+        if !check_bearer_auth(&request.headers, api_key) {
+            return write_openai_error(
+                stream,
+                401,
+                "Unauthorized",
+                "Missing or invalid Bearer API key",
+                "authentication_error",
+            );
+        }
+        let requested_id = &request.path["/ui/runs/".len()..];
+        match ui::load_run(state.runs_dir.as_deref(), requested_id) {
+            Ok(Some(payload)) => return write_json_response(stream, 200, "OK", &payload),
+            Ok(None) => {
+                return write_openai_error(
+                    stream,
+                    404,
+                    "Not Found",
+                    &format!("Run `{requested_id}` not found"),
+                    "invalid_request_error",
+                );
+            }
+            Err((status_code, status_text, message)) => {
+                return write_openai_error(
+                    stream,
+                    status_code,
+                    status_text,
+                    &message,
+                    "invalid_request_error",
+                );
+            }
+        }
     }
 
     if request.path.starts_with("/v1/") && !check_bearer_auth(&request.headers, api_key) {
@@ -921,12 +1023,37 @@ pub fn serve_listener<B: ServeBackend + Send + 'static>(
     )
 }
 
+#[cfg(test)]
 pub fn serve_listener_with_factory<B, F>(
     listener: TcpListener,
     factory: F,
     api_key: Option<&str>,
     max_queue: usize,
     max_requests: Option<usize>,
+    on_ready: Option<Box<dyn FnOnce(&Value) + Send>>,
+) -> Result<()>
+where
+    B: ServeBackend,
+    F: FnOnce() -> Result<B> + Send + 'static,
+{
+    serve_listener_with_options(
+        listener,
+        factory,
+        api_key,
+        max_queue,
+        max_requests,
+        ServeOptions::default(),
+        on_ready,
+    )
+}
+
+pub fn serve_listener_with_options<B, F>(
+    listener: TcpListener,
+    factory: F,
+    api_key: Option<&str>,
+    max_queue: usize,
+    max_requests: Option<usize>,
+    options: ServeOptions,
     on_ready: Option<Box<dyn FnOnce(&Value) + Send>>,
 ) -> Result<()>
 where
@@ -1001,6 +1128,8 @@ where
         meta,
         api_key: api_key.map(String::from),
         max_queue: max_queue.max(1),
+        ui_enabled: options.ui_enabled,
+        runs_dir: options.runs_dir,
         created_at: unix_timestamp_seconds(),
         counter: AtomicU64::new(1),
     });
@@ -1736,6 +1865,8 @@ pub fn run_serve(args: ServeArgs) -> Result<()> {
         "none"
     };
     let bind_label = bind_address.clone();
+    let ui_enabled = !args.no_ui;
+    let runs_dir = args.runs_dir.clone();
     let on_ready = Box::new(move |health: &Value| {
         if crate::ui::ui_enabled() {
             crate::ui::print_serve_header(
@@ -1747,10 +1878,16 @@ pub fn run_serve(args: ServeArgs) -> Result<()> {
                 health["context_length"].as_u64().unwrap_or(0) as usize,
                 max_queue,
                 auth_label,
+                ui_enabled,
             );
         } else {
+            let web_note = if ui_enabled {
+                format!(", web=http://{bind_label}/")
+            } else {
+                String::new()
+            };
             eprintln!(
-                "[serve] Listening on http://{bind_label}/v1 (model={}, template={}, tool_format={}, spec={}, ctx={}, max_queue={max_queue}, auth={auth_label})",
+                "[serve] Listening on http://{bind_label}/v1 (model={}, template={}, tool_format={}, spec={}, ctx={}, max_queue={max_queue}, auth={auth_label}{web_note})",
                 health["model"].as_str().unwrap_or(""),
                 health["template"].as_str().unwrap_or(""),
                 health["tool_format"].as_str().unwrap_or(""),
@@ -1759,7 +1896,7 @@ pub fn run_serve(args: ServeArgs) -> Result<()> {
             );
         }
     });
-    serve_listener_with_factory(
+    serve_listener_with_options(
         listener,
         move || {
             if is_qwen35_raw_config(&raw_config) {
@@ -1771,6 +1908,10 @@ pub fn run_serve(args: ServeArgs) -> Result<()> {
         effective_api_key.as_deref(),
         max_queue,
         None,
+        ServeOptions {
+            ui_enabled,
+            runs_dir,
+        },
         Some(on_ready),
     )
 }
@@ -2110,5 +2251,186 @@ mod tests {
         assert!(first.join().unwrap().starts_with("HTTP/1.1 200 OK"));
         assert!(second.join().unwrap().starts_with("HTTP/1.1 200 OK"));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn embedded_web_ui_and_no_ui_flag_work() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let backend = MockBackend {
+                model: "ui-model".to_string(),
+                cached_prompt: Vec::new(),
+                delay_ms: 0,
+            };
+            serve_listener_with_options(
+                listener,
+                move || Ok(backend),
+                None,
+                2,
+                Some(3),
+                ServeOptions {
+                    ui_enabled: true,
+                    runs_dir: None,
+                },
+                None,
+            )
+            .unwrap();
+        });
+
+        let html = send_raw_http(port, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(html.starts_with("HTTP/1.1 200 OK"));
+        assert!(html.contains("Content-Type: text/html; charset=utf-8"));
+        assert!(html.contains("Content-Security-Policy: default-src 'self'"));
+        assert!(html.contains("swage console"));
+
+        let css = send_raw_http(port, "GET /ui/app.css HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(css.starts_with("HTTP/1.1 200 OK"));
+        assert!(css.contains("Content-Type: text/css; charset=utf-8"));
+
+        let script = send_raw_http(port, "GET /ui/app.js HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(script.starts_with("HTTP/1.1 200 OK"));
+        assert!(script.contains("Content-Type: application/javascript; charset=utf-8"));
+        server.join().unwrap();
+
+        let off_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let off_port = off_listener.local_addr().unwrap().port();
+        let off_server = thread::spawn(move || {
+            let backend = MockBackend {
+                model: "ui-off".to_string(),
+                cached_prompt: Vec::new(),
+                delay_ms: 0,
+            };
+            serve_listener_with_options(
+                off_listener,
+                move || Ok(backend),
+                None,
+                2,
+                Some(2),
+                ServeOptions {
+                    ui_enabled: false,
+                    runs_dir: None,
+                },
+                None,
+            )
+            .unwrap();
+        });
+        let missing_html = send_raw_http(off_port, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(missing_html.starts_with("HTTP/1.1 404 Not Found"));
+        let missing_js = send_raw_http(off_port, "GET /ui/app.js HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(missing_js.starts_with("HTTP/1.1 404 Not Found"));
+        off_server.join().unwrap();
+    }
+
+    #[test]
+    fn runs_api_lists_normalizes_authenticates_and_blocks_traversal() {
+        let root = std::env::temp_dir().join(format!("swage-runs-api-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let grpo_dir = root.join("grpo_math");
+        let sft_dir = root.join("sft_json");
+        let draft_dir = root.join("dflash_adapt");
+        std::fs::create_dir_all(&grpo_dir).unwrap();
+        std::fs::create_dir_all(&sft_dir).unwrap();
+        std::fs::create_dir_all(&draft_dir).unwrap();
+
+        std::fs::write(
+            grpo_dir.join("metrics.jsonl"),
+            concat!(
+                "{\"kind\":\"grpo\",\"step\":1,\"mean_reward\":0.25,\"pass_rate\":0.2,\"mean_kl\":0.01,\"rollout_tok_s\":110.5}\n",
+                "{\"kind\":\"grpo\",\"step\":2,\"valid_reward\":0.65,\"valid_pass_rate\":0.6,\"mean_kl\":0.02,\"rollout_tok_s\":118.2}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            grpo_dir.join("summary.json"),
+            "{\"best_valid_reward\":0.65,\"best_valid_pass_rate\":0.6,\"steps\":2}",
+        )
+        .unwrap();
+        std::fs::write(
+            sft_dir.join("metrics.json"),
+            "[{\"step\":1,\"train_loss\":2.1,\"valid_loss\":1.9},{\"step\":2,\"train_loss\":1.1,\"valid_loss\":1.2}]",
+        )
+        .unwrap();
+        std::fs::write(
+            draft_dir.join("metrics.json"),
+            "{\"best_valid_loss\":2.7,\"best_expected_accept\":1.35,\"history\":[{\"epoch\":1,\"valid_loss\":3.5,\"expected_accept\":0.9},{\"epoch\":2,\"valid_loss\":2.7,\"expected_accept\":1.35}]}",
+        )
+        .unwrap();
+
+        let runs_root = root.clone();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let backend = MockBackend {
+                model: "runs-model".to_string(),
+                cached_prompt: Vec::new(),
+                delay_ms: 0,
+            };
+            serve_listener_with_options(
+                listener,
+                move || Ok(backend),
+                Some("runs-secret"),
+                2,
+                Some(6),
+                ServeOptions {
+                    ui_enabled: true,
+                    runs_dir: Some(runs_root),
+                },
+                None,
+            )
+            .unwrap();
+        });
+
+        let unauth = send_raw_http(port, "GET /ui/runs HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(unauth.starts_with("HTTP/1.1 401 Unauthorized"));
+
+        let list_raw = send_raw_http(
+            port,
+            "GET /ui/runs HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer runs-secret\r\n\r\n",
+        );
+        assert!(list_raw.starts_with("HTTP/1.1 200 OK"));
+        let (_, list_body) = list_raw.split_once("\r\n\r\n").unwrap();
+        let list_json: Value = serde_json::from_str(list_body).unwrap();
+        assert_eq!(list_json["enabled"], true);
+        assert_eq!(list_json["runs"].as_array().unwrap().len(), 3);
+
+        let grpo_raw = send_raw_http(
+            port,
+            "GET /ui/runs/grpo_math HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer runs-secret\r\n\r\n",
+        );
+        assert!(grpo_raw.starts_with("HTTP/1.1 200 OK"));
+        let (_, grpo_body) = grpo_raw.split_once("\r\n\r\n").unwrap();
+        let grpo_json: Value = serde_json::from_str(grpo_body).unwrap();
+        assert_eq!(grpo_json["kind"], "grpo");
+        assert_eq!(grpo_json["points"].as_array().unwrap().len(), 2);
+
+        let sft_raw = send_raw_http(
+            port,
+            "GET /ui/runs/sft_json HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer runs-secret\r\n\r\n",
+        );
+        assert!(sft_raw.starts_with("HTTP/1.1 200 OK"));
+        let (_, sft_body) = sft_raw.split_once("\r\n\r\n").unwrap();
+        let sft_json: Value = serde_json::from_str(sft_body).unwrap();
+        assert_eq!(sft_json["kind"], "sft");
+        assert_eq!(sft_json["points"][1]["valid_loss"], 1.2);
+
+        let draft_raw = send_raw_http(
+            port,
+            "GET /ui/runs/dflash_adapt HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer runs-secret\r\n\r\n",
+        );
+        assert!(draft_raw.starts_with("HTTP/1.1 200 OK"));
+        let (_, draft_body) = draft_raw.split_once("\r\n\r\n").unwrap();
+        let draft_json: Value = serde_json::from_str(draft_body).unwrap();
+        assert_eq!(draft_json["kind"], "draft");
+        assert_eq!(draft_json["points"][1]["accept"], 1.35);
+
+        let traversal = send_raw_http(
+            port,
+            "GET /ui/runs/..%2fsecret HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer runs-secret\r\n\r\n",
+        );
+        assert!(traversal.starts_with("HTTP/1.1 400 Bad Request"));
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

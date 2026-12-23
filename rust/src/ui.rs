@@ -5,8 +5,10 @@
 //! `stderr` is not a TTY, `SWAGE_NO_UI=1`, or `TERM=dumb`. Machine-readable JSON on
 //! `stdout` stays untouched whenever `--json` is passed or `stdout` is piped.
 
+use std::fs::{self, OpenOptions};
 use std::io::{self, IsTerminal, Write};
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use console::{style, Style};
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
@@ -793,6 +795,28 @@ pub fn print_chat_turn_footer(
     eprintln!("{}", styled_dim(&format!("  {}", parts.join("   "))));
 }
 
+pub fn unix_timestamp_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Append a single JSON telemetry line to `<output_dir>/metrics.jsonl`.
+/// Failures are ignored intentionally so disk hiccups never abort a training run.
+pub fn append_metric_jsonl(output_dir: &Path, row: &Value) {
+    let Ok(line) = serde_json::to_string(row) else {
+        return;
+    };
+    if let Err(_) = fs::create_dir_all(output_dir) {
+        return;
+    }
+    let path = output_dir.join("metrics.jsonl");
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
 pub fn print_serve_header(
     bind_address: &str,
     model_id: &str,
@@ -802,6 +826,7 @@ pub fn print_serve_header(
     context_length: usize,
     max_queue: usize,
     auth: &str,
+    ui_enabled: bool,
 ) {
     apply_force_colors_if_requested();
     let divider = styled_dim("──────────────────────────────────────────────");
@@ -811,6 +836,12 @@ pub fn print_serve_header(
         styled_prefix("READY", StatusTone::Improved),
         styled_bold(&format!("http://{bind_address}/v1")),
     );
+    if ui_enabled {
+        eprintln!(
+            "  {}",
+            styled_dim(&format!("web=http://{bind_address}/")),
+        );
+    }
     eprintln!(
         "  {}  {}  {}",
         styled_dim(&format!("model={model_id}")),

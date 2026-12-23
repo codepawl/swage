@@ -1124,6 +1124,26 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
                     &target_names,
                 )?;
             }
+            let elapsed = started.elapsed().as_secs_f64();
+            let tok_s = if elapsed > 0.0 {
+                total_tokens as f64 / elapsed
+            } else {
+                0.0
+            };
+            crate::ui::append_metric_jsonl(
+                &args.output,
+                &json!({
+                    "kind": "qwen35_dpo",
+                    "epoch": epoch + 1,
+                    "step": global_step,
+                    "train_loss": train_loss,
+                    "valid_loss": valid_loss,
+                    "valid_acc": valid_acc,
+                    "best_loss": best_valid,
+                    "tokens_per_second": tok_s,
+                    "ts_ms": crate::ui::unix_timestamp_ms(),
+                }),
+            );
             if args.diloco.is_none() {
                 qwen35_save_checkpoint(
                     &args.output,
@@ -1331,6 +1351,19 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
                     &target_names,
                 )?;
             }
+            crate::ui::append_metric_jsonl(
+                &args.output,
+                &json!({
+                    "kind": "qwen35_sft",
+                    "epoch": epoch + 1,
+                    "step": global_step,
+                    "train_loss": train_loss,
+                    "valid_loss": valid_loss,
+                    "best_loss": best_valid,
+                    "tokens_per_second": tok_s,
+                    "ts_ms": crate::ui::unix_timestamp_ms(),
+                }),
+            );
             if args.diloco.is_none() {
                 qwen35_save_checkpoint(
                     &args.output,

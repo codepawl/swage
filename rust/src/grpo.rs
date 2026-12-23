@@ -1465,7 +1465,9 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
         } else {
             0.0
         };
-        if active_samples.is_empty() {
+        let step_skipped = active_samples.is_empty();
+        let mut step_mean_kl = 0.0f64;
+        if step_skipped {
             skipped_steps += 1;
             let message = format!(
                 "reward {mean_reward:.3}  pass {step_pass_count}/{step_reward_count}  skipped"
@@ -1508,6 +1510,7 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
                 mean_kl = kl_acc / active_samples.len() as f64;
                 optimizer_steps += 1;
             }
+            step_mean_kl = mean_kl;
             let rollout_tps = if total_rollout_seconds > 0.0 {
                 total_rollout_tokens as f64 / total_rollout_seconds
             } else {
@@ -1526,9 +1529,13 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
             }
         }
 
+        let mut step_valid_reward: Option<f64> = None;
+        let mut step_valid_pass_rate: Option<f64> = None;
         if args.eval_every > 0 && ((step + 1) % args.eval_every == 0 || step + 1 == args.steps) {
             if let Some((reward, pass_rate)) = eval_greedy(&model, &mut rng)? {
                 last_eval = Some((reward, pass_rate));
+                step_valid_reward = Some(reward);
+                step_valid_pass_rate = Some(pass_rate);
                 let improved = reward > best_reward || (reward == best_reward && pass_rate >= best_pass);
                 if improved {
                     progress.set_status(crate::ui::StatusTone::Improved);
@@ -1553,6 +1560,32 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
                 }
             }
         }
+        let step_pass_rate = if step_reward_count > 0 {
+            step_pass_count as f64 / step_reward_count as f64
+        } else {
+            0.0
+        };
+        let step_rollout_tps = if total_rollout_seconds > 0.0 {
+            total_rollout_tokens as f64 / total_rollout_seconds
+        } else {
+            0.0
+        };
+        crate::ui::append_metric_jsonl(
+            &args.output,
+            &json!({
+                "kind": "grpo",
+                "step": step + 1,
+                "optimizer_steps": optimizer_steps,
+                "skipped": step_skipped,
+                "mean_reward": mean_reward,
+                "pass_rate": step_pass_rate,
+                "mean_kl": step_mean_kl,
+                "rollout_tok_s": step_rollout_tps,
+                "valid_reward": step_valid_reward,
+                "valid_pass_rate": step_valid_pass_rate,
+                "ts_ms": crate::ui::unix_timestamp_ms(),
+            }),
+        );
     }
     progress.finish_summary(
         &format!(
@@ -2172,6 +2205,8 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
         );
 
         let should_eval = args.eval_every > 0 && (step_idx % args.eval_every == 0 || step_idx == args.steps);
+        let mut step_valid_reward: Option<f64> = None;
+        let mut step_valid_pass_rate: Option<f64> = None;
         if let Some(ref val_recs) = valid_records {
             if should_eval {
                 let (val_rew, val_pass) = evaluate_grpo_valid(
@@ -2190,6 +2225,8 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
                 )?;
                 final_valid_reward = Some(val_rew);
                 final_valid_pass_rate = Some(val_pass);
+                step_valid_reward = Some(val_rew);
+                step_valid_pass_rate = Some(val_pass);
                 let is_best = val_rew > best_score;
                 if is_best {
                     best_score = val_rew;
@@ -2215,6 +2252,22 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
             decoder.export(&args.output.join("best"), &config, &base_label)?;
             progress.set_status(crate::ui::StatusTone::Improved);
         }
+        crate::ui::append_metric_jsonl(
+            &args.output,
+            &json!({
+                "kind": "grpo",
+                "step": step_idx,
+                "optimizer_steps": optimizer_steps,
+                "skipped": step_seqs.is_empty(),
+                "mean_reward": mean_reward,
+                "pass_rate": pass_rate,
+                "mean_kl": last_kl,
+                "rollout_tok_s": rollout_tok_s,
+                "valid_reward": step_valid_reward,
+                "valid_pass_rate": step_valid_pass_rate,
+                "ts_ms": crate::ui::unix_timestamp_ms(),
+            }),
+        );
     }
     progress.finish_summary(
         &format!(
