@@ -1,6 +1,6 @@
 [package]
 name = "swage-cli"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 license = "MIT"
 description = "Native CUDA QLoRA trainer and generator for Llama, Qwen2, and Qwen3 without PyTorch or Python"
