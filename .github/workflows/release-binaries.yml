@@ -115,6 +115,8 @@ jobs:
           cd release-assets
           sha256sum swage-linux-x64.tar.gz swage-windows-x64.zip > SHA256SUMS.txt
           gh release create "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "Swage ${GITHUB_REF_NAME#v}" \
             swage-linux-x64.tar.gz \
             swage-windows-x64.zip \
             SHA256SUMS.txt \
