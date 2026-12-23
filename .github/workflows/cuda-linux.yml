@@ -18,7 +18,7 @@ permissions:
 jobs:
   linux-cuda-build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       UV_PYTHON: "3.13"
     steps:
@@ -30,8 +30,8 @@ jobs:
           enable-cache: false
       - name: Install CUDA Toolkit
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nvidia-cuda-toolkit
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends nvidia-cuda-toolkit
           nvcc --version
       - name: Build shared library and inspect ABI symbols
         run: |
