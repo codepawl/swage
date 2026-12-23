@@ -18,7 +18,17 @@ Sliding-window overflow beyond `sliding_window`, MoE, GGUF, and prequantized che
 
 ## Install `swage` and `swage-cuda`
 
-For the zero-Python `swage` binary, download the platform bundle from GitHub Releases (`swage-windows-x64.zip` or `swage-linux-x64.tar.gz`) and keep `swage` next to `swage_native.dll` or `libswage_native.so`. To build the Rust binary from source after building the CUDA library:
+For the zero-Python `swage` binary, run the 1-line installer with SHA-256 verification:
+
+```powershell
+irm https://raw.githubusercontent.com/codepawl/swage/main/scripts/install.ps1 | iex
+```
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/codepawl/swage/main/scripts/install.sh | sh
+```
+
+Or download the platform bundle from GitHub Releases (`swage-windows-x64.zip` or `swage-linux-x64.tar.gz`) and keep `swage` next to `swage_native.dll` or `libswage_native.so`. For AI coding agents, see [skills/use-swage/SKILL.md](../skills/use-swage/SKILL.md). To build the Rust binary from source after building the CUDA library:
 
 ```sh
 cargo build --release --manifest-path rust/Cargo.toml

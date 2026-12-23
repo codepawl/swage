@@ -25,7 +25,19 @@ Requires an NVIDIA GPU driver (Ampere or newer, `sm_80` / `sm_86` / `sm_89`) and
 
 Release bundles (`swage-windows-x64.zip` and `swage-linux-x64.tar.gz` with `SHA256SUMS.txt`) are built by the `Release zero-Python binaries` GitHub workflow on `v*` tags. To build from a checkout instead, see [Verify from a checkout](#verify-from-a-checkout).
 
-1. Extract the release archive and keep `swage` next to `swage_native.dll` or `libswage_native.so`.
+Install the latest release with one command and SHA-256 verification:
+
+```powershell
+irm https://raw.githubusercontent.com/codepawl/swage/main/scripts/install.ps1 | iex
+```
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/codepawl/swage/main/scripts/install.sh | sh
+```
+
+For AI coding agents, link or copy [skills/use-swage/SKILL.md](skills/use-swage/SKILL.md).
+
+1. Or extract the release archive and keep `swage` next to `swage_native.dll` or `libswage_native.so`.
 
 2. Run one NF4 update to verify CUDA and confirm neither Python nor PyTorch is loaded.
 

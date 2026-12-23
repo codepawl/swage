@@ -1,0 +1,48 @@
+# Serving, Chat, and Inference
+
+## One-shot generation (`swage generate`)
+
+```sh
+swage generate Qwen/Qwen3.5-4B "Write binary search in Python." \
+  --fit --nf4 --quantize-lm-head --speculative mtp --chat --no-think --max-new-tokens 128
+```
+
+- Pass `--adapter <dir>` to load a PEFT adapter (a parent run directory resolves to `<dir>/best`).
+- Pass `--speculative` with `none`, `suffix`, `draft`, `dflash`, or `mtp` (`Qwen 3.5` built-in `15`-tensor head).
+- Pass `--draft-tokens K` (`1..4` for `mtp`, default `2`). Use `1..15` for `dflash` (default `7`).
+- Pass `--json` to suppress token streaming and print timing fields including `prefill_seconds`, `decode_seconds`, and `decode_tokens_per_second`.
+- Set `SWAGE_NO_SPEC_FALLBACK=1` to disable adaptive fallback. Set `SWAGE_DFLASH_UNMERGED_LORA=1` to keep `--draft-adapter` unmerged.
+
+## Multi-turn REPL (`swage chat`)
+
+```sh
+swage chat Qwen/Qwen3-8B --draft-model z-lab/Qwen3-8B-DFlash-b16 --no-think
+swage chat Qwen/Qwen3.5-4B --speculative mtp --no-think
+```
+
+NF4 and quantized `lm_head` stay on by default (`--no-nf4`, `--no-quantize-lm-head` opt out). REPL commands are `/reset`, `/stats`, and `/quit`.
+
+## OpenAI-compatible HTTP server (`swage serve`)
+
+```sh
+swage serve Qwen/Qwen3.5-4B --speculative mtp --no-think \
+  --host 127.0.0.1 --port 8080 --max-queue 8 --api-key local-key --model-name qwen3.5-4b
+```
+
+| Endpoint | Behavior |
+| --- | --- |
+| `OPTIONS *` | Returns `204` CORS preflight headers without waiting on the GPU worker |
+| `GET /health` | Returns `status`, `model`, `backend`, `template`, `tool_format`, `speculative`, `context_length`, `kv_len`, `active_requests`, and `queued_requests` without blocking |
+| `GET /v1/models` | Lists the active `--model-name` (or repo ID) without blocking |
+| `GET /v1/models/{id}` | Returns `200` for the active model ID or `404` otherwise |
+| `POST /v1/completions` | Supports `stream: false` JSON, `stream: true` SSE with `stream_options.include_usage`, `stop`, and `cached_tokens` |
+| `POST /v1/chat/completions` | Supports `stream: false` JSON, `stream: true` SSE with `stream_options.include_usage`, `stop`, `reasoning_content`, and dual `<tool_call>` parsing |
+
+### Runtime details
+
+- A dedicated GPU worker thread owns the model so metadata routes never block during generation.
+- Generation requests past `--max-queue` (default `8`) immediately return HTTP `503 Service Unavailable`.
+- Sockets enforce a 30-second read timeout.
+- Set `--api-key` or `SWAGE_API_KEY` to require `Authorization: Bearer <key>` on `/v1/*`.
+- Tool calls parse both `qwen35_xml` (`<function=...><parameter=...>`) and `hermes_json` (`{"name":...,"arguments":...}`).
+- Prefix cache hits appear in `usage.prompt_tokens_details.cached_tokens`. On `Qwen 3.5`, the server preserves raw multi-parameter tool-call order across turns so Turn 2+ reuses the cached prefix.

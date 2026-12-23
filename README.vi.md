@@ -25,7 +25,19 @@ Cần driver GPU NVIDIA (Ampere trở lên, `sm_80` / `sm_86` / `sm_89`) và CUD
 
 Gói release (`swage-windows-x64.zip` và `swage-linux-x64.tar.gz` kèm `SHA256SUMS.txt`) được build tự động bởi workflow `Release zero-Python binaries` khi gắn tag `v*`. Để tự build từ mã nguồn, xem [Build từ checkout](#build-và-kiểm-chứng-từ-checkout).
 
-1. Giải nén gói release và giữ `swage` nằm cạnh `swage_native.dll` hoặc `libswage_native.so`.
+Cài bản release mới nhất bằng 1 dòng lệnh (có kiểm SHA-256):
+
+```powershell
+irm https://raw.githubusercontent.com/codepawl/swage/main/scripts/install.ps1 | iex
+```
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/codepawl/swage/main/scripts/install.sh | sh
+```
+
+Nếu dùng AI agent, gắn skill [skills/use-swage/SKILL.md](skills/use-swage/SKILL.md).
+
+1. Hoặc tự giải nén gói release và giữ `swage` nằm cạnh `swage_native.dll` hoặc `libswage_native.so`.
 
 2. Chạy một bước NF4 để kiểm tra CUDA và xác nhận không nạp Python hay PyTorch.
 
