@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Native Qwen 3.5 Dense hybrid inference engine (Gated DeltaNet + partial-RoPE gated full attention).
+// Native Qwen 3.5 Dense hybrid inference + QLoRA/GRPO engine (Gated DeltaNet + partial-RoPE gated full attention).
 #pragma once
 
 struct Q35Matrix {
@@ -13,6 +13,13 @@ struct Q35Matrix {
     Buffer<float> f32;
 
     size_t numel() const { return size_t(rows) * size_t(cols); }
+};
+
+struct Q35Lora {
+    int offset_a = -1;
+    int offset_b = -1;
+    int in_dim = 0;
+    int out_dim = 0;
 };
 
 __global__ void qwen35_split_q_gate(const float* q_raw, float* q_out, float* gate_out,
@@ -373,6 +380,787 @@ __global__ void qwen35_f32_to_bf16_copy(const float* src, BF* dst, int n) {
     if (i < n) dst[i] = __float2bfloat16_rn(src[i]);
 }
 
+__global__ void qwen35_split_q_gate_bwd(const float* dq, const float* dgate, float* dq_raw,
+                                        int m, int heads, int d) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = m * heads * d;
+    if (i >= total) return;
+    int j = i % d;
+    int row_head = i / d;
+    size_t dst_base = size_t(row_head) * size_t(2 * d);
+    dq_raw[dst_base + j] = dq[i];
+    dq_raw[dst_base + d + j] = dgate[i];
+}
+
+__global__ void qwen35_partial_rope_bwd(const float* dout, float* din, const float* rope,
+                                        int m, int base_pos, int heads, int d, int rotary_dim) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = m * heads * d;
+    if (i >= total) return;
+    int j = i % d;
+    if (j >= rotary_dim) {
+        din[i] = dout[i];
+        return;
+    }
+    int row = i / (heads * d);
+    int pos = base_pos + row;
+    int half = rotary_dim >> 1;
+    int shift = (j < half) ? half : -half;
+    int j_half = (j < half) ? j : (j - half);
+    float cos_val = rope[size_t(pos) * rotary_dim + j_half];
+    float sin_val = rope[size_t(pos) * rotary_dim + j_half + half] * (shift > 0 ? -1.f : 1.f);
+    din[i] = cos_val * dout[i] - sin_val * dout[i + shift];
+}
+
+__global__ void qwen35_attn_fwd_train(const float* q, const float* k, const float* v,
+                                      const float* gate, float* attn_raw, float* attn_out,
+                                      float* lse, int T, int heads, int kv_heads, int d) {
+    extern __shared__ float smem[];
+    float* s_max = smem;
+    float* s_sum = smem + 8;
+    float* s_acc = smem + 16;
+
+    const int q_row = blockIdx.x;
+    const int head = blockIdx.y;
+    const int kv_head = head / (heads / kv_heads);
+    const int end = q_row + 1;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const float scale = rsqrtf(float(d));
+    const int num_elems = (d + 31) >> 5;
+
+    const float* q_ptr = q + (size_t(q_row) * heads + head) * d;
+    const float* g_ptr = gate + (size_t(q_row) * heads + head) * d;
+    float* raw_ptr = attn_raw + (size_t(q_row) * heads + head) * d;
+    float* out_ptr = attn_out + (size_t(q_row) * heads + head) * d;
+
+    float q_reg[8];
+    float acc_reg[8];
+    for (int e = 0; e < num_elems; ++e) {
+        int col = lane + e * 32;
+        q_reg[e] = (col < d) ? q_ptr[col] : 0.f;
+        acc_reg[e] = 0.f;
+    }
+
+    float max_score = -FLT_MAX;
+    float sum_exp = 0.f;
+    for (int key_pos = warp; key_pos < end; key_pos += 8) {
+        const float* k_row = k + (size_t(key_pos) * kv_heads + kv_head) * d;
+        float dot = 0.f;
+        for (int e = 0; e < num_elems; ++e) {
+            int col = lane + e * 32;
+            if (col < d) dot = fmaf(q_reg[e], k_row[col], dot);
+        }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            dot += __shfl_xor_sync(0xffffffff, dot, offset);
+        }
+        float score = dot * scale;
+        float next_max = fmaxf(max_score, score);
+        float alpha = (sum_exp > 0.f) ? expf(max_score - next_max) : 0.f;
+        float weight = expf(score - next_max);
+        max_score = next_max;
+        sum_exp = sum_exp * alpha + weight;
+        const float* v_row = v + (size_t(key_pos) * kv_heads + kv_head) * d;
+        for (int e = 0; e < num_elems; ++e) {
+            int col = lane + e * 32;
+            if (col < d) acc_reg[e] = fmaf(weight, v_row[col], acc_reg[e] * alpha);
+        }
+    }
+
+    if (lane == 0) {
+        s_max[warp] = max_score;
+        s_sum[warp] = sum_exp;
+    }
+    for (int e = 0; e < num_elems; ++e) {
+        int col = lane + e * 32;
+        if (col < d) s_acc[warp * d + col] = acc_reg[e];
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float global_max = -FLT_MAX;
+        for (int w = 0; w < 8; ++w) {
+            if (s_sum[w] > 0.f) global_max = fmaxf(global_max, s_max[w]);
+        }
+        float global_sum = 0.f;
+        float factors[8];
+        for (int w = 0; w < 8; ++w) {
+            factors[w] = (s_sum[w] > 0.f) ? expf(s_max[w] - global_max) : 0.f;
+            global_sum += s_sum[w] * factors[w];
+        }
+        if (lane == 0) lse[size_t(q_row) * heads + head] = global_max + logf(global_sum);
+        float inv_sum = (global_sum > 0.f) ? (1.f / global_sum) : 0.f;
+        for (int e = 0; e < num_elems; ++e) {
+            int col = lane + e * 32;
+            if (col < d) {
+                float total = 0.f;
+                for (int w = 0; w < 8; ++w) total = fmaf(s_acc[w * d + col], factors[w], total);
+                float raw_val = total * inv_sum;
+                float sig = 1.f / (1.f + expf(-g_ptr[col]));
+                raw_ptr[col] = raw_val;
+                out_ptr[col] = raw_val * sig;
+            }
+        }
+    }
+}
+
+__global__ void qwen35_attn_gate_bwd(const float* d_out, const float* attn_raw, const float* gate,
+                                     float* d_raw, float* d_gate, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float g = gate[i];
+    float sig = 1.f / (1.f + expf(-g));
+    float dy = d_out[i];
+    d_raw[i] = dy * sig;
+    d_gate[i] = dy * attn_raw[i] * sig * (1.f - sig);
+}
+
+__global__ void qwen35_attn_dq(const float* q, const float* k, const float* v,
+                               const float* attn_raw, const float* lse, const float* d_raw,
+                               float* dq, float* D_out, int T, int heads, int kv_heads, int d) {
+    extern __shared__ float smem[];
+    float* s_acc = smem + 8;
+
+    const int q_row = blockIdx.x;
+    const int head = blockIdx.y;
+    const int kv_head = head / (heads / kv_heads);
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const float scale = rsqrtf(float(d));
+    const int num_elems = (d + 31) >> 5;
+
+    const float* q_ptr = q + (size_t(q_row) * heads + head) * d;
+    const float* dr_ptr = d_raw + (size_t(q_row) * heads + head) * d;
+    const float* ar_ptr = attn_raw + (size_t(q_row) * heads + head) * d;
+    float* dq_ptr = dq + (size_t(q_row) * heads + head) * d;
+    const float lse_val = lse[size_t(q_row) * heads + head];
+
+    float q_reg[8];
+    float dr_reg[8];
+    float dq_acc[8];
+    float d_local = 0.f;
+    for (int e = 0; e < num_elems; ++e) {
+        int col = lane + e * 32;
+        q_reg[e] = (col < d) ? q_ptr[col] : 0.f;
+        dr_reg[e] = (col < d) ? dr_ptr[col] : 0.f;
+        dq_acc[e] = 0.f;
+        if (col < d) d_local = fmaf(dr_reg[e], ar_ptr[col], d_local);
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        d_local += __shfl_xor_sync(0xffffffff, d_local, offset);
+    }
+    // Every warp holds the full dot product across all d columns via col = lane + e * 32.
+    const float D_val = d_local;
+    if (threadIdx.x == 0) D_out[size_t(q_row) * heads + head] = D_val;
+
+    for (int key_pos = warp; key_pos <= q_row; key_pos += 8) {
+        const float* k_row = k + (size_t(key_pos) * kv_heads + kv_head) * d;
+        const float* v_row = v + (size_t(key_pos) * kv_heads + kv_head) * d;
+        float dot_qk = 0.f;
+        float dot_dv = 0.f;
+        for (int e = 0; e < num_elems; ++e) {
+            int col = lane + e * 32;
+            if (col < d) {
+                dot_qk = fmaf(q_reg[e], k_row[col], dot_qk);
+                dot_dv = fmaf(dr_reg[e], v_row[col], dot_dv);
+            }
+        }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            dot_qk += __shfl_xor_sync(0xffffffff, dot_qk, offset);
+            dot_dv += __shfl_xor_sync(0xffffffff, dot_dv, offset);
+        }
+        float prob = expf(dot_qk * scale - lse_val);
+        float ds = prob * (dot_dv - D_val) * scale;
+        for (int e = 0; e < num_elems; ++e) {
+            int col = lane + e * 32;
+            if (col < d) dq_acc[e] = fmaf(ds, k_row[col], dq_acc[e]);
+        }
+    }
+    for (int e = 0; e < num_elems; ++e) {
+        int col = lane + e * 32;
+        if (col < d) s_acc[warp * d + col] = dq_acc[e];
+    }
+    __syncthreads();
+    if (warp == 0) {
+        for (int e = 0; e < num_elems; ++e) {
+            int col = lane + e * 32;
+            if (col < d) {
+                float total = 0.f;
+                for (int w = 0; w < 8; ++w) total += s_acc[w * d + col];
+                dq_ptr[col] = total;
+            }
+        }
+    }
+}
+
+__global__ void qwen35_attn_dkv(const float* q, const float* k, const float* v,
+                                const float* lse, const float* D_in, const float* d_raw,
+                                float* dk, float* dv, int T, int heads, int kv_heads, int d) {
+    extern __shared__ float smem[];
+    float* s_dk = smem;
+    float* s_dv = smem + 8 * d;
+
+    const int key_pos = blockIdx.x;
+    const int kv_head = blockIdx.y;
+    const int group = heads / kv_heads;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const float scale = rsqrtf(float(d));
+    const int num_elems = (d + 31) >> 5;
+
+    const float* k_ptr = k + (size_t(key_pos) * kv_heads + kv_head) * d;
+    const float* v_ptr = v + (size_t(key_pos) * kv_heads + kv_head) * d;
+    float* dk_ptr = dk + (size_t(key_pos) * kv_heads + kv_head) * d;
+    float* dv_ptr = dv + (size_t(key_pos) * kv_heads + kv_head) * d;
+
+    float k_reg[8];
+    float v_reg[8];
+    float dk_acc[8];
+    float dv_acc[8];
+    for (int e = 0; e < num_elems; ++e) {
+        int col = lane + e * 32;
+        k_reg[e] = (col < d) ? k_ptr[col] : 0.f;
+        v_reg[e] = (col < d) ? v_ptr[col] : 0.f;
+        dk_acc[e] = 0.f;
+        dv_acc[e] = 0.f;
+    }
+
+    for (int h_off = 0; h_off < group; ++h_off) {
+        const int head = kv_head * group + h_off;
+        for (int q_row = key_pos + warp; q_row < T; q_row += 8) {
+            const float* q_row_ptr = q + (size_t(q_row) * heads + head) * d;
+            const float* dr_row_ptr = d_raw + (size_t(q_row) * heads + head) * d;
+            float dot_qk = 0.f;
+            float dot_dv = 0.f;
+            for (int e = 0; e < num_elems; ++e) {
+                int col = lane + e * 32;
+                if (col < d) {
+                    dot_qk = fmaf(q_row_ptr[col], k_reg[e], dot_qk);
+                    dot_dv = fmaf(dr_row_ptr[col], v_reg[e], dot_dv);
+                }
+            }
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                dot_qk += __shfl_xor_sync(0xffffffff, dot_qk, offset);
+                dot_dv += __shfl_xor_sync(0xffffffff, dot_dv, offset);
+            }
+            const float lse_val = lse[size_t(q_row) * heads + head];
+            const float D_val = D_in[size_t(q_row) * heads + head];
+            const float prob = expf(dot_qk * scale - lse_val);
+            const float ds = prob * (dot_dv - D_val) * scale;
+            for (int e = 0; e < num_elems; ++e) {
+                int col = lane + e * 32;
+                if (col < d) {
+                    dv_acc[e] = fmaf(prob, dr_row_ptr[col], dv_acc[e]);
+                    dk_acc[e] = fmaf(ds, q_row_ptr[col], dk_acc[e]);
+                }
+            }
+        }
+    }
+    for (int e = 0; e < num_elems; ++e) {
+        int col = lane + e * 32;
+        if (col < d) {
+            s_dk[warp * d + col] = dk_acc[e];
+            s_dv[warp * d + col] = dv_acc[e];
+        }
+    }
+    __syncthreads();
+    if (warp == 0) {
+        for (int e = 0; e < num_elems; ++e) {
+            int col = lane + e * 32;
+            if (col < d) {
+                float sum_k = 0.f;
+                float sum_v = 0.f;
+                for (int w = 0; w < 8; ++w) {
+                    sum_k += s_dk[w * d + col];
+                    sum_v += s_dv[w * d + col];
+                }
+                dk_ptr[col] = sum_k;
+                dv_ptr[col] = sum_v;
+            }
+        }
+    }
+}
+
+__global__ void qwen35_rms_norm_gated_bwd(const float* x, const float* z, const float* w,
+                                          const float* dy, float* dx, float* dz,
+                                          int num_v_heads, int head_v_dim, float eps) {
+    __shared__ float s_sum[8];
+    __shared__ float s_dot[8];
+    const int row = blockIdx.x;
+    const int hv = blockIdx.y;
+    const int j = threadIdx.x;
+    const int lane = j & 31;
+    const int warp = j >> 5;
+    const int num_warps = blockDim.x >> 5;
+    const size_t base = (size_t(row) * num_v_heads + hv) * head_v_dim;
+    float val = (j < head_v_dim) ? x[base + j] : 0.f;
+    float sq = val * val;
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sq += __shfl_xor_sync(0xffffffff, sq, offset);
+    }
+    if (lane == 0) s_sum[warp] = sq;
+    __syncthreads();
+    float total_sq = 0.f;
+    for (int wk = 0; wk < num_warps; ++wk) total_sq += s_sum[wk];
+    float inv = rsqrtf(total_sq / float(head_v_dim) + eps);
+
+    float g = (j < head_v_dim) ? z[base + j] : 0.f;
+    float dy_val = (j < head_v_dim) ? dy[base + j] : 0.f;
+    float w_val = (j < head_v_dim) ? w[j] : 0.f;
+    float sig = 1.f / (1.f + expf(-g));
+    float silu_g = g * sig;
+    float dsilu_g = sig * (1.f + g * (1.f - sig));
+    float d_norm = dy_val * silu_g;
+    float local_dot = d_norm * w_val * val;
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local_dot += __shfl_xor_sync(0xffffffff, local_dot, offset);
+    }
+    if (lane == 0) s_dot[warp] = local_dot;
+    __syncthreads();
+    float total_dot = 0.f;
+    for (int wk = 0; wk < num_warps; ++wk) total_dot += s_dot[wk];
+    float mean_dot = total_dot / float(head_v_dim);
+    if (j < head_v_dim) {
+        dz[base + j] = dy_val * (val * inv * w_val) * dsilu_g;
+        dx[base + j] = inv * (d_norm * w_val - val * (inv * inv * mean_dot));
+    }
+}
+
+__global__ void qwen35_conv1d_silu_bwd_du(const float* in, const float* weight, const float* dout,
+                                          float* du, int T, int conv_dim) {
+    int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= conv_dim) return;
+    float w0 = weight[size_t(ch) * 4 + 0];
+    float w1 = weight[size_t(ch) * 4 + 1];
+    float w2 = weight[size_t(ch) * 4 + 2];
+    float w3 = weight[size_t(ch) * 4 + 3];
+    float s0 = 0.f, s1 = 0.f, s2 = 0.f;
+    for (int t = 0; t < T; ++t) {
+        size_t offset = size_t(t) * conv_dim + ch;
+        float cur = in[offset];
+        float conv = w0 * s0 + w1 * s1 + w2 * s2 + w3 * cur;
+        float sig = 1.f / (1.f + expf(-conv));
+        float dsilu = sig * (1.f + conv * (1.f - sig));
+        du[offset] = dout[offset] * dsilu;
+        s0 = s1;
+        s1 = s2;
+        s2 = cur;
+    }
+}
+
+__global__ void qwen35_conv1d_silu_bwd_dx(const float* du, const float* weight, float* din,
+                                          int T, int conv_dim) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = T * conv_dim;
+    if (i >= total) return;
+    int t = i / conv_dim;
+    int ch = i % conv_dim;
+    float w0 = weight[size_t(ch) * 4 + 0];
+    float w1 = weight[size_t(ch) * 4 + 1];
+    float w2 = weight[size_t(ch) * 4 + 2];
+    float w3 = weight[size_t(ch) * 4 + 3];
+    float sum = w3 * du[i];
+    if (t + 1 < T) sum = fmaf(w2, du[size_t(t + 1) * conv_dim + ch], sum);
+    if (t + 2 < T) sum = fmaf(w1, du[size_t(t + 2) * conv_dim + ch], sum);
+    if (t + 3 < T) sum = fmaf(w0, du[size_t(t + 3) * conv_dim + ch], sum);
+    din[i] = sum;
+}
+
+__global__ void qwen35_gated_delta_net_fwd_ckpt(
+    const float* qkv_act, const float* a_in, const float* b_in,
+    const float* a_log, const float* dt_bias, float* state, float* out,
+    float* state_ckpts, size_t ckpt_stride, int ckpt_every,
+    int T, int num_k_heads, int num_v_heads, int head_k_dim, int head_v_dim) {
+    extern __shared__ float smem[];
+    float* s_q = smem;
+    float* s_k = smem + head_k_dim;
+    float* s_red_q = smem + 2 * head_k_dim;
+    float* s_red_k = s_red_q + 8;
+
+    const int hv = blockIdx.x;
+    const int j = threadIdx.x;
+    if (hv >= num_v_heads || j >= head_v_dim) return;
+
+    const int group = num_v_heads / num_k_heads;
+    const int hk = hv / group;
+    const int key_dim = num_k_heads * head_k_dim;
+    const int value_dim = num_v_heads * head_v_dim;
+    const int conv_dim = 2 * key_dim + value_dim;
+    const int lane = j & 31;
+    const int warp = j >> 5;
+    const int num_warps = head_v_dim >> 5;
+    const float q_dim_scale = rsqrtf(float(head_k_dim));
+    const float neg_exp_a = -expf(a_log[hv]);
+    const float bias_h = dt_bias[hv];
+    const size_t h_base = size_t(hv) * size_t(head_k_dim) * size_t(head_v_dim) + j;
+    float* state_h = state + h_base;
+
+    for (int i = 0; i < head_k_dim; ++i) state_h[size_t(i) * head_v_dim] = 0.f;
+
+    for (int t = 0; t < T; ++t) {
+        if ((t % ckpt_every) == 0) {
+            float* ckpt_h = state_ckpts + size_t(t / ckpt_every) * ckpt_stride + h_base;
+            for (int i = 0; i < head_k_dim; ++i) {
+                ckpt_h[size_t(i) * head_v_dim] = state_h[size_t(i) * head_v_dim];
+            }
+        }
+        const float* row = qkv_act + size_t(t) * conv_dim;
+        const float* q_ptr = row + size_t(hk) * head_k_dim;
+        const float* k_ptr = row + key_dim + size_t(hk) * head_k_dim;
+        const float v_val = row[2 * key_dim + size_t(hv) * head_v_dim + j];
+
+        float q_sq = 0.f, k_sq = 0.f;
+        for (int i = j; i < head_k_dim; i += head_v_dim) {
+            float qv = q_ptr[i];
+            float kv = k_ptr[i];
+            s_q[i] = qv;
+            s_k[i] = kv;
+            q_sq = fmaf(qv, qv, q_sq);
+            k_sq = fmaf(kv, kv, k_sq);
+        }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            q_sq += __shfl_xor_sync(0xffffffff, q_sq, offset);
+            k_sq += __shfl_xor_sync(0xffffffff, k_sq, offset);
+        }
+        if (lane == 0) {
+            s_red_q[warp] = q_sq;
+            s_red_k[warp] = k_sq;
+        }
+        __syncthreads();
+        float total_q = 0.f, total_k = 0.f;
+        for (int w = 0; w < num_warps; ++w) {
+            total_q += s_red_q[w];
+            total_k += s_red_k[w];
+        }
+        float q_scale = rsqrtf(total_q + 1e-6f) * q_dim_scale;
+        float k_scale = rsqrtf(total_k + 1e-6f);
+        for (int i = j; i < head_k_dim; i += head_v_dim) {
+            s_q[i] *= q_scale;
+            s_k[i] *= k_scale;
+        }
+        __syncthreads();
+
+        float a_val = a_in[size_t(t) * num_v_heads + hv] + bias_h;
+        float sp = (a_val > 20.f) ? a_val : log1pf(expf(a_val));
+        float decay = expf(neg_exp_a * sp);
+        float b_val = b_in[size_t(t) * num_v_heads + hv];
+        float beta = 1.f / (1.f + expf(-b_val));
+
+        float kv_mem = 0.f;
+        for (int i = 0; i < head_k_dim; ++i) {
+            float sval = state_h[size_t(i) * head_v_dim] * decay;
+            state_h[size_t(i) * head_v_dim] = sval;
+            kv_mem = fmaf(sval, s_k[i], kv_mem);
+        }
+        float delta = (v_val - kv_mem) * beta;
+        float acc = 0.f;
+        for (int i = 0; i < head_k_dim; ++i) {
+            float sval = fmaf(s_k[i], delta, state_h[size_t(i) * head_v_dim]);
+            state_h[size_t(i) * head_v_dim] = sval;
+            acc = fmaf(sval, s_q[i], acc);
+        }
+        out[(size_t(t) * num_v_heads + hv) * head_v_dim + j] = acc;
+        __syncthreads();
+    }
+}
+
+__global__ void qwen35_gated_delta_net_bwd(
+    const float* qkv_act, const float* a_in, const float* b_in,
+    const float* a_log, const float* dt_bias, const float* state_ckpts,
+    const float* d_out, float* S_chunk, float* dS_buf,
+    float* d_qkv_act, float* da_out, float* db_out,
+    size_t ckpt_stride, int ckpt_every,
+    int T, int num_k_heads, int num_v_heads, int head_k_dim, int head_v_dim) {
+    extern __shared__ float smem[];
+    float* s_q = smem;
+    float* s_k = smem + head_k_dim;
+    float* s_dq = s_k + head_k_dim;
+    float* s_dk = s_dq + head_k_dim;
+    float* s_red0 = s_dk + head_k_dim;
+    float* s_red1 = s_red0 + 8;
+
+    const int hv = blockIdx.x;
+    const int j = threadIdx.x;
+    if (hv >= num_v_heads || j >= head_v_dim) return;
+
+    const int group = num_v_heads / num_k_heads;
+    const int hk = hv / group;
+    const int key_dim = num_k_heads * head_k_dim;
+    const int value_dim = num_v_heads * head_v_dim;
+    const int conv_dim = 2 * key_dim + value_dim;
+    const int lane = j & 31;
+    const int warp = j >> 5;
+    const int num_warps = head_v_dim >> 5;
+    const float q_dim_scale = rsqrtf(float(head_k_dim));
+    const float neg_exp_a = -expf(a_log[hv]);
+    const float bias_h = dt_bias[hv];
+    const size_t head_elems = size_t(head_k_dim) * size_t(head_v_dim);
+    const size_t h_base = size_t(hv) * head_elems + j;
+    const size_t slot_stride = size_t(num_v_heads) * head_elems;
+    float* dS_h = dS_buf + h_base;
+
+    auto warp_sum = [&](float val) -> float {
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            val += __shfl_xor_sync(0xffffffff, val, offset);
+        }
+        return val;
+    };
+    auto block_sum_pair = [&](float v0, float v1, float& out0, float& out1) {
+        v0 = warp_sum(v0);
+        v1 = warp_sum(v1);
+        if (lane == 0) {
+            s_red0[warp] = v0;
+            s_red1[warp] = v1;
+        }
+        __syncthreads();
+        float t0 = 0.f, t1 = 0.f;
+        for (int w = 0; w < num_warps; ++w) {
+            t0 += s_red0[w];
+            t1 += s_red1[w];
+        }
+        __syncthreads();
+        out0 = t0;
+        out1 = t1;
+    };
+    auto block_sum = [&](float v0) -> float {
+        v0 = warp_sum(v0);
+        if (lane == 0) s_red0[warp] = v0;
+        __syncthreads();
+        float t0 = 0.f;
+        for (int w = 0; w < num_warps; ++w) t0 += s_red0[w];
+        __syncthreads();
+        return t0;
+    };
+
+    const int num_chunks = (T + ckpt_every - 1) / ckpt_every;
+    for (int c = num_chunks - 1; c >= 0; --c) {
+        const int t0 = c * ckpt_every;
+        const int t1 = min(T, t0 + ckpt_every);
+        const float* ckpt_h = state_ckpts + size_t(c) * ckpt_stride + h_base;
+        float* s0_ptr = S_chunk + h_base;
+        for (int i = 0; i < head_k_dim; ++i) {
+            s0_ptr[size_t(i) * head_v_dim] = ckpt_h[size_t(i) * head_v_dim];
+        }
+        // Forward replay storing S_t at slot (t - t0) and S_{t+1} at slot (t - t0 + 1).
+        for (int t = t0; t < t1; ++t) {
+            const int local = t - t0;
+            float* s_cur = S_chunk + size_t(local) * slot_stride + h_base;
+            float* s_nxt = S_chunk + size_t(local + 1) * slot_stride + h_base;
+            const float* row = qkv_act + size_t(t) * conv_dim;
+            const float* q_ptr = row + size_t(hk) * head_k_dim;
+            const float* k_ptr = row + key_dim + size_t(hk) * head_k_dim;
+            const float v_val = row[2 * key_dim + size_t(hv) * head_v_dim + j];
+
+            float q_sq = 0.f, k_sq = 0.f;
+            for (int i = j; i < head_k_dim; i += head_v_dim) {
+                float qv = q_ptr[i];
+                float kv = k_ptr[i];
+                s_q[i] = qv;
+                s_k[i] = kv;
+                q_sq = fmaf(qv, qv, q_sq);
+                k_sq = fmaf(kv, kv, k_sq);
+            }
+            float total_q = 0.f, total_k = 0.f;
+            block_sum_pair(q_sq, k_sq, total_q, total_k);
+            float k_scale = rsqrtf(total_k + 1e-6f);
+            for (int i = j; i < head_k_dim; i += head_v_dim) s_k[i] *= k_scale;
+            __syncthreads();
+
+            float a_val = a_in[size_t(t) * num_v_heads + hv] + bias_h;
+            float sp = (a_val > 20.f) ? a_val : log1pf(expf(a_val));
+            float decay = expf(neg_exp_a * sp);
+            float b_val = b_in[size_t(t) * num_v_heads + hv];
+            float beta = 1.f / (1.f + expf(-b_val));
+
+            float kv_mem = 0.f;
+            for (int i = 0; i < head_k_dim; ++i) {
+                kv_mem = fmaf(s_cur[size_t(i) * head_v_dim] * decay, s_k[i], kv_mem);
+            }
+            float delta = (v_val - kv_mem) * beta;
+            for (int i = 0; i < head_k_dim; ++i) {
+                s_nxt[size_t(i) * head_v_dim] = fmaf(s_k[i], delta, s_cur[size_t(i) * head_v_dim] * decay);
+            }
+            __syncthreads();
+        }
+
+        // Backward sweep over chunk [t1 - 1 .. t0].
+        for (int t = t1 - 1; t >= t0; --t) {
+            const int local = t - t0;
+            const float* s_cur = S_chunk + size_t(local) * slot_stride + h_base;
+            const float* s_nxt = S_chunk + size_t(local + 1) * slot_stride + h_base;
+            const float* row = qkv_act + size_t(t) * conv_dim;
+            const float* q_ptr = row + size_t(hk) * head_k_dim;
+            const float* k_ptr = row + key_dim + size_t(hk) * head_k_dim;
+            const float v_val = row[2 * key_dim + size_t(hv) * head_v_dim + j];
+            const float do_val = d_out[(size_t(t) * num_v_heads + hv) * head_v_dim + j];
+
+            float q_sq = 0.f, k_sq = 0.f;
+            for (int i = j; i < head_k_dim; i += head_v_dim) {
+                float qv = q_ptr[i];
+                float kv = k_ptr[i];
+                s_q[i] = qv;
+                s_k[i] = kv;
+                q_sq = fmaf(qv, qv, q_sq);
+                k_sq = fmaf(kv, kv, k_sq);
+            }
+            float total_q = 0.f, total_k = 0.f;
+            block_sum_pair(q_sq, k_sq, total_q, total_k);
+            float q_scale = rsqrtf(total_q + 1e-6f) * q_dim_scale;
+            float k_scale = rsqrtf(total_k + 1e-6f);
+            for (int i = j; i < head_k_dim; i += head_v_dim) {
+                s_q[i] *= q_scale;
+                s_k[i] *= k_scale;
+            }
+            __syncthreads();
+
+            float a_val = a_in[size_t(t) * num_v_heads + hv] + bias_h;
+            float sp = (a_val > 20.f) ? a_val : log1pf(expf(a_val));
+            float decay = expf(neg_exp_a * sp);
+            float sig_a = 1.f / (1.f + expf(-a_val));
+            float b_val = b_in[size_t(t) * num_v_heads + hv];
+            float beta = 1.f / (1.f + expf(-b_val));
+
+            float kv_mem = 0.f;
+            for (int i = 0; i < head_k_dim; ++i) {
+                kv_mem = fmaf(s_cur[size_t(i) * head_v_dim] * decay, s_k[i], kv_mem);
+            }
+            float diff = v_val - kv_mem;
+            float delta = diff * beta;
+
+            // Compute dq_norm[i] = sum_j S_next[i, j] * do[j] and accumulate d_delta[j].
+            float d_delta = 0.f;
+            for (int i = 0; i < head_k_dim; ++i) {
+                float s_next_val = s_nxt[size_t(i) * head_v_dim];
+                float dq_i = warp_sum(s_next_val * do_val);
+                if (lane == 0) s_red0[warp] = dq_i;
+                __syncthreads();
+                if (j == 0) {
+                    float sum_dq = 0.f;
+                    for (int w = 0; w < num_warps; ++w) sum_dq += s_red0[w];
+                    s_dq[i] = sum_dq;
+                }
+                float dS_tot = fmaf(s_q[i], do_val, dS_h[size_t(i) * head_v_dim]);
+                d_delta = fmaf(dS_tot, s_k[i], d_delta);
+                __syncthreads();
+            }
+
+            float dv_val = beta * d_delta;
+            float dm_val = -beta * d_delta;
+            d_qkv_act[size_t(t) * conv_dim + 2 * key_dim + size_t(hv) * head_v_dim + j] = dv_val;
+            float d_beta = block_sum(d_delta * diff);
+            if (j == 0) {
+                db_out[size_t(t) * num_v_heads + hv] = d_beta * beta * (1.f - beta);
+            }
+
+            float dg_local = 0.f;
+            for (int i = 0; i < head_k_dim; ++i) {
+                float s_cur_val = s_cur[size_t(i) * head_v_dim];
+                float dS_tot = fmaf(s_q[i], do_val, dS_h[size_t(i) * head_v_dim]);
+                float dS_decayed = fmaf(s_k[i], dm_val, dS_tot);
+                dg_local = fmaf(dS_decayed, s_cur_val, dg_local);
+                float dk_i = warp_sum(fmaf(dS_tot, delta, decay * s_cur_val * dm_val));
+                if (lane == 0) s_red0[warp] = dk_i;
+                dS_h[size_t(i) * head_v_dim] = decay * dS_decayed;
+                __syncthreads();
+                if (j == 0) {
+                    float sum_dk = 0.f;
+                    for (int w = 0; w < num_warps; ++w) sum_dk += s_red0[w];
+                    s_dk[i] = sum_dk;
+                }
+                __syncthreads();
+            }
+            float dg = block_sum(dg_local);
+            if (j == 0) {
+                da_out[size_t(t) * num_v_heads + hv] = dg * decay * neg_exp_a * sig_a;
+            }
+
+            // Backprop L2 normalization for q and k (atomicAdd handles GVA num_v_heads > num_k_heads).
+            float dot_q_local = 0.f, dot_k_local = 0.f;
+            for (int i = j; i < head_k_dim; i += head_v_dim) {
+                dot_q_local = fmaf(s_dq[i], s_q[i], dot_q_local);
+                dot_k_local = fmaf(s_dk[i], s_k[i], dot_k_local);
+            }
+            float dot_q = 0.f, dot_k = 0.f;
+            block_sum_pair(dot_q_local, dot_k_local, dot_q, dot_k);
+            float q_corr = dot_q / (total_q + 1e-6f);
+            float k_corr = dot_k / (total_k + 1e-6f);
+            float* dq_out = d_qkv_act + size_t(t) * conv_dim + size_t(hk) * head_k_dim;
+            float* dk_out = d_qkv_act + size_t(t) * conv_dim + key_dim + size_t(hk) * head_k_dim;
+            for (int i = j; i < head_k_dim; i += head_v_dim) {
+                atomicAdd(dq_out + i, fmaf(q_scale, s_dq[i], -q_corr * q_ptr[i]));
+                atomicAdd(dk_out + i, fmaf(k_scale, s_dk[i], -k_corr * k_ptr[i]));
+            }
+            __syncthreads();
+        }
+    }
+}
+
+__global__ void qwen35_ce_loss_grad(const float* logits, const int* labels, float inv_norm,
+                                    int vocab, BF* compact_grad, float* grad_f32, float* out_loss) {
+    int row = blockIdx.x;
+    int y = labels[row];
+    logits += size_t(row) * vocab;
+    if (compact_grad) compact_grad += size_t(row) * vocab;
+    if (grad_f32) grad_f32 += size_t(row) * vocab;
+    if (y < 0) {
+        if (compact_grad) {
+            for (int j = threadIdx.x; j < vocab; j += threads) {
+                compact_grad[j] = __float2bfloat16(0.f);
+            }
+        }
+        if (grad_f32) {
+            for (int j = threadIdx.x; j < vocab; j += threads) grad_f32[j] = 0.f;
+        }
+        if (!threadIdx.x) out_loss[row] = 0.f;
+        return;
+    }
+    float hi = -FLT_MAX;
+    for (int j = threadIdx.x; j < vocab; j += threads) hi = fmaxf(hi, logits[j]);
+    hi = reduce<true>(hi);
+    float z = 0.f;
+    for (int j = threadIdx.x; j < vocab; j += threads) z += expf(logits[j] - hi);
+    z = reduce(z);
+    if (!threadIdx.x) out_loss[row] = logf(z) + (hi - logits[y]);
+    if (compact_grad) {
+        for (int j = threadIdx.x; j < vocab; j += threads) {
+            float prob = expf(logits[j] - hi) / z;
+            compact_grad[j] = __float2bfloat16((prob - float(j == y)) * inv_norm);
+        }
+    }
+    if (grad_f32) {
+        for (int j = threadIdx.x; j < vocab; j += threads) {
+            float prob = expf(logits[j] - hi) / z;
+            grad_f32[j] = (prob - float(j == y)) * inv_norm;
+        }
+    }
+}
+
+__global__ void qwen35_chunk_token_logprobs(const float* logits, const int* labels,
+                                            int vocab, float* out_logp) {
+    int row = blockIdx.x;
+    int y = labels[row];
+    if (y < 0) {
+        if (!threadIdx.x) out_logp[row] = 0.f;
+        return;
+    }
+    logits += size_t(row) * vocab;
+    float hi = -FLT_MAX;
+    for (int j = threadIdx.x; j < vocab; j += threads) hi = fmaxf(hi, logits[j]);
+    hi = reduce<true>(hi);
+    float z = 0.f;
+    for (int j = threadIdx.x; j < vocab; j += threads) z += expf(logits[j] - hi);
+    z = reduce(z);
+    if (!threadIdx.x) out_logp[row] = (logits[y] - hi) - logf(z);
+}
+
 struct Qwen35Engine {
     static constexpr int kPrefillChunk = 64;
     static constexpr int kMaxMtpDraft = 4;
@@ -439,7 +1227,59 @@ struct Qwen35Engine {
 
         // SwiGLU MLP
         Q35Matrix gate_proj, up_proj, down_proj;
+
+        // Optional QLoRA adapters
+        Q35Lora lora_q, lora_k, lora_v, lora_o;
+        Q35Lora lora_gate, lora_up, lora_down;
+        Q35Lora lora_in_qkv, lora_in_z, lora_out;
     };
+
+    static constexpr int kLossChunk = 64;
+    static constexpr int kDeltaCkpt = 16;
+
+    struct TrainState {
+        bool initialized = false;
+        int rank = 0;
+        float alpha = 0.f;
+        float scale = 0.f;
+        int target_mask = 0;
+        int lora_count = 0;
+        bool lora_enabled = false;
+
+        Buffer<float> lora_params;
+        Buffer<float> lora_grads;
+        Buffer<float> lora_m;
+        Buffer<float> lora_v;
+        Buffer<int> lora_step_dev;
+        Buffer<float> lora_scale_buf;
+        Buffer<float> lora_mid;
+        Buffer<float> lora_dmid;
+
+        // Training activation checkpoints and single-layer scratch sized to max_time.
+        Buffer<BF> layer_ckpt;
+        Buffer<float> layer_ckpt_f32;
+        Buffer<float> x, dx, layer_in, d_layer_in, final_h, d_final_h;
+        Buffer<float> norm_in, d_norm_in, delta, d_delta;
+        Buffer<float> q_raw, dq_raw, q_split, dq_split, gate_attn, dgate_attn;
+        Buffer<float> q_normed, dq_normed, q_rot, dq_rot;
+        Buffer<float> k_raw, dk_raw, k_normed, dk_normed, k_rot, dk_rot;
+        Buffer<float> v_buf, dv_buf, attn_raw, d_attn_raw, attn_out, d_attn_out;
+        Buffer<float> attn_lse, attn_d;
+        Buffer<float> lin_qkv, d_lin_qkv, lin_qkv_act, d_qkv_act, lin_d_conv_u;
+        Buffer<float> lin_z, d_lin_z, lin_a, d_lin_a, lin_b, d_lin_b;
+        Buffer<float> lin_out, d_lin_out, lin_norm_out, d_lin_norm_out;
+        Buffer<float> delta_state, delta_ckpts, delta_s_chunk, delta_ds;
+        Buffer<float> mlp_gate, d_mlp_gate, mlp_up, d_mlp_up, mlp_act, d_mlp_act;
+        Buffer<float> chunk_logits;
+        Buffer<float> chunk_dlogits_f32;
+        Buffer<BF> chunk_dlogits16;
+        Buffer<int> chunk_labels_dev;
+        Buffer<float> chunk_ref_logp, chunk_old_logp;
+        Buffer<float> chunk_loss, chunk_kl, chunk_clipped, chunk_logp;
+        Buffer<float> dummy_vec_grad;
+    };
+
+    TrainState train;
 
     struct MtpState {
         bool allocated = false;
@@ -1048,6 +1888,7 @@ struct Qwen35Engine {
                         reinterpret_cast<const unsigned*>(mat.codes.p), mat.absmax.p,
                         reinterpret_cast<uint4*>(expand_w16.p), int(mat.numel() / 8));
                 }
+                tmp_in16.reserve(size_t(m) * mat.cols);
                 qwen35_f32_to_bf16_copy<<<blocks(m * mat.cols), threads, 0, stream>>>(
                     in, tmp_in16.p, m * mat.cols);
                 check_blas(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N,
@@ -1059,6 +1900,7 @@ struct Qwen35Engine {
                            "qwen35_nf4_cublas", mat.rows, m, mat.cols);
             }
         } else if (mat.low.p) {
+            tmp_in16.reserve(size_t(m) * mat.cols);
             qwen35_f32_to_bf16_copy<<<blocks(m * mat.cols), threads, 0, stream>>>(
                 in, tmp_in16.p, m * mat.cols);
             check_blas(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N,
@@ -1074,6 +1916,106 @@ struct Qwen35Engine {
                                    mat.f32.p, mat.cols, in, mat.cols,
                                    &zero, out, mat.rows),
                        "qwen35_f32_cublas", mat.rows, m, mat.cols);
+        }
+    }
+
+    void linear_maybe_lora(const float* in, int m, const Q35Matrix& mat, const Q35Lora& lora,
+                           float* out) {
+        linear(in, m, mat, out);
+        if (train.lora_enabled && lora.offset_a >= 0) {
+            const float one = 1.f;
+            const float zero = 0.f;
+            const float* weight_a = train.lora_params.p + lora.offset_a;
+            const float* weight_b = train.lora_params.p + lora.offset_b;
+            train.lora_mid.reserve(size_t(m) * train.rank);
+            check_blas(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                   train.rank, m, lora.in_dim, &one,
+                                   weight_a, lora.in_dim, in, lora.in_dim,
+                                   &zero, train.lora_mid.p, train.rank),
+                       "qwen35_lora_fwd_a", train.rank, m, lora.in_dim);
+            check_blas(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                   lora.out_dim, m, train.rank, &train.scale,
+                                   weight_b, train.rank, train.lora_mid.p, train.rank,
+                                   &one, out, lora.out_dim),
+                       "qwen35_lora_fwd_b", lora.out_dim, m, train.rank);
+        }
+    }
+
+    void linear_bwd(const float* in, const float* dy, int m, const Q35Matrix& mat,
+                    const Q35Lora& lora, float* dx_accum) {
+        const float one = 1.f;
+        const float zero = 0.f;
+        if (mat.codes.p) {
+            expand_w16.reserve(mat.numel());
+            if (mat.marlin) {
+                nf4::expand_marlin<<<dim3(mat.cols >> 7, mat.rows >> 3), 32, 0, stream>>>(
+                    reinterpret_cast<const uint4*>(mat.codes.p), mat.absmax.p,
+                    reinterpret_cast<__nv_bfloat162*>(expand_w16.p), mat.rows, mat.cols);
+            } else {
+                nf4::expand<<<blocks(int(mat.numel() / 8)), threads, 0, stream>>>(
+                    reinterpret_cast<const unsigned*>(mat.codes.p), mat.absmax.p,
+                    reinterpret_cast<uint4*>(expand_w16.p), int(mat.numel() / 8));
+            }
+            tmp_in16.reserve(size_t(m) * mat.rows);
+            qwen35_f32_to_bf16_copy<<<blocks(m * mat.rows), threads, 0, stream>>>(
+                dy, tmp_in16.p, m * mat.rows);
+            check_blas(cublasGemmEx(blas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                    mat.cols, m, mat.rows, &one,
+                                    expand_w16.p, CUDA_R_16BF, mat.cols,
+                                    tmp_in16.p, CUDA_R_16BF, mat.rows,
+                                    &one, dx_accum, CUDA_R_32F, mat.cols,
+                                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                       "qwen35_nf4_bwd", mat.cols, m, mat.rows);
+        } else if (mat.low.p) {
+            tmp_in16.reserve(size_t(m) * mat.rows);
+            qwen35_f32_to_bf16_copy<<<blocks(m * mat.rows), threads, 0, stream>>>(
+                dy, tmp_in16.p, m * mat.rows);
+            check_blas(cublasGemmEx(blas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                    mat.cols, m, mat.rows, &one,
+                                    mat.low.p, CUDA_R_16BF, mat.cols,
+                                    tmp_in16.p, CUDA_R_16BF, mat.rows,
+                                    &one, dx_accum, CUDA_R_32F, mat.cols,
+                                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                       "qwen35_bf16_bwd", mat.cols, m, mat.rows);
+        } else {
+            check_blas(cublasSgemm(blas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                   mat.cols, m, mat.rows, &one,
+                                   mat.f32.p, mat.cols, dy, mat.rows,
+                                   &one, dx_accum, mat.cols),
+                       "qwen35_f32_bwd", mat.cols, m, mat.rows);
+        }
+        if (train.lora_enabled && lora.offset_a >= 0) {
+            const float* weight_a = train.lora_params.p + lora.offset_a;
+            const float* weight_b = train.lora_params.p + lora.offset_b;
+            float* grad_a = train.lora_grads.p + lora.offset_a;
+            float* grad_b = train.lora_grads.p + lora.offset_b;
+            train.lora_mid.reserve(size_t(m) * train.rank);
+            train.lora_dmid.reserve(size_t(m) * train.rank);
+            check_blas(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                   train.rank, m, lora.in_dim, &one,
+                                   weight_a, lora.in_dim, in, lora.in_dim,
+                                   &zero, train.lora_mid.p, train.rank),
+                       "qwen35_lora_bwd_mid", train.rank, m, lora.in_dim);
+            check_blas(cublasSgemm(blas, CUBLAS_OP_N, CUBLAS_OP_T,
+                                   train.rank, lora.out_dim, m, &train.scale,
+                                   train.lora_mid.p, train.rank, dy, lora.out_dim,
+                                   &one, grad_b, train.rank),
+                       "qwen35_lora_bwd_db", train.rank, lora.out_dim, m);
+            check_blas(cublasSgemm(blas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                   train.rank, m, lora.out_dim, &one,
+                                   weight_b, train.rank, dy, lora.out_dim,
+                                   &zero, train.lora_dmid.p, train.rank),
+                       "qwen35_lora_bwd_dmid", train.rank, m, lora.out_dim);
+            check_blas(cublasSgemm(blas, CUBLAS_OP_N, CUBLAS_OP_T,
+                                   lora.in_dim, train.rank, m, &train.scale,
+                                   in, lora.in_dim, train.lora_dmid.p, train.rank,
+                                   &one, grad_a, lora.in_dim),
+                       "qwen35_lora_bwd_da", lora.in_dim, train.rank, m);
+            check_blas(cublasSgemm(blas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                   lora.in_dim, m, train.rank, &train.scale,
+                                   weight_a, lora.in_dim, train.lora_dmid.p, train.rank,
+                                   &one, dx_accum, lora.in_dim),
+                       "qwen35_lora_bwd_dx", lora.in_dim, m, train.rank);
         }
     }
 
@@ -1120,11 +2062,11 @@ struct Qwen35Engine {
     void run_mlp_block(Layer& layer, float* x_ptr, int m) {
         rms<false><<<m, threads, 0, stream>>>(
             x_ptr, layer.post_norm.p, norm_buf.p, nullptr, nullptr, nullptr, h, eps);
-        linear(norm_buf.p, m, layer.gate_proj, mlp_gate.p);
-        linear(norm_buf.p, m, layer.up_proj, mlp_up.p);
+        linear_maybe_lora(norm_buf.p, m, layer.gate_proj, layer.lora_gate, mlp_gate.p);
+        linear_maybe_lora(norm_buf.p, m, layer.up_proj, layer.lora_up, mlp_up.p);
         swiglu<false><<<blocks(m * ff), threads, 0, stream>>>(
             mlp_gate.p, mlp_up.p, mlp_act.p, nullptr, nullptr, nullptr, m * ff);
-        linear(mlp_act.p, m, layer.down_proj, delta_buf.p);
+        linear_maybe_lora(mlp_act.p, m, layer.down_proj, layer.lora_down, delta_buf.p);
         qwen35_add_inplace<<<blocks(m * h), threads, 0, stream>>>(x_ptr, delta_buf.p, m * h);
     }
 
@@ -1132,19 +2074,19 @@ struct Qwen35Engine {
         const size_t attn_smem = size_t(16 + 8 * d) * sizeof(float);
         rms<false><<<m, threads, 0, stream>>>(
             x_ptr, layer.in_norm.p, norm_buf.p, nullptr, nullptr, nullptr, h, eps);
-        linear(norm_buf.p, m, layer.q_proj, q_raw.p);
+        linear_maybe_lora(norm_buf.p, m, layer.q_proj, layer.lora_q, q_raw.p);
         qwen35_split_q_gate<<<blocks(m * q_dim), threads, 0, stream>>>(
             q_raw.p, q_buf.p, gate_attn.p, m, heads, d);
         rms_head<false><<<m * heads, 32, 0, stream>>>(
             q_buf.p, layer.q_norm.p, q_buf.p, nullptr, nullptr, nullptr, m * heads, d, eps);
         qwen35_partial_rope<<<blocks(m * q_dim), threads, 0, stream>>>(
             q_buf.p, q_rot.p, rope.p, m, base_pos, heads, d, rotary_dim, pdev);
-        linear(norm_buf.p, m, layer.k_proj, k_buf.p);
+        linear_maybe_lora(norm_buf.p, m, layer.k_proj, layer.lora_k, k_buf.p);
         rms_head<false><<<m * kv_heads, 32, 0, stream>>>(
             k_buf.p, layer.k_norm.p, k_buf.p, nullptr, nullptr, nullptr, m * kv_heads, d, eps);
         qwen35_partial_rope<<<blocks(m * kv_dim), threads, 0, stream>>>(
             k_buf.p, k_rot.p, rope.p, m, base_pos, kv_heads, d, rotary_dim, pdev);
-        linear(norm_buf.p, m, layer.v_proj, v_buf.p);
+        linear_maybe_lora(norm_buf.p, m, layer.v_proj, layer.lora_v, v_buf.p);
         if (use_nf4) {
             qwen35_kv_write<BF><<<blocks(m * kv_dim), threads, 0, stream>>>(
                 k_rot.p, v_buf.p, layer.kv_k16.p, layer.kv_v16.p,
@@ -1160,7 +2102,7 @@ struct Qwen35Engine {
                 q_rot.p, layer.kv_k32.p, layer.kv_v32.p, gate_attn.p, attn_out.p,
                 base_pos, max_time, heads, kv_heads, d, pdev);
         }
-        linear(attn_out.p, m, layer.o_proj, delta_buf.p);
+        linear_maybe_lora(attn_out.p, m, layer.o_proj, layer.lora_o, delta_buf.p);
         qwen35_add_inplace<<<blocks(m * h), threads, 0, stream>>>(x_ptr, delta_buf.p, m * h);
         run_mlp_block(layer, x_ptr, m);
     }
@@ -1177,8 +2119,8 @@ struct Qwen35Engine {
             if (layer.is_linear) {
                 rms<false><<<m, threads, 0, stream>>>(
                     x.p, layer.in_norm.p, norm_buf.p, nullptr, nullptr, nullptr, h, eps);
-                linear(norm_buf.p, m, layer.in_proj_qkv, lin_qkv.p);
-                linear(norm_buf.p, m, layer.in_proj_z, lin_z.p);
+                linear_maybe_lora(norm_buf.p, m, layer.in_proj_qkv, layer.lora_in_qkv, lin_qkv.p);
+                linear_maybe_lora(norm_buf.p, m, layer.in_proj_z, layer.lora_in_z, lin_z.p);
                 linear(norm_buf.p, m, layer.in_proj_a, lin_a.p);
                 linear(norm_buf.p, m, layer.in_proj_b, lin_b.p);
                 float* conv_state = layer_conv_state(layer.linear_idx);
@@ -1194,7 +2136,7 @@ struct Qwen35Engine {
                     s_snap, ssm_snap_stride);
                 qwen35_rms_norm_gated<<<dim3(m, lin_v_heads), lin_vd, 0, stream>>>(
                     lin_out.p, lin_z.p, layer.lin_norm.p, lin_norm_out.p, lin_v_heads, lin_vd, eps);
-                linear(lin_norm_out.p, m, layer.out_proj, delta_buf.p);
+                linear_maybe_lora(lin_norm_out.p, m, layer.out_proj, layer.lora_out, delta_buf.p);
                 qwen35_add_inplace<<<blocks(m * h), threads, 0, stream>>>(x.p, delta_buf.p, m * h);
                 run_mlp_block(layer, x.p, m);
             } else {
@@ -1280,13 +2222,17 @@ struct Qwen35Engine {
         check_all_loaded();
         require(out_logits && kv_len > 0 && kv_len < max_time, "Call prefill first and stay within max_time");
         require(token_id >= 0 && token_id < vocab, "Invalid token id");
-        if (has_mtp()) {
-            run_mtp_forward(&token_id, mtp.last_target_hidden.p, 1, mtp.kv_len, nullptr);
-            ++mtp.kv_len;
+        if (has_mtp() || train.lora_enabled) {
+            if (has_mtp()) {
+                run_mtp_forward(&token_id, mtp.last_target_hidden.p, 1, mtp.kv_len, nullptr);
+                ++mtp.kv_len;
+            }
             stage_inputs(&token_id, 1);
             launch_compute(1, kv_len, nullptr, true, false);
-            check(cudaMemcpyAsync(mtp.last_target_hidden.p, norm_buf.p,
-                                  size_t(h) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            if (has_mtp()) {
+                check(cudaMemcpyAsync(mtp.last_target_hidden.p, norm_buf.p,
+                                      size_t(h) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            }
         } else {
             stage_inputs(&token_id, 1);
             check(cudaMemcpyAsync(pos_dev.p, &kv_len, sizeof(int), cudaMemcpyHostToDevice, stream));
@@ -1440,5 +2386,714 @@ struct Qwen35Engine {
         mtp_commit_internal(out_draft_ids, accepted, draft_k);
         *out_accepted = accepted;
         *out_bonus_token = bonus;
+    }
+
+    void ensure_train_buffers() {
+        if (train.layer_ckpt.capacity > 0 || train.layer_ckpt_f32.capacity > 0) return;
+        const size_t T = size_t(max_time);
+        const size_t num_ckpts = (T + kDeltaCkpt - 1) / kDeltaCkpt;
+        const Q35Matrix& head_mat = tied ? embed_weight : head_weight;
+        const bool fp32_train = !head_mat.codes.p && !head_mat.low.p;
+        if (fp32_train) {
+            train.layer_ckpt_f32.reserve(size_t(depth) * T * h);
+        } else {
+            train.layer_ckpt.reserve(size_t(depth) * T * h);
+        }
+        train.x.reserve(T * h);
+        train.dx.reserve(T * h);
+        train.layer_in.reserve(T * h);
+        train.d_layer_in.reserve(T * h);
+        train.final_h.reserve(T * h);
+        train.d_final_h.reserve(T * h);
+        train.norm_in.reserve(T * h);
+        train.d_norm_in.reserve(T * h);
+        train.delta.reserve(T * h);
+        train.d_delta.reserve(T * h);
+        train.q_raw.reserve(T * 2 * q_dim);
+        train.dq_raw.reserve(T * 2 * q_dim);
+        train.q_split.reserve(T * q_dim);
+        train.dq_split.reserve(T * q_dim);
+        train.gate_attn.reserve(T * q_dim);
+        train.dgate_attn.reserve(T * q_dim);
+        train.q_normed.reserve(T * q_dim);
+        train.dq_normed.reserve(T * q_dim);
+        train.q_rot.reserve(T * q_dim);
+        train.dq_rot.reserve(T * q_dim);
+        train.k_raw.reserve(T * kv_dim);
+        train.dk_raw.reserve(T * kv_dim);
+        train.k_normed.reserve(T * kv_dim);
+        train.dk_normed.reserve(T * kv_dim);
+        train.k_rot.reserve(T * kv_dim);
+        train.dk_rot.reserve(T * kv_dim);
+        train.v_buf.reserve(T * kv_dim);
+        train.dv_buf.reserve(T * kv_dim);
+        train.attn_raw.reserve(T * q_dim);
+        train.d_attn_raw.reserve(T * q_dim);
+        train.attn_out.reserve(T * q_dim);
+        train.d_attn_out.reserve(T * q_dim);
+        train.attn_lse.reserve(T * heads);
+        train.attn_d.reserve(T * heads);
+        if (num_linear > 0) {
+            train.lin_qkv.reserve(T * conv_dim);
+            train.d_lin_qkv.reserve(T * conv_dim);
+            train.lin_qkv_act.reserve(T * conv_dim);
+            train.d_qkv_act.reserve(T * conv_dim);
+            train.lin_d_conv_u.reserve(T * conv_dim);
+            train.lin_z.reserve(T * lin_val_dim);
+            train.d_lin_z.reserve(T * lin_val_dim);
+            train.lin_a.reserve(T * lin_v_heads);
+            train.d_lin_a.reserve(T * lin_v_heads);
+            train.lin_b.reserve(T * lin_v_heads);
+            train.d_lin_b.reserve(T * lin_v_heads);
+            train.lin_out.reserve(T * lin_val_dim);
+            train.d_lin_out.reserve(T * lin_val_dim);
+            train.lin_norm_out.reserve(T * lin_val_dim);
+            train.d_lin_norm_out.reserve(T * lin_val_dim);
+            train.delta_state.reserve(ssm_layer_elems);
+            train.delta_ckpts.reserve(num_ckpts * ssm_layer_elems);
+            train.delta_s_chunk.reserve(size_t(kDeltaCkpt + 1) * ssm_layer_elems);
+            train.delta_ds.reserve(ssm_layer_elems);
+        }
+        train.mlp_gate.reserve(T * ff);
+        train.d_mlp_gate.reserve(T * ff);
+        train.mlp_up.reserve(T * ff);
+        train.d_mlp_up.reserve(T * ff);
+        train.mlp_act.reserve(T * ff);
+        train.d_mlp_act.reserve(T * ff);
+        train.chunk_logits.reserve(size_t(kLossChunk) * vocab);
+        if (fp32_train) {
+            train.chunk_dlogits_f32.reserve(size_t(kLossChunk) * vocab);
+        } else {
+            train.chunk_dlogits16.reserve(size_t(kLossChunk) * vocab);
+        }
+        train.chunk_labels_dev.reserve(kLossChunk);
+        train.chunk_ref_logp.reserve(kLossChunk);
+        train.chunk_old_logp.reserve(kLossChunk);
+        train.chunk_loss.reserve(kLossChunk);
+        train.chunk_kl.reserve(kLossChunk);
+        train.chunk_clipped.reserve(kLossChunk);
+        train.chunk_logp.reserve(kLossChunk);
+        train.dummy_vec_grad.reserve(size_t(std::max(h, d)));
+        const int max_train_cols = std::max({h, ff, 2 * q_dim, conv_dim, lin_val_dim});
+        tmp_in16.reserve(T * size_t(max_train_cols));
+        token_ids_dev.reserve(T);
+    }
+
+    void init_lora(int rank, float alpha, int target_mask, uint64_t seed) {
+        check_all_loaded();
+        require(rank > 0 && rank <= 128 && std::isfinite(alpha) && alpha > 0.f,
+                "Invalid Qwen 3.5 LoRA rank/alpha");
+        invalidate_decode_graph();
+        train.rank = rank;
+        train.alpha = alpha;
+        train.scale = alpha / float(rank);
+        train.target_mask = target_mask;
+
+        size_t offset = 0;
+        auto add_slot = [&](Q35Lora& slot, int bit, int in_dim, int out_dim) {
+            if (!(target_mask & (1 << bit))) {
+                slot = Q35Lora{};
+                return;
+            }
+            slot.in_dim = in_dim;
+            slot.out_dim = out_dim;
+            slot.offset_a = int(offset);
+            offset += size_t(rank) * size_t(in_dim);
+            slot.offset_b = int(offset);
+            offset += size_t(out_dim) * size_t(rank);
+        };
+        for (int l = 0; l < depth; ++l) {
+            auto& layer = *layers[l];
+            if (layer.is_linear) {
+                add_slot(layer.lora_in_qkv, 7, h, conv_dim);
+                add_slot(layer.lora_in_z, 8, h, lin_val_dim);
+                add_slot(layer.lora_out, 9, lin_val_dim, h);
+            } else {
+                add_slot(layer.lora_q, 0, h, 2 * q_dim);
+                add_slot(layer.lora_k, 1, h, kv_dim);
+                add_slot(layer.lora_v, 2, h, kv_dim);
+                add_slot(layer.lora_o, 3, q_dim, h);
+            }
+            add_slot(layer.lora_gate, 4, h, ff);
+            add_slot(layer.lora_up, 5, h, ff);
+            add_slot(layer.lora_down, 6, ff, h);
+        }
+        require(offset > 0, "No Qwen 3.5 LoRA targets matched target_mask");
+        train.lora_count = int(offset);
+        train.lora_params.reserve(offset);
+        train.lora_grads.reserve(offset);
+        train.lora_m.reserve(offset);
+        train.lora_v.reserve(offset);
+        train.lora_step_dev.reserve(1);
+        train.lora_scale_buf.reserve(2);
+
+        std::vector<float> host_init(offset, 0.f);
+        uint64_t state = seed ? seed : 20261223ULL;
+        auto next_unit = [&]() -> float {
+            state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+            return float(state >> 40) / float(1u << 24) * 2.f - 1.f;
+        };
+        auto init_slot = [&](const Q35Lora& slot) {
+            if (slot.offset_a < 0) return;
+            float bound = std::sqrt(6.f / float(slot.in_dim));
+            size_t count_a = size_t(rank) * size_t(slot.in_dim);
+            for (size_t i = 0; i < count_a; ++i) {
+                host_init[size_t(slot.offset_a) + i] = next_unit() * bound;
+            }
+        };
+        for (int l = 0; l < depth; ++l) {
+            auto& layer = *layers[l];
+            if (layer.is_linear) {
+                init_slot(layer.lora_in_qkv);
+                init_slot(layer.lora_in_z);
+                init_slot(layer.lora_out);
+            } else {
+                init_slot(layer.lora_q);
+                init_slot(layer.lora_k);
+                init_slot(layer.lora_v);
+                init_slot(layer.lora_o);
+            }
+            init_slot(layer.lora_gate);
+            init_slot(layer.lora_up);
+            init_slot(layer.lora_down);
+        }
+        check(cudaMemcpyAsync(train.lora_params.p, host_init.data(), offset * sizeof(float),
+                              cudaMemcpyHostToDevice, stream));
+        check(cudaMemsetAsync(train.lora_grads.p, 0, offset * sizeof(float), stream));
+        check(cudaMemsetAsync(train.lora_m.p, 0, offset * sizeof(float), stream));
+        check(cudaMemsetAsync(train.lora_v.p, 0, offset * sizeof(float), stream));
+        check(cudaMemsetAsync(train.lora_step_dev.p, 0, sizeof(int), stream));
+        train.lora_enabled = true;
+        train.initialized = true;
+        check(cudaStreamSynchronize(stream));
+    }
+
+    void set_lora_enabled(bool enabled) {
+        if (train.lora_enabled != enabled) {
+            invalidate_decode_graph();
+            train.lora_enabled = enabled && train.initialized;
+        }
+    }
+
+    void lora_slice(int offset, float* data, int count, int read) {
+        require(train.initialized && data && offset >= 0 && count > 0 &&
+                offset + count <= train.lora_count, "Invalid Qwen 3.5 lora_slice");
+        if (read) {
+            check(cudaMemcpyAsync(data, train.lora_params.p + offset, size_t(count) * sizeof(float),
+                                  cudaMemcpyDeviceToHost, stream));
+        } else {
+            check(cudaMemcpyAsync(train.lora_params.p + offset, data, size_t(count) * sizeof(float),
+                                  cudaMemcpyHostToDevice, stream));
+        }
+        check(cudaStreamSynchronize(stream));
+    }
+
+    void lora_grad_slice(int offset, float* data, int count) {
+        require(train.initialized && data && offset >= 0 && count > 0 &&
+                offset + count <= train.lora_count, "Invalid Qwen 3.5 lora_grad_slice");
+        check(cudaMemcpyAsync(data, train.lora_grads.p + offset, size_t(count) * sizeof(float),
+                              cudaMemcpyDeviceToHost, stream));
+        check(cudaStreamSynchronize(stream));
+    }
+
+    void zero_grad() {
+        if (train.initialized && train.lora_count > 0) {
+            check(cudaMemsetAsync(train.lora_grads.p, 0, size_t(train.lora_count) * sizeof(float), stream));
+            check(cudaStreamSynchronize(stream));
+        }
+    }
+
+    void stage_train_inputs(const int* ids, int len) {
+        if (host_embeddings) {
+            for (int off = 0; off < len; off += kPrefillChunk) {
+                int m = std::min(kPrefillChunk, len - off);
+                stage_inputs_into(ids + off, m, train.x.p + size_t(off) * h);
+            }
+        } else {
+            check(cudaMemcpyAsync(token_ids_dev.p, ids, size_t(len) * sizeof(int),
+                                  cudaMemcpyHostToDevice, stream));
+            if (embed_weight.codes.p) {
+                gather_nf4<<<blocks(len * h), threads, 0, stream>>>(
+                    token_ids_dev.p, embed_weight.codes.p, embed_weight.absmax.p,
+                    train.x.p, len * h, h);
+            } else if (embed_weight.low.p) {
+                qwen35_gather_bf16<<<blocks(len * h), threads, 0, stream>>>(
+                    token_ids_dev.p, embed_weight.low.p, train.x.p, len * h, h);
+            } else {
+                qwen35_gather_f32<<<blocks(len * h), threads, 0, stream>>>(
+                    token_ids_dev.p, embed_weight.f32.p, train.x.p, len * h, h);
+            }
+        }
+    }
+
+    void train_layer_fwd(Layer& layer, const float* in_x, float* out_x, int len,
+                         bool save_ckpt_for_bwd) {
+        const size_t attn_smem = size_t(16 + 8 * d) * sizeof(float);
+        const size_t ssm_smem = size_t(2 * lin_kd + 16) * sizeof(float);
+        if (out_x != in_x) {
+            check(cudaMemcpyAsync(out_x, in_x, size_t(len) * h * sizeof(float),
+                                  cudaMemcpyDeviceToDevice, stream));
+        }
+        rms<false><<<len, threads, 0, stream>>>(
+            in_x, layer.in_norm.p, train.norm_in.p, nullptr, nullptr, nullptr, h, eps);
+        if (layer.is_linear) {
+            linear_maybe_lora(train.norm_in.p, len, layer.in_proj_qkv, layer.lora_in_qkv, train.lin_qkv.p);
+            linear_maybe_lora(train.norm_in.p, len, layer.in_proj_z, layer.lora_in_z, train.lin_z.p);
+            linear(train.norm_in.p, len, layer.in_proj_a, train.lin_a.p);
+            linear(train.norm_in.p, len, layer.in_proj_b, train.lin_b.p);
+            check(cudaMemsetAsync(all_conv_state.p, 0, conv_layer_elems * sizeof(float), stream));
+            qwen35_causal_conv1d_silu<<<blocks(conv_dim), threads, 0, stream>>>(
+                train.lin_qkv.p, layer.conv_w.p, all_conv_state.p, train.lin_qkv_act.p, len, conv_dim);
+            if (save_ckpt_for_bwd) {
+                qwen35_gated_delta_net_fwd_ckpt<<<lin_v_heads, lin_vd, ssm_smem, stream>>>(
+                    train.lin_qkv_act.p, train.lin_a.p, train.lin_b.p, layer.a_log.p, layer.dt_bias.p,
+                    train.delta_state.p, train.lin_out.p, train.delta_ckpts.p, ssm_layer_elems, kDeltaCkpt,
+                    len, lin_k_heads, lin_v_heads, lin_kd, lin_vd);
+            } else {
+                check(cudaMemsetAsync(train.delta_state.p, 0, ssm_layer_elems * sizeof(float), stream));
+                qwen35_gated_delta_net<<<lin_v_heads, lin_vd, ssm_smem, stream>>>(
+                    train.lin_qkv_act.p, train.lin_a.p, train.lin_b.p, layer.a_log.p, layer.dt_bias.p,
+                    train.delta_state.p, train.lin_out.p, len, lin_k_heads, lin_v_heads, lin_kd, lin_vd);
+            }
+            qwen35_rms_norm_gated<<<dim3(len, lin_v_heads), lin_vd, 0, stream>>>(
+                train.lin_out.p, train.lin_z.p, layer.lin_norm.p, train.lin_norm_out.p,
+                lin_v_heads, lin_vd, eps);
+            linear_maybe_lora(train.lin_norm_out.p, len, layer.out_proj, layer.lora_out, train.delta.p);
+        } else {
+            linear_maybe_lora(train.norm_in.p, len, layer.q_proj, layer.lora_q, train.q_raw.p);
+            qwen35_split_q_gate<<<blocks(len * q_dim), threads, 0, stream>>>(
+                train.q_raw.p, train.q_split.p, train.gate_attn.p, len, heads, d);
+            rms_head<false><<<len * heads, 32, 0, stream>>>(
+                train.q_split.p, layer.q_norm.p, train.q_normed.p, nullptr, nullptr, nullptr,
+                len * heads, d, eps);
+            qwen35_partial_rope<<<blocks(len * q_dim), threads, 0, stream>>>(
+                train.q_normed.p, train.q_rot.p, rope.p, len, 0, heads, d, rotary_dim, nullptr);
+            linear_maybe_lora(train.norm_in.p, len, layer.k_proj, layer.lora_k, train.k_raw.p);
+            rms_head<false><<<len * kv_heads, 32, 0, stream>>>(
+                train.k_raw.p, layer.k_norm.p, train.k_normed.p, nullptr, nullptr, nullptr,
+                len * kv_heads, d, eps);
+            qwen35_partial_rope<<<blocks(len * kv_dim), threads, 0, stream>>>(
+                train.k_normed.p, train.k_rot.p, rope.p, len, 0, kv_heads, d, rotary_dim, nullptr);
+            linear_maybe_lora(train.norm_in.p, len, layer.v_proj, layer.lora_v, train.v_buf.p);
+            qwen35_attn_fwd_train<<<dim3(len, heads), threads, attn_smem, stream>>>(
+                train.q_rot.p, train.k_rot.p, train.v_buf.p, train.gate_attn.p,
+                train.attn_raw.p, train.attn_out.p, train.attn_lse.p, len, heads, kv_heads, d);
+            linear_maybe_lora(train.attn_out.p, len, layer.o_proj, layer.lora_o, train.delta.p);
+        }
+        qwen35_add_inplace<<<blocks(len * h), threads, 0, stream>>>(out_x, train.delta.p, len * h);
+        rms<false><<<len, threads, 0, stream>>>(
+            out_x, layer.post_norm.p, train.norm_in.p, nullptr, nullptr, nullptr, h, eps);
+        linear_maybe_lora(train.norm_in.p, len, layer.gate_proj, layer.lora_gate, train.mlp_gate.p);
+        linear_maybe_lora(train.norm_in.p, len, layer.up_proj, layer.lora_up, train.mlp_up.p);
+        swiglu<false><<<blocks(len * ff), threads, 0, stream>>>(
+            train.mlp_gate.p, train.mlp_up.p, train.mlp_act.p, nullptr, nullptr, nullptr, len * ff);
+        linear_maybe_lora(train.mlp_act.p, len, layer.down_proj, layer.lora_down, train.delta.p);
+        qwen35_add_inplace<<<blocks(len * h), threads, 0, stream>>>(out_x, train.delta.p, len * h);
+    }
+
+    void train_layer_bwd(Layer& layer, int len, const float* dy_in, float* dx_out) {
+        // Recompute layer forward into train.* buffers (train.layer_in already holds input).
+        const size_t dq_smem = size_t(8 + 8 * d) * sizeof(float);
+        const size_t dkv_smem = size_t(16 * d) * sizeof(float);
+        const size_t ssm_bwd_smem = size_t(4 * lin_kd + 16) * sizeof(float);
+
+        train_layer_fwd(layer, train.layer_in.p, train.x.p, len, true);
+        // Save post-attention residual into train.delta before recomputing MLP norm.
+        // We already have MLP input norm in train.norm_in, and pre-MLP residual is (train.x - delta_mlp).
+        // Even cleaner: recompute mid_x = train.x - train.delta? Wait: train.delta still holds MLP output!
+        // Use a dedicated subtraction kernel or simply copy dy_in -> dx_out and compute MLP bwd first.
+        check(cudaMemcpyAsync(dx_out, dy_in, size_t(len) * h * sizeof(float),
+                              cudaMemcpyDeviceToDevice, stream));
+        // Compute post-attn residual in train.d_delta temporarily: train.x - train.delta -> train.d_delta
+        // Wait: qwen35_add_inplace isn't subtract, so recompute attn residual by running down_proj fwd? No, even cleaner:
+        // Re-run only the MLP norm & projections? We already saved train.mlp_act & train.mlp_gate & train.mlp_up & train.norm_in!
+        // We need mid_x (post-attn residual) ONLY for rms<true> backward of post_norm.
+        // Store post_norm input cleanly in train.x before MLP by copying train.delta before down_proj?
+        // In train_layer_fwd: down_proj writes train.delta, then adds to out_x. So mid_x = out_x - train.delta.
+        // Use a 1-line cublasSaxpy with alpha = -1.f!
+        const float neg_one = -1.f;
+        check_blas(cublasSaxpy(blas, len * h, &neg_one, train.delta.p, 1, train.x.p, 1),
+                   "qwen35_recover_mid_x", len * h, 1, 1);
+
+        // 1. MLP backward: dy_in is grad w.r.t. layer output.
+        check(cudaMemsetAsync(train.d_mlp_act.p, 0, size_t(len) * ff * sizeof(float), stream));
+        linear_bwd(train.mlp_act.p, dy_in, len, layer.down_proj, layer.lora_down, train.d_mlp_act.p);
+        swiglu<true><<<blocks(len * ff), threads, 0, stream>>>(
+            train.mlp_gate.p, train.mlp_up.p, nullptr,
+            train.d_mlp_gate.p, train.d_mlp_up.p, train.d_mlp_act.p, len * ff);
+        check(cudaMemsetAsync(train.d_norm_in.p, 0, size_t(len) * h * sizeof(float), stream));
+        linear_bwd(train.norm_in.p, train.d_mlp_gate.p, len, layer.gate_proj, layer.lora_gate, train.d_norm_in.p);
+        linear_bwd(train.norm_in.p, train.d_mlp_up.p, len, layer.up_proj, layer.lora_up, train.d_norm_in.p);
+        rms<true, float><<<len, threads, 0, stream>>>(
+            train.x.p, layer.post_norm.p, nullptr, dx_out, nullptr, train.d_norm_in.p, h, eps);
+        // dx_out now holds grad w.r.t. post-attention residual (mid_x).
+
+        // Recompute pre-attention RMSNorm output into train.norm_in for attention/linear linear_bwd calls.
+        rms<false><<<len, threads, 0, stream>>>(
+            train.layer_in.p, layer.in_norm.p, train.norm_in.p, nullptr, nullptr, nullptr, h, eps);
+        check(cudaMemsetAsync(train.d_norm_in.p, 0, size_t(len) * h * sizeof(float), stream));
+
+        // 2. Attention or Gated DeltaNet backward.
+        if (layer.is_linear) {
+            check(cudaMemsetAsync(train.d_lin_norm_out.p, 0, size_t(len) * lin_val_dim * sizeof(float), stream));
+            linear_bwd(train.lin_norm_out.p, dx_out, len, layer.out_proj, layer.lora_out, train.d_lin_norm_out.p);
+            qwen35_rms_norm_gated_bwd<<<dim3(len, lin_v_heads), lin_vd, 0, stream>>>(
+                train.lin_out.p, train.lin_z.p, layer.lin_norm.p, train.d_lin_norm_out.p,
+                train.d_lin_out.p, train.d_lin_z.p, lin_v_heads, lin_vd, eps);
+            check(cudaMemsetAsync(train.d_qkv_act.p, 0, size_t(len) * conv_dim * sizeof(float), stream));
+            check(cudaMemsetAsync(train.delta_ds.p, 0, ssm_layer_elems * sizeof(float), stream));
+            qwen35_gated_delta_net_bwd<<<lin_v_heads, lin_vd, ssm_bwd_smem, stream>>>(
+                train.lin_qkv_act.p, train.lin_a.p, train.lin_b.p, layer.a_log.p, layer.dt_bias.p,
+                train.delta_ckpts.p, train.d_lin_out.p, train.delta_s_chunk.p, train.delta_ds.p,
+                train.d_qkv_act.p, train.d_lin_a.p, train.d_lin_b.p, ssm_layer_elems, kDeltaCkpt,
+                len, lin_k_heads, lin_v_heads, lin_kd, lin_vd);
+            qwen35_conv1d_silu_bwd_du<<<blocks(conv_dim), threads, 0, stream>>>(
+                train.lin_qkv.p, layer.conv_w.p, train.d_qkv_act.p, train.lin_d_conv_u.p, len, conv_dim);
+            qwen35_conv1d_silu_bwd_dx<<<blocks(len * conv_dim), threads, 0, stream>>>(
+                train.lin_d_conv_u.p, layer.conv_w.p, train.d_lin_qkv.p, len, conv_dim);
+            linear_bwd(train.norm_in.p, train.d_lin_qkv.p, len, layer.in_proj_qkv, layer.lora_in_qkv, train.d_norm_in.p);
+            linear_bwd(train.norm_in.p, train.d_lin_z.p, len, layer.in_proj_z, layer.lora_in_z, train.d_norm_in.p);
+            linear_bwd(train.norm_in.p, train.d_lin_a.p, len, layer.in_proj_a, Q35Lora{}, train.d_norm_in.p);
+            linear_bwd(train.norm_in.p, train.d_lin_b.p, len, layer.in_proj_b, Q35Lora{}, train.d_norm_in.p);
+        } else {
+            check(cudaMemsetAsync(train.d_attn_out.p, 0, size_t(len) * q_dim * sizeof(float), stream));
+            linear_bwd(train.attn_out.p, dx_out, len, layer.o_proj, layer.lora_o, train.d_attn_out.p);
+            qwen35_attn_gate_bwd<<<blocks(len * q_dim), threads, 0, stream>>>(
+                train.d_attn_out.p, train.attn_raw.p, train.gate_attn.p,
+                train.d_attn_raw.p, train.dgate_attn.p, len * q_dim);
+            qwen35_attn_dq<<<dim3(len, heads), threads, dq_smem, stream>>>(
+                train.q_rot.p, train.k_rot.p, train.v_buf.p, train.attn_raw.p,
+                train.attn_lse.p, train.d_attn_raw.p, train.dq_rot.p, train.attn_d.p,
+                len, heads, kv_heads, d);
+            qwen35_attn_dkv<<<dim3(len, kv_heads), threads, dkv_smem, stream>>>(
+                train.q_rot.p, train.k_rot.p, train.v_buf.p, train.attn_lse.p,
+                train.attn_d.p, train.d_attn_raw.p, train.dk_rot.p, train.dv_buf.p,
+                len, heads, kv_heads, d);
+            qwen35_partial_rope_bwd<<<blocks(len * q_dim), threads, 0, stream>>>(
+                train.dq_rot.p, train.dq_normed.p, rope.p, len, 0, heads, d, rotary_dim);
+            qwen35_partial_rope_bwd<<<blocks(len * kv_dim), threads, 0, stream>>>(
+                train.dk_rot.p, train.dk_normed.p, rope.p, len, 0, kv_heads, d, rotary_dim);
+            check(cudaMemsetAsync(train.dq_split.p, 0, size_t(len) * q_dim * sizeof(float), stream));
+            check(cudaMemsetAsync(train.dk_raw.p, 0, size_t(len) * kv_dim * sizeof(float), stream));
+            rms_head<true, float><<<blocks(len * heads * 32), threads, 0, stream>>>(
+                train.q_split.p, layer.q_norm.p, nullptr, train.dq_split.p, nullptr, train.dq_normed.p,
+                len * heads, d, eps);
+            rms_head<true, float><<<blocks(len * kv_heads * 32), threads, 0, stream>>>(
+                train.k_raw.p, layer.k_norm.p, nullptr, train.dk_raw.p, nullptr, train.dk_normed.p,
+                len * kv_heads, d, eps);
+            qwen35_split_q_gate_bwd<<<blocks(len * q_dim), threads, 0, stream>>>(
+                train.dq_split.p, train.dgate_attn.p, train.dq_raw.p, len, heads, d);
+            linear_bwd(train.norm_in.p, train.dq_raw.p, len, layer.q_proj, layer.lora_q, train.d_norm_in.p);
+            linear_bwd(train.norm_in.p, train.dk_raw.p, len, layer.k_proj, layer.lora_k, train.d_norm_in.p);
+            linear_bwd(train.norm_in.p, train.dv_buf.p, len, layer.v_proj, layer.lora_v, train.d_norm_in.p);
+        }
+        rms<true, float><<<len, threads, 0, stream>>>(
+            train.layer_in.p, layer.in_norm.p, nullptr, dx_out, nullptr, train.d_norm_in.p, h, eps);
+    }
+
+    void chunk_lm_head_fwd(const float* h_in, int c, float* logits_out) {
+        const Q35Matrix& head_mat = tied ? embed_weight : head_weight;
+        const float one = 1.f;
+        const float zero = 0.f;
+        if (head_mat.codes.p) {
+            expand_w16.reserve(head_mat.numel());
+            if (head_mat.marlin) {
+                nf4::expand_marlin<<<dim3(head_mat.cols >> 7, head_mat.rows >> 3), 32, 0, stream>>>(
+                    reinterpret_cast<const uint4*>(head_mat.codes.p), head_mat.absmax.p,
+                    reinterpret_cast<__nv_bfloat162*>(expand_w16.p), head_mat.rows, head_mat.cols);
+            } else {
+                nf4::expand<<<blocks(int(head_mat.numel() / 8)), threads, 0, stream>>>(
+                    reinterpret_cast<const unsigned*>(head_mat.codes.p), head_mat.absmax.p,
+                    reinterpret_cast<uint4*>(expand_w16.p), int(head_mat.numel() / 8));
+            }
+            tmp_in16.reserve(size_t(c) * head_mat.cols);
+            qwen35_f32_to_bf16_copy<<<blocks(c * head_mat.cols), threads, 0, stream>>>(
+                h_in, tmp_in16.p, c * head_mat.cols);
+            check_blas(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                    head_mat.rows, c, head_mat.cols, &one,
+                                    expand_w16.p, CUDA_R_16BF, head_mat.cols,
+                                    tmp_in16.p, CUDA_R_16BF, head_mat.cols,
+                                    &zero, logits_out, CUDA_R_32F, head_mat.rows,
+                                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                       "qwen35_chunk_head_nf4", head_mat.rows, c, head_mat.cols);
+        } else if (head_mat.low.p) {
+            tmp_in16.reserve(size_t(c) * head_mat.cols);
+            qwen35_f32_to_bf16_copy<<<blocks(c * head_mat.cols), threads, 0, stream>>>(
+                h_in, tmp_in16.p, c * head_mat.cols);
+            check_blas(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                    head_mat.rows, c, head_mat.cols, &one,
+                                    head_mat.low.p, CUDA_R_16BF, head_mat.cols,
+                                    tmp_in16.p, CUDA_R_16BF, head_mat.cols,
+                                    &zero, logits_out, CUDA_R_32F, head_mat.rows,
+                                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                       "qwen35_chunk_head_bf16", head_mat.rows, c, head_mat.cols);
+        } else {
+            check_blas(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                   head_mat.rows, c, head_mat.cols, &one,
+                                   head_mat.f32.p, head_mat.cols, h_in, head_mat.cols,
+                                   &zero, logits_out, head_mat.rows),
+                       "qwen35_chunk_head_f32", head_mat.rows, c, head_mat.cols);
+        }
+    }
+
+    void chunk_lm_head_bwd(const BF* dlogits16, const float* dlogits_f32, int c, float* d_h_out) {
+        const Q35Matrix& head_mat = tied ? embed_weight : head_weight;
+        const float one = 1.f;
+        const float zero = 0.f;
+        if (head_mat.codes.p) {
+            // expand_w16 already holds expanded head_mat from chunk_lm_head_fwd.
+            check_blas(cublasGemmEx(blas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                    head_mat.cols, c, head_mat.rows, &one,
+                                    expand_w16.p, CUDA_R_16BF, head_mat.cols,
+                                    dlogits16, CUDA_R_16BF, head_mat.rows,
+                                    &zero, d_h_out, CUDA_R_32F, head_mat.cols,
+                                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                       "qwen35_chunk_head_bwd_nf4", head_mat.cols, c, head_mat.rows);
+        } else if (head_mat.low.p) {
+            check_blas(cublasGemmEx(blas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                    head_mat.cols, c, head_mat.rows, &one,
+                                    head_mat.low.p, CUDA_R_16BF, head_mat.cols,
+                                    dlogits16, CUDA_R_16BF, head_mat.rows,
+                                    &zero, d_h_out, CUDA_R_32F, head_mat.cols,
+                                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                       "qwen35_chunk_head_bwd_bf16", head_mat.cols, c, head_mat.rows);
+        } else {
+            check_blas(cublasSgemm(blas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                   head_mat.cols, c, head_mat.rows, &one,
+                                   head_mat.f32.p, head_mat.cols, dlogits_f32, head_mat.rows,
+                                   &zero, d_h_out, head_mat.cols),
+                       "qwen35_chunk_head_bwd_f32", head_mat.cols, c, head_mat.rows);
+        }
+    }
+
+    void run_train_backbone_bwd(int len) {
+        check(cudaMemsetAsync(train.dx.p, 0, size_t(len) * h * sizeof(float), stream));
+        rms<true, float><<<len, threads, 0, stream>>>(
+            train.x.p, final_norm.p, nullptr, train.dx.p, nullptr, train.d_final_h.p, h, eps);
+        const size_t ckpt_stride = size_t(max_time) * h;
+        for (int l = depth - 1; l >= 0; --l) {
+            if (train.layer_ckpt_f32.p) {
+                check(cudaMemcpyAsync(train.layer_in.p, train.layer_ckpt_f32.p + size_t(l) * ckpt_stride,
+                                      size_t(len) * h * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            } else {
+                qwen35_bf16_to_f32_copy<<<blocks(len * h), threads, 0, stream>>>(
+                    train.layer_ckpt.p + size_t(l) * ckpt_stride, train.layer_in.p, len * h);
+            }
+            train_layer_bwd(*layers[l], len, train.dx.p, train.d_layer_in.p);
+            std::swap(train.dx.p, train.d_layer_in.p);
+        }
+    }
+
+    void train_sft_step(const int* inputs, const int* labels, int len,
+                        float grad_scale, bool do_backward,
+                        float* out_loss, int* out_valid_tokens) {
+        require(train.initialized, "Qwen 3.5 LoRA not initialized");
+        require(inputs && labels && out_loss && out_valid_tokens && len > 0 && len <= max_time,
+                "Invalid Qwen 3.5 train_sft_step arguments");
+        ensure_train_buffers();
+        int valid = 0;
+        for (int i = 0; i < len; ++i) {
+            require(inputs[i] >= 0 && inputs[i] < vocab, "Invalid input token id");
+            if (labels[i] >= 0) {
+                require(labels[i] < vocab, "Invalid label token id");
+                ++valid;
+            }
+        }
+        *out_valid_tokens = valid;
+        if (valid == 0) {
+            *out_loss = 0.f;
+            return;
+        }
+        const float inv_norm = do_backward ? (grad_scale / float(valid)) : 0.f;
+        stage_train_inputs(ids_or_ptr(inputs), len);
+        const size_t ckpt_stride = size_t(max_time) * h;
+        for (int l = 0; l < depth; ++l) {
+            if (do_backward) {
+                if (train.layer_ckpt_f32.p) {
+                    check(cudaMemcpyAsync(train.layer_ckpt_f32.p + size_t(l) * ckpt_stride, train.x.p,
+                                          size_t(len) * h * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                } else {
+                    qwen35_f32_to_bf16_copy<<<blocks(len * h), threads, 0, stream>>>(
+                        train.x.p, train.layer_ckpt.p + size_t(l) * ckpt_stride, len * h);
+                }
+            }
+            train_layer_fwd(*layers[l], train.x.p, train.x.p, len, false);
+        }
+        rms<false><<<len, threads, 0, stream>>>(
+            train.x.p, final_norm.p, train.final_h.p, nullptr, nullptr, nullptr, h, eps);
+
+        const Q35Matrix& head_mat = tied ? embed_weight : head_weight;
+        const bool fp32_head = !head_mat.codes.p && !head_mat.low.p;
+        double loss_sum = 0.0;
+        std::vector<float> host_loss(kLossChunk);
+        for (int off = 0; off < len; off += kLossChunk) {
+            int c = std::min(kLossChunk, len - off);
+            check(cudaMemcpyAsync(train.chunk_labels_dev.p, labels + off, size_t(c) * sizeof(int),
+                                  cudaMemcpyHostToDevice, stream));
+            chunk_lm_head_fwd(train.final_h.p + size_t(off) * h, c, train.chunk_logits.p);
+            qwen35_ce_loss_grad<<<c, threads, 0, stream>>>(
+                train.chunk_logits.p, train.chunk_labels_dev.p, inv_norm, vocab,
+                (do_backward && !fp32_head) ? train.chunk_dlogits16.p : nullptr,
+                (do_backward && fp32_head) ? train.chunk_dlogits_f32.p : nullptr,
+                train.chunk_loss.p);
+            check(cudaMemcpyAsync(host_loss.data(), train.chunk_loss.p, size_t(c) * sizeof(float),
+                                  cudaMemcpyDeviceToHost, stream));
+            if (do_backward) {
+                chunk_lm_head_bwd(train.chunk_dlogits16.p, train.chunk_dlogits_f32.p, c,
+                                  train.d_final_h.p + size_t(off) * h);
+            }
+            check(cudaStreamSynchronize(stream));
+            for (int i = 0; i < c; ++i) {
+                if (labels[off + i] >= 0) loss_sum += double(host_loss[i]);
+            }
+        }
+        if (do_backward) {
+            run_train_backbone_bwd(len);
+        }
+        check(cudaGetLastError());
+        check(cudaStreamSynchronize(stream));
+        *out_loss = float(loss_sum / double(valid));
+    }
+
+    static const int* ids_or_ptr(const int* ptr) { return ptr; }
+
+    void token_logprobs(const int* inputs, const int* labels, int len, float* out_logprobs) {
+        check_all_loaded();
+        require(inputs && labels && out_logprobs && len > 0 && len <= max_time,
+                "Invalid Qwen 3.5 token_logprobs arguments");
+        ensure_train_buffers();
+        for (int i = 0; i < len; ++i) {
+            require(inputs[i] >= 0 && inputs[i] < vocab, "Invalid input token id");
+            require(labels[i] < vocab, "Invalid label token id");
+        }
+        stage_train_inputs(inputs, len);
+        for (int l = 0; l < depth; ++l) {
+            train_layer_fwd(*layers[l], train.x.p, train.x.p, len, false);
+        }
+        rms<false><<<len, threads, 0, stream>>>(
+            train.x.p, final_norm.p, train.final_h.p, nullptr, nullptr, nullptr, h, eps);
+        for (int off = 0; off < len; off += kLossChunk) {
+            int c = std::min(kLossChunk, len - off);
+            check(cudaMemcpyAsync(train.chunk_labels_dev.p, labels + off, size_t(c) * sizeof(int),
+                                  cudaMemcpyHostToDevice, stream));
+            chunk_lm_head_fwd(train.final_h.p + size_t(off) * h, c, train.chunk_logits.p);
+            qwen35_chunk_token_logprobs<<<c, threads, 0, stream>>>(
+                train.chunk_logits.p, train.chunk_labels_dev.p, vocab, train.chunk_logp.p);
+            check(cudaMemcpyAsync(out_logprobs + off, train.chunk_logp.p, size_t(c) * sizeof(float),
+                                  cudaMemcpyDeviceToHost, stream));
+        }
+        check(cudaGetLastError());
+        check(cudaStreamSynchronize(stream));
+    }
+
+    void train_grpo_seq(const int* inputs, const int* labels,
+                        const float* ref_logp, const float* old_logp, int len,
+                        float advantage, float clip_eps, float beta, float inv_norm,
+                        float* out_loss, float* out_kl, float* out_clipped) {
+        require(train.initialized, "Qwen 3.5 LoRA not initialized");
+        require(inputs && labels && len > 0 && len <= max_time,
+                "Invalid Qwen 3.5 train_grpo_seq arguments");
+        ensure_train_buffers();
+        int valid = 0;
+        for (int i = 0; i < len; ++i) {
+            require(inputs[i] >= 0 && inputs[i] < vocab, "Invalid input token id");
+            if (labels[i] >= 0) {
+                require(labels[i] < vocab, "Invalid label token id");
+                ++valid;
+            }
+        }
+        if (valid == 0) {
+            if (out_loss) *out_loss = 0.f;
+            if (out_kl) *out_kl = 0.f;
+            if (out_clipped) *out_clipped = 0.f;
+            return;
+        }
+        stage_train_inputs(inputs, len);
+        const size_t ckpt_stride = size_t(max_time) * h;
+        for (int l = 0; l < depth; ++l) {
+            if (train.layer_ckpt_f32.p) {
+                check(cudaMemcpyAsync(train.layer_ckpt_f32.p + size_t(l) * ckpt_stride, train.x.p,
+                                      size_t(len) * h * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            } else {
+                qwen35_f32_to_bf16_copy<<<blocks(len * h), threads, 0, stream>>>(
+                    train.x.p, train.layer_ckpt.p + size_t(l) * ckpt_stride, len * h);
+            }
+            train_layer_fwd(*layers[l], train.x.p, train.x.p, len, false);
+        }
+        rms<false><<<len, threads, 0, stream>>>(
+            train.x.p, final_norm.p, train.final_h.p, nullptr, nullptr, nullptr, h, eps);
+
+        const Q35Matrix& head_mat = tied ? embed_weight : head_weight;
+        const bool fp32_head = !head_mat.codes.p && !head_mat.low.p;
+        double loss_sum = 0.0, kl_sum = 0.0, clip_sum = 0.0;
+        std::vector<float> host_loss(kLossChunk), host_kl(kLossChunk), host_clip(kLossChunk);
+        for (int off = 0; off < len; off += kLossChunk) {
+            int c = std::min(kLossChunk, len - off);
+            check(cudaMemcpyAsync(train.chunk_labels_dev.p, labels + off, size_t(c) * sizeof(int),
+                                  cudaMemcpyHostToDevice, stream));
+            const float* ref_ptr = nullptr;
+            const float* old_ptr = nullptr;
+            if (ref_logp) {
+                check(cudaMemcpyAsync(train.chunk_ref_logp.p, ref_logp + off, size_t(c) * sizeof(float),
+                                      cudaMemcpyHostToDevice, stream));
+                ref_ptr = train.chunk_ref_logp.p;
+            }
+            if (old_logp) {
+                check(cudaMemcpyAsync(train.chunk_old_logp.p, old_logp + off, size_t(c) * sizeof(float),
+                                      cudaMemcpyHostToDevice, stream));
+                old_ptr = train.chunk_old_logp.p;
+            }
+            chunk_lm_head_fwd(train.final_h.p + size_t(off) * h, c, train.chunk_logits.p);
+            grpo_loss_grad<<<c, threads, 0, stream>>>(
+                train.chunk_logits.p, train.chunk_labels_dev.p, ref_ptr, old_ptr,
+                advantage, clip_eps, beta, inv_norm, vocab,
+                fp32_head ? train.chunk_dlogits_f32.p : nullptr,
+                fp32_head ? nullptr : train.chunk_dlogits16.p,
+                train.chunk_loss.p, train.chunk_kl.p, train.chunk_clipped.p);
+            check(cudaMemcpyAsync(host_loss.data(), train.chunk_loss.p, size_t(c) * sizeof(float),
+                                  cudaMemcpyDeviceToHost, stream));
+            check(cudaMemcpyAsync(host_kl.data(), train.chunk_kl.p, size_t(c) * sizeof(float),
+                                  cudaMemcpyDeviceToHost, stream));
+            check(cudaMemcpyAsync(host_clip.data(), train.chunk_clipped.p, size_t(c) * sizeof(float),
+                                  cudaMemcpyDeviceToHost, stream));
+            chunk_lm_head_bwd(train.chunk_dlogits16.p, train.chunk_dlogits_f32.p, c,
+                              train.d_final_h.p + size_t(off) * h);
+            check(cudaStreamSynchronize(stream));
+            for (int i = 0; i < c; ++i) {
+                if (labels[off + i] >= 0) {
+                    loss_sum += double(host_loss[i]);
+                    kl_sum += double(host_kl[i]);
+                    clip_sum += double(host_clip[i]);
+                }
+            }
+        }
+        run_train_backbone_bwd(len);
+        check(cudaGetLastError());
+        check(cudaStreamSynchronize(stream));
+        if (out_loss) *out_loss = float(loss_sum / double(valid));
+        if (out_kl) *out_kl = float(kl_sum / double(valid));
+        if (out_clipped) *out_clipped = float(clip_sum / double(valid));
+    }
+
+    void optimizer_step(float lr, float wd, float clip, float* out_grad_norm) {
+        require(train.initialized && train.lora_count > 0, "Qwen 3.5 LoRA not initialized");
+        require(std::isfinite(lr) && lr > 0.f && std::isfinite(wd) && wd >= 0.f &&
+                std::isfinite(clip) && clip >= 0.f, "Invalid Qwen 3.5 optimizer arguments");
+        float norm = 0.f;
+        check_blas(cublasSnrm2(blas, train.lora_count, train.lora_grads.p, 1, &norm),
+                   "qwen35_grad_norm", train.lora_count, 1, 1);
+        require(std::isfinite(norm), "Nonfinite Qwen 3.5 gradient norm");
+        if (clip > 0.f && norm > clip) {
+            const float factor = clip / norm;
+            check_blas(cublasSscal(blas, train.lora_count, &factor, train.lora_grads.p, 1),
+                       "qwen35_grad_clip", train.lora_count, 1, 1);
+        }
+        if (out_grad_norm) *out_grad_norm = norm;
+        group_step<<<1, 1, 0, stream>>>(train.lora_step_dev.p, train.lora_scale_buf.p, lr);
+        adamw<<<blocks(train.lora_count), threads, 0, stream>>>(
+            train.lora_params.p, train.lora_grads.p, train.lora_m.p, train.lora_v.p,
+            0, train.lora_count, train.lora_scale_buf.p, lr, wd);
+        check(cudaGetLastError());
+        check(cudaStreamSynchronize(stream));
     }
 };

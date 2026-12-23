@@ -14,8 +14,8 @@ use crate::chat_template::{
     detect_chat_template, encode_chat_dpo_pair, encode_chat_sft_with_options,
 };
 use crate::config::{
-    attention_budget, is_default_targets, read_config, resolve_lora_alpha, resolve_lora_targets,
-    shape, validate_storage,
+    attention_budget, is_default_targets, is_qwen35_raw_config, parse_qwen35_config, read_config,
+    read_config_value, resolve_lora_alpha, resolve_lora_targets, shape, validate_storage,
 };
 use crate::decoder::{
     read_safetensors_metadata, restore_checkpoint, save_checkpoint, Decoder, DecoderOptions,
@@ -23,6 +23,7 @@ use crate::decoder::{
 use crate::diloco::{model_fingerprint, resolve_token, DilocoWorker};
 use crate::hub::resolve_model;
 use crate::memory_plan::auto_fit;
+use crate::qwen35::{resolve_qwen35_lora_targets, Qwen35Model};
 
 pub struct TrainArgs {
     pub base: String,
@@ -732,6 +733,196 @@ fn build_signature(
     signature
 }
 
+fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result<()> {
+    if args.dpo {
+        bail!("--dpo is not yet supported for Qwen 3.5 Dense");
+    }
+    if args.diloco.is_some() {
+        bail!("--diloco is not yet supported for Qwen 3.5 Dense");
+    }
+    if args.pack {
+        bail!("--pack is not yet supported for Qwen 3.5 Dense");
+    }
+    if args.resume {
+        bail!("--resume is not yet supported for Qwen 3.5 Dense");
+    }
+    if args.rank == 0 || args.scratch {
+        bail!("Qwen 3.5 Dense training requires QLoRA/LoRA with a positive --rank");
+    }
+    let config = parse_qwen35_config(raw_cfg)?;
+    let (target_names, target_mask) = resolve_qwen35_lora_targets(args.targets.as_deref())?;
+    let alpha = resolve_lora_alpha(args.alpha, args.rank)?;
+    let use_nf4 = args.nf4 || args.fit;
+    let auto_host_embed = args.fit
+        && !config.tie_word_embeddings
+        && config.vocab_size * config.hidden_size * 2 > 1_500_000_000;
+    let use_host_embed = args.host_embeddings || auto_host_embed;
+    let length = args.length.min(config.max_position_embeddings).max(16);
+
+    let mut tokenizer = Tokenizer::from_file(base_path.join("tokenizer.json"))
+        .map_err(|err| anyhow::anyhow!("Failed to load tokenizer.json: {err}"))?;
+    let _ = tokenizer.with_truncation(None);
+    tokenizer.with_padding(None);
+    let primary_eos = config.eos_token_id.unwrap_or(0);
+    let template_name =
+        detect_chat_template(Some(base_path), "qwen3_5", &tokenizer, &args.chat_template)?;
+    let train_rows = read_records_with_options(
+        &args.train,
+        &tokenizer,
+        primary_eos,
+        length,
+        &template_name,
+        args.no_think,
+    )?;
+    let valid_rows = read_records_with_options(
+        &args.valid,
+        &tokenizer,
+        primary_eos,
+        length,
+        &template_name,
+        args.no_think,
+    )?;
+    if train_rows.is_empty() || valid_rows.is_empty() {
+        bail!("Training and validation datasets must be non-empty");
+    }
+
+    fs::create_dir_all(&args.output)?;
+    let model = Qwen35Model::load(
+        base_path,
+        &config,
+        length,
+        use_nf4,
+        false,
+        use_host_embed,
+        false,
+        args.lib_override.as_deref(),
+    )?;
+    model.init_lora(args.rank, alpha, target_mask, args.seed)?;
+    let base_label = args.base_id.clone().unwrap_or_else(|| args.base.clone());
+    let lora_count = model.lora_count();
+    eprintln!(
+        "[qwen35-train] base={base_label} rank={} alpha={alpha} params={lora_count} nf4={use_nf4} host_emb={use_host_embed} targets={} train={} valid={}",
+        args.rank,
+        target_names.join(","),
+        train_rows.len(),
+        valid_rows.len(),
+    );
+
+    let accumulate = args.accumulate_steps.max(1);
+    let steps_per_epoch = (train_rows.len() + accumulate - 1) / accumulate;
+    let total_steps = steps_per_epoch * args.epochs;
+    let mut global_step = 0usize;
+    let mut final_train_loss = 0.0f64;
+    let mut total_tokens = 0usize;
+    let started = Instant::now();
+
+    let eval_valid = |active_model: &Qwen35Model| -> Result<f64> {
+        let mut loss_sum = 0.0f64;
+        let mut weight_sum = 0usize;
+        for (inputs, labels) in &valid_rows {
+            let (row_loss, valid_count) = active_model.train_sft_step(inputs, labels, 1.0, false)?;
+            loss_sum += row_loss as f64 * valid_count as f64;
+            weight_sum += valid_count;
+        }
+        Ok(if weight_sum > 0 { loss_sum / weight_sum as f64 } else { 0.0 })
+    };
+
+    let init_valid = eval_valid(&model)?;
+    let mut best_valid = init_valid;
+    eprintln!("[qwen35-train] init valid_loss={init_valid:.4}");
+
+    for epoch in 0..args.epochs {
+        let order = epoch_order(args.seed, epoch, train_rows.len());
+        let mut epoch_loss_sum = 0.0f64;
+        let mut epoch_tokens = 0usize;
+        for chunk in order.chunks(accumulate) {
+            model.zero_grad()?;
+            let group_scale = 1.0f32 / (chunk.len() as f32);
+            let mut step_loss = 0.0f64;
+            let mut step_tokens = 0usize;
+            for &row_index in chunk {
+                let (ref inputs, ref labels) = train_rows[row_index];
+                let (row_loss, valid_count) =
+                    model.train_sft_step(inputs, labels, group_scale, true)?;
+                step_loss += row_loss as f64 * valid_count as f64;
+                step_tokens += valid_count;
+            }
+            if step_tokens > 0 {
+                let lr = rate_at(args.lr, args.warmup_steps, args.decay_steps, global_step);
+                let _ = model.optimizer_step(lr as f32, args.wd as f32, args.max_grad_norm as f32)?;
+                epoch_loss_sum += step_loss;
+                epoch_tokens += step_tokens;
+                total_tokens += step_tokens;
+                final_train_loss = step_loss / step_tokens as f64;
+                global_step += 1;
+            }
+        }
+        let train_loss = if epoch_tokens > 0 {
+            epoch_loss_sum / epoch_tokens as f64
+        } else {
+            0.0
+        };
+        let valid_loss = eval_valid(&model)?;
+        let elapsed = started.elapsed().as_secs_f64();
+        let tok_s = if elapsed > 0.0 {
+            total_tokens as f64 / elapsed
+        } else {
+            0.0
+        };
+        eprintln!(
+            "[qwen35-train] epoch {}/{} step {global_step}/{total_steps} train_loss={train_loss:.4} valid_loss={valid_loss:.4} tok/s={tok_s:.1}",
+            epoch + 1,
+            args.epochs,
+        );
+        if valid_loss < best_valid {
+            best_valid = valid_loss;
+            model.save_lora_adapter(
+                &args.output.join("best"),
+                &config,
+                &base_label,
+                args.rank,
+                alpha,
+                &target_names,
+            )?;
+        }
+    }
+    if !args.output.join("best").join("adapter_model.safetensors").is_file() {
+        model.save_lora_adapter(
+            &args.output.join("best"),
+            &config,
+            &base_label,
+            args.rank,
+            alpha,
+            &target_names,
+        )?;
+    }
+    let elapsed = started.elapsed().as_secs_f64();
+    let summary = json!({
+        "ok": true,
+        "model_type": "qwen3_5",
+        "base": base_label,
+        "rank": args.rank,
+        "alpha": alpha,
+        "lora_params": lora_count,
+        "lora_targets": target_names,
+        "nf4": use_nf4,
+        "host_embeddings": use_host_embed,
+        "epochs": args.epochs,
+        "steps": global_step,
+        "total_tokens": total_tokens,
+        "seconds": elapsed,
+        "tokens_per_second": if elapsed > 0.0 { total_tokens as f64 / elapsed } else { 0.0 },
+        "init_valid_loss": init_valid,
+        "train_loss": final_train_loss,
+        "best_loss": best_valid,
+        "torch_imported": false,
+    });
+    let summary_text = serde_json::to_string(&summary)?;
+    fs::write(args.output.join("summary.json"), &summary_text)?;
+    println!("{summary_text}");
+    Ok(())
+}
+
 pub fn run_training(mut args: TrainArgs) -> Result<()> {
     if args.accumulate_steps < 1
         || !args.max_grad_norm.is_finite()
@@ -841,6 +1032,10 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         resolved
     };
 
+    let raw_cfg = read_config_value(&base_path)?;
+    if is_qwen35_raw_config(&raw_cfg) {
+        return run_train_qwen35(args, &base_path, raw_cfg);
+    }
     let config = read_config(&base_path)?;
     let depth = config.num_hidden_layers;
     if let Some(ckpt_layers) = args.checkpoint_layers {

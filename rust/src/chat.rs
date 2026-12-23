@@ -51,9 +51,6 @@ pub struct ChatArgs {
 }
 
 fn run_chat_qwen35(args: ChatArgs, resolved_base: &std::path::Path, raw_cfg: serde_json::Value) -> Result<()> {
-    if args.adapter.is_some() {
-        bail!("LoRA --adapter loading is not yet supported for Qwen 3.5 Dense chat");
-    }
     let spec_mode = args.speculative.trim().to_ascii_lowercase();
     if args.draft_model.is_some() || !matches!(spec_mode.as_str(), "none" | "mtp") {
         bail!("Qwen 3.5 Dense chat supports --speculative none or --speculative mtp");
@@ -104,6 +101,9 @@ fn run_chat_qwen35(args: ChatArgs, resolved_base: &std::path::Path, raw_cfg: ser
     )?;
     if use_mtp && !model.has_mtp() {
         bail!("This Qwen 3.5 checkpoint does not contain complete built-in mtp.* tensors");
+    }
+    if let Some(ref adapter_path) = args.adapter {
+        let _ = model.load_lora_adapter(adapter_path, &config)?;
     }
     let interactive = io::stdin().is_terminal();
     eprintln!(

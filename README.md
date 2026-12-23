@@ -2,7 +2,7 @@
 
 **Train and fine-tune language models on everyday hardware.**
 
-swage is an open-source training framework focused on low memory, predictable speed, and reproducible evaluation. Its primary CLI, `swage`, is a standalone Rust binary with a native CUDA backend (`swage_native.dll` or `libswage_native.so`). It fine-tunes Llama, Qwen2, and Qwen3, and runs Qwen 3.5 Dense inference on NVIDIA GPUs with zero Python or PyTorch.
+swage is an open-source training framework focused on low memory, predictable speed, and reproducible evaluation. Its primary CLI, `swage`, is a standalone Rust binary with a native CUDA backend (`swage_native.dll` or `libswage_native.so`). It fine-tunes Llama, Qwen2, Qwen3, and `Qwen 3.5` Dense (with SFT, GRPO, and MTP inference) on NVIDIA GPUs with zero Python or PyTorch.
 
 [Benchmarks](SWAGE-BENCH.md) | [CLI guide](native/LLM.md) | [Platforms](#platforms) | [Tiếng Việt](README.vi.md)
 
@@ -78,7 +78,7 @@ Release bundles (`swage-windows-x64.zip` and `swage-linux-x64.tar.gz` with `SHA2
 
    Greedy held-out math pass rate starts at `13/20` (`65%`) and climbs to `15/20` (`75%`) at step 4. It reaches `18/20` (`90%`) at step 8 and `20/20` (`100%`) at steps 12 and 16. Rollouts average `134.81 tok/s` (`4.99 tokens/verify`) across `268.91s` total (`10` optimizer steps, `6` zero-variance steps skipped). Reloading `best/` with `swage generate --speculative dflash` solves a held-out prompt at `179.31 tok/s` (`5.69 tokens/verify`).
 
-7. Run native `Qwen 3.5` Dense hybrid inference (Gated DeltaNet plus partial-RoPE gated full attention) on one 12 GB GPU.
+7. Train and run native `Qwen 3.5` Dense hybrid models (Gated DeltaNet plus partial-RoPE gated full attention) on one 12 GB GPU.
 
    ```sh
    swage generate Qwen/Qwen3.5-9B "Compute 17 * 23. Reply with only the integer." \
@@ -86,6 +86,11 @@ Release bundles (`swage-windows-x64.zip` and `swage-linux-x64.tar.gz` with `SHA2
    swage generate Qwen/Qwen3.5-9B "Write a binary search function in Python." \
      --fit --nf4 --quantize-lm-head --speculative mtp --chat --no-think --max-new-tokens 128
    swage chat Qwen/Qwen3.5-4B --speculative mtp --no-think
+   swage train Qwen/Qwen3.5-4B data/train.jsonl data/valid.jsonl runs/qwen35-sft \
+     --rank 8 --targets all --fit --no-think --epochs 3 --length 256 --lr 0.0002
+   swage grpo Qwen/Qwen3.5-4B data/math_train.jsonl runs/qwen35-grpo \
+     --valid data/math_valid.jsonl --rank 8 --targets all --fit --chat --no-think \
+     --verifier math --draft-tokens 2 --steps 10 --prompts-per-step 4 --group-size 4 --lr 0.00005
    ```
 
    On RTX 3060 12 GB with zero Python and zero PyTorch, `Qwen3.5-0.8B` NF4 reaches `219.78 tok/s` decode (`84.78 tok/s` FP32). `Qwen3.5-4B` NF4 uses `3,763 / 12,288 MiB` VRAM and decodes Vietnamese at `74.76 tok/s`. `Qwen3.5-9B` NF4 (untied `lm_head` with `host_embeddings`) uses `5,456 / 12,288 MiB` VRAM and decodes Vietnamese at `44.79 tok/s` (`44.09 tok/s` coding).
@@ -93,6 +98,10 @@ Release bundles (`swage-windows-x64.zip` and `swage-linux-x64.tar.gz` with `SHA2
    Adding `--speculative mtp` loads the checkpoint's built-in 15-tensor `mtp.*` head with contiguous Gated DeltaNet snapshot rollback (default `--draft-tokens 2`, supports `1..4`, zero external draft model). On `Qwen3.5-9B` NF4 (`6.22` to `6.37 GB` VRAM, `12/12` runs verbatim `exact=True`), coding climbs from `45.32` to `92.92 tok/s` at `K=2` (`83/87` accepted, `2.05x`) and `102.24 tok/s` at `K=3` (`93/102` accepted, `2.26x`). Vietnamese climbs from `43.99` to `73.66 tok/s` (`K=2`, `53/84` accepted, `1.67x`) and math from `43.67` to `70.65 tok/s` (`K=2`, `35/56` accepted, `1.62x`).
 
    On `Qwen3.5-4B` NF4 (`4.13` to `4.50 GB` VRAM), Vietnamese climbs from `72.08` to `105.30 tok/s` (`K=2`, `exact=True`), math from `73.96` to `106.30 tok/s` (`K=2`, `exact=True`), and coding from `74.27` to `121.30 tok/s` (`K=2`, `81/92` accepted, reaching `126.93 tok/s` at `K=4` with one whitespace tie-break vs vanilla). On `Qwen3.5-0.8B` FP32, `K=2` matches vanilla verbatim (`87.7` to `119.9 tok/s` coding, `85.8` to `88.9 tok/s` Vietnamese, `88.2` to `109.0 tok/s` math). In NF4 on `0.8B`, BF16 TensorCore verify rounding can flip close argmax tokens, so prefer FP32 on `0.8B` when exact parity matters. Two-turn `swage chat Qwen3.5-4B --speculative mtp` recalls `7419` at `103.6 tok/s` (`2.00/2` accepted).
+
+   Native `Qwen 3.5` Dense QLoRA supports all ten linear targets (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`, `in_proj_qkv`, `in_proj_z`, and `out_proj`) with PEFT save and `--adapter` reload on `generate` and `chat`. On `Qwen3.5-4B` NF4 (`rank=8`, `15.24M` parameters, `5,732 MiB` peak VRAM, 24 train / 8 valid JSON rows, 3 epochs), `valid_loss` drops from `0.9940` to `0.1123` in `72.92s` (`33.9 tok/s`). Reloading `best/` with `--speculative mtp` emits the exact target JSON at `93.7 tok/s` decode (`22/24` accepted, `2.83 tok/verify`, `4,376 MiB` VRAM). On `Qwen3.5-9B` NF4 (`rank=8`, `qv`, `host_embeddings=true`, 6 rows, 1 epoch), `valid_loss` drops from `1.0073` to `0.3039` in `8.12s` (`25.3 tok/s`, `8,366 MiB` peak VRAM).
+
+   `swage grpo` on `Qwen3.5-4B` NF4 reuses one frozen base for policy and reference log-probs alongside built-in `mtp.*` rollouts (`--draft-tokens 0` disables MTP). We ran a 40 train / 20 valid arithmetic task (`rank=8`, `all`, `10` steps, `9` optimizer updates, `5,612 MiB` peak VRAM, `111.67s`). Greedy held-out pass rate rises from `8/20` (`40.0%`) to `15/20` (`75.0%`) at step 5 (`11/20` at step 10). MTP `K=2` rollouts run at `59.09 tok/s` (`2.70 tok/verify`) vs `48.74 tok/s` without MTP (`1.21x`), and reloading `best/` solves a held-out prompt at `73.2 tok/s` (`7/8` accepted, `4,307 MiB` VRAM). On longer 2-line reasoning rollouts, MTP `K=2` reaches `66.57 tok/s` vs `48.50 tok/s` without MTP (`1.37x`).
 
 See [native/LLM.md](native/LLM.md) for checkpoint resume, manual offload flags, sequence packing, HuggingFace caching, and JSONL formatting. See [native/BENCHMARKS.md](native/BENCHMARKS.md) to reproduce the engine comparisons.
 
@@ -105,7 +114,7 @@ See [native/LLM.md](native/LLM.md) for checkpoint resume, manual offload flags, 
 - Optional `--pack` SFT sequence packing with block-diagonal FlashAttention, RoPE position resets, and `--target-tokens-per-step` dynamic accumulation.
 - Single-GPU `--dpo` alignment (`--beta`, `prompt`/`chosen`/`rejected` JSONL) reusing one frozen base model as the reference.
 - Native single-GPU on-policy `swage grpo` RL (`math`, `json`, `exact`, and `contains` verifiers, PPO clip, Schulman KL, and optional DFlash rollouts) reusing the same Marlin NF4 base.
-- Native `Qwen 3.5` Dense hybrid inference (`0.8B` to `9B`, Gated DeltaNet plus `head_dim=256` partial-RoPE gated attention) with CUDA Graph decode, automatic `host_embeddings` for untied `9B`, and built-in `--speculative mtp` decoding (`15` `mtp.*` tensors, contiguous state rollback).
+- Native `Qwen 3.5` Dense hybrid engine (`0.8B` to `9B`) with QLoRA SFT, GRPO using `--speculative mtp`, and PEFT `--adapter` reload.
 - Streaming DiLoCo (`swage coordinator` and `--diloco`) for asynchronous multi-machine training over LAN or Tailscale with BF16 fragment transfers and background I/O overlap.
 - Native KV-cache `generate` and multi-turn `chat` with fused `nf4::gemv` decode, live token streaming, `--chat`, `--system`, and `--no-think`.
 - Speculative decoding with `--speculative suffix`, `--draft-model`, or native `DFlash` NF4+Marlin draft models, adaptive fallback, and `--draft-adapter` LoRA loading.

@@ -15,12 +15,14 @@ use crate::chat_template::{
     detect_chat_template, encode_chat_prompt_with_options, turn_stop_token_id,
 };
 use crate::config::{
-    parse_dflash_config, read_config, resolve_lora_alpha, resolve_lora_targets, validate_storage,
+    is_qwen35_raw_config, parse_dflash_config, parse_qwen35_config, read_config,
+    read_config_value, resolve_lora_alpha, resolve_lora_targets, validate_storage,
 };
 use crate::decoder::{DFlashModel, Decoder, DecoderOptions};
-use crate::generate::{load_adapter_metadata, run_generation_turn};
+use crate::generate::{load_adapter_metadata, run_generation_turn, run_qwen35_turn};
 use crate::hub::resolve_model;
 use crate::memory_plan::auto_fit;
+use crate::qwen35::{resolve_qwen35_lora_targets, Qwen35Model};
 use crate::speculative::{DFlashDrafter, Drafter, SamplingParams};
 use crate::train::{epoch_order, rate_at};
 
@@ -654,6 +656,410 @@ fn evaluate_grpo_valid(
     Ok((reward_sum / count, pass_sum / count))
 }
 
+fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<GrpoReport> {
+    let started_total = Instant::now();
+    let config = parse_qwen35_config(raw_cfg)?;
+    let base_label = args.base_id.clone().unwrap_or_else(|| args.base.clone());
+    let (adapter_path_opt, rank, alpha, target_names, target_mask) = match args.adapter {
+        Some(ref path) => {
+            let resolved = if path.join("adapter_config.json").is_file() {
+                path.clone()
+            } else {
+                path.join("best")
+            };
+            let parsed: Value = serde_json::from_str(&fs::read_to_string(resolved.join("adapter_config.json"))?)?;
+            let adapter_rank = parsed["r"].as_u64().context("Missing `r` in adapter_config.json")? as usize;
+            let adapter_alpha = parsed["lora_alpha"].as_f64().unwrap_or(adapter_rank as f64);
+            let list: Vec<String> = parsed["target_modules"]
+                .as_array()
+                .context("Missing `target_modules` in adapter_config.json")?
+                .iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect();
+            let (_, mask) = resolve_qwen35_lora_targets(Some(&list.join(",")))?;
+            (Some(resolved), adapter_rank, adapter_alpha, list, mask)
+        }
+        None => {
+            if args.rank == 0 {
+                bail!("GRPO requires a positive --rank or an existing --adapter");
+            }
+            let (names, mask) = resolve_qwen35_lora_targets(args.targets.as_deref())?;
+            let alpha_val = resolve_lora_alpha(args.alpha, args.rank)?;
+            (None, args.rank, alpha_val, names, mask)
+        }
+    };
+    let use_nf4 = args.nf4 || args.fit;
+    let auto_host_embed = args.fit
+        && !config.tie_word_embeddings
+        && config.vocab_size * config.hidden_size * 2 > 1_500_000_000;
+    let use_host_embed = args.host_embeddings || auto_host_embed;
+    let disable_mtp = args.draft_tokens == Some(0);
+    let draft_k = if disable_mtp { 0 } else { args.draft_tokens.unwrap_or(2) };
+    if !disable_mtp && !(1..=4).contains(&draft_k) {
+        bail!("--draft-tokens must be 0 (disable MTP) or 1..=4 for Qwen 3.5 GRPO");
+    }
+
+    let mut tokenizer = Tokenizer::from_file(base_path.join("tokenizer.json"))
+        .map_err(|err| anyhow::anyhow!("Failed to load tokenizer.json: {err}"))?;
+    let _ = tokenizer.with_truncation(None);
+    tokenizer.with_padding(None);
+    let mut stop_tokens = config.eos_token_ids.clone();
+    let primary_eos = config.eos_token_id.unwrap_or(0);
+    let template_name =
+        detect_chat_template(Some(base_path), "qwen3_5", &tokenizer, &args.chat_template)?;
+    let turn_stop = if args.chat || args.system.is_some() {
+        turn_stop_token_id(&template_name, &tokenizer)
+    } else {
+        None
+    };
+    if let Some(stop_id) = turn_stop {
+        if !stop_tokens.contains(&stop_id) {
+            stop_tokens.push(stop_id);
+        }
+    }
+    let stop_append_id = turn_stop.unwrap_or(primary_eos) as i32;
+
+    let train_records = read_grpo_records(
+        &args.train,
+        &tokenizer,
+        primary_eos,
+        args.length,
+        &template_name,
+        &args.verifier,
+        args.chat,
+        args.no_think,
+        args.system.as_deref(),
+    )?;
+    let valid_records = match args.valid {
+        Some(ref path) => Some(read_grpo_records(
+            path,
+            &tokenizer,
+            primary_eos,
+            args.length,
+            &template_name,
+            &args.verifier,
+            args.chat,
+            args.no_think,
+            args.system.as_deref(),
+        )?),
+        None => None,
+    };
+
+    fs::create_dir_all(&args.output)?;
+    let model = Qwen35Model::load(
+        base_path,
+        &config,
+        args.length,
+        use_nf4,
+        false,
+        use_host_embed,
+        !disable_mtp,
+        args.lib_override.as_deref(),
+    )?;
+    let mtp_enabled = !disable_mtp && model.has_mtp();
+    if let Some(ref adapter_dir) = adapter_path_opt {
+        let _ = model.load_lora_adapter(adapter_dir, &config)?;
+    } else {
+        model.init_lora(rank, alpha, target_mask, args.seed)?;
+    }
+    eprintln!(
+        "[qwen35-grpo] base={base_label} rank={rank} alpha={alpha} nf4={use_nf4} mtp={mtp_enabled} draft_k={draft_k} params={}",
+        model.lora_count(),
+    );
+
+    let mut rng = ChaCha8Rng::seed_from_u64(args.seed);
+    let eval_greedy = |active_model: &Qwen35Model,
+                       eval_rng: &mut ChaCha8Rng|
+     -> Result<Option<(f64, f64)>> {
+        let Some(ref records) = valid_records else {
+            return Ok(None);
+        };
+        if records.is_empty() {
+            return Ok(None);
+        }
+        let greedy = SamplingParams {
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            repeat_penalty: 1.0,
+        };
+        let mut reward_sum = 0.0f64;
+        let mut pass_sum = 0usize;
+        for record in records {
+            let initial_logits = active_model.prefill(&record.prompt_ids)?;
+            let mut ids = record.prompt_ids.clone();
+            let limit = args
+                .max_new_tokens
+                .min(args.length.saturating_sub(record.prompt_ids.len()));
+            let outcome = run_qwen35_turn(
+                active_model,
+                &tokenizer,
+                initial_logits,
+                &mut ids,
+                limit,
+                args.length,
+                mtp_enabled,
+                draft_k,
+                greedy,
+                &stop_tokens,
+                true,
+                false,
+                eval_rng,
+            )?;
+            let (reward, passed) = score_completion(&outcome.completion, record, args.format_bonus);
+            reward_sum += reward as f64;
+            if passed {
+                pass_sum += 1;
+            }
+        }
+        let total = records.len() as f64;
+        Ok(Some((reward_sum / total, pass_sum as f64 / total)))
+    };
+
+    let init_eval = eval_greedy(&model, &mut rng)?;
+    let (mut best_reward, mut best_pass) = init_eval.unwrap_or((f64::NEG_INFINITY, 0.0));
+    if let Some((reward, pass_rate)) = init_eval {
+        eprintln!(
+            "[qwen35-grpo] init valid reward={reward:.4} pass={}/{}, ({:.1}%)",
+            (pass_rate * valid_records.as_ref().unwrap().len() as f64).round() as usize,
+            valid_records.as_ref().unwrap().len(),
+            pass_rate * 100.0,
+        );
+    }
+
+    let rollout_sampling = SamplingParams {
+        temperature: args.temperature,
+        top_k: args.top_k,
+        top_p: args.top_p,
+        repeat_penalty: args.repeat_penalty,
+    };
+    let mut order_cursor = 0usize;
+    let mut epoch_index = 0usize;
+    let mut order = epoch_order(args.seed, epoch_index, train_records.len());
+    let mut optimizer_steps = 0usize;
+    let mut skipped_steps = 0usize;
+    let mut total_rollout_tokens = 0usize;
+    let mut total_rollout_seconds = 0.0f64;
+    let mut total_verify_steps = 0usize;
+    let mut total_accepted = 0usize;
+    let mut last_eval = init_eval;
+
+    for step in 0..args.steps {
+        let mut active_samples: Vec<(Vec<i32>, Vec<i32>, Vec<f32>, Vec<f32>, f32)> = Vec::new();
+        let mut step_reward_sum = 0.0f64;
+        let mut step_reward_count = 0usize;
+        let mut step_pass_count = 0usize;
+        let mut step_non_zero_groups = 0usize;
+
+        for _ in 0..args.prompts_per_step {
+            if order_cursor >= order.len() {
+                epoch_index += 1;
+                order = epoch_order(args.seed, epoch_index, train_records.len());
+                order_cursor = 0;
+            }
+            let record = &train_records[order[order_cursor]];
+            order_cursor += 1;
+            let limit = args
+                .max_new_tokens
+                .min(args.length.saturating_sub(record.prompt_ids.len()));
+            let mut group_seqs: Vec<(Vec<i32>, Vec<i32>)> = Vec::with_capacity(args.group_size);
+            let mut group_rewards: Vec<f32> = Vec::with_capacity(args.group_size);
+            for _ in 0..args.group_size {
+                let initial_logits = model.prefill(&record.prompt_ids)?;
+                let mut ids = record.prompt_ids.clone();
+                let outcome = run_qwen35_turn(
+                    &model,
+                    &tokenizer,
+                    initial_logits,
+                    &mut ids,
+                    limit,
+                    args.length,
+                    mtp_enabled,
+                    draft_k,
+                    rollout_sampling,
+                    &stop_tokens,
+                    true,
+                    false,
+                    &mut rng,
+                )?;
+                total_rollout_tokens += outcome.generated.len();
+                total_rollout_seconds += outcome.decode_seconds;
+                total_verify_steps += outcome.verify_steps;
+                total_accepted += outcome.total_accepted;
+
+                let (reward, passed) = score_completion(&outcome.completion, record, args.format_bonus);
+                step_reward_sum += reward as f64;
+                step_reward_count += 1;
+                if passed {
+                    step_pass_count += 1;
+                }
+                group_rewards.push(reward);
+
+                let mut seq_tokens = record.prompt_ids.clone();
+                for &gen_id in &outcome.generated {
+                    seq_tokens.push(gen_id as i32);
+                }
+                if outcome.stop_reason == "eos" && seq_tokens.len() < args.length {
+                    seq_tokens.push(stop_append_id);
+                }
+                let prompt_len = record.prompt_ids.len();
+                if seq_tokens.len() > prompt_len && seq_tokens.len() >= 2 {
+                    let inputs = seq_tokens[..seq_tokens.len() - 1].to_vec();
+                    let mut labels = vec![-100i32; inputs.len()];
+                    for pos in (prompt_len - 1)..inputs.len() {
+                        labels[pos] = seq_tokens[pos + 1];
+                    }
+                    group_seqs.push((inputs, labels));
+                } else {
+                    group_seqs.push((Vec::new(), Vec::new()));
+                }
+            }
+            let (advantages, zero_variance) = compute_group_advantages(&group_rewards);
+            if zero_variance {
+                continue;
+            }
+            step_non_zero_groups += 1;
+            for ((inputs, labels), advantage) in group_seqs.into_iter().zip(advantages) {
+                if inputs.is_empty() || advantage.abs() <= 1e-6 {
+                    continue;
+                }
+                let old_logp = model.token_logprobs(&inputs, &labels)?;
+                let ref_logp = if args.beta > 0.0 {
+                    model.set_lora_enabled(false)?;
+                    let ref_lp = model.token_logprobs(&inputs, &labels)?;
+                    model.set_lora_enabled(true)?;
+                    ref_lp
+                } else {
+                    vec![0.0f32; inputs.len()]
+                };
+                active_samples.push((inputs, labels, ref_logp, old_logp, advantage));
+            }
+        }
+
+        let mean_reward = if step_reward_count > 0 {
+            step_reward_sum / step_reward_count as f64
+        } else {
+            0.0
+        };
+        if active_samples.is_empty() {
+            skipped_steps += 1;
+            eprintln!(
+                "[qwen35-grpo] step {}/{}: reward={mean_reward:.3} pass={step_pass_count}/{step_reward_count} (skipped zero-variance)",
+                step + 1,
+                args.steps,
+            );
+        } else {
+            let total_resp_tokens: usize = active_samples
+                .iter()
+                .map(|(_, labels, _, _, _)| labels.iter().filter(|&&label| label >= 0).count())
+                .sum();
+            let inv_norm = 1.0f32 / (total_resp_tokens.max(1) as f32);
+            let lr = rate_at(args.lr, args.warmup_steps, args.decay_steps, step);
+            let mut mean_kl = 0.0f64;
+            let mut last_grad_norm = 0.0f32;
+            for _ in 0..args.grpo_epochs {
+                model.zero_grad()?;
+                let mut kl_acc = 0.0f64;
+                for (inputs, labels, ref_logp, old_logp, advantage) in &active_samples {
+                    let (_, kl, _) = model.train_grpo_seq(
+                        inputs,
+                        labels,
+                        if args.beta > 0.0 { Some(ref_logp.as_slice()) } else { None },
+                        Some(old_logp.as_slice()),
+                        *advantage,
+                        args.clip_eps as f32,
+                        args.beta as f32,
+                        inv_norm,
+                    )?;
+                    kl_acc += kl as f64;
+                }
+                last_grad_norm =
+                    model.optimizer_step(lr as f32, args.wd as f32, args.max_grad_norm as f32)?;
+                mean_kl = kl_acc / active_samples.len() as f64;
+                optimizer_steps += 1;
+            }
+            let rollout_tps = if total_rollout_seconds > 0.0 {
+                total_rollout_tokens as f64 / total_rollout_seconds
+            } else {
+                0.0
+            };
+            eprintln!(
+                "[qwen35-grpo] step {}/{}: reward={mean_reward:.3} pass={step_pass_count}/{step_reward_count} groups={step_non_zero_groups} kl={mean_kl:.5} grad={last_grad_norm:.3} rollout={rollout_tps:.1} tok/s",
+                step + 1,
+                args.steps,
+            );
+        }
+
+        if args.eval_every > 0 && ((step + 1) % args.eval_every == 0 || step + 1 == args.steps) {
+            if let Some((reward, pass_rate)) = eval_greedy(&model, &mut rng)? {
+                last_eval = Some((reward, pass_rate));
+                eprintln!(
+                    "[qwen35-grpo] eval@{}: reward={reward:.4} pass={:.1}%",
+                    step + 1,
+                    pass_rate * 100.0,
+                );
+                if reward > best_reward || (reward == best_reward && pass_rate >= best_pass) {
+                    best_reward = reward;
+                    best_pass = pass_rate;
+                    model.save_lora_adapter(
+                        &args.output.join("best"),
+                        &config,
+                        &base_label,
+                        rank,
+                        alpha,
+                        &target_names,
+                    )?;
+                }
+            }
+        }
+    }
+    if !args.output.join("best").join("adapter_model.safetensors").is_file() {
+        model.save_lora_adapter(
+            &args.output.join("best"),
+            &config,
+            &base_label,
+            rank,
+            alpha,
+            &target_names,
+        )?;
+    }
+
+    let report = GrpoReport {
+        ok: true,
+        base: base_label,
+        output: args.output.to_string_lossy().to_string(),
+        steps: args.steps,
+        optimizer_steps,
+        skipped_steps,
+        initial_valid_reward: init_eval.map(|pair| pair.0),
+        initial_valid_pass_rate: init_eval.map(|pair| pair.1),
+        final_valid_reward: last_eval.map(|pair| pair.0),
+        final_valid_pass_rate: last_eval.map(|pair| pair.1),
+        best_valid_reward: if best_reward.is_finite() { Some(best_reward) } else { None },
+        best_valid_pass_rate: if best_reward.is_finite() { Some(best_pass) } else { None },
+        mean_rollout_tok_s: if total_rollout_seconds > 0.0 {
+            total_rollout_tokens as f64 / total_rollout_seconds
+        } else {
+            0.0
+        },
+        dflash_enabled: mtp_enabled,
+        dflash_tokens_per_verify: if total_verify_steps > 0 {
+            (total_accepted + total_verify_steps) as f64 / total_verify_steps as f64
+        } else {
+            0.0
+        },
+        total_seconds: started_total.elapsed().as_secs_f64(),
+        torch_imported: false,
+        python_runtime: false,
+    };
+    fs::write(
+        args.output.join("summary.json"),
+        serde_json::to_string_pretty(&report)?,
+    )?;
+    Ok(report)
+}
+
 pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
     if args.steps == 0 || args.prompts_per_step == 0 || args.group_size < 2 || args.grpo_epochs == 0 {
         bail!("Use positive --steps, --prompts-per-step, --grpo-epochs, and --group-size >= 2");
@@ -696,6 +1102,10 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
             .to_string()
     });
 
+    let raw_cfg = read_config_value(&base_path)?;
+    if is_qwen35_raw_config(&raw_cfg) {
+        return run_grpo_qwen35(args, &base_path, raw_cfg);
+    }
     let config = read_config(&base_path)?;
     let depth = config.num_hidden_layers;
     let draft_resolved = if let Some(ref spec) = args.draft_model {

@@ -396,6 +396,44 @@ pub type FnQwen35VerifyStepLogits =
 pub type FnQwen35MtpCommit =
     unsafe extern "C" fn(*mut c_void, *const i32, i32, i32) -> *const c_char;
 pub type FnQwen35Reset = unsafe extern "C" fn(*mut c_void) -> *const c_char;
+pub type FnQwen35InitLora =
+    unsafe extern "C" fn(*mut c_void, i32, f32, i32, u64) -> *const c_char;
+pub type FnQwen35SetLoraEnabled = unsafe extern "C" fn(*mut c_void, i32) -> *const c_char;
+pub type FnQwen35LoraCount = unsafe extern "C" fn(*mut c_void) -> i32;
+pub type FnQwen35LoraSlice =
+    unsafe extern "C" fn(*mut c_void, i32, *mut f32, i32, i32) -> *const c_char;
+pub type FnQwen35LoraGradSlice =
+    unsafe extern "C" fn(*mut c_void, i32, *mut f32, i32) -> *const c_char;
+pub type FnQwen35ZeroGrad = unsafe extern "C" fn(*mut c_void) -> *const c_char;
+pub type FnQwen35TrainSftStep = unsafe extern "C" fn(
+    *mut c_void,
+    *const i32,
+    *const i32,
+    i32,
+    f32,
+    i32,
+    *mut f32,
+    *mut i32,
+) -> *const c_char;
+pub type FnQwen35TokenLogprobs =
+    unsafe extern "C" fn(*mut c_void, *const i32, *const i32, i32, *mut f32) -> *const c_char;
+pub type FnQwen35TrainGrpoSeq = unsafe extern "C" fn(
+    *mut c_void,
+    *const i32,
+    *const i32,
+    *const f32,
+    *const f32,
+    i32,
+    f32,
+    f32,
+    f32,
+    f32,
+    *mut f32,
+    *mut f32,
+    *mut f32,
+) -> *const c_char;
+pub type FnQwen35OptimizerStep =
+    unsafe extern "C" fn(*mut c_void, f32, f32, f32, *mut f32) -> *const c_char;
 pub type FnQwen35Close = unsafe extern "C" fn(*mut c_void);
 pub type FnLmLogprob =
     unsafe extern "C" fn(*mut c_void, *const i32, i32, *mut f64) -> *const c_char;
@@ -853,6 +891,16 @@ pub struct NativeLib {
     pub qwen35_verify_step_logits: Option<FnQwen35VerifyStepLogits>,
     pub qwen35_mtp_commit: Option<FnQwen35MtpCommit>,
     pub qwen35_reset: Option<FnQwen35Reset>,
+    pub qwen35_init_lora: Option<FnQwen35InitLora>,
+    pub qwen35_set_lora_enabled: Option<FnQwen35SetLoraEnabled>,
+    pub qwen35_lora_count: Option<FnQwen35LoraCount>,
+    pub qwen35_lora_slice: Option<FnQwen35LoraSlice>,
+    pub qwen35_lora_grad_slice: Option<FnQwen35LoraGradSlice>,
+    pub qwen35_zero_grad: Option<FnQwen35ZeroGrad>,
+    pub qwen35_train_sft_step: Option<FnQwen35TrainSftStep>,
+    pub qwen35_token_logprobs: Option<FnQwen35TokenLogprobs>,
+    pub qwen35_train_grpo_seq: Option<FnQwen35TrainGrpoSeq>,
+    pub qwen35_optimizer_step: Option<FnQwen35OptimizerStep>,
     pub qwen35_close: Option<FnQwen35Close>,
     pub lm_logprob: Option<FnLmLogprob>,
     pub lm_token_logprobs: Option<FnLmTokenLogprobs>,
@@ -1002,6 +1050,40 @@ impl NativeLib {
                 ),
                 qwen35_mtp_commit: load_opt!(library, "qwen35_mtp_commit", FnQwen35MtpCommit),
                 qwen35_reset: load_opt!(library, "qwen35_reset", FnQwen35Reset),
+                qwen35_init_lora: load_opt!(library, "qwen35_init_lora", FnQwen35InitLora),
+                qwen35_set_lora_enabled: load_opt!(
+                    library,
+                    "qwen35_set_lora_enabled",
+                    FnQwen35SetLoraEnabled
+                ),
+                qwen35_lora_count: load_opt!(library, "qwen35_lora_count", FnQwen35LoraCount),
+                qwen35_lora_slice: load_opt!(library, "qwen35_lora_slice", FnQwen35LoraSlice),
+                qwen35_lora_grad_slice: load_opt!(
+                    library,
+                    "qwen35_lora_grad_slice",
+                    FnQwen35LoraGradSlice
+                ),
+                qwen35_zero_grad: load_opt!(library, "qwen35_zero_grad", FnQwen35ZeroGrad),
+                qwen35_train_sft_step: load_opt!(
+                    library,
+                    "qwen35_train_sft_step",
+                    FnQwen35TrainSftStep
+                ),
+                qwen35_token_logprobs: load_opt!(
+                    library,
+                    "qwen35_token_logprobs",
+                    FnQwen35TokenLogprobs
+                ),
+                qwen35_train_grpo_seq: load_opt!(
+                    library,
+                    "qwen35_train_grpo_seq",
+                    FnQwen35TrainGrpoSeq
+                ),
+                qwen35_optimizer_step: load_opt!(
+                    library,
+                    "qwen35_optimizer_step",
+                    FnQwen35OptimizerStep
+                ),
                 qwen35_close: load_opt!(library, "qwen35_close", FnQwen35Close),
                 lm_logprob: load_opt!(library, "lm_logprob", FnLmLogprob),
                 lm_token_logprobs: load_opt!(library, "lm_token_logprobs", FnLmTokenLogprobs),

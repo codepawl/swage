@@ -36,7 +36,7 @@ jobs:
       - name: Build shared library and inspect ABI symbols
         run: |
           bash native/build.sh --arch sm_86
-          nm -D build/native/libswage_native.so | grep -E ' (sw_create|lm_create_v9|lm_create_v10|lm_create_v11|lm_create_v12|lm_create_v13|lm_batch_packed|lm_group_packed|lm_logits_at|lm_prefill|lm_prefill_append|lm_decode_step|lm_decode_step_append_tap|lm_verify_step|lm_verify_step_greedy|lm_kv_truncate|lm_set_tap_layers|lm_logprob|lm_token_logprobs|lm_dpo_group|lm_grpo_group|lm_trainable_slice|lm_gpu_memory|dflash_create|dflash_load_tensor|dflash_load_tensor_merged|dflash_ingest_ctx|dflash_step|dflash_draft_and_verify_greedy|dflash_init_lora|dflash_lora_count|dflash_lora_slice|dflash_lora_grad_slice|dflash_zero_grad|dflash_train_step|dflash_optimizer_step|dflash_close|qwen35_create|qwen35_load_tensor|qwen35_prefill|qwen35_prefill_append|qwen35_decode_step|qwen35_kv_len|qwen35_has_mtp|qwen35_mtp_step_greedy|qwen35_mtp_draft_logits|qwen35_verify_step_logits|qwen35_mtp_commit|qwen35_reset|qwen35_close)$'
+          nm -D build/native/libswage_native.so | grep -E ' (sw_create|lm_create_v9|lm_create_v10|lm_create_v11|lm_create_v12|lm_create_v13|lm_batch_packed|lm_group_packed|lm_logits_at|lm_prefill|lm_prefill_append|lm_decode_step|lm_decode_step_append_tap|lm_verify_step|lm_verify_step_greedy|lm_kv_truncate|lm_set_tap_layers|lm_logprob|lm_token_logprobs|lm_dpo_group|lm_grpo_group|lm_trainable_slice|lm_gpu_memory|dflash_create|dflash_load_tensor|dflash_load_tensor_merged|dflash_ingest_ctx|dflash_step|dflash_draft_and_verify_greedy|dflash_init_lora|dflash_lora_count|dflash_lora_slice|dflash_lora_grad_slice|dflash_zero_grad|dflash_train_step|dflash_optimizer_step|dflash_close|qwen35_create|qwen35_load_tensor|qwen35_prefill|qwen35_prefill_append|qwen35_decode_step|qwen35_kv_len|qwen35_has_mtp|qwen35_mtp_step_greedy|qwen35_mtp_draft_logits|qwen35_verify_step_logits|qwen35_mtp_commit|qwen35_reset|qwen35_init_lora|qwen35_set_lora_enabled|qwen35_lora_count|qwen35_lora_slice|qwen35_lora_grad_slice|qwen35_zero_grad|qwen35_train_sft_step|qwen35_token_logprobs|qwen35_train_grpo_seq|qwen35_optimizer_step|qwen35_close)$'
       - name: Build and smoke-test swage-cuda wheel without PyTorch
         run: |
           SWAGE_CUDA_ARCH=sm_86 uv build --wheel native/ --out-dir dist-cuda
@@ -75,6 +75,9 @@ jobs:
             --skip grpo_end_to_end_tiny_with_dflash_and_adapter_reload \
             --skip qwen35_gpu_matches_fp32_reference_prefill_and_decode \
             --skip qwen35_mtp_gpu_reference_and_speculative_parity \
+            --skip qwen35_qlora_finite_diff_gradient_parity \
+            --skip qwen35_sft_train_save_reload_and_inference \
+            --skip qwen35_grpo_end_to_end_tiny_with_mtp_and_reload \
             --skip verify_step_and_kv_truncate_gpu_parity \
             --skip speculative_dflash_matches_vanilla_greedy \
             --skip speculative_suffix_and_draft_match_vanilla_greedy \

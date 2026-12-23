@@ -8,8 +8,9 @@ use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use memmap2::Mmap;
+use safetensors::tensor::TensorView;
 use safetensors::{Dtype, SafeTensors};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::config::Qwen35Config;
 use crate::ffi::{check_status, NativeLib};
@@ -94,6 +95,97 @@ fn f16_bits_to_f32(bits: u16) -> f32 {
     }
     let f32_exp = ((exp - 15 + 127) as u32) << 23;
     f32::from_bits(sign | f32_exp | (frac << 13))
+}
+
+pub fn resolve_qwen35_lora_targets(spec: Option<&str>) -> Result<(Vec<String>, i32)> {
+    const ALL_NAMES: [(&str, i32); 10] = [
+        ("q_proj", 0),
+        ("k_proj", 1),
+        ("v_proj", 2),
+        ("o_proj", 3),
+        ("gate_proj", 4),
+        ("up_proj", 5),
+        ("down_proj", 6),
+        ("in_proj_qkv", 7),
+        ("in_proj_z", 8),
+        ("out_proj", 9),
+    ];
+    let normalized = spec.unwrap_or("all").trim().to_ascii_lowercase();
+    let chosen: Vec<&str> = match normalized.as_str() {
+        "" | "all" => vec![
+            "q_proj", "k_proj", "v_proj", "o_proj",
+            "gate_proj", "up_proj", "down_proj",
+            "in_proj_qkv", "in_proj_z", "out_proj",
+        ],
+        "qv" => vec!["q_proj", "v_proj", "in_proj_qkv", "out_proj"],
+        "attn" => vec!["q_proj", "k_proj", "v_proj", "o_proj", "in_proj_qkv", "in_proj_z", "out_proj"],
+        "mlp" => vec!["gate_proj", "up_proj", "down_proj"],
+        custom => custom
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .collect(),
+    };
+    if chosen.is_empty() {
+        bail!("LoRA targets cannot be empty");
+    }
+    let mut mask = 0i32;
+    let mut names = Vec::new();
+    for item in chosen {
+        let Some(&(_, bit)) = ALL_NAMES.iter().find(|&&(name, _)| name == item) else {
+            bail!(
+                "Unsupported Qwen 3.5 LoRA target `{item}` (use qv, attn, mlp, all, or explicit names)"
+            );
+        };
+        if (mask & (1 << bit)) == 0 {
+            mask |= 1 << bit;
+            names.push(item.to_string());
+        }
+    }
+    Ok((names, mask))
+}
+
+fn qwen35_lora_slots(
+    config: &Qwen35Config,
+    rank: usize,
+    target_mask: i32,
+) -> Vec<(String, usize, usize, usize, usize)> {
+    let hidden = config.hidden_size;
+    let intermediate = config.intermediate_size;
+    let query_dim = config.num_attention_heads * config.head_dim;
+    let kv_dim = config.num_key_value_heads * config.head_dim;
+    let lin_key_dim = config.linear_num_key_heads * config.linear_key_head_dim;
+    let lin_val_dim = config.linear_num_value_heads * config.linear_value_head_dim;
+    let conv_dim = 2 * lin_key_dim + lin_val_dim;
+    let mut offset = 0usize;
+    let mut slots = Vec::new();
+    let mut push_slot = |prefix: String, bit: i32, in_dim: usize, out_dim: usize| {
+        if (target_mask & (1 << bit)) == 0 {
+            return;
+        }
+        let offset_a = offset;
+        offset += rank * in_dim;
+        let offset_b = offset;
+        offset += out_dim * rank;
+        slots.push((prefix, in_dim, out_dim, offset_a, offset_b));
+    };
+    for layer_index in 0..config.num_hidden_layers {
+        let base = format!("base_model.model.model.language_model.layers.{layer_index}");
+        if config.layer_is_linear[layer_index] {
+            push_slot(format!("{base}.linear_attn.in_proj_qkv"), 7, hidden, conv_dim);
+            push_slot(format!("{base}.linear_attn.in_proj_z"), 8, hidden, lin_val_dim);
+            push_slot(format!("{base}.linear_attn.out_proj"), 9, lin_val_dim, hidden);
+        } else {
+            push_slot(format!("{base}.self_attn.q_proj"), 0, hidden, 2 * query_dim);
+            push_slot(format!("{base}.self_attn.k_proj"), 1, hidden, kv_dim);
+            push_slot(format!("{base}.self_attn.v_proj"), 2, hidden, kv_dim);
+            push_slot(format!("{base}.self_attn.o_proj"), 3, query_dim, hidden);
+        }
+        push_slot(format!("{base}.mlp.gate_proj"), 4, hidden, intermediate);
+        push_slot(format!("{base}.mlp.up_proj"), 5, hidden, intermediate);
+        push_slot(format!("{base}.mlp.down_proj"), 6, intermediate, hidden);
+    }
+    slots
 }
 
 pub struct Qwen35Model {
@@ -395,6 +487,332 @@ impl Qwen35Model {
             check_status(reset_fn(self.handle))?;
         }
         Ok(())
+    }
+
+    pub fn init_lora(&self, rank: usize, alpha: f64, target_mask: i32, seed: u64) -> Result<()> {
+        let init_fn = self
+            .library
+            .qwen35_init_lora
+            .context("Rebuild the native library for Qwen 3.5 QLoRA support")?;
+        unsafe {
+            check_status(init_fn(self.handle, rank as i32, alpha as f32, target_mask, seed))?;
+        }
+        Ok(())
+    }
+
+    pub fn set_lora_enabled(&self, enabled: bool) -> Result<()> {
+        let toggle_fn = self
+            .library
+            .qwen35_set_lora_enabled
+            .context("Rebuild the native library for Qwen 3.5 QLoRA support")?;
+        unsafe {
+            check_status(toggle_fn(self.handle, i32::from(enabled)))?;
+        }
+        Ok(())
+    }
+
+    pub fn lora_count(&self) -> usize {
+        self.library
+            .qwen35_lora_count
+            .map(|count_fn| unsafe { count_fn(self.handle).max(0) as usize })
+            .unwrap_or(0)
+    }
+
+    pub fn read_lora_weights(&self) -> Result<Vec<f32>> {
+        let slice_fn = self
+            .library
+            .qwen35_lora_slice
+            .context("Rebuild the native library for Qwen 3.5 QLoRA support")?;
+        let count = self.lora_count();
+        let mut weights = vec![0.0f32; count];
+        unsafe {
+            check_status(slice_fn(self.handle, 0, weights.as_mut_ptr(), count as i32, 1))?;
+        }
+        Ok(weights)
+    }
+
+    pub fn write_lora_weights(&self, weights: &[f32]) -> Result<()> {
+        let slice_fn = self
+            .library
+            .qwen35_lora_slice
+            .context("Rebuild the native library for Qwen 3.5 QLoRA support")?;
+        let expected = self.lora_count();
+        if weights.len() != expected {
+            bail!("Expected {expected} Qwen 3.5 LoRA weights, got {}", weights.len());
+        }
+        let mut copy = weights.to_vec();
+        unsafe {
+            check_status(slice_fn(self.handle, 0, copy.as_mut_ptr(), expected as i32, 0))?;
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn read_lora_grads(&self) -> Result<Vec<f32>> {
+        let grad_fn = self
+            .library
+            .qwen35_lora_grad_slice
+            .context("Rebuild the native library for Qwen 3.5 QLoRA support")?;
+        let count = self.lora_count();
+        let mut grads = vec![0.0f32; count];
+        unsafe {
+            check_status(grad_fn(self.handle, 0, grads.as_mut_ptr(), count as i32))?;
+        }
+        Ok(grads)
+    }
+
+    pub fn zero_grad(&self) -> Result<()> {
+        let zero_fn = self
+            .library
+            .qwen35_zero_grad
+            .context("Rebuild the native library for Qwen 3.5 QLoRA support")?;
+        unsafe {
+            check_status(zero_fn(self.handle))?;
+        }
+        Ok(())
+    }
+
+    pub fn train_sft_step(
+        &self,
+        inputs: &[i32],
+        labels: &[i32],
+        grad_scale: f32,
+        do_backward: bool,
+    ) -> Result<(f32, usize)> {
+        let step_fn = self
+            .library
+            .qwen35_train_sft_step
+            .context("Rebuild the native library for Qwen 3.5 QLoRA support")?;
+        if inputs.is_empty() || inputs.len() != labels.len() || inputs.len() > self.max_time {
+            bail!("Invalid Qwen 3.5 train_sft_step lengths ({}, {})", inputs.len(), labels.len());
+        }
+        let mut loss = 0.0f32;
+        let mut valid_tokens = 0i32;
+        unsafe {
+            check_status(step_fn(
+                self.handle,
+                inputs.as_ptr(),
+                labels.as_ptr(),
+                inputs.len() as i32,
+                grad_scale,
+                i32::from(do_backward),
+                &mut loss,
+                &mut valid_tokens,
+            ))?;
+        }
+        Ok((loss, valid_tokens.max(0) as usize))
+    }
+
+    pub fn token_logprobs(&self, inputs: &[i32], labels: &[i32]) -> Result<Vec<f32>> {
+        let logp_fn = self
+            .library
+            .qwen35_token_logprobs
+            .context("Rebuild the native library for Qwen 3.5 GRPO support")?;
+        if inputs.is_empty() || inputs.len() != labels.len() || inputs.len() > self.max_time {
+            bail!("Invalid Qwen 3.5 token_logprobs lengths ({}, {})", inputs.len(), labels.len());
+        }
+        let mut out = vec![0.0f32; inputs.len()];
+        unsafe {
+            check_status(logp_fn(
+                self.handle,
+                inputs.as_ptr(),
+                labels.as_ptr(),
+                inputs.len() as i32,
+                out.as_mut_ptr(),
+            ))?;
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn train_grpo_seq(
+        &self,
+        inputs: &[i32],
+        labels: &[i32],
+        ref_logp: Option<&[f32]>,
+        old_logp: Option<&[f32]>,
+        advantage: f32,
+        clip_eps: f32,
+        beta: f32,
+        inv_norm: f32,
+    ) -> Result<(f32, f32, f32)> {
+        let grpo_fn = self
+            .library
+            .qwen35_train_grpo_seq
+            .context("Rebuild the native library for Qwen 3.5 GRPO support")?;
+        if inputs.is_empty() || inputs.len() != labels.len() || inputs.len() > self.max_time {
+            bail!("Invalid Qwen 3.5 train_grpo_seq lengths");
+        }
+        let ref_raw = ref_logp.map(|slice| slice.as_ptr()).unwrap_or(std::ptr::null());
+        let old_raw = old_logp.map(|slice| slice.as_ptr()).unwrap_or(std::ptr::null());
+        let mut loss = 0.0f32;
+        let mut kl = 0.0f32;
+        let mut clipped = 0.0f32;
+        unsafe {
+            check_status(grpo_fn(
+                self.handle,
+                inputs.as_ptr(),
+                labels.as_ptr(),
+                ref_raw,
+                old_raw,
+                inputs.len() as i32,
+                advantage,
+                clip_eps,
+                beta,
+                inv_norm,
+                &mut loss,
+                &mut kl,
+                &mut clipped,
+            ))?;
+        }
+        Ok((loss, kl, clipped))
+    }
+
+    pub fn optimizer_step(&self, lr: f32, wd: f32, clip: f32) -> Result<f32> {
+        let opt_fn = self
+            .library
+            .qwen35_optimizer_step
+            .context("Rebuild the native library for Qwen 3.5 QLoRA support")?;
+        let mut grad_norm = 0.0f32;
+        unsafe {
+            check_status(opt_fn(self.handle, lr, wd, clip, &mut grad_norm))?;
+        }
+        Ok(grad_norm)
+    }
+
+    pub fn save_lora_adapter(
+        &self,
+        adapter_dir: &Path,
+        config: &Qwen35Config,
+        base_id: &str,
+        rank: usize,
+        alpha: f64,
+        target_names: &[String],
+    ) -> Result<()> {
+        fs::create_dir_all(adapter_dir)?;
+        let (_, mask) = resolve_qwen35_lora_targets(Some(&target_names.join(",")))?;
+        let weights = self.read_lora_weights()?;
+        let slots = qwen35_lora_slots(config, rank, mask);
+        let mut owned: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::with_capacity(slots.len() * 2);
+        for (prefix, in_dim, out_dim, offset_a, offset_b) in slots {
+            let count_a = rank * in_dim;
+            let count_b = out_dim * rank;
+            let mut bytes_a = Vec::with_capacity(count_a * 4);
+            for &entry in &weights[offset_a..offset_a + count_a] {
+                bytes_a.extend_from_slice(&entry.to_le_bytes());
+            }
+            let mut bytes_b = Vec::with_capacity(count_b * 4);
+            for &entry in &weights[offset_b..offset_b + count_b] {
+                bytes_b.extend_from_slice(&entry.to_le_bytes());
+            }
+            owned.push((format!("{prefix}.lora_A.weight"), vec![rank, in_dim], bytes_a));
+            owned.push((format!("{prefix}.lora_B.weight"), vec![out_dim, rank], bytes_b));
+        }
+        let views: Vec<(String, TensorView<'_>)> = owned
+            .iter()
+            .map(|(name, shape_vec, raw)| {
+                Ok((
+                    name.clone(),
+                    TensorView::new(Dtype::F32, shape_vec.clone(), raw.as_slice())?,
+                ))
+            })
+            .collect::<Result<_>>()?;
+        let serialized = safetensors::tensor::serialize(
+            views.iter().map(|(name, view)| (name.as_str(), view.clone())),
+            &None,
+        )?;
+        fs::write(adapter_dir.join("adapter_model.safetensors"), serialized)?;
+        let adapter_cfg = json!({
+            "peft_type": "LORA",
+            "task_type": "CAUSAL_LM",
+            "base_model_name_or_path": base_id,
+            "r": rank,
+            "lora_alpha": alpha,
+            "lora_dropout": 0.0,
+            "bias": "none",
+            "target_modules": target_names,
+            "use_rslora": false,
+        });
+        fs::write(
+            adapter_dir.join("adapter_config.json"),
+            serde_json::to_string_pretty(&adapter_cfg)?,
+        )?;
+        Ok(())
+    }
+
+    pub fn load_lora_adapter(
+        &self,
+        adapter_dir: &Path,
+        config: &Qwen35Config,
+    ) -> Result<(usize, f64, Vec<String>)> {
+        let resolved_dir = if adapter_dir.join("adapter_model.safetensors").is_file() {
+            adapter_dir.to_path_buf()
+        } else if adapter_dir.join("best").join("adapter_model.safetensors").is_file() {
+            adapter_dir.join("best")
+        } else {
+            bail!("Missing adapter_model.safetensors in {}", adapter_dir.display());
+        };
+        let cfg_text = fs::read_to_string(resolved_dir.join("adapter_config.json"))?;
+        let parsed: Value = serde_json::from_str(&cfg_text)?;
+        let rank = parsed["r"].as_u64().context("Missing `r` in adapter_config.json")? as usize;
+        let alpha = parsed["lora_alpha"].as_f64().unwrap_or(rank as f64);
+        let target_names: Vec<String> = parsed["target_modules"]
+            .as_array()
+            .context("Missing `target_modules` in adapter_config.json")?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(String::from)
+            .collect();
+        let (_, mask) = resolve_qwen35_lora_targets(Some(&target_names.join(",")))?;
+        self.init_lora(rank, alpha, mask, 0)?;
+
+        let file = File::open(resolved_dir.join("adapter_model.safetensors"))?;
+        let mmap = unsafe { Mmap::map(&file)? };
+        let tensors = SafeTensors::deserialize(&mmap)?;
+        let slots = qwen35_lora_slots(config, rank, mask);
+        let mut flat = vec![0.0f32; self.lora_count()];
+        let read_f32 = |tensor_name: &str, expected: usize, dst: &mut [f32]| -> Result<()> {
+            let view = tensors.tensor(tensor_name)?;
+            let count: usize = view.shape().iter().product();
+            if count != expected {
+                bail!("Unexpected element count for `{tensor_name}`: {count} != {expected}");
+            }
+            match view.dtype() {
+                Dtype::F32 => {
+                    for (slot, chunk) in dst.iter_mut().zip(view.data().chunks_exact(4)) {
+                        *slot = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    }
+                }
+                Dtype::BF16 => {
+                    for (slot, chunk) in dst.iter_mut().zip(view.data().chunks_exact(2)) {
+                        let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                        *slot = f32::from_bits((bits as u32) << 16);
+                    }
+                }
+                Dtype::F16 => {
+                    for (slot, chunk) in dst.iter_mut().zip(view.data().chunks_exact(2)) {
+                        let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                        *slot = f16_bits_to_f32(bits);
+                    }
+                }
+                other => bail!("Unsupported adapter dtype {other:?} for `{tensor_name}`"),
+            }
+            Ok(())
+        };
+        for (prefix, in_dim, out_dim, offset_a, offset_b) in slots {
+            read_f32(
+                &format!("{prefix}.lora_A.weight"),
+                rank * in_dim,
+                &mut flat[offset_a..offset_a + rank * in_dim],
+            )?;
+            read_f32(
+                &format!("{prefix}.lora_B.weight"),
+                out_dim * rank,
+                &mut flat[offset_b..offset_b + out_dim * rank],
+            )?;
+        }
+        self.write_lora_weights(&flat)?;
+        Ok((rank, alpha, target_names))
     }
 }
 
@@ -1361,5 +1779,399 @@ mod tests {
         assert!((0..vocab as i32).contains(&nf4_bonus));
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    fn write_tiny_qwen35_dir(root: &Path, include_mtp: bool) -> Qwen35Config {
+        let hidden = 128usize;
+        let intermediate = 256usize;
+        let vocab = 64usize;
+        let attn_heads = 2usize;
+        let kv_heads = 1usize;
+        let head_dim = 256usize;
+        let rotary_dim = 64usize;
+        let lin_k_heads = 2usize;
+        let lin_v_heads = 4usize;
+        let lin_kd = 128usize;
+        let lin_vd = 128usize;
+        let conv_k = 4usize;
+        let q_dim = attn_heads * head_dim;
+        let kv_dim = kv_heads * head_dim;
+        let key_dim = lin_k_heads * lin_kd;
+        let val_dim = lin_v_heads * lin_vd;
+        let conv_dim = 2 * key_dim + val_dim;
+        let raw_cfg = json!({
+            "model_type": "qwen3_5",
+            "tie_word_embeddings": true,
+            "text_config": {
+                "model_type": "qwen3_5_text",
+                "hidden_size": hidden,
+                "intermediate_size": intermediate,
+                "num_hidden_layers": 4,
+                "num_attention_heads": attn_heads,
+                "num_key_value_heads": kv_heads,
+                "head_dim": head_dim,
+                "vocab_size": vocab,
+                "rms_norm_eps": 1e-6,
+                "max_position_embeddings": 128,
+                "eos_token_id": 0,
+                "tie_word_embeddings": true,
+                "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+                "linear_conv_kernel_dim": conv_k,
+                "linear_key_head_dim": lin_kd,
+                "linear_value_head_dim": lin_vd,
+                "linear_num_key_heads": lin_k_heads,
+                "linear_num_value_heads": lin_v_heads,
+                "rope_parameters": {
+                    "rope_theta": 10000.0,
+                    "partial_rotary_factor": 0.25
+                }
+            }
+        });
+        let _ = fs::remove_dir_all(root);
+        fs::create_dir_all(root).unwrap();
+        fs::write(root.join("config.json"), serde_json::to_string_pretty(&raw_cfg).unwrap()).unwrap();
+        let parsed_cfg = parse_qwen35_config(raw_cfg).unwrap();
+        let mut rng_state = 20261224u64;
+        let mut owned: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+        let mut push_vec = |name: String, shape: Vec<usize>, scale: f32, offset: f32| {
+            let count: usize = shape.iter().product();
+            let mut raw = Vec::with_capacity(count * 4);
+            for _ in 0..count {
+                let value = offset + next_rand(&mut rng_state, scale);
+                raw.extend_from_slice(&value.to_le_bytes());
+            }
+            owned.push((name, shape, raw));
+        };
+        push_vec("model.language_model.embed_tokens.weight".into(), vec![vocab, hidden], 0.12, 0.0);
+        for layer_index in 0..4 {
+            let prefix = format!("model.language_model.layers.{layer_index}");
+            push_vec(format!("{prefix}.input_layernorm.weight"), vec![hidden], 0.08, 0.0);
+            push_vec(format!("{prefix}.post_attention_layernorm.weight"), vec![hidden], 0.08, 0.0);
+            push_vec(format!("{prefix}.mlp.gate_proj.weight"), vec![intermediate, hidden], 0.08, 0.0);
+            push_vec(format!("{prefix}.mlp.up_proj.weight"), vec![intermediate, hidden], 0.08, 0.0);
+            push_vec(format!("{prefix}.mlp.down_proj.weight"), vec![hidden, intermediate], 0.08, 0.0);
+            if layer_index < 3 {
+                push_vec(format!("{prefix}.linear_attn.in_proj_qkv.weight"), vec![conv_dim, hidden], 0.07, 0.0);
+                push_vec(format!("{prefix}.linear_attn.in_proj_z.weight"), vec![val_dim, hidden], 0.07, 0.0);
+                push_vec(format!("{prefix}.linear_attn.in_proj_b.weight"), vec![lin_v_heads, hidden], 0.15, 0.0);
+                push_vec(format!("{prefix}.linear_attn.in_proj_a.weight"), vec![lin_v_heads, hidden], 0.15, 0.0);
+                push_vec(format!("{prefix}.linear_attn.out_proj.weight"), vec![hidden, val_dim], 0.07, 0.0);
+                push_vec(format!("{prefix}.linear_attn.conv1d.weight"), vec![conv_dim, 1, conv_k], 0.25, 0.0);
+                push_vec(format!("{prefix}.linear_attn.A_log"), vec![lin_v_heads], 0.5, -1.0);
+                push_vec(format!("{prefix}.linear_attn.dt_bias"), vec![lin_v_heads], 0.2, 0.1);
+                push_vec(format!("{prefix}.linear_attn.norm.weight"), vec![lin_vd], 0.1, 1.0);
+            } else {
+                push_vec(format!("{prefix}.self_attn.q_proj.weight"), vec![2 * q_dim, hidden], 0.06, 0.0);
+                push_vec(format!("{prefix}.self_attn.k_proj.weight"), vec![kv_dim, hidden], 0.06, 0.0);
+                push_vec(format!("{prefix}.self_attn.v_proj.weight"), vec![kv_dim, hidden], 0.06, 0.0);
+                push_vec(format!("{prefix}.self_attn.o_proj.weight"), vec![hidden, q_dim], 0.06, 0.0);
+                push_vec(format!("{prefix}.self_attn.q_norm.weight"), vec![head_dim], 0.08, 0.0);
+                push_vec(format!("{prefix}.self_attn.k_norm.weight"), vec![head_dim], 0.08, 0.0);
+            }
+        }
+        push_vec("model.language_model.norm.weight".into(), vec![hidden], 0.08, 0.0);
+        if include_mtp {
+            push_vec("mtp.pre_fc_norm_embedding.weight".into(), vec![hidden], 0.08, 0.0);
+            push_vec("mtp.pre_fc_norm_hidden.weight".into(), vec![hidden], 0.08, 0.0);
+            push_vec("mtp.fc.weight".into(), vec![hidden, 2 * hidden], 0.06, 0.0);
+            push_vec("mtp.norm.weight".into(), vec![hidden], 0.08, 0.0);
+            push_vec("mtp.layers.0.input_layernorm.weight".into(), vec![hidden], 0.08, 0.0);
+            push_vec("mtp.layers.0.post_attention_layernorm.weight".into(), vec![hidden], 0.08, 0.0);
+            push_vec("mtp.layers.0.self_attn.q_proj.weight".into(), vec![2 * q_dim, hidden], 0.06, 0.0);
+            push_vec("mtp.layers.0.self_attn.k_proj.weight".into(), vec![kv_dim, hidden], 0.06, 0.0);
+            push_vec("mtp.layers.0.self_attn.v_proj.weight".into(), vec![kv_dim, hidden], 0.06, 0.0);
+            push_vec("mtp.layers.0.self_attn.o_proj.weight".into(), vec![hidden, q_dim], 0.06, 0.0);
+            push_vec("mtp.layers.0.self_attn.q_norm.weight".into(), vec![head_dim], 0.08, 0.0);
+            push_vec("mtp.layers.0.self_attn.k_norm.weight".into(), vec![head_dim], 0.08, 0.0);
+            push_vec("mtp.layers.0.mlp.gate_proj.weight".into(), vec![intermediate, hidden], 0.08, 0.0);
+            push_vec("mtp.layers.0.mlp.up_proj.weight".into(), vec![intermediate, hidden], 0.08, 0.0);
+            push_vec("mtp.layers.0.mlp.down_proj.weight".into(), vec![hidden, intermediate], 0.08, 0.0);
+        }
+        let views: Vec<(String, TensorView<'_>)> = owned
+            .iter()
+            .map(|(name, shape_vec, raw)| {
+                (name.clone(), TensorView::new(Dtype::F32, shape_vec.clone(), raw.as_slice()).unwrap())
+            })
+            .collect();
+        let serialized = safetensors::tensor::serialize(
+            views.iter().map(|(name, view)| (name.as_str(), view.clone())),
+            &None,
+        )
+        .unwrap();
+        fs::write(root.join("model.safetensors"), serialized).unwrap();
+        let _ = rotary_dim;
+        parsed_cfg
+    }
+
+    #[test]
+    fn qwen35_qlora_finite_diff_gradient_parity() {
+        let temp_dir = std::env::temp_dir().join(format!("swage-qwen35-fd-{}", std::process::id()));
+        let config = write_tiny_qwen35_dir(&temp_dir, false);
+        let (_, mask) = resolve_qwen35_lora_targets(Some("all")).unwrap();
+        let model = Qwen35Model::load(&temp_dir, &config, 64, false, false, false, false, None).unwrap();
+        let rank = 2usize;
+        let alpha = 4.0f64;
+        model.init_lora(rank, alpha, mask, 77).unwrap();
+
+        // Give lora_B small nonzero values so both lora_A and lora_B gradients are nontrivial.
+        let mut weights = model.read_lora_weights().unwrap();
+        let slots = qwen35_lora_slots(&config, rank, mask);
+        let mut rng_state = 1234567u64;
+        for &(_, _, out_dim, _, offset_b) in &slots {
+            for offset in 0..(out_dim * rank) {
+                weights[offset_b + offset] = next_rand(&mut rng_state, 0.05);
+            }
+        }
+        model.write_lora_weights(&weights).unwrap();
+
+        let inputs = vec![2i32, 5, 11, 17, 23, 29];
+        let labels = vec![-100i32, 11, 17, 23, 29, 31];
+        let valid_count = 5.0f32;
+        model.zero_grad().unwrap();
+        let (_, valid) = model.train_sft_step(&inputs, &labels, 1.0, true).unwrap();
+        assert_eq!(valid, 5);
+        let analytic_sft = model.read_lora_grads().unwrap();
+
+        let ref_logp = model.token_logprobs(&inputs, &labels).unwrap();
+        let old_logp = ref_logp.iter().map(|&entry| entry - 0.05).collect::<Vec<_>>();
+        model.zero_grad().unwrap();
+        let _ = model
+            .train_grpo_seq(&inputs, &labels, Some(&ref_logp), Some(&old_logp), 1.3, 0.2, 0.04, 1.0 / valid_count)
+            .unwrap();
+        let analytic_grpo = model.read_lora_grads().unwrap();
+
+        let epsilon = 2e-3f32;
+        // Probe one A and one B weight for EVERY one of the 10 target types (layers 0 and 3).
+        let mut checked = 0usize;
+        let mut failures = Vec::new();
+        for (prefix, in_dim, out_dim, offset_a, offset_b) in &slots {
+            let is_probe_layer = prefix.contains("layers.0.") || prefix.contains("layers.3.");
+            if !is_probe_layer {
+                continue;
+            }
+            for param_index in [offset_a + (in_dim / 3), offset_b + (out_dim / 2) * rank] {
+                let original = weights[param_index];
+                weights[param_index] = original + epsilon;
+                model.write_lora_weights(&weights).unwrap();
+                let (sft_plus, _) = model.train_sft_step(&inputs, &labels, 1.0, false).unwrap();
+                let logp_plus = model.token_logprobs(&inputs, &labels).unwrap();
+
+                weights[param_index] = original - epsilon;
+                model.write_lora_weights(&weights).unwrap();
+                let (sft_minus, _) = model.train_sft_step(&inputs, &labels, 1.0, false).unwrap();
+                let logp_minus = model.token_logprobs(&inputs, &labels).unwrap();
+                weights[param_index] = original;
+
+                let num_sft = (sft_plus - sft_minus) / (2.0 * epsilon);
+                let grad_sft = analytic_sft[param_index];
+                let rel_sft = (num_sft - grad_sft).abs() / num_sft.abs().max(grad_sft.abs()).max(1e-4);
+                if !(rel_sft < 5e-3 || (num_sft - grad_sft).abs() < 2e-4) {
+                    failures.push(format!("SFT {prefix} idx={param_index}: a={grad_sft:.6} n={num_sft:.6} rel={rel_sft:.4}"));
+                }
+
+                let grpo_obj = |logps: &[f32]| -> f32 {
+                    let mut sum = 0.0f32;
+                    for i in 0..labels.len() {
+                        if labels[i] < 0 {
+                            continue;
+                        }
+                        let ratio = (logps[i] - old_logp[i]).clamp(-10.0, 10.0).exp();
+                        let surr1 = ratio * 1.3;
+                        let surr2 = ratio.clamp(0.8, 1.2) * 1.3;
+                        let delta = (ref_logp[i] - logps[i]).clamp(-10.0, 10.0);
+                        let kl = delta.exp() - delta - 1.0;
+                        sum += -surr1.min(surr2) + 0.04 * kl;
+                    }
+                    sum / valid_count
+                };
+                let num_grpo = (grpo_obj(&logp_plus) - grpo_obj(&logp_minus)) / (2.0 * epsilon);
+                let grad_grpo = analytic_grpo[param_index];
+                let rel_grpo = (num_grpo - grad_grpo).abs() / num_grpo.abs().max(grad_grpo.abs()).max(1e-4);
+                if !(rel_grpo < 5e-3 || (num_grpo - grad_grpo).abs() < 2e-4) {
+                    failures.push(format!("GRPO {prefix} idx={param_index}: a={grad_grpo:.6} n={num_grpo:.6} rel={rel_grpo:.4}"));
+                }
+                checked += 1;
+            }
+        }
+        assert!(failures.is_empty(), "gradient mismatches:\n{}", failures.join("\n"));
+        assert!(checked >= 20, "expected >= 20 checked parameters across all 10 targets, got {checked}");
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn qwen35_sft_train_save_reload_and_inference() {
+        let temp_dir = std::env::temp_dir().join(format!("swage-qwen35-sft-{}", std::process::id()));
+        let adapter_dir = temp_dir.join("adapter");
+        let config = write_tiny_qwen35_dir(&temp_dir, false);
+        let (target_names, mask) = resolve_qwen35_lora_targets(Some("all")).unwrap();
+        let model = Qwen35Model::load(&temp_dir, &config, 96, true, true, false, false, None).unwrap();
+        let prompt = vec![1i32, 3, 5, 7];
+        let base_logits = model.prefill(&prompt).unwrap();
+
+        model.init_lora(4, 8.0, mask, 42).unwrap();
+        // Zero-initialized lora_B preserves base logits identically.
+        let init_logits = model.prefill(&prompt).unwrap();
+        let init_diff = base_logits
+            .iter()
+            .zip(init_logits.iter())
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        assert!(init_diff < 1e-4, "zero lora_B changed base logits: {init_diff}");
+
+        let inputs = vec![1i32, 3, 5, 7, 9, 11];
+        let labels = vec![-100i32, -100, 5, 7, 9, 11];
+        let (loss_start, _) = model.train_sft_step(&inputs, &labels, 1.0, false).unwrap();
+        for _ in 0..8 {
+            model.zero_grad().unwrap();
+            let _ = model.train_sft_step(&inputs, &labels, 1.0, true).unwrap();
+            let _ = model.optimizer_step(2e-2, 0.0, 1.0).unwrap();
+        }
+        let (loss_end, _) = model.train_sft_step(&inputs, &labels, 1.0, false).unwrap();
+        assert!(loss_end < loss_start - 0.1, "expected SFT loss drop: {loss_start} -> {loss_end}");
+
+        // Regression test: sequences longer than kPrefillChunk (64) must not overflow tmp_in16.
+        let long_inputs: Vec<i32> = (0..72)
+            .map(|token_pos| (token_pos % (config.vocab_size - 1) + 1) as i32)
+            .collect();
+        let long_labels: Vec<i32> = long_inputs.iter().map(|&tok| tok).collect();
+        let (long_loss, long_valid) = model.train_sft_step(&long_inputs, &long_labels, 1.0, true).unwrap();
+        assert_eq!(long_valid, 72);
+        assert!(long_loss.is_finite(), "expected finite loss for m=72 sequence, got {long_loss}");
+
+        let trained_logits = model.prefill(&prompt).unwrap();
+        model.set_lora_enabled(false).unwrap();
+        let ref_logits = model.prefill(&prompt).unwrap();
+        let ref_diff = base_logits
+            .iter()
+            .zip(ref_logits.iter())
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        assert!(ref_diff < 1e-4, "disabled LoRA diverged from base: {ref_diff}");
+        model.set_lora_enabled(true).unwrap();
+
+        model.save_lora_adapter(&adapter_dir, &config, "tiny-qwen35", 4, 8.0, &target_names).unwrap();
+        let reloaded = Qwen35Model::load(&temp_dir, &config, 64, true, true, false, false, None).unwrap();
+        let (rank, alpha, loaded_names) = reloaded.load_lora_adapter(&adapter_dir, &config).unwrap();
+        assert_eq!(rank, 4);
+        assert!((alpha - 8.0).abs() < 1e-6);
+        assert_eq!(loaded_names, target_names);
+        let reloaded_logits = reloaded.prefill(&prompt).unwrap();
+        let reload_diff = trained_logits
+            .iter()
+            .zip(reloaded_logits.iter())
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        assert!(reload_diff < 1e-4, "reloaded adapter mismatch: {reload_diff}");
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn qwen35_grpo_end_to_end_tiny_with_mtp_and_reload() {
+        use tokenizers::models::wordlevel::WordLevel;
+        use tokenizers::pre_tokenizers::whitespace::Whitespace;
+        use tokenizers::Tokenizer;
+
+        let root = std::env::temp_dir().join(format!("swage-qwen35-grpo-{}", std::process::id()));
+        let model_dir = root.join("model");
+        let output_dir = root.join("out");
+        let config = write_tiny_qwen35_dir(&model_dir, true);
+
+        let wordlevel = WordLevel::builder()
+            .vocab(
+                (0..config.vocab_size)
+                    .map(|index| (format!("t{index}"), index as u32))
+                    .collect(),
+            )
+            .unk_token("t0".into())
+            .build()
+            .unwrap();
+        let mut tokenizer = Tokenizer::new(wordlevel);
+        tokenizer.with_pre_tokenizer(Some(Whitespace));
+        tokenizer.save(model_dir.join("tokenizer.json"), false).unwrap();
+
+        let train_jsonl = root.join("train.jsonl");
+        let valid_jsonl = root.join("valid.jsonl");
+        fs::write(
+            &train_jsonl,
+            "{\"prompt\":\"t1 t2\",\"answer\":\"t3\",\"verifier\":\"contains\",\"pattern\":\"t3\"}\n\
+             {\"prompt\":\"t2 t3\",\"answer\":\"t4\",\"verifier\":\"contains\",\"pattern\":\"t4\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            &valid_jsonl,
+            "{\"prompt\":\"t1 t2\",\"answer\":\"t3\",\"verifier\":\"contains\",\"pattern\":\"t3\"}\n",
+        )
+        .unwrap();
+
+        let report = crate::grpo::run_grpo(crate::grpo::GrpoArgs {
+            base: model_dir.to_string_lossy().to_string(),
+            train: train_jsonl,
+            valid: Some(valid_jsonl),
+            output: output_dir.clone(),
+            adapter: None,
+            draft_model: None,
+            draft_adapter: None,
+            draft_tokens: Some(2),
+            verifier: "contains".into(),
+            format_bonus: 0.0,
+            steps: 4,
+            prompts_per_step: 2,
+            group_size: 4,
+            grpo_epochs: 1,
+            max_new_tokens: 16,
+            length: 32,
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            repeat_penalty: 1.0,
+            beta: 0.04,
+            clip_eps: 0.2,
+            rank: 2,
+            alpha: Some(4.0),
+            targets: Some("all".into()),
+            lr: 1e-3,
+            wd: 0.0,
+            max_grad_norm: 1.0,
+            warmup_steps: 0,
+            decay_steps: 0,
+            eval_every: 2,
+            seed: 19,
+            nf4: true,
+            fit: false,
+            vram_gb: None,
+            ram_gb: None,
+            host_embeddings: false,
+            stream_embeddings: false,
+            host_layers: 0,
+            host_checkpoints: false,
+            checkpoint_blocks: true,
+            checkpoint_layers: None,
+            async_checkpoints: false,
+            activation_storage: "bf16".into(),
+            backend: "native".into(),
+            chat: false,
+            no_think: false,
+            system: None,
+            chat_template: "plain".into(),
+            base_id: Some("tiny-qwen35".into()),
+            revision: None,
+            cache_dir: None,
+            lib_override: None,
+        })
+        .unwrap();
+        assert!(report.ok);
+        assert!(report.dflash_enabled);
+        assert!(
+            report.optimizer_steps >= 1,
+            "expected at least one real GRPO optimizer step, got 0 (skipped={})",
+            report.skipped_steps
+        );
+        assert!(output_dir.join("best").join("adapter_model.safetensors").is_file());
+        let reload = Qwen35Model::load(&model_dir, &config, 32, true, true, false, true, None).unwrap();
+        assert!(reload.has_mtp());
+        let _ = reload.load_lora_adapter(&output_dir.join("best"), &config).unwrap();
+        let logits = reload.prefill(&[1, 2]).unwrap();
+        assert!(logits.iter().all(|entry| entry.is_finite()));
+        let _ = fs::remove_dir_all(&root);
     }
 }

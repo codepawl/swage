@@ -689,9 +689,6 @@ pub fn run_qwen35_turn(
 }
 
 fn generate_qwen35(args: GenerateArgs, resolved_base: &Path, raw_cfg: Value) -> Result<GenerateReport> {
-    if args.adapter.is_some() {
-        bail!("LoRA --adapter loading is not yet supported for Qwen 3.5 Dense inference");
-    }
     let spec_mode = args.speculative.trim().to_ascii_lowercase();
     if args.draft_model.is_some() || !matches!(spec_mode.as_str(), "none" | "mtp") {
         bail!(
@@ -783,6 +780,9 @@ fn generate_qwen35(args: GenerateArgs, resolved_base: &Path, raw_cfg: Value) -> 
     if use_mtp && !model.has_mtp() {
         bail!("This Qwen 3.5 checkpoint does not contain complete built-in mtp.* tensors");
     }
+    if let Some(ref adapter_path) = args.adapter {
+        let _ = model.load_lora_adapter(adapter_path, &config)?;
+    }
 
     let limit = args.max_new_tokens.min(total_length - prompt_ids.len());
     let mut rng = ChaCha8Rng::seed_from_u64(args.seed);
@@ -838,7 +838,7 @@ fn generate_qwen35(args: GenerateArgs, resolved_base: &Path, raw_cfg: Value) -> 
     Ok(GenerateReport {
         ok: true,
         base: args.base,
-        adapter: None,
+        adapter: args.adapter.map(|path| path.to_string_lossy().to_string()),
         prompt: args.prompt,
         completion: outcome.completion,
         text: full_text,

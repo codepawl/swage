@@ -3727,5 +3727,62 @@ API const char* qwen35_reset(void* handle) {
         static_cast<Qwen35Engine*>(handle)->reset();
     });
 }
+API const char* qwen35_init_lora(void* handle,int rank,float alpha,int target_mask,unsigned long long seed) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->init_lora(rank,alpha,target_mask,seed);
+    });
+}
+API const char* qwen35_set_lora_enabled(void* handle,int enabled) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->set_lora_enabled(enabled!=0);
+    });
+}
+API int qwen35_lora_count(void* handle) {
+    return static_cast<Qwen35Engine*>(handle)->train.lora_count;
+}
+API const char* qwen35_lora_slice(void* handle,int offset,float* data,int count,int read) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->lora_slice(offset,data,count,read);
+    });
+}
+API const char* qwen35_lora_grad_slice(void* handle,int offset,float* data,int count) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->lora_grad_slice(offset,data,count);
+    });
+}
+API const char* qwen35_zero_grad(void* handle) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->zero_grad();
+    });
+}
+API const char* qwen35_train_sft_step(void* handle,const int* inputs,const int* labels,int len,
+                                      float grad_scale,int do_backward,float* out_loss,
+                                      int* out_valid_tokens) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->train_sft_step(
+            inputs,labels,len,grad_scale,do_backward!=0,out_loss,out_valid_tokens);
+    });
+}
+API const char* qwen35_token_logprobs(void* handle,const int* inputs,const int* labels,int len,
+                                      float* out_logprobs) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->token_logprobs(inputs,labels,len,out_logprobs);
+    });
+}
+API const char* qwen35_train_grpo_seq(void* handle,const int* inputs,const int* labels,
+                                      const float* ref_logp,const float* old_logp,int len,
+                                      float advantage,float clip_eps,float beta,float inv_norm,
+                                      float* out_loss,float* out_kl,float* out_clipped) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->train_grpo_seq(
+            inputs,labels,ref_logp,old_logp,len,advantage,clip_eps,beta,inv_norm,
+            out_loss,out_kl,out_clipped);
+    });
+}
+API const char* qwen35_optimizer_step(void* handle,float lr,float wd,float clip,float* out_grad_norm) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->optimizer_step(lr,wd,clip,out_grad_norm);
+    });
+}
 API void qwen35_close(void* handle) { delete static_cast<Qwen35Engine*>(handle); }
 API void lm_close(void* handle) { delete static_cast<Decoder*>(handle); }

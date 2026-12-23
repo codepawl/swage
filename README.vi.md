@@ -2,7 +2,7 @@
 
 **Huấn luyện và fine-tune mô hình ngôn ngữ trên phần cứng phổ thông.**
 
-swage là framework huấn luyện mã nguồn mở tập trung vào bộ nhớ thấp, tốc độ ổn định và đo đạc tái lập. Công cụ chính là binary Rust độc lập `swage` đi kèm thư viện CUDA gốc (`swage_native.dll` hoặc `libswage_native.so`). Nó fine-tune Llama, Qwen2, Qwen3 và chạy inference `Qwen 3.5` Dense gốc trên GPU NVIDIA mà không cần cài Python hay PyTorch.
+swage là framework huấn luyện mã nguồn mở tập trung vào bộ nhớ thấp, tốc độ ổn định và đo đạc tái lập. Công cụ chính là binary Rust độc lập `swage` đi kèm thư viện CUDA gốc (`swage_native.dll` hoặc `libswage_native.so`). Nó fine-tune Llama, Qwen2, Qwen3 và `Qwen 3.5` Dense (SFT, GRPO, inference MTP) trên GPU NVIDIA mà không cần cài Python hay PyTorch.
 
 [Benchmark](SWAGE-BENCH.md) | [Hướng dẫn CLI](native/LLM.md) | [Thiết bị hỗ trợ](#thiết-bị-đã-kiểm-thử) | [English](README.md)
 
@@ -76,7 +76,7 @@ Gói release (`swage-windows-x64.zip` và `swage-linux-x64.tar.gz` kèm `SHA256S
 
    `swage grpo` chạy GRPO PPO-clip kèm KL Schulman và 4 verifier có sẵn (`math`, `json`, `exact`, `contains`). Nó dùng lại đúng 1 bản trọng số NF4 Marlin làm reference model ngay cạnh rollout `DFlash`. Trên `Qwen3-8B` NF4 kèm `DFlash-b16` (`RTX 3060 12 GB`, `9,899 / 12,288 MiB` VRAM, `ckpt=0/36`, `prompts_per_step=3`, `group_size=4`, `beta=0.04`, `lr=5e-5`), tỷ lệ giải đúng trên tập `valid` tăng từ `13/20` (`65%`) ở bước 0 lên `15/20` (`75%`) bước 4, `18/20` (`90%`) bước 8 và `20/20` (`100%`) ở bước 12 và 16. Rollout trung bình `134.81 tok/s` (`4.99 token/verify`) trong tổng `268.91s` (`10` bước cập nhật, `6` bước zero-variance tự bỏ qua). Nạp lại `best/` qua `swage generate --speculative dflash` giải đúng mẫu giữ riêng ở `179.31 tok/s` (`5.69 token/verify`).
 
-7. Chạy inference gốc dòng `Qwen 3.5` Dense hybrid (Gated DeltaNet kèm full attention `head_dim=256` partial-RoPE có gate) trên 1 card 12 GB.
+7. Huấn luyện và chạy inference gốc dòng `Qwen 3.5` Dense hybrid (Gated DeltaNet kèm full attention `head_dim=256` partial-RoPE có gate) trên 1 card 12 GB.
 
    ```sh
    swage generate Qwen/Qwen3.5-9B "Compute 17 * 23. Reply with only the integer." \
@@ -84,6 +84,11 @@ Gói release (`swage-windows-x64.zip` và `swage-linux-x64.tar.gz` kèm `SHA256S
    swage generate Qwen/Qwen3.5-9B "Write a binary search function in Python." \
      --fit --nf4 --quantize-lm-head --speculative mtp --chat --no-think --max-new-tokens 128
    swage chat Qwen/Qwen3.5-4B --speculative mtp --no-think
+   swage train Qwen/Qwen3.5-4B data/train.jsonl data/valid.jsonl runs/qwen35-sft \
+     --rank 8 --targets all --fit --no-think --epochs 3 --length 256 --lr 0.0002
+   swage grpo Qwen/Qwen3.5-4B data/math_train.jsonl runs/qwen35-grpo \
+     --valid data/math_valid.jsonl --rank 8 --targets all --fit --chat --no-think \
+     --verifier math --draft-tokens 2 --steps 10 --prompts-per-step 4 --group-size 4 --lr 0.00005
    ```
 
    Trên RTX 3060 12 GB (0 Python, 0 PyTorch), `Qwen3.5-0.8B` NF4 đạt `219.78 tok/s` decode (`84.78 tok/s` FP32). `Qwen3.5-4B` NF4 ăn `3,763 / 12,288 MiB` VRAM và decode tiếng Việt `74.76 tok/s`. `Qwen3.5-9B` NF4 (untied `lm_head` kèm `host_embeddings`) ăn `5,456 / 12,288 MiB` VRAM và decode tiếng Việt `44.79 tok/s` (`44.09 tok/s` coding).
@@ -91,6 +96,10 @@ Gói release (`swage-windows-x64.zip` và `swage-linux-x64.tar.gz` kèm `SHA256S
    Thêm `--speculative mtp` để nạp sẵn `15` tensor `mtp.*` có trong checkpoint kèm rollback snapshot liên tục cho Gated DeltaNet (mặc định `--draft-tokens 2`, hỗ trợ `1..4`, không cần model draft ngoài). Trên `Qwen3.5-9B` NF4 (`6.22` đến `6.37 GB` VRAM, `12/12` lượt `exact=True`), coding tăng từ `45.32` lên `92.92 tok/s` ở `K=2` (accept `83/87`, `2.05x`) và `102.24 tok/s` ở `K=3` (`93/102`, `2.26x`). Tiếng Việt tăng từ `43.99` lên `73.66 tok/s` (`K=2`, `53/84`, `1.67x`), toán từ `43.67` lên `70.65 tok/s` (`K=2`, `35/56`, `1.62x`).
 
    Trên `Qwen3.5-4B` NF4 (`4.13` đến `4.50 GB` VRAM), tiếng Việt tăng từ `72.08` lên `105.30 tok/s` (`K=2`, `exact=True`), toán từ `73.96` lên `106.30 tok/s` (`K=2`, `exact=True`), coding từ `74.27` lên `121.30 tok/s` (`K=2`, `81/92`, đạt `126.93 tok/s` ở `K=4` với 1 khoảng trắng lệch nhẹ do làm tròn BF16 MMA). Trên `Qwen3.5-0.8B` FP32, `K=2` khớp từng byte với vanilla (`87.7` lên `119.9 tok/s` coding, `85.8` lên `88.9 tok/s` tiếng Việt, `88.2` lên `109.0 tok/s` toán). Ở bản `0.8B` NF4, sai số làm tròn BF16 TensorCore lúc verify có thể đảo argmax sít sao nên dùng FP32 khi cần khớp tuyệt đối. Bài `swage chat Qwen3.5-4B --speculative mtp` 2 lượt nhớ chuẩn `7419` ở `103.6 tok/s` (accept `2.00/2`).
+
+   QLoRA gốc cho `Qwen 3.5` Dense hỗ trợ đủ 10 target tuyến tính (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`, `in_proj_qkv`, `in_proj_z`, `out_proj`), lưu định dạng PEFT và nạp lại bằng `--adapter` trên `generate` và `chat`. Trên `Qwen3.5-4B` NF4 (`rank=8`, `15.24M` tham số, đỉnh `5,732 MiB` VRAM, 24 train / 8 valid JSON, 3 epoch), `valid_loss` giảm từ `0.9940` xuống `0.1123` trong `72.92s` (`33.9 tok/s`). Nạp lại `best/` kèm `--speculative mtp` trả đúng JSON ở `93.7 tok/s` decode (accept `22/24`, `2.83 tok/verify`, `4,376 MiB` VRAM). Trên `Qwen3.5-9B` NF4 (`rank=8`, `qv`, `host_embeddings=true`, 6 mẫu, 1 epoch), `valid_loss` giảm từ `1.0073` xuống `0.3039` trong `8.12s` (`25.3 tok/s`, đỉnh `8,366 MiB` VRAM).
+
+   `swage grpo` trên `Qwen3.5-4B` NF4 dùng lại 1 bản nền đóng băng cho policy và reference log-prob cùng rollout `mtp.*` có sẵn (`--draft-tokens 0` để tắt). Trên bài toán 40 train / 20 valid (`rank=8`, `all`, `10` bước, `9` bước cập nhật optimizer thật, đỉnh `5,612 MiB` VRAM, `111.67s`), tỷ lệ đúng greedy trên `valid` tăng từ `8/20` (`40.0%`) lên đỉnh `15/20` (`75.0%`) ở bước 5 (`11/20` ở bước 10). Rollout MTP `K=2` đạt `59.09 tok/s` (`2.70 tok/verify`) so với `48.74 tok/s` khi tắt MTP (`1.21x`), nạp lại `best/` giải đúng mẫu mới ở `73.2 tok/s` (accept `7/8`, `4,307 MiB` VRAM). Với rollout có 2 dòng giải ngắn, MTP `K=2` đạt `66.57 tok/s` so với `48.50 tok/s` khi tắt MTP (`1.37x`).
 
 Xem [native/LLM.md](native/LLM.md) cho dừng/tiếp tục giữa epoch, cờ bộ nhớ thủ công, sequence packing, cache HuggingFace và định dạng JSONL. Xem [native/BENCHMARKS.md](native/BENCHMARKS.md) để chạy lại các bài so sánh.
 
@@ -103,7 +112,7 @@ Xem [native/LLM.md](native/LLM.md) cho dừng/tiếp tục giữa epoch, cờ b�
 - Hỗ trợ `--pack` đóng gói nhiều mẫu ngắn với block-diagonal FlashAttention, reset vị trí RoPE và `--target-tokens-per-step` tự gom theo ngân sách token.
 - Hỗ trợ `--dpo` trên 1 GPU (`--beta`, JSONL `prompt`/`chosen`/`rejected`) dùng lại đúng 1 bản trọng số NF4 làm reference model.
 - Hỗ trợ RL on-policy `swage grpo` gốc trên 1 GPU (verifier `math`, `json`, `exact`, `contains`, PPO clip, KL Schulman và rollout `DFlash`) dùng chung trọng số NF4 Marlin.
-- Hỗ trợ inference gốc dòng `Qwen 3.5` Dense hybrid (`0.8B` đến `9B`, Gated DeltaNet kèm attention `head_dim=256` partial-RoPE có gate), CUDA Graph decode, tự bật `host_embeddings` cho `9B` untied và `--speculative mtp` dùng sẵn `15` tensor `mtp.*` có rollback state liên tục.
+- Hỗ trợ huấn luyện và inference gốc `Qwen 3.5` Dense hybrid (`0.8B` đến `9B`) với QLoRA SFT, GRPO kèm `--speculative mtp` và `--adapter` PEFT.
 - Streaming DiLoCo (`swage coordinator` và `--diloco`) giúp nhiều máy qua LAN hoặc Tailscale train bất đồng bộ bằng mảnh LoRA BF16 chạy nền chồng lấp với bước GPU.
 - Lệnh `generate` và `chat` nhiều lượt có KV-cache, fused `nf4::gemv` khi decode, live streaming, `--chat`, `--system` và `--no-think`.
 - Giải mã suy đoán bằng `--speculative suffix`, `--draft-model` hoặc `DFlash` NF4+Marlin gốc, kèm tự lùi (adaptive fallback) và `--draft-adapter`.
