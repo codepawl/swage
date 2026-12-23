@@ -87,6 +87,15 @@ pub struct DpoMetrics {
 }
 
 #[derive(Debug, Clone)]
+pub struct GrpoGroupMetrics {
+    pub loss: f64,
+    pub mean_kl: f64,
+    pub clip_fraction: f64,
+    pub mean_abs_advantage: f64,
+    pub grad_norm: f32,
+}
+
+#[derive(Debug, Clone)]
 pub struct DecoderOptions<'a> {
     pub rank: usize,
     pub alpha: Option<f64>,
@@ -1542,6 +1551,158 @@ impl Decoder {
             margin: metrics[3],
             accuracy: metrics[4],
             grad_norm: recorded_norm,
+        })
+    }
+
+    pub fn token_logprobs(
+        &self,
+        tokens: &[i32],
+        targets: &[i32],
+        use_lora: bool,
+    ) -> Result<Vec<f32>> {
+        let logprobs_fn = self
+            .library
+            .lm_token_logprobs
+            .context("Rebuild native library for GRPO token_logprobs")?;
+        if self.packed {
+            bail!("token_logprobs requires unpacked sequences");
+        }
+        if !use_lora && self.dims.rank == 0 {
+            bail!("Reference logprob toggle requires a positive LoRA rank");
+        }
+        let (packed, count) = self.pack_batch(tokens, targets)?;
+        if count == 0 {
+            bail!("token_logprobs requires at least one supervised token");
+        }
+        let mut output = vec![0.0f32; self.rows];
+        unsafe {
+            check_status(logprobs_fn(
+                self.handle,
+                packed.as_ptr(),
+                i32::from(use_lora),
+                output.as_mut_ptr(),
+            ))?;
+        }
+        validate_all_finite(&output, "token logprobs")?;
+        Ok(output)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn grpo_group(
+        &mut self,
+        sequences: &[(Vec<i32>, Vec<i32>)],
+        ref_logprobs: Option<&[Vec<f32>]>,
+        old_logprobs: Option<&[Vec<f32>]>,
+        advantages: &[f32],
+        beta: f32,
+        clip_eps: f32,
+        lr: Option<f32>,
+        max_grad_norm: f32,
+        do_step: bool,
+        mut out_grad: Option<&mut [f32]>,
+    ) -> Result<GrpoGroupMetrics> {
+        let grpo_fn = self
+            .library
+            .lm_grpo_group
+            .context("Rebuild native library for GRPO training")?;
+        if self.dims.batch != 1 || self.dims.rank == 0 || self.packed {
+            bail!("GRPO requires LoRA, batch=1, and unpacked sequences");
+        }
+        if sequences.is_empty() || sequences.len() != advantages.len() {
+            bail!("Provide non-empty sequences matching advantages");
+        }
+        if let Some(refs) = ref_logprobs {
+            if refs.len() != sequences.len() || refs.iter().any(|row| row.len() != self.rows) {
+                bail!("ref_logprobs shape mismatch");
+            }
+        } else if beta > 0.0 {
+            bail!("GRPO beta > 0 requires ref_logprobs");
+        }
+        if let Some(olds) = old_logprobs {
+            if olds.len() != sequences.len() || olds.iter().any(|row| row.len() != self.rows) {
+                bail!("old_logprobs shape mismatch");
+            }
+        }
+        let rate = lr.unwrap_or(self.lr);
+        if !(beta >= 0.0
+            && beta.is_finite()
+            && clip_eps >= 0.0
+            && clip_eps.is_finite()
+            && rate >= 0.0
+            && rate.is_finite()
+            && max_grad_norm >= 0.0
+            && max_grad_norm.is_finite())
+        {
+            bail!("Invalid GRPO hyperparameters");
+        }
+        if do_step && !(rate > 0.0) {
+            bail!("GRPO optimizer step requires positive lr");
+        }
+        if let Some(ref grad) = out_grad {
+            if grad.len() != self.trainable_count {
+                bail!("out_grad length must equal trainable_count");
+            }
+        }
+        let stride = 2 * self.rows + 1;
+        let mut seq_data = Vec::with_capacity(sequences.len() * stride);
+        for (tokens, targets) in sequences {
+            let (packed, _) = self.pack_batch(tokens, targets)?;
+            seq_data.extend_from_slice(&packed);
+        }
+        let ref_flat: Option<Vec<f32>> = ref_logprobs.map(|rows| {
+            let mut flat = Vec::with_capacity(rows.len() * self.rows);
+            for row in rows {
+                flat.extend_from_slice(row);
+            }
+            flat
+        });
+        let old_flat: Option<Vec<f32>> = old_logprobs.map(|rows| {
+            let mut flat = Vec::with_capacity(rows.len() * self.rows);
+            for row in rows {
+                flat.extend_from_slice(row);
+            }
+            flat
+        });
+        let mut metrics = [0.0f64; 4];
+        let mut grad_norm = 0.0f32;
+        let grad_ptr = out_grad
+            .as_deref_mut()
+            .map_or(std::ptr::null_mut(), |slice| slice.as_mut_ptr());
+        unsafe {
+            check_status(grpo_fn(
+                self.handle,
+                seq_data.as_ptr(),
+                ref_flat.as_ref().map_or(std::ptr::null(), Vec::as_ptr),
+                old_flat.as_ref().map_or(std::ptr::null(), Vec::as_ptr),
+                advantages.as_ptr(),
+                sequences.len() as i32,
+                beta,
+                clip_eps,
+                rate,
+                max_grad_norm,
+                i32::from(do_step),
+                metrics.as_mut_ptr(),
+                &mut grad_norm,
+                grad_ptr,
+            ))?;
+        }
+        if !metrics.iter().all(|v| v.is_finite()) || !grad_norm.is_finite() {
+            bail!("Nonfinite GRPO metrics");
+        }
+        if do_step {
+            self.last_grad_norm = if max_grad_norm > 0.0 {
+                Some(grad_norm)
+            } else {
+                None
+            };
+            self.step += 1;
+        }
+        Ok(GrpoGroupMetrics {
+            loss: metrics[0],
+            mean_kl: metrics[1],
+            clip_fraction: metrics[2],
+            mean_abs_advantage: metrics[3],
+            grad_norm,
         })
     }
 
@@ -3426,5 +3587,280 @@ mod tests {
             .map(|(left, right)| (left - right).abs())
             .fold(0.0f32, f32::max);
         assert!(rollback_diff < 2e-2, "rollback_diff={rollback_diff}");
+    }
+
+    #[test]
+    fn marlin_repacked_training_matches_linear_nf4() {
+        let config = parse_config(serde_json::json!({
+            "model_type": "qwen3",
+            "tie_word_embeddings": true,
+            "hidden_act": "silu",
+            "hidden_size": 128,
+            "head_dim": 64,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "intermediate_size": 192,
+            "num_hidden_layers": 2,
+            "vocab_size": 64,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 32
+        }))
+        .unwrap();
+        let pid = std::process::id();
+        let base_dir = std::env::temp_dir().join(format!("swage-marlin-train-{pid}"));
+        let _ = fs::remove_dir_all(&base_dir);
+        let exporter = Decoder::new(
+            &config,
+            1,
+            16,
+            DecoderOptions {
+                seed: 23,
+                graph: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        exporter.export(&base_dir, &config, "tiny-marlin-train").unwrap();
+        let loaded_cfg = crate::config::read_config(&base_dir).unwrap();
+        let targets = vec![
+            "q_proj".to_string(),
+            "k_proj".to_string(),
+            "v_proj".to_string(),
+            "o_proj".to_string(),
+            "gate_proj".to_string(),
+            "up_proj".to_string(),
+            "down_proj".to_string(),
+        ];
+        let make_decoder = || {
+            Decoder::new(
+                &loaded_cfg,
+                1,
+                16,
+                DecoderOptions {
+                    base: Some(&base_dir),
+                    rank: 2,
+                    alpha: Some(4.0),
+                    targets: Some(&targets),
+                    bf16: true,
+                    flash: true,
+                    nf4: true,
+                    checkpoint_blocks: true,
+                    activation_storage: "bf16",
+                    backend: "native",
+                    graph: false,
+                    seed: 29,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap()
+        };
+        let mut linear = make_decoder();
+        let mut marlin = make_decoder();
+        // Trigger Marlin repacking via speculative verify_step
+        let _ = marlin.prefill(&[1, 2, 3, 4]).unwrap();
+        let _ = marlin.verify_step(&[5, 6, 7]).unwrap();
+
+        let tokens: Vec<i32> = (0..16).map(|i| (i * 3 + 1) % 64).collect();
+        let mut labels = vec![-100i32; 16];
+        for i in 6..16 {
+            labels[i] = (tokens[i] + 1) % 64;
+        }
+        let lp_lin = linear.token_logprobs(&tokens, &labels, true).unwrap();
+        let lp_mar = marlin.token_logprobs(&tokens, &labels, true).unwrap();
+        let max_lp_diff = lp_lin
+            .iter()
+            .zip(lp_mar.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_lp_diff < 1e-3, "max_lp_diff={max_lp_diff}");
+
+        let loss_lin = linear.run(&tokens, &labels, true).unwrap();
+        let loss_mar = marlin.run(&tokens, &labels, true).unwrap();
+        assert!(
+            (loss_lin - loss_mar).abs() < 1e-3,
+            "loss_lin={loss_lin} loss_mar={loss_mar}"
+        );
+        let w_lin = linear.read_trainable_slice(0, linear.trainable_count).unwrap();
+        let w_mar = marlin.read_trainable_slice(0, marlin.trainable_count).unwrap();
+        let max_w_diff = w_lin
+            .iter()
+            .zip(w_mar.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_w_diff < 1e-3, "max_w_diff={max_w_diff}");
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn grpo_group_finite_diff_gradient_parity() {
+        let config = parse_config(serde_json::json!({
+            "model_type": "qwen3",
+            "tie_word_embeddings": true,
+            "hidden_act": "silu",
+            "hidden_size": 128,
+            "head_dim": 64,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "intermediate_size": 192,
+            "num_hidden_layers": 2,
+            "vocab_size": 64,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 32
+        }))
+        .unwrap();
+        let targets = vec!["q_proj".to_string(), "v_proj".to_string()];
+        let mut engine = Decoder::new(
+            &config,
+            1,
+            12,
+            DecoderOptions {
+                rank: 2,
+                alpha: Some(4.0),
+                targets: Some(&targets),
+                bf16: false,
+                flash: false,
+                nf4: false,
+                checkpoint_blocks: false,
+                activation_storage: "gpu",
+                backend: "native",
+                graph: false,
+                seed: 41,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        // Perturb trainable LoRA weights slightly away from 0 so both A and B gradients are nonzero.
+        let count = engine.trainable_count;
+        let init_w: Vec<f32> = (0..count)
+            .map(|i| (((i * 37 + 13) % 97) as f32 / 97.0 - 0.5) * 0.08)
+            .collect();
+        engine.write_trainable_slice(0, &init_w).unwrap();
+
+        let seq0_tok: Vec<i32> = (0..12).map(|i| (i * 5 + 2) % 64).collect();
+        let mut seq0_lbl = vec![-100i32; 12];
+        for i in 5..12 {
+            seq0_lbl[i] = ((i * 7 + 3) % 64) as i32;
+        }
+        let seq1_tok: Vec<i32> = (0..12).map(|i| (i * 3 + 11) % 64).collect();
+        let mut seq1_lbl = vec![-100i32; 12];
+        for i in 6..12 {
+            seq1_lbl[i] = ((i * 9 + 1) % 64) as i32;
+        }
+        let seqs = vec![(seq0_tok.clone(), seq0_lbl.clone()), (seq1_tok.clone(), seq1_lbl.clone())];
+        let ref_lp = vec![
+            engine.token_logprobs(&seq0_tok, &seq0_lbl, false).unwrap(),
+            engine.token_logprobs(&seq1_tok, &seq1_lbl, false).unwrap(),
+        ];
+        // Slight offset on old_logprobs so ratio != 1.0 yet safely inside [0.8, 1.2].
+        let old_lp: Vec<Vec<f32>> = ref_lp
+            .iter()
+            .map(|row| row.iter().map(|v| v - 0.01).collect())
+            .collect();
+        let advantages = vec![1.0f32, -1.0f32];
+        let beta = 0.04f32;
+        let clip_eps = 0.2f32;
+
+        let mut grad = vec![0.0f32; count];
+        let base_metrics = engine
+            .grpo_group(
+                &seqs,
+                Some(&ref_lp),
+                Some(&old_lp),
+                &advantages,
+                beta,
+                clip_eps,
+                Some(0.0),
+                0.0,
+                false,
+                Some(&mut grad),
+            )
+            .unwrap();
+        assert!(base_metrics.mean_kl > 0.0);
+        assert_eq!(base_metrics.clip_fraction, 0.0);
+
+        let eps = 1e-3f32;
+        let mut probe_indices: Vec<usize> = grad
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.abs() > 1e-4)
+            .take(6)
+            .map(|(idx, _)| idx)
+            .collect();
+        if probe_indices.is_empty() {
+            probe_indices = vec![0, count / 4, count / 2, count - 1];
+        }
+        for &idx in &probe_indices {
+            let orig = init_w[idx];
+            engine.write_trainable_slice(idx, &[orig + eps]).unwrap();
+            let lp_plus = engine
+                .grpo_group(
+                    &seqs,
+                    Some(&ref_lp),
+                    Some(&old_lp),
+                    &advantages,
+                    beta,
+                    clip_eps,
+                    Some(0.0),
+                    0.0,
+                    false,
+                    None,
+                )
+                .unwrap()
+                .loss;
+            engine.write_trainable_slice(idx, &[orig - eps]).unwrap();
+            let lp_minus = engine
+                .grpo_group(
+                    &seqs,
+                    Some(&ref_lp),
+                    Some(&old_lp),
+                    &advantages,
+                    beta,
+                    clip_eps,
+                    Some(0.0),
+                    0.0,
+                    false,
+                    None,
+                )
+                .unwrap()
+                .loss;
+            engine.write_trainable_slice(idx, &[orig]).unwrap();
+            let fd = (lp_plus - lp_minus) / (2.0 * f64::from(eps));
+            let ana = f64::from(grad[idx]);
+            let abs_err = (ana - fd).abs();
+            let denom = ana.abs().max(fd.abs()).max(1e-4);
+            let rel_err = abs_err / denom;
+            assert!(
+                abs_err < 5e-4 || rel_err < 2e-2,
+                "idx={idx} analytic={ana:.6} fd={fd:.6} abs_err={abs_err:.6} rel_err={rel_err:.6}"
+            );
+        }
+
+        // Verify clipping activates when ratio is pushed far outside [1-clip_eps, 1+clip_eps].
+        let far_old_lp: Vec<Vec<f32>> = ref_lp
+            .iter()
+            .map(|row| row.iter().map(|v| v - 2.0).collect())
+            .collect();
+        let clipped_metrics = engine
+            .grpo_group(
+                &seqs,
+                Some(&ref_lp),
+                Some(&far_old_lp),
+                &[1.0f32, 1.0f32],
+                beta,
+                clip_eps,
+                Some(0.0),
+                0.0,
+                false,
+                None,
+            )
+            .unwrap();
+        assert!(
+            clipped_metrics.clip_fraction > 0.0,
+            "expected positive clip_fraction, got {}",
+            clipped_metrics.clip_fraction
+        );
     }
 }

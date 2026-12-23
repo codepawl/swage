@@ -9,6 +9,7 @@ mod decoder;
 mod diloco;
 mod ffi;
 mod generate;
+mod grpo;
 mod hub;
 mod memory_plan;
 mod speculative;
@@ -29,6 +30,7 @@ use crate::decoder::{Decoder, DecoderOptions};
 use crate::diloco::{resolve_token, serve_coordinator, CoordinatorConfig};
 use crate::ffi::NativeLib;
 use crate::generate::{generate_text, GenerateArgs};
+use crate::grpo::{run_grpo, GrpoArgs};
 use crate::hub::{download_model, fetch_config_value};
 use crate::memory_plan::{auto_fit, plan, PlanOptions};
 use crate::train::{run_training, TrainArgs};
@@ -64,6 +66,8 @@ enum Commands {
     Train(TrainCmd),
     /// Co-adapt a DFlash draft model with LoRA against a frozen (or QLoRA-adapted) target
     TrainDraft(TrainDraftCmd),
+    /// Run native on-policy GRPO RL with verifiable rewards and optional DFlash rollouts
+    Grpo(GrpoCmd),
     /// Run a Streaming DiLoCo coordinator over LAN or Tailscale
     Coordinator(CoordinatorCmd),
     /// Generate text from a base model or LoRA adapter without PyTorch
@@ -166,6 +170,111 @@ struct TrainDraftCmd {
     revision: Option<String>,
     #[arg(long, default_value = "auto")]
     backend: String,
+}
+
+#[derive(Args)]
+struct GrpoCmd {
+    base: String,
+    train: PathBuf,
+    output: PathBuf,
+    #[arg(long)]
+    valid: Option<PathBuf>,
+    #[arg(long)]
+    adapter: Option<PathBuf>,
+    #[arg(long)]
+    draft_model: Option<String>,
+    #[arg(long)]
+    draft_adapter: Option<PathBuf>,
+    #[arg(long)]
+    draft_tokens: Option<usize>,
+    #[arg(long, default_value = "math")]
+    verifier: String,
+    #[arg(long, default_value_t = 0.0)]
+    format_bonus: f32,
+    #[arg(long, default_value_t = 20)]
+    steps: usize,
+    #[arg(long, default_value_t = 2)]
+    prompts_per_step: usize,
+    #[arg(long, default_value_t = 4)]
+    group_size: usize,
+    #[arg(long, default_value_t = 1)]
+    grpo_epochs: usize,
+    #[arg(long, default_value_t = 128)]
+    max_new_tokens: usize,
+    #[arg(long, default_value_t = 512)]
+    length: usize,
+    #[arg(long, default_value_t = 0.7)]
+    temperature: f64,
+    #[arg(long, default_value_t = 40)]
+    top_k: usize,
+    #[arg(long, default_value_t = 0.95)]
+    top_p: f64,
+    #[arg(long, default_value_t = 1.0)]
+    repeat_penalty: f64,
+    #[arg(long, default_value_t = 0.04)]
+    beta: f64,
+    #[arg(long, default_value_t = 0.2)]
+    clip_eps: f64,
+    #[arg(long, default_value_t = 8)]
+    rank: usize,
+    #[arg(long)]
+    alpha: Option<f64>,
+    #[arg(long)]
+    targets: Option<String>,
+    #[arg(long, default_value_t = 1e-5)]
+    lr: f64,
+    #[arg(long, default_value_t = 0.0)]
+    wd: f64,
+    #[arg(long, default_value_t = 1.0)]
+    max_grad_norm: f64,
+    #[arg(long, default_value_t = 0)]
+    warmup_steps: usize,
+    #[arg(long, default_value_t = 0)]
+    decay_steps: usize,
+    #[arg(long, default_value_t = 5)]
+    eval_every: usize,
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    #[arg(long)]
+    no_nf4: bool,
+    #[arg(long)]
+    fit: bool,
+    #[arg(long)]
+    vram_gb: Option<f64>,
+    #[arg(long)]
+    ram_gb: Option<f64>,
+    #[arg(long)]
+    host_embeddings: bool,
+    #[arg(long)]
+    stream_embeddings: bool,
+    #[arg(long, default_value_t = 0)]
+    host_layers: usize,
+    #[arg(long)]
+    host_checkpoints: bool,
+    #[arg(long)]
+    checkpoint_blocks: bool,
+    #[arg(long)]
+    checkpoint_layers: Option<usize>,
+    #[arg(long)]
+    async_checkpoints: bool,
+    #[arg(long, default_value = "bf16")]
+    activation_storage: String,
+    #[arg(long, default_value = "auto")]
+    backend: String,
+    #[arg(long)]
+    chat: bool,
+    #[arg(long)]
+    no_think: bool,
+    #[arg(long)]
+    system: Option<String>,
+    #[arg(long, default_value = "auto")]
+    chat_template: String,
+    #[arg(long)]
+    base_id: Option<String>,
+    #[arg(long)]
+    revision: Option<String>,
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -666,6 +775,64 @@ fn dispatch(cli: Cli) -> Result<()> {
                 backend: cmd.backend,
                 lib_override,
             })?;
+        }
+        Commands::Grpo(cmd) => {
+            let report = run_grpo(GrpoArgs {
+                base: cmd.base,
+                train: cmd.train,
+                valid: cmd.valid,
+                output: cmd.output,
+                adapter: cmd.adapter,
+                draft_model: cmd.draft_model,
+                draft_adapter: cmd.draft_adapter,
+                draft_tokens: cmd.draft_tokens,
+                verifier: cmd.verifier,
+                format_bonus: cmd.format_bonus,
+                steps: cmd.steps,
+                prompts_per_step: cmd.prompts_per_step,
+                group_size: cmd.group_size,
+                grpo_epochs: cmd.grpo_epochs,
+                max_new_tokens: cmd.max_new_tokens,
+                length: cmd.length,
+                temperature: cmd.temperature,
+                top_k: cmd.top_k,
+                top_p: cmd.top_p,
+                repeat_penalty: cmd.repeat_penalty,
+                beta: cmd.beta,
+                clip_eps: cmd.clip_eps,
+                rank: cmd.rank,
+                alpha: cmd.alpha,
+                targets: cmd.targets,
+                lr: cmd.lr,
+                wd: cmd.wd,
+                max_grad_norm: cmd.max_grad_norm,
+                warmup_steps: cmd.warmup_steps,
+                decay_steps: cmd.decay_steps,
+                eval_every: cmd.eval_every,
+                seed: cmd.seed,
+                nf4: !cmd.no_nf4,
+                fit: cmd.fit,
+                vram_gb: cmd.vram_gb,
+                ram_gb: cmd.ram_gb,
+                host_embeddings: cmd.host_embeddings,
+                stream_embeddings: cmd.stream_embeddings,
+                host_layers: cmd.host_layers,
+                host_checkpoints: cmd.host_checkpoints,
+                checkpoint_blocks: cmd.checkpoint_blocks,
+                checkpoint_layers: cmd.checkpoint_layers,
+                async_checkpoints: cmd.async_checkpoints,
+                activation_storage: cmd.activation_storage,
+                backend: cmd.backend,
+                chat: cmd.chat,
+                no_think: cmd.no_think,
+                system: cmd.system,
+                chat_template: cmd.chat_template,
+                base_id: cmd.base_id,
+                revision: cmd.revision,
+                cache_dir: cmd.cache_dir,
+                lib_override,
+            })?;
+            println!("{}", serde_json::to_string(&report)?);
         }
         Commands::Coordinator(cmd) => {
             serve_coordinator(

@@ -59,17 +59,22 @@ Gói release (`swage-windows-x64.zip` và `swage-linux-x64.tar.gz` kèm `SHA256S
 
    Chữ được in theo từng token ngay khi sinh. Thêm `--json` để xem `prefill_seconds`, `decode_seconds` và `decode_tokens_per_second`.
 
-6. Chat nhiều lượt với `DFlash` hoặc tinh chỉnh LoRA cho draft trên 1 card 12 GB.
+6. Chat nhiều lượt với `DFlash`, train LoRA cho draft hoặc chạy GRPO RL trực tiếp trên 1 card 12 GB.
 
    ```sh
    swage chat Qwen/Qwen3-8B --draft-model z-lab/Qwen3-8B-DFlash-b16 --no-think
    swage train-draft Qwen/Qwen3-8B z-lab/Qwen3-8B-DFlash-b16 data/train.jsonl data/valid.jsonl runs/draft-lora \
      --adapter runs/qwen-all/best --rank 8 --epochs 6 --no-think
+   swage grpo Qwen/Qwen3-8B data/math_train.jsonl runs/grpo-math \
+     --valid data/math_valid.jsonl --draft-model z-lab/Qwen3-8B-DFlash-b16 \
+     --fit --no-think --chat --verifier math --steps 16 --group-size 4 --lr 0.00005
    ```
 
    Trên RTX 3060 12 GB (`Qwen3-8B` NF4 kèm `z-lab/Qwen3-8B-DFlash-b16`, `--no-think`, `fb=0`), `DFlash` đạt `247.52 tok/s` (`K=7`) và `283.85 tok/s` (`K=15`) ở `divisors`. Trên `json` đạt `218.88` (`K=7`) và `294.74 tok/s` (`K=15`), trên `math` đạt `188.42` (`K=7`) và `249.28 tok/s` (`K=15`), trên `coding` đạt `171.92` (`K=7`) và `208.17 tok/s` (`K=15`). Cả 8 lượt tiếng Anh khớp tuyệt đối đầu ra vanilla (`exact=True`). Trên tiếng Việt (`vi`), `K=7` đạt `71.03 tok/s` so với `58.01 tok/s` vanilla (`K=7` và `K=15` khớp nhau tuyệt đối, lệch 1 chỗ near-tie so với vanilla FP32).
 
    `swage train-draft` dùng tối đa `7.54 GB` VRAM (`3.23M` tham số trainable). Trên bài thử 24 mẫu JSON sau QLoRA (`in_node`), nó kéo acceptance từ `0.17/7` lên `2.29/7` (`+2.12` token mỗi lượt verify, `32.3` lên `42.3 tok/s` so với `48.1 tok/s` vanilla). Dùng `--draft-adapter runs/draft-lora` với `swage generate` hoặc `swage chat` để tự merge LoRA vào trọng số draft lúc nạp (đặt `SWAGE_DFLASH_UNMERGED_LORA=1` nếu muốn chạy rời).
+
+   `swage grpo` chạy GRPO PPO-clip kèm KL Schulman và 4 verifier có sẵn (`math`, `json`, `exact`, `contains`). Nó dùng lại đúng 1 bản trọng số NF4 Marlin làm reference model ngay cạnh rollout `DFlash`. Trên `Qwen3-8B` NF4 kèm `DFlash-b16` (`RTX 3060 12 GB`, `9,899 / 12,288 MiB` VRAM, `ckpt=0/36`, `prompts_per_step=3`, `group_size=4`, `beta=0.04`, `lr=5e-5`), tỷ lệ giải đúng trên tập `valid` tăng từ `13/20` (`65%`) ở bước 0 lên `15/20` (`75%`) bước 4, `18/20` (`90%`) bước 8 và `20/20` (`100%`) ở bước 12 và 16. Rollout trung bình `134.81 tok/s` (`4.99 token/verify`) trong tổng `268.91s` (`10` bước cập nhật, `6` bước zero-variance tự bỏ qua). Nạp lại `best/` qua `swage generate --speculative dflash` giải đúng mẫu giữ riêng ở `179.31 tok/s` (`5.69 token/verify`).
 
 Xem [native/LLM.md](native/LLM.md) cho dừng/tiếp tục giữa epoch, cờ bộ nhớ thủ công, sequence packing, cache HuggingFace và định dạng JSONL. Xem [native/BENCHMARKS.md](native/BENCHMARKS.md) để chạy lại các bài so sánh.
 
@@ -81,6 +86,7 @@ Xem [native/LLM.md](native/LLM.md) cho dừng/tiếp tục giữa epoch, cờ b�
 - Tự căn `--fit`, offload checkpoint bất đồng bộ, stream embedding, nạp trước lớp NF4 đóng băng từ RAM và tự bật `--tune` (`--no-tune` để tắt).
 - Hỗ trợ `--pack` đóng gói nhiều mẫu ngắn với block-diagonal FlashAttention, reset vị trí RoPE và `--target-tokens-per-step` tự gom theo ngân sách token.
 - Hỗ trợ `--dpo` trên 1 GPU (`--beta`, JSONL `prompt`/`chosen`/`rejected`) dùng lại đúng 1 bản trọng số NF4 làm reference model.
+- Hỗ trợ RL on-policy `swage grpo` gốc trên 1 GPU (verifier `math`, `json`, `exact`, `contains`, PPO clip, KL Schulman và rollout `DFlash`) dùng chung trọng số NF4 Marlin.
 - Streaming DiLoCo (`swage coordinator` và `--diloco`) giúp nhiều máy qua LAN hoặc Tailscale train bất đồng bộ bằng mảnh LoRA BF16 chạy nền chồng lấp với bước GPU.
 - Lệnh `generate` và `chat` nhiều lượt có KV-cache, fused `nf4::gemv` khi decode, live streaming, `--chat`, `--system` và `--no-think`.
 - Giải mã suy đoán bằng `--speculative suffix`, `--draft-model` hoặc `DFlash` NF4+Marlin gốc, kèm tự lùi (adaptive fallback) và `--draft-adapter`.

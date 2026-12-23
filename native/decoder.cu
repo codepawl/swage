@@ -605,6 +605,69 @@ __global__ void cross_entropy(const float* logits, const int* labels, const int*
         compact_grad[j] = __float2bfloat16((expf(logits[j]-hi)/z - float(j==y)) / *total);
 }
 
+__global__ void grpo_loss_grad(
+    const float* logits, const int* labels,
+    const float* ref_logp, const float* old_logp,
+    float advantage, float clip_eps, float beta, float inv_norm, int vocab,
+    float* grad, BF* compact_grad,
+    float* out_loss, float* out_kl, float* out_clipped) {
+    int row = blockIdx.x, y = labels[row];
+    logits += size_t(row) * vocab;
+    if (grad) grad += size_t(row) * vocab;
+    if (compact_grad) compact_grad += size_t(row) * vocab;
+    if (y < 0) {
+        if (grad) for (int j = threadIdx.x; j < vocab; j += threads) grad[j] = 0.f;
+        if (compact_grad) for (int j = threadIdx.x; j < vocab; j += threads)
+            compact_grad[j] = __float2bfloat16(0.f);
+        if (!threadIdx.x) {
+            out_loss[row] = 0.f;
+            out_kl[row] = 0.f;
+            out_clipped[row] = 0.f;
+        }
+        return;
+    }
+    float hi = -FLT_MAX;
+    for (int j = threadIdx.x; j < vocab; j += threads) hi = fmaxf(hi, logits[j]);
+    hi = reduce<true>(hi);
+    float z = 0.f;
+    for (int j = threadIdx.x; j < vocab; j += threads) {
+        float v = expf(logits[j] - hi);
+        if (grad) grad[j] = v;
+        z += v;
+    }
+    z = reduce(z);
+    float cur_logp = logits[y] - hi - logf(z);
+    float ratio = 1.f;
+    if (old_logp) {
+        float lr_diff = fminf(fmaxf(cur_logp - old_logp[row], -10.f), 10.f);
+        ratio = expf(lr_diff);
+    }
+    float clipped_ratio = fminf(fmaxf(ratio, 1.f - clip_eps), 1.f + clip_eps);
+    float surr1 = ratio * advantage;
+    float surr2 = clipped_ratio * advantage;
+    bool is_clipped = old_logp && (surr2 < surr1);
+    float surr_loss = -fminf(surr1, surr2);
+    float d_surr_d_nll = is_clipped ? 0.f : (ratio * advantage);
+    float kl = 0.f;
+    float d_kl_d_nll = 0.f;
+    if (beta > 0.f && ref_logp) {
+        float delta = fminf(fmaxf(ref_logp[row] - cur_logp, -10.f), 10.f);
+        float exp_delta = expf(delta);
+        kl = exp_delta - delta - 1.f;
+        d_kl_d_nll = beta * (exp_delta - 1.f);
+    }
+    float w_row = inv_norm * (d_surr_d_nll + d_kl_d_nll);
+    if (!threadIdx.x) {
+        out_loss[row] = surr_loss + beta * kl;
+        out_kl[row] = kl;
+        out_clipped[row] = is_clipped ? 1.f : 0.f;
+    }
+    if (grad) for (int j = threadIdx.x; j < vocab; j += threads)
+        grad[j] = w_row * (grad[j] / z - float(j == y));
+    if (compact_grad) for (int j = threadIdx.x; j < vocab; j += threads)
+        compact_grad[j] = __float2bfloat16(w_row * (expf(logits[j] - hi) / z - float(j == y)));
+}
+
 // Operations record a static forward and reverse program. CUDA Graphs capture
 // the entire update after a real warm-up. Activations never cross into Python.
 struct Tensor {
@@ -789,6 +852,7 @@ struct Decoder {
         }
     }
     Buffer<float> accumulated, dpo_chosen_grad;
+    Buffer<float> grpo_ref_buf, grpo_old_buf, grpo_kl_buf, grpo_clip_buf;
     Arena values, grads, recomputed, scales;
     // Gate/up storage can double as SDPA workspace only when block
     // activations are rematerialized before each backward pass.
@@ -846,12 +910,26 @@ struct Decoder {
     size_t logical_frozen=0, packed_count=0, dense_count=0;
     int nf4_count=0;
 
-    BF* materialize(Tensor w,int n,bool gradient=false) {
+    BF* materialize(Tensor w, int rows_out, int cols_in, bool gradient=false) {
         if (!w.codes) return w.low;
-        if (trace) trace->projection=w.projection+6*(gradient ? 2 : int(trace->backward));
+        const size_t n = size_t(rows_out) * size_t(cols_in);
+        if (trace) trace->projection = w.projection + 6 * (gradient ? 2 : int(trace->backward));
         mark(StepTrace::Expand);
-        nf4::expand<<<blocks(n/8),threads,0,stream>>>(reinterpret_cast<unsigned*>(w.codes),w.absmax,
-                                                     reinterpret_cast<uint4*>(weight16.p),n/8);
+        const bool in_layer_codes = codes.p && w.codes >= codes.p && w.codes < codes.p + codes.capacity;
+        const bool in_head_codes = head_codes.p && w.codes >= head_codes.p && w.codes < head_codes.p + head_codes.capacity;
+        const bool is_tied_embed = tied_head && !params.empty() && w.codes == params.at(0).tensor.codes;
+        const bool is_marlin = marlin_ready && !w.host_table && !w.host_codes && !is_tied_embed
+            && (in_layer_codes || in_head_codes)
+            && (rows_out % 8) == 0 && (cols_in % 128) == 0;
+        if (is_marlin) {
+            nf4::expand_marlin<<<dim3(cols_in >> 7, rows_out >> 3), 32, 0, stream>>>(
+                reinterpret_cast<const uint4*>(w.codes), w.absmax,
+                reinterpret_cast<__nv_bfloat162*>(weight16.p), rows_out, cols_in);
+        } else {
+            nf4::expand<<<blocks(int(n / 8)), threads, 0, stream>>>(
+                reinterpret_cast<unsigned*>(w.codes), w.absmax,
+                reinterpret_cast<uint4*>(weight16.p), int(n / 8));
+        }
         mark(StepTrace::Other);
         return weight16.p;
     }
@@ -1106,7 +1184,7 @@ struct Decoder {
             if (a%8 || b%8) continue;
             if (tuning.plans.count({true,b,a}) && tuning.plans.count({false,a,b})) continue;
             restore_codes(w,p.count);
-            BF* matrix=materialize(w,p.count);
+            BF* matrix=materialize(w,b,a);
             const bool output_head = shared_head && w.low && w.low==head_weight.low;
             BF* input = output_head ? head_dy : src;
             float* output = output_head ? logits.x : dst;
@@ -1139,13 +1217,13 @@ struct Decoder {
             dy16.reserve(rows*b);
             if (!w.low && !w.codes) weight16.reserve(size_t(a)*b);
             forward.emplace_back([=] {
-                auto weights = w.g ? cast(w.x,weight16.p,a*b) : materialize(w,a*b);
+                auto weights = w.g ? cast(w.x,weight16.p,a*b) : materialize(w,b,a);
                 mixed(true,false,b,rows,a,weights,cast(x.x,inputs().p,rows*a),y.x);
             });
             backward.emplace_back([=] {
                 auto dy = cast(y.g,dy16.p,rows*b);
                 if (w.g) mixed(false,true,a,b,rows,cast(x.x,inputs().p,rows*a),dy,w.g);
-                auto weights = w.g ? cast(w.x,weight16.p,a*b) : materialize(w,a*b,true);
+                auto weights = w.g ? cast(w.x,weight16.p,a*b) : materialize(w,b,a,true);
                 mixed(false,false,a,rows,b,weights,dy,x.g,accumulate);
             });
         } else {
@@ -1407,7 +1485,7 @@ struct Decoder {
             else
 #endif
             {
-                BF* weights=materialize(gate,2*ff*h);
+                BF* weights=materialize(gate,2*ff,h);
                 mark(StepTrace::Mixed);
                 check(cublasGemmEx(blas,CUBLAS_OP_T,CUBLAS_OP_N,2*ff,rows,h,&one,
                     weights,CUDA_R_16BF,h,x,CUDA_R_16BF,h,&zero,pair,CUDA_R_16BF,2*ff,
@@ -1432,7 +1510,7 @@ struct Decoder {
                 gemm(true,false,rank,rows,ff,down_A.x,grad,down_a.x);
             }
             gated_pair<false><<<blocks(n),threads,0,stream>>>(pair,product,nullptr,ff,n);
-            mixed(true,false,h,rows,ff,materialize(down,h*ff),product,output.x);
+            mixed(true,false,h,rows,ff,materialize(down,h,ff),product,output.x);
             if (has_down && lora_enabled)
                 gemm(true,false,h,rows,rank,down_B.x,down_a.x,output.x,true,1,lora_scale);
         });
@@ -1445,7 +1523,7 @@ struct Decoder {
                 gemm(false,true,ff,rank,rows,grad,down_a.g,down_A.g);
                 gemm(false,false,ff,rows,rank,down_A.x,down_a.g,grad,false);
             }
-            mixed(false,false,ff,rows,h,materialize(down,h*ff,true),cast(output.g,dy16.p,rows*h),grad,has_down);
+            mixed(false,false,ff,rows,h,materialize(down,h,ff,true),cast(output.g,dy16.p,rows*h),grad,has_down);
             // Each thread reads both values of its own pair before
             // replacing them with their two BF16 derivatives.
             gated_pair<true><<<blocks(n),threads,0,stream>>>(pair,pair,grad,ff,n);
@@ -1469,7 +1547,7 @@ struct Decoder {
                 return;
             }
 #endif
-            mixed(false,false,h,rows,2*ff,materialize(gate,2*ff*h,true),pair,input.g,mlp_in_lora);
+            mixed(false,false,h,rows,2*ff,materialize(gate,2*ff,h,true),pair,input.g,mlp_in_lora);
         });
         return output;
     }
@@ -1709,7 +1787,6 @@ struct Decoder {
     }
 
     void run(bool training, bool micro=false) {
-        require(!marlin_ready, "Cannot train after Marlin inference repacking");
         require(!training || !quantize_lm_head, "NF4 lm_head is only supported for inference");
         require(!quantize_lm_head, "Use prefill/decode_step/logits_at with NF4 lm_head");
         training_step=training;
@@ -1918,6 +1995,14 @@ struct Decoder {
         if (repacked_any) {
             check(cudaGetLastError());
             check(cudaStreamSynchronize(stream));
+            if (graph) {
+                cudaGraphExecDestroy(graph);
+                graph = nullptr;
+            }
+            if (micro_graph) {
+                cudaGraphExecDestroy(micro_graph);
+                micro_graph = nullptr;
+            }
             invalidate_decode_graph();
             decode_warmed = false;
         }
@@ -1961,7 +2046,7 @@ struct Decoder {
                     reinterpret_cast<const unsigned*>(w.codes), w.absmax, in, out, m, out_dim, in_dim, stream);
                 return;
             }
-            BF* weights = materialize(w, out_dim * in_dim);
+            BF* weights = materialize(w, out_dim, in_dim);
             mixed_impl(true, false, out_dim, m, in_dim, weights, cast(in, kv_in16.p, m * in_dim), out);
         } else if (w.low) {
             mixed_impl(true, false, out_dim, m, in_dim, w.low, cast(in, kv_in16.p, m * in_dim), out);
@@ -2597,7 +2682,6 @@ struct Decoder {
     }
 
     void process(const int* input, bool training, float* losses, float* last, bool micro=false) {
-        require(!marlin_ready, "Cannot train after Marlin inference repacking");
         require(updates<INT_MAX && input[2*rows]>0, "Invalid step or target count");
         for (auto& p : params) require(p.loaded, "Missing parameter");
         for (int i=0;i<rows;++i) {
@@ -2727,7 +2811,6 @@ struct Decoder {
     }
 
     void eval_logprob(const int* input, bool use_lora, double* out_logprob) {
-        require(!marlin_ready, "Cannot run eval_logprob after Marlin inference repacking");
         require(input && out_logprob, "Invalid logprob arguments");
         require(use_lora || rank > 0, "Reference logprob toggle requires LoRA");
         require(input[2 * rows] > 0, "Invalid target count");
@@ -2854,6 +2937,156 @@ struct Decoder {
         out_metrics[2] = rl_sum / double(count);
         out_metrics[3] = margin_sum / double(count);
         out_metrics[4] = acc_sum / double(count);
+    }
+
+    void eval_token_logprobs(const int* input, bool use_lora, float* out_logprobs) {
+        require(input && out_logprobs, "Invalid token_logprobs arguments");
+        require(use_lora || rank > 0, "Reference logprob toggle requires LoRA");
+        require(input[2 * rows] > 0, "Invalid target count");
+        struct RestoreLora {
+            bool& flag;
+            bool previous;
+            ~RestoreLora() { flag = previous; }
+        } guard{lora_enabled, lora_enabled};
+        lora_enabled = use_lora;
+        std::vector<float> host_losses(rows);
+        process(input, false, host_losses.data(), nullptr, false);
+        for (int i = 0; i < rows; ++i) {
+            require(std::isfinite(host_losses[i]), "Nonfinite token logprob loss");
+            out_logprobs[i] = (input[rows + i] >= 0) ? -host_losses[i] : 0.f;
+        }
+    }
+
+    void update_grpo_group(const int* seq_data, const float* ref_logprobs,
+                           const float* old_logprobs, const float* advantages,
+                           int count, float beta, float clip_eps, float rate,
+                           float clip, bool do_step, double* out_metrics,
+                           float* out_norm, float* out_grad) {
+        require(rank > 0 && batch == 1 && !packed_seq && !quantize_lm_head,
+                "GRPO requires LoRA, batch=1, unpacked sequences, and BF16 lm_head");
+        require(seq_data && advantages && out_metrics && out_norm, "Invalid GRPO pointers");
+        require(beta == 0.f || ref_logprobs != nullptr, "GRPO beta > 0 requires ref_logprobs");
+        require(count > 0 && std::isfinite(beta) && beta >= 0.f &&
+                std::isfinite(clip_eps) && clip_eps >= 0.f &&
+                std::isfinite(rate) && rate >= 0.f &&
+                std::isfinite(clip) && clip >= 0.f,
+                "Invalid GRPO hyperparameters");
+        require(!do_step || rate > 0.f, "GRPO optimizer step requires positive lr");
+        const size_t stride = size_t(2) * rows + 1;
+        int64_t total_resp_tokens = 0;
+        for (int k = 0; k < count; ++k) {
+            const int* seq_k = seq_data + size_t(k) * stride;
+            require(std::isfinite(advantages[k]), "Nonfinite GRPO advantage");
+            for (int i = 0; i < rows; ++i) {
+                const int x = seq_k[i];
+                const int y = seq_k[rows + i];
+                require(x >= 0 && x < vocab && (y == -100 || (y >= 0 && y < vocab)),
+                        "Invalid GRPO token id");
+                if (y >= 0) ++total_resp_tokens;
+            }
+        }
+        require(total_resp_tokens > 0, "GRPO group has no supervised completion tokens");
+        const float inv_norm = 1.f / float(total_resp_tokens);
+        accumulated.reserve(train_count);
+        grpo_ref_buf.reserve(rows);
+        grpo_old_buf.reserve(rows);
+        grpo_kl_buf.reserve(rows);
+        grpo_clip_buf.reserve(rows);
+        check(cudaMemsetAsync(accumulated.p, 0, size_t(train_count) * sizeof(float), stream));
+
+        struct RestoreLora {
+            bool& flag;
+            bool previous;
+            ~RestoreLora() { flag = previous; }
+        } guard{lora_enabled, lora_enabled};
+        lora_enabled = true;
+
+        std::vector<float> host_loss(rows), host_kl(rows), host_clip(rows);
+        double loss_sum = 0.0, kl_sum = 0.0, clip_sum = 0.0, adv_abs_sum = 0.0;
+        const float one = 1.f;
+        for (int k = 0; k < count; ++k) {
+            const int* seq_k = seq_data + size_t(k) * stride;
+            check(cudaMemcpyAsync(tokens.p, seq_k, stride * sizeof(int), cudaMemcpyHostToDevice, stream));
+            if (packed_input) gather_input_rows(seq_k);
+            const float* ref_ptr = nullptr;
+            if (ref_logprobs) {
+                check(cudaMemcpyAsync(grpo_ref_buf.p, ref_logprobs + size_t(k) * rows,
+                                      size_t(rows) * sizeof(float), cudaMemcpyHostToDevice, stream));
+                ref_ptr = grpo_ref_buf.p;
+            }
+            const float* old_ptr = nullptr;
+            if (old_logprobs) {
+                check(cudaMemcpyAsync(grpo_old_buf.p, old_logprobs + size_t(k) * rows,
+                                      size_t(rows) * sizeof(float), cudaMemcpyHostToDevice, stream));
+                old_ptr = grpo_old_buf.p;
+            }
+            training_step = true;
+            for (auto& f : forward) f();
+            check(cudaMemsetAsync(carry.p, 0, size_t(rows) * h * sizeof(float), stream));
+            for (int start = 0; start < rows; start += chunk) {
+                const int n = std::min(chunk, rows - start);
+                if (compact_head()) {
+                    mixed(true, false, vocab, n, h, head_weight.low,
+                          cast(final_hidden.x + size_t(start) * h, inputs().p, n * h), logits.x);
+                }
+                grpo_loss_grad<<<n, threads, 0, stream>>>(
+                    logits.x, tokens.p + rows + start,
+                    ref_ptr ? ref_ptr + start : nullptr,
+                    old_ptr ? old_ptr + start : nullptr,
+                    advantages[k], clip_eps, beta, inv_norm, vocab,
+                    logits.g, head_dy,
+                    loss.p + start, grpo_kl_buf.p + start, grpo_clip_buf.p + start);
+                if (compact_head()) {
+                    mixed(false, false, h, n, vocab, head_weight.low, head_dy,
+                          final_hidden.g + size_t(start) * h);
+                }
+            }
+            for (auto it = backward.rbegin(); it != backward.rend(); ++it) (*it)();
+            check_blas(cublasSaxpy(blas, train_count, &one, derivative.p, 1, accumulated.p, 1),
+                       "grpo_accum", train_count, 1, 1);
+            check(cudaMemcpyAsync(host_loss.data(), loss.p, size_t(rows) * sizeof(float),
+                                  cudaMemcpyDeviceToHost, stream));
+            check(cudaMemcpyAsync(host_kl.data(), grpo_kl_buf.p, size_t(rows) * sizeof(float),
+                                  cudaMemcpyDeviceToHost, stream));
+            check(cudaMemcpyAsync(host_clip.data(), grpo_clip_buf.p, size_t(rows) * sizeof(float),
+                                  cudaMemcpyDeviceToHost, stream));
+            check(cudaGetLastError());
+            check(cudaStreamSynchronize(stream));
+            for (int i = 0; i < rows; ++i) {
+                if (seq_k[rows + i] >= 0) {
+                    require(std::isfinite(host_loss[i]) && std::isfinite(host_kl[i]),
+                            "Nonfinite GRPO loss or KL");
+                    loss_sum += double(host_loss[i]);
+                    kl_sum += double(host_kl[i]);
+                    clip_sum += double(host_clip[i]);
+                }
+            }
+            adv_abs_sum += std::abs(double(advantages[k]));
+        }
+        *out_norm = 0.f;
+        check(cublasSnrm2(blas, train_count, accumulated.p, 1, out_norm));
+        require(std::isfinite(*out_norm), "Nonfinite GRPO gradient norm");
+        if (out_grad) {
+            check(cudaMemcpyAsync(out_grad, accumulated.p, size_t(train_count) * sizeof(float),
+                                  cudaMemcpyDeviceToHost, stream));
+            check(cudaStreamSynchronize(stream));
+        }
+        if (do_step) {
+            if (clip > 0.f && *out_norm > clip) {
+                const float factor = clip / *out_norm;
+                check(cublasSscal(blas, train_count, &factor, accumulated.p, 1));
+            }
+            group_step<<<1, 1, 0, stream>>>(step.p, scale.p, rate);
+            adamw<<<blocks(train_count), threads, 0, stream>>>(
+                trainable.p, accumulated.p, m.p, v.p, 0, train_count, scale.p, rate, wd);
+            check(cudaGetLastError());
+            check(cudaStreamSynchronize(stream));
+            ++updates;
+        }
+        out_metrics[0] = loss_sum / double(total_resp_tokens);
+        out_metrics[1] = kl_sum / double(total_resp_tokens);
+        out_metrics[2] = clip_sum / double(total_resp_tokens);
+        out_metrics[3] = adv_abs_sum / double(count);
     }
 
 };
@@ -3003,6 +3236,7 @@ API const char* lm_tensor_v2(void* handle,int idx,void* data,int n,int read,int 
             if (p.tensor.codes) {
                 require(bytes==sizeof(BF),"NF4 expects BF16 source tensors");
                 if (read) {
+                    require(!p.tensor.marlin, "Cannot read back Marlin-repacked NF4 weight");
                     e.restore_codes(p.tensor,n);
                     e.read_nf4_chunked(p.tensor.codes,p.tensor.absmax,static_cast<BF*>(data),size_t(n));
                 } else {
@@ -3283,6 +3517,21 @@ API const char* lm_dpo_group(void* handle,const int* chosen_data,const int* reje
     return guarded([&] {
         static_cast<Decoder*>(handle)->update_dpo_group(
             chosen_data,rejected_data,ref_chosen,ref_rejected,count,beta,rate,clip,out_metrics,out_norm);
+    });
+}
+API const char* lm_token_logprobs(void* handle,const int* input,int use_lora,float* out_logprobs) {
+    return guarded([&] {
+        static_cast<Decoder*>(handle)->eval_token_logprobs(input,use_lora!=0,out_logprobs);
+    });
+}
+API const char* lm_grpo_group(void* handle,const int* seq_data,const float* ref_logprobs,
+                              const float* old_logprobs,const float* advantages,int count,
+                              float beta,float clip_eps,float rate,float clip,int do_step,
+                              double* out_metrics,float* out_norm,float* out_grad) {
+    return guarded([&] {
+        static_cast<Decoder*>(handle)->update_grpo_group(
+            seq_data,ref_logprobs,old_logprobs,advantages,count,beta,clip_eps,rate,clip,
+            do_step!=0,out_metrics,out_norm,out_grad);
     });
 }
 API const char* lm_trainable_slice(void* handle,int offset,float* data,int count,int read) {

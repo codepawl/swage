@@ -59,17 +59,24 @@ Release bundles (`swage-windows-x64.zip` and `swage-linux-x64.tar.gz` with `SHA2
 
    Output streams token by token. Pass `--json` to print timing metrics including `prefill_seconds`, `decode_seconds`, and `decode_tokens_per_second`.
 
-6. Run multi-turn chat with optional speculative decoding or train a DFlash LoRA draft adapter on one 12 GB GPU.
+6. Run multi-turn chat, train a DFlash LoRA draft adapter, or run on-policy GRPO RL on one 12 GB GPU.
 
    ```sh
    swage chat Qwen/Qwen3-8B --draft-model z-lab/Qwen3-8B-DFlash-b16 --no-think
    swage train-draft Qwen/Qwen3-8B z-lab/Qwen3-8B-DFlash-b16 data/train.jsonl data/valid.jsonl runs/draft-lora \
      --adapter runs/qwen-all/best --rank 8 --epochs 6 --no-think
+   swage grpo Qwen/Qwen3-8B data/math_train.jsonl runs/grpo-math \
+     --valid data/math_valid.jsonl --draft-model z-lab/Qwen3-8B-DFlash-b16 \
+     --fit --no-think --chat --verifier math --steps 16 --group-size 4 --lr 0.00005
    ```
 
    On one RTX 3060 12 GB (`Qwen3-8B` NF4 with `z-lab/Qwen3-8B-DFlash-b16`, `--no-think`, `fb=0`), `DFlash` reaches `247.52 tok/s` (`K=7`) and `283.85 tok/s` (`K=15`) on `divisors`. It hits `218.88` (`K=7`) and `294.74 tok/s` (`K=15`) on `json`, `188.42` (`K=7`) and `249.28 tok/s` (`K=15`) on `math`, and `171.92` (`K=7`) and `208.17 tok/s` (`K=15`) on `coding`. All eight English runs match vanilla output verbatim (`exact=True`). On Vietnamese (`vi`), `K=7` reaches `71.03 tok/s` vs `58.01 tok/s` vanilla (`K=7` and `K=15` match each other verbatim, one near-tie vs FP32 vanilla).
 
    `swage train-draft` peaks at `7.54 GB` VRAM (`3.23M` trainable parameters). On a 24-row QLoRA JSON test (`in_node`), it raises acceptance from `0.17/7` to `2.29/7` (`+2.12` tokens per verify, `32.3` to `42.3 tok/s` vs `48.1 tok/s` vanilla). Pass `--draft-adapter runs/draft-lora` to `swage generate` or `swage chat` to merge the adapter into draft weights on load with zero extra runtime LoRA calls (set `SWAGE_DFLASH_UNMERGED_LORA=1` to keep LoRA unmerged).
+
+   `swage grpo` runs native PPO-clipped GRPO with Schulman KL penalty and built-in `math`, `json`, `exact`, and `contains` verifiers. It reuses one frozen NF4 base as the reference model alongside live Marlin DFlash rollouts. On `Qwen3-8B` NF4 with `DFlash-b16` (`RTX 3060 12 GB`, `9,899 / 12,288 MiB` VRAM, `ckpt=0/36`), we ran `prompts_per_step=3`, `group_size=4`, `beta=0.04`, and `lr=5e-5`.
+
+   Greedy held-out math pass rate starts at `13/20` (`65%`) and climbs to `15/20` (`75%`) at step 4. It reaches `18/20` (`90%`) at step 8 and `20/20` (`100%`) at steps 12 and 16. Rollouts average `134.81 tok/s` (`4.99 tokens/verify`) across `268.91s` total (`10` optimizer steps, `6` zero-variance steps skipped). Reloading `best/` with `swage generate --speculative dflash` solves a held-out prompt at `179.31 tok/s` (`5.69 tokens/verify`).
 
 See [native/LLM.md](native/LLM.md) for checkpoint resume, manual offload flags, sequence packing, HuggingFace caching, and JSONL formatting. See [native/BENCHMARKS.md](native/BENCHMARKS.md) to reproduce the engine comparisons.
 
@@ -81,6 +88,7 @@ See [native/LLM.md](native/LLM.md) for checkpoint resume, manual offload flags, 
 - Automatic `--fit` planning, async checkpoint offload, streamed embeddings, RAM-prefetched frozen NF4 layers, and automatic cuBLASLt `--tune` (`--no-tune` opt-out).
 - Optional `--pack` SFT sequence packing with block-diagonal FlashAttention, RoPE position resets, and `--target-tokens-per-step` dynamic accumulation.
 - Single-GPU `--dpo` alignment (`--beta`, `prompt`/`chosen`/`rejected` JSONL) reusing one frozen base model as the reference.
+- Native single-GPU on-policy `swage grpo` RL (`math`, `json`, `exact`, and `contains` verifiers, PPO clip, Schulman KL, and optional DFlash rollouts) reusing the same Marlin NF4 base.
 - Streaming DiLoCo (`swage coordinator` and `--diloco`) for asynchronous multi-machine training over LAN or Tailscale with BF16 fragment transfers and background I/O overlap.
 - Native KV-cache `generate` and multi-turn `chat` with fused `nf4::gemv` decode, live token streaming, `--chat`, `--system`, and `--no-think`.
 - Speculative decoding with `--speculative suffix`, `--draft-model`, or native `DFlash` NF4+Marlin draft models, adaptive fallback, and `--draft-adapter` LoRA loading.

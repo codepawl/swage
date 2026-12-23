@@ -382,6 +382,24 @@ pub type FnLmDpoGroup = unsafe extern "C" fn(
     *mut f64,
     *mut f32,
 ) -> *const c_char;
+pub type FnLmTokenLogprobs =
+    unsafe extern "C" fn(*mut c_void, *const i32, i32, *mut f32) -> *const c_char;
+pub type FnLmGrpoGroup = unsafe extern "C" fn(
+    *mut c_void,
+    *const i32,
+    *const f32,
+    *const f32,
+    *const f32,
+    i32,
+    f32,
+    f32,
+    f32,
+    f32,
+    i32,
+    *mut f64,
+    *mut f32,
+    *mut f32,
+) -> *const c_char;
 pub type FnLmClose = unsafe extern "C" fn(*mut c_void);
 
 #[allow(dead_code)]
@@ -794,7 +812,9 @@ pub struct NativeLib {
     pub dflash_optimizer_step: Option<FnDflashOptimizerStep>,
     pub dflash_close: Option<FnDflashClose>,
     pub lm_logprob: Option<FnLmLogprob>,
+    pub lm_token_logprobs: Option<FnLmTokenLogprobs>,
     pub lm_dpo_group: Option<FnLmDpoGroup>,
+    pub lm_grpo_group: Option<FnLmGrpoGroup>,
     pub lm_trainable_slice: Option<FnLmTrainableSlice>,
     pub lm_close: FnLmClose,
 }
@@ -912,7 +932,9 @@ impl NativeLib {
                 ),
                 dflash_close: load_opt!(library, "dflash_close", FnDflashClose),
                 lm_logprob: load_opt!(library, "lm_logprob", FnLmLogprob),
+                lm_token_logprobs: load_opt!(library, "lm_token_logprobs", FnLmTokenLogprobs),
                 lm_dpo_group: load_opt!(library, "lm_dpo_group", FnLmDpoGroup),
+                lm_grpo_group: load_opt!(library, "lm_grpo_group", FnLmGrpoGroup),
                 lm_trainable_slice: load_opt!(library, "lm_trainable_slice", FnLmTrainableSlice),
                 lm_close: load_req!(library, "lm_close", FnLmClose),
                 path,
