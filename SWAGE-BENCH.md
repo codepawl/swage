@@ -2,6 +2,80 @@
 
 Measured from 2026-12-19 to 2026-12-23 on one Windows desktop with an RTX 3060 12 GB. These measurements cover QLoRA training, KV-cache inference, speculative decoding (`DFlash` and `Qwen 3.5` MTP), on-policy GRPO, and Streaming DiLoCo overlap.
 
+## v0.4.0 Public Benchmark Suite (2026-12-23)
+
+All runs below used the published Windows release binary [`Swage 0.4.0`](https://github.com/codepawl/swage/releases/tag/v0.4.0) (`swage-windows-x64.zip`, SHA-256 `f23618d016e2b0c7ad98c53af575cce63ffda2688d1e5b5461d1a370dc79c3f6`) on one RTX 3060 12 GB (`driver 621.47`, `Windows 10.0.26300`).
+
+We locked `protocol.json` before running any held-out evaluation. Prompts collapsed whitespace to one line across both engines. We used `max_new_tokens=384` and `length=768` after 20-item dev calibration probes.
+
+We replaced Countdown with numeric `EleutherAI/hendrycks_math` Levels 2 to 4 (2,884 eligible train, 2,084 eligible test, `L2=61`, `L3=64`, `L4=75`). Unmodified `swage v0.4.0` supports only four built-in verifiers (`math`, `json`, `exact`, `contains`), and those cannot check Countdown equations without shortcuts. Both `openai/gsm8k` and `math_num` contain 400 train, 20 dev, and 200 held-out test items with zero prompt overlap.
+
+### A1: Held-out GRPO quality (`N=200`, strict `math` verifier)
+
+We pre-registered `final` (saved to `best/` when no validation set runs, or evaluated from the run folder) as the official held-out checkpoint. Exact two-sided McNemar compares each trained adapter against the base model on the same 200 prompts.
+
+| Track | Run | Strict pass@1 | Wilson 95% CI | Truncated | Format misses | Mean tok | Eval tok/s | Opt steps | Train wall (s) | Rollout tok/s |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Qwen3.5-4B` / `MATH-num` | Base (`mtp k=2`) | 40/200 (20.0%) | [15.1, 26.1]% | 160 | 0 | 370.9 | 116.49 | n/a | n/a | n/a |
+| `Qwen3.5-4B` / `MATH-num` | `swage` MTP `s42` | 40/200 (20.0%) | [15.1, 26.1]% | 160 | 0 | 371.7 | 81.23 | 3/12 | 1,054.4 | 67.55 |
+| `Qwen3.5-4B` / `MATH-num` | `swage` MTP `s19` | 64/200 (32.0%) | [25.9, 38.8]% | 136 | 0 | 361.7 | 86.93 | 9/12 | 1,307.6 | 66.68 |
+| `Qwen3.5-4B` / `MATH-num` | `swage` No-MTP `s42` | 69/200 (34.5%) | [28.3, 41.3]% | 130 | 0 | 358.4 | 80.22 | 4/12 | 1,831.2 | 38.16 |
+| `Qwen3.5-4B` / `GSM8K` | Base (`mtp k=2`) | 149/200 (74.5%) | [68.0, 80.0]% | 42 | 0 | 297.3 | 116.18 | n/a | n/a | n/a |
+| `Qwen3.5-4B` / `GSM8K` | `swage` MTP `s42` | 140/200 (70.0%) | [63.3, 75.9]% | 55 | 0 | 323.5 | 78.73 | 7/12 | 717.6 | 64.69 |
+| `Qwen3-8B` / `GSM8K` | Base (`dflash k=7`) | 170/200 (85.0%) | [79.4, 89.3]% | 8 | 3 | 222.6 | 140.61 | n/a | n/a | n/a |
+| `Qwen3-8B` / `GSM8K` | `swage` DFlash `s42` | 170/200 (85.0%) | [79.4, 89.3]% | 8 | 3 | 222.6 | 113.90 | 0/8 | 161.8 | 84.26 |
+
+Key paired exact McNemar results:
+
+- On `Qwen3.5-4B` / `MATH-num`, `swage` MTP `s19` gained 24 solved problems over base (`a_only=3`, `b_only=27`, `p=8.43e-6`).
+- On `Qwen3.5-4B` / `MATH-num`, `swage` No-MTP `s42` gained 29 solved problems over base (`a_only=4`, `b_only=33`, `p=1.08e-6`).
+- On `Qwen3.5-4B` / `MATH-num`, `swage` MTP `s42` stayed flat at 40/200 (`a_only=11`, `b_only=11`, `p=1.00`). Nine of 12 steps had zero reward variance.
+- Enabling built-in MTP on `MATH-num` sped up live GRPO rollouts by `1.77x` (`67.55` vs `38.16 tok/s`) and cut wall time by `1.74x` (`1,054.4s` vs `1,831.2s`).
+- On `Qwen3.5-4B` / `GSM8K`, `swage` MTP `s42` dropped from 149/200 to 140/200 (`a_only=21`, `b_only=12`, `p=0.1628`). Truncations rose from 42 to 55 under the 384-token cap.
+- On `Qwen3-8B` / `GSM8K`, all 8 training steps had zero reward variance (`optimizer_steps=0`). DFlash still ran 64 rollouts in `161.8s` at `84.26 tok/s` (`4.60 tokens/verify`).
+
+### A2: Matched 4-step GRPO head-to-head (`swage v0.4.0` vs Unsloth 2026.12.11 + TRL 1.20.0)
+
+Both engines ran 4 steps, 2 prompts per step, group size 4 (32 rollouts total), rank 8, alpha 8, `lr=5e-5`, `beta=0.02`, `max_new_tokens=384`, `length=768`, and seed 42.
+
+| Pair | Engine | Wall (s) | Import / load (s) | Step 1 / 2 to 4 (s) | Rollout tok/s | Opt steps | Peak VRAM (MiB) | WDDM shared delta (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Qwen3.5-4B` / `MATH-num` | `swage` MTP `k=2` | 374.4 | n/a (`~5s`) | n/a | 41.77 | 2/4 | 9,003 | 309.5 |
+| `Qwen3.5-4B` / `MATH-num` | `swage` No-MTP | 410.8 | n/a (`~5s`) | n/a | 40.12 | 4/4 | 7,995 | 156.0 |
+| `Qwen3.5-4B` / `MATH-num` | Unsloth + TRL | 330.7 | 43.3 / 15.4 | 155.8 / 33.1 | 46.94 | n/a | 8,681 | 943.2 |
+| `Qwen3-8B` / `GSM8K` | `swage` DFlash `k=7` | 84.9 | n/a (`~5s`) | n/a | 88.74 | 0/4 | 11,847 | 175.0 |
+| `Qwen3-8B` / `GSM8K` | `swage` No-DFlash | 150.5 | n/a (`~5s`) | n/a | 43.93 | 0/4 | 11,898 | 145.9 |
+| `Qwen3-8B` / `GSM8K` | Unsloth + TRL | 209.6 | 12.4 / 18.1 | 56.2 / 36.4 | 38.07 | n/a | 9,989 | 1,330.6 |
+
+`swage` DFlash finished `Qwen3-8B` `2.47x` faster than Unsloth + TRL (`84.9s` vs `209.6s`) and cut WDDM shared spill by `7.6x` (`175.0` vs `1,330.6 MiB`). On `Qwen3.5-4B`, Unsloth + TRL finished `1.13x` faster overall (`330.7s` vs `374.4s`) and averaged `33.1s` per steady-state step because it batches the four rollouts in parallel. `swage` still rolls out one sequence at a time on `Qwen 3.5` and uses `3.0x` less WDDM shared memory (`309.5` vs `943.2 MiB`).
+
+### Pillar B: Six edge cases on `swage v0.4.0`
+
+1. **Zero-Python cold start and footprint:** `swage-windows-x64.zip` is `4.96 MiB` (`13.42 MiB` unpacked). Under `PATH=C:\Windows\System32;C:\Windows` with Python hidden, unzip took `0.05s`, `swage doctor` took `0.74s` (`python_runtime: false`, `torch_imported: false`), and cold `Qwen3.5-4B` generation took `4.12s`. This host installs CUDA `13.5`, so the CUDA 12 binary fetched `nvidia-cublas-cu12 12.9.2.10` (`735.5 MiB` cached) in `12.43s`. The first download attempt dropped at `224/527.5 MB`. For comparison, `unsloth-venv` occupied `4.82 GiB` (`89` packages) and took `60.46s` cold (`7.23s` warm) just to import.
+2. **Greedy verbatim and stochastic speculative decode:** At `temperature=0.0`, `Qwen3.5-4B` MTP matched `4/5` prompts verbatim (`1.40x`, `101.1` vs `72.3 tok/s`). `Qwen3-8B` DFlash matched `4/5` verbatim (`2.33x`, `133.4` vs `57.2 tok/s`). At `temperature=0.8` and `top_p=0.95`, `Qwen3.5-4B` MTP ran at `1.28x` (`96.8` vs `75.5 tok/s`) and `Qwen3-8B` DFlash ran at `1.88x` (`108.2` vs `57.6 tok/s`). Multi-turn `/reset` passed on `Qwen3-8B` (`COBALT-77` then `NONE`). On `Qwen3.5-4B`, turn 2 refused to repeat the codeword under sampling, and turn 3 returned `NONE` after `/reset`.
+3. **Multi-domain stress test (zero cherry-picking, 2 prompts per domain, `max_new_tokens=192`):**
+
+| Model (mode) | Code (tok/s, speedup) | JSON (tok/s, speedup) | Vietnamese (tok/s, speedup) | Prose (tok/s, speedup) |
+| --- | --- | --- | --- | --- |
+| `Qwen3.5-4B` (MTP `k=2`) | 121.05 (`1.65x`) | 114.55 (`1.56x`) | 83.30 (`1.14x`) | 92.55 (`1.26x`) |
+| `Qwen3.5-9B` (MTP `k=2`) | 83.20 (`1.91x`) | 86.05 (`1.92x`) | 63.05 (`1.42x`) | 71.30 (`1.60x`) |
+| `Qwen3-8B` (DFlash `k=7`) | 174.95 (`3.10x`) | 171.25 (`3.03x`) | 55.20 (`0.97x`) | 91.20 (`1.61x`) |
+
+DFlash slows down slightly on Vietnamese prose (`55.20` vs `56.80 tok/s`, `0.97x`, mean accept `0.40/7`), while built-in `Qwen 3.5` MTP speeds up Vietnamese on both 4B (`1.14x`) and 9B (`1.42x`).
+
+4. **Long context and response pressure:** `Qwen3.5-4B` MTP generated at `94.6 tok/s` (`length=1024`, `max_new_tokens=256`, `3,962 MiB` VRAM) and `98.2 tok/s` (`length=2048`, `max_new_tokens=512`, `3,996 MiB`). `Qwen3-8B` DFlash ran `1024/256` at `131.4 tok/s` (`6,881 MiB`). One `Qwen3.5-4B` GRPO step at `1024/256` finished in `53.3s` (`6,775 MiB`, `65.3 tok/s`, `2.62 tok/verify`).
+5. **Untied `Qwen3.5-9B` (`248K` vocab) inside 12 GB:** NF4 SFT with `--host-embeddings` lowered validation loss from `2.7804` to `0.00024` in `18.1s` (`8,399 MiB`). Reloading the adapter with MTP returned `\boxed{42}` at `70.8 tok/s` (`8,475 MiB`, accept `2.00/2`).
+6. **Cross-OS reference:** `swage-linux-x64.tar.gz` SHA-256 (`510a5b01841fb42d86c3948caf000ebcbaf73de813546f79eff417db085de56c`) matches `SHA256SUMS.txt`, and Ubuntu 24.04 + NVIDIA L4 passed `58/58` Rust GPU tests (see [Linux x64 GPU verification](#linux-x64-gpu-end-to-end-verification-nvidia-l4-2026-12-23) below).
+
+### Concrete `v0.5.0` improvements surfaced by this benchmark
+
+- **Merge or fuse LoRA during inference:** `swage chat --adapter` lost `19%` decode speed on `Qwen3-8B` (`140.6` to `113.9 tok/s` even with zero weight updates) and `32%` on `Qwen3.5-4B` (`116.2` to `78.7 tok/s`).
+- **Batch `Qwen 3.5` GRPO rollouts:** Batching `group_size` sequences closes the steady-state gap against Unsloth + TRL (`33.1s/step`).
+- **Dynamic prompt resampling (DAPO style):** Skipped zero-variance groups wasted `9/12` steps on `MATH-num s42` and `8/8` steps on `Qwen3-8B GSM8K`.
+- **Write `summary.json` in the `decoder` GRPO branch:** The `Qwen3-8B` path prints JSON to stdout only.
+- **Add retry and resume to Windows `cuBLAS` auto-fetch:** One first-run download dropped at `224/527.5 MB`.
+- **Add `swage serve` (OpenAI-compatible HTTP + SSE + `tool_calls` + prefix cache):** Lets local agents attach directly to `swage` without Python.
+
 ## Paired 8K QLoRA across 2.10M tokens
 
 swage beat Unsloth on update speed, wall speed and final test loss on both seeds. Dedicated VRAM stayed at 5.921 GB and worker RAM stayed at 3.857 GB.
