@@ -12,6 +12,7 @@ mod generate;
 mod grpo;
 mod hub;
 mod memory_plan;
+mod qwen35;
 mod speculative;
 mod train;
 mod train_draft;

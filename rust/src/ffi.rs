@@ -367,6 +367,27 @@ pub type FnDflashTrainStep = unsafe extern "C" fn(
 pub type FnDflashOptimizerStep =
     unsafe extern "C" fn(*mut c_void, *mut c_void, f32, f32, f32, *mut f32) -> *const c_char;
 pub type FnDflashClose = unsafe extern "C" fn(*mut c_void);
+pub type FnQwen35Create = unsafe extern "C" fn(
+    *mut *mut c_void,
+    *const i32,
+    *const i32,
+    *const f32,
+    f32,
+    i32,
+    i32,
+    i32,
+) -> *const c_char;
+pub type FnQwen35LoadTensor =
+    unsafe extern "C" fn(*mut c_void, *const c_char, *const c_void, usize, i32) -> *const c_char;
+pub type FnQwen35Prefill =
+    unsafe extern "C" fn(*mut c_void, *const i32, i32, *mut f32) -> *const c_char;
+pub type FnQwen35PrefillAppend =
+    unsafe extern "C" fn(*mut c_void, *const i32, i32, *mut f32) -> *const c_char;
+pub type FnQwen35DecodeStep =
+    unsafe extern "C" fn(*mut c_void, i32, *mut f32) -> *const c_char;
+pub type FnQwen35KvLen = unsafe extern "C" fn(*mut c_void) -> i32;
+pub type FnQwen35Reset = unsafe extern "C" fn(*mut c_void) -> *const c_char;
+pub type FnQwen35Close = unsafe extern "C" fn(*mut c_void);
 pub type FnLmLogprob =
     unsafe extern "C" fn(*mut c_void, *const i32, i32, *mut f64) -> *const c_char;
 pub type FnLmDpoGroup = unsafe extern "C" fn(
@@ -811,6 +832,14 @@ pub struct NativeLib {
     pub dflash_train_step: Option<FnDflashTrainStep>,
     pub dflash_optimizer_step: Option<FnDflashOptimizerStep>,
     pub dflash_close: Option<FnDflashClose>,
+    pub qwen35_create: Option<FnQwen35Create>,
+    pub qwen35_load_tensor: Option<FnQwen35LoadTensor>,
+    pub qwen35_prefill: Option<FnQwen35Prefill>,
+    pub qwen35_prefill_append: Option<FnQwen35PrefillAppend>,
+    pub qwen35_decode_step: Option<FnQwen35DecodeStep>,
+    pub qwen35_kv_len: Option<FnQwen35KvLen>,
+    pub qwen35_reset: Option<FnQwen35Reset>,
+    pub qwen35_close: Option<FnQwen35Close>,
     pub lm_logprob: Option<FnLmLogprob>,
     pub lm_token_logprobs: Option<FnLmTokenLogprobs>,
     pub lm_dpo_group: Option<FnLmDpoGroup>,
@@ -931,6 +960,18 @@ impl NativeLib {
                     FnDflashOptimizerStep
                 ),
                 dflash_close: load_opt!(library, "dflash_close", FnDflashClose),
+                qwen35_create: load_opt!(library, "qwen35_create", FnQwen35Create),
+                qwen35_load_tensor: load_opt!(library, "qwen35_load_tensor", FnQwen35LoadTensor),
+                qwen35_prefill: load_opt!(library, "qwen35_prefill", FnQwen35Prefill),
+                qwen35_prefill_append: load_opt!(
+                    library,
+                    "qwen35_prefill_append",
+                    FnQwen35PrefillAppend
+                ),
+                qwen35_decode_step: load_opt!(library, "qwen35_decode_step", FnQwen35DecodeStep),
+                qwen35_kv_len: load_opt!(library, "qwen35_kv_len", FnQwen35KvLen),
+                qwen35_reset: load_opt!(library, "qwen35_reset", FnQwen35Reset),
+                qwen35_close: load_opt!(library, "qwen35_close", FnQwen35Close),
                 lm_logprob: load_opt!(library, "lm_logprob", FnLmLogprob),
                 lm_token_logprobs: load_opt!(library, "lm_token_logprobs", FnLmTokenLogprobs),
                 lm_dpo_group: load_opt!(library, "lm_dpo_group", FnLmDpoGroup),

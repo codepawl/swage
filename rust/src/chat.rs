@@ -13,11 +13,15 @@ use crate::chat_template::{
     detect_chat_template, encode_chat_prompt_with_options, encode_chat_turn_delta,
     turn_stop_token_id,
 };
-use crate::config::{parse_dflash_config, read_config, DFlashConfig};
+use crate::config::{
+    is_qwen35_raw_config, parse_dflash_config, parse_qwen35_config, read_config,
+    read_config_value, DFlashConfig,
+};
 use crate::decoder::{DFlashModel, Decoder, DecoderOptions};
-use crate::generate::{load_adapter_metadata, run_generation_turn};
+use crate::generate::{load_adapter_metadata, run_generation_turn, sample_next_token_with_history};
 use crate::hub::resolve_model;
 use crate::memory_plan::auto_fit;
+use crate::qwen35::Qwen35Model;
 use crate::speculative::{DFlashDrafter, Drafter, ModelDrafter, SamplingParams, SuffixDrafter};
 
 #[derive(Debug, Clone)]
@@ -44,6 +48,191 @@ pub struct ChatArgs {
     pub chat_template: String,
     pub backend: String,
     pub lib_override: Option<PathBuf>,
+}
+
+fn run_chat_qwen35(args: ChatArgs, resolved_base: &std::path::Path, raw_cfg: serde_json::Value) -> Result<()> {
+    if args.adapter.is_some() {
+        bail!("LoRA --adapter loading is not yet supported for Qwen 3.5 Dense chat");
+    }
+    if args.draft_model.is_some() || !args.speculative.eq_ignore_ascii_case("none") {
+        bail!("Speculative decoding is not yet supported for Qwen 3.5 Dense chat");
+    }
+    let sampling = SamplingParams {
+        temperature: args.temperature,
+        top_k: args.top_k,
+        top_p: args.top_p,
+        repeat_penalty: args.repeat_penalty,
+    };
+    sampling.validate()?;
+    let config = parse_qwen35_config(raw_cfg)?;
+    let mut tokenizer = Tokenizer::from_file(resolved_base.join("tokenizer.json"))
+        .map_err(|err| anyhow::anyhow!("Failed to load tokenizer.json: {err}"))?;
+    let _ = tokenizer.with_truncation(None);
+    tokenizer.with_padding(None);
+    let template_name =
+        detect_chat_template(Some(resolved_base), "qwen3_5", &tokenizer, &args.chat_template)?;
+    let mut stop_tokens = config.eos_token_ids.clone();
+    let primary_eos = config.eos_token_id.unwrap_or(0);
+    if let Some(turn_stop) = turn_stop_token_id(&template_name, &tokenizer) {
+        if !stop_tokens.contains(&turn_stop) {
+            stop_tokens.push(turn_stop);
+        }
+    }
+    let total_length = args.length.min(config.max_position_embeddings).max(64);
+    let auto_host_embed = !config.tie_word_embeddings
+        && config.vocab_size * config.hidden_size * 2 > 1_500_000_000;
+    let model = Qwen35Model::load(
+        resolved_base,
+        &config,
+        total_length,
+        args.nf4,
+        args.nf4 && args.quantize_lm_head,
+        auto_host_embed,
+        args.lib_override.as_deref(),
+    )?;
+    let interactive = io::stdin().is_terminal();
+    eprintln!(
+        "[chat] Ready ({}, model=qwen3_5, template={template_name}, ctx={total_length}). Commands: /reset, /stats, /quit",
+        args.base,
+    );
+    let mut rng = ChaCha8Rng::seed_from_u64(args.seed);
+    let mut token_ids: Vec<i32> = Vec::new();
+    let mut total_generated = 0usize;
+    let mut total_decode_s = 0.0f64;
+    let mut turn_count = 0usize;
+    let stdin = io::stdin();
+    let mut handle = stdin.lock();
+    let mut line = String::new();
+    loop {
+        if interactive {
+            eprint!("\n> ");
+            let _ = io::stderr().flush();
+        }
+        line.clear();
+        if handle.read_line(&mut line)? == 0 {
+            break;
+        }
+        let user_text = line.trim();
+        if user_text.is_empty() {
+            continue;
+        }
+        match user_text {
+            "/quit" | "/exit" => break,
+            "/reset" => {
+                model.reset()?;
+                token_ids.clear();
+                turn_count = 0;
+                total_generated = 0;
+                total_decode_s = 0.0;
+                eprintln!("[chat] Conversation, KV-cache, and Gated DeltaNet states reset.");
+                continue;
+            }
+            "/stats" => {
+                let avg_tps = if total_decode_s > 0.0 {
+                    total_generated as f64 / total_decode_s
+                } else {
+                    0.0
+                };
+                eprintln!(
+                    "[stats] turns={turn_count} gen={total_generated} tok avg={avg_tps:.1} tok/s kv={}/{total_length}",
+                    model.kv_len(),
+                );
+                continue;
+            }
+            _ => {}
+        }
+        let mut logits = if turn_count == 0 {
+            let mut messages = Vec::new();
+            if let Some(ref system_text) = args.system {
+                messages.push(json!({"role": "system", "content": system_text}));
+            }
+            messages.push(json!({"role": "user", "content": user_text}));
+            let prompt_ids = encode_chat_prompt_with_options(
+                &serde_json::Value::Array(messages),
+                &tokenizer,
+                primary_eos,
+                &template_name,
+                args.no_think,
+            )?;
+            if prompt_ids.len() >= total_length {
+                eprintln!("[chat] Prompt ({} tokens) exceeds context {total_length}.", prompt_ids.len());
+                continue;
+            }
+            let out = model.prefill(&prompt_ids)?;
+            token_ids = prompt_ids;
+            out
+        } else {
+            let current_kv = model.kv_len();
+            let mut delta_ids: Vec<i32> = if current_kv < token_ids.len() {
+                token_ids[current_kv..].to_vec()
+            } else {
+                Vec::new()
+            };
+            let turn_delta = encode_chat_turn_delta(
+                user_text,
+                &tokenizer,
+                primary_eos,
+                &template_name,
+                args.no_think,
+                true,
+            )?;
+            delta_ids.extend_from_slice(&turn_delta);
+            if current_kv + delta_ids.len() >= total_length {
+                eprintln!("[chat] Context full. Run /reset to start a new conversation.");
+                continue;
+            }
+            let out = model.prefill_append(&delta_ids)?;
+            token_ids.extend_from_slice(&turn_delta);
+            out
+        };
+        let remaining = total_length.saturating_sub(model.kv_len());
+        let limit = args.max_new_tokens.min(remaining);
+        if limit == 0 {
+            eprintln!("[chat] Context full. Run /reset to continue.");
+            continue;
+        }
+        let mut generated: Vec<u32> = Vec::new();
+        let mut emitted = String::new();
+        let decode_started = std::time::Instant::now();
+        for step_index in 0..limit {
+            let next_token = sample_next_token_with_history(&logits, &token_ids, sampling, &mut rng)?;
+            if stop_tokens.contains(&next_token) {
+                break;
+            }
+            token_ids.push(next_token as i32);
+            generated.push(next_token as u32);
+            let decoded = tokenizer
+                .decode(&generated, true)
+                .map_err(|err| anyhow::anyhow!("Decode error: {err}"))?;
+            if let Some(delta) = decoded.strip_prefix(emitted.as_str()) {
+                if !delta.is_empty() {
+                    print!("{delta}");
+                    let _ = io::stdout().flush();
+                }
+                emitted = decoded;
+            }
+            if step_index + 1 < limit {
+                logits = model.decode_step(next_token as i32)?;
+            }
+        }
+        let decode_seconds = decode_started.elapsed().as_secs_f64();
+        println!();
+        let _ = io::stdout().flush();
+        turn_count += 1;
+        total_generated += generated.len();
+        total_decode_s += decode_seconds;
+        let tps = if decode_seconds > 0.0 {
+            generated.len() as f64 / decode_seconds
+        } else {
+            0.0
+        };
+        eprintln!(
+            "[{} tok | {tps:.1} tok/s | kv {}/{total_length}]",
+            generated.len(),
+            model.kv_len(),
+        );
+    }
+    Ok(())
 }
 
 pub fn run_chat(args: ChatArgs) -> Result<()> {
@@ -73,6 +262,10 @@ pub fn run_chat(args: ChatArgs) -> Result<()> {
         args.cache_dir.as_deref(),
         None,
     )?;
+    let raw_cfg = read_config_value(&resolved_base)?;
+    if is_qwen35_raw_config(&raw_cfg) {
+        return run_chat_qwen35(args, &resolved_base, raw_cfg);
+    }
     let config = read_config(&resolved_base)?;
     let draft_resolved: Option<(PathBuf, crate::config::ModelConfig, Option<DFlashConfig>)> =
         if matches!(resolved_speculative, "draft" | "dflash") {

@@ -41,6 +41,160 @@ pub struct ModelConfig {
     pub eos_token_ids: Vec<usize>,
 }
 
+#[derive(Debug, Clone)]
+pub struct Qwen35Config {
+    pub tie_word_embeddings: bool,
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    pub rotary_dim: usize,
+    pub vocab_size: usize,
+    pub max_position_embeddings: usize,
+    pub rms_norm_eps: f32,
+    pub rope_theta: f64,
+    pub eos_token_id: Option<usize>,
+    pub eos_token_ids: Vec<usize>,
+    pub layer_is_linear: Vec<bool>,
+    pub linear_conv_kernel_dim: usize,
+    pub linear_num_key_heads: usize,
+    pub linear_num_value_heads: usize,
+    pub linear_key_head_dim: usize,
+    pub linear_value_head_dim: usize,
+}
+
+pub fn is_qwen35_raw_config(raw: &Value) -> bool {
+    matches!(
+        raw.get("model_type").and_then(Value::as_str),
+        Some("qwen3_5" | "qwen3_5_text")
+    )
+}
+
+pub fn parse_qwen35_config(raw: Value) -> Result<Qwen35Config> {
+    let text = raw.get("text_config").unwrap_or(&raw);
+    let text_model_type = text.get("model_type").and_then(Value::as_str).unwrap_or("");
+    if !matches!(text_model_type, "qwen3_5" | "qwen3_5_text") {
+        bail!("Expected Qwen 3.5 config (model_type qwen3_5 or qwen3_5_text)");
+    }
+    let tie_word_embeddings = text
+        .get("tie_word_embeddings")
+        .and_then(Value::as_bool)
+        .or_else(|| raw.get("tie_word_embeddings").and_then(Value::as_bool))
+        .unwrap_or(false);
+    let hidden_size = req_usize(text, "hidden_size")?;
+    let intermediate_size = req_usize(text, "intermediate_size")?;
+    let num_hidden_layers = req_usize(text, "num_hidden_layers")?;
+    let num_attention_heads = req_usize(text, "num_attention_heads")?;
+    let num_key_value_heads = req_usize(text, "num_key_value_heads")?;
+    let head_dim = req_usize(text, "head_dim")?;
+    let vocab_size = req_usize(text, "vocab_size")?;
+    let max_position_embeddings = req_usize(text, "max_position_embeddings")?;
+    let rms_norm_eps = text
+        .get("rms_norm_eps")
+        .and_then(Value::as_f64)
+        .context("Missing numeric `rms_norm_eps` in Qwen 3.5 config")? as f32;
+    let rope_params = text.get("rope_parameters").unwrap_or(text);
+    let rope_theta = rope_params
+        .get("rope_theta")
+        .and_then(Value::as_f64)
+        .unwrap_or(10_000_000.0);
+    let partial_rotary_factor = rope_params
+        .get("partial_rotary_factor")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.25);
+    let rotary_dim = ((head_dim as f64) * partial_rotary_factor).round() as usize;
+    if rotary_dim == 0 || rotary_dim > head_dim || rotary_dim % 2 != 0 {
+        bail!("Invalid Qwen 3.5 rotary_dim ({rotary_dim}) for head_dim {head_dim}");
+    }
+    let linear_conv_kernel_dim = text
+        .get("linear_conv_kernel_dim")
+        .and_then(Value::as_u64)
+        .map(|value| value as usize)
+        .unwrap_or(4);
+    let linear_num_key_heads = req_usize(text, "linear_num_key_heads")?;
+    let linear_num_value_heads = req_usize(text, "linear_num_value_heads")?;
+    let linear_key_head_dim = req_usize(text, "linear_key_head_dim")?;
+    let linear_value_head_dim = req_usize(text, "linear_value_head_dim")?;
+    let layer_is_linear = match text.get("layer_types").and_then(Value::as_array) {
+        Some(entries) => {
+            if entries.len() != num_hidden_layers {
+                bail!(
+                    "Qwen 3.5 layer_types length ({}) does not match num_hidden_layers ({num_hidden_layers})",
+                    entries.len()
+                );
+            }
+            let mut flags = Vec::with_capacity(entries.len());
+            for entry in entries {
+                match entry.as_str() {
+                    Some("linear_attention") => flags.push(true),
+                    Some("full_attention") => flags.push(false),
+                    other => bail!("Unsupported Qwen 3.5 layer type: {other:?}"),
+                }
+            }
+            flags
+        }
+        None => {
+            let interval = text
+                .get("full_attention_interval")
+                .and_then(Value::as_u64)
+                .map(|value| value as usize)
+                .unwrap_or(4);
+            (0..num_hidden_layers)
+                .map(|layer_index| (layer_index + 1) % interval != 0)
+                .collect()
+        }
+    };
+    let eos_token_ids: Vec<usize> = match text
+        .get("eos_token_id")
+        .or_else(|| raw.get("eos_token_id"))
+    {
+        Some(Value::Number(num)) => num
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+            .into_iter()
+            .collect(),
+        Some(Value::Array(items)) => {
+            let mut ids = Vec::new();
+            for item in items {
+                let Some(token_id) = item.as_u64().and_then(|value| usize::try_from(value).ok())
+                else {
+                    bail!("Expected integer EOS token IDs");
+                };
+                if !ids.contains(&token_id) {
+                    ids.push(token_id);
+                }
+            }
+            ids
+        }
+        _ => Vec::new(),
+    };
+    let eos_token_id = eos_token_ids.first().copied();
+    Ok(Qwen35Config {
+        tie_word_embeddings,
+        hidden_size,
+        intermediate_size,
+        num_hidden_layers,
+        num_attention_heads,
+        num_key_value_heads,
+        head_dim,
+        rotary_dim,
+        vocab_size,
+        max_position_embeddings,
+        rms_norm_eps,
+        rope_theta,
+        eos_token_id,
+        eos_token_ids,
+        layer_is_linear,
+        linear_conv_kernel_dim,
+        linear_num_key_heads,
+        linear_num_value_heads,
+        linear_key_head_dim,
+        linear_value_head_dim,
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Dims {
     pub batch: usize,

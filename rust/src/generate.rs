@@ -15,10 +15,14 @@ use tokenizers::Tokenizer;
 use crate::chat_template::{
     detect_chat_template, encode_chat_prompt_with_options, turn_stop_token_id,
 };
-use crate::config::{parse_dflash_config, read_config, DFlashConfig};
+use crate::config::{
+    is_qwen35_raw_config, parse_dflash_config, parse_qwen35_config, read_config,
+    read_config_value, DFlashConfig,
+};
 use crate::decoder::{DFlashModel, Decoder, DecoderOptions};
 use crate::hub::resolve_model;
 use crate::memory_plan::auto_fit;
+use crate::qwen35::Qwen35Model;
 use crate::speculative::{
     apply_repeat_penalty, sampling_sparse, verify_proposal, AdaptiveFallback, DFlashDrafter,
     Drafter, ModelDrafter, SamplingParams, SuffixDrafter,
@@ -498,6 +502,180 @@ pub fn load_adapter_metadata(adapter_path: &Path) -> Result<(PathBuf, usize, f64
     Ok((weights_path, rank, alpha, targets))
 }
 
+fn generate_qwen35(args: GenerateArgs, resolved_base: &Path, raw_cfg: Value) -> Result<GenerateReport> {
+    if args.adapter.is_some() {
+        bail!("LoRA --adapter loading is not yet supported for Qwen 3.5 Dense inference");
+    }
+    if args.draft_model.is_some() || !args.speculative.eq_ignore_ascii_case("none") {
+        bail!("Speculative decoding is not yet supported for Qwen 3.5 Dense inference");
+    }
+    let config = parse_qwen35_config(raw_cfg)?;
+    let mut tokenizer = Tokenizer::from_file(resolved_base.join("tokenizer.json"))
+        .map_err(|err| anyhow::anyhow!("Failed to load tokenizer.json: {err}"))?;
+    let _ = tokenizer.with_truncation(None);
+    tokenizer.with_padding(None);
+    let mut stop_tokens = config.eos_token_ids.clone();
+    let primary_eos = config.eos_token_id.unwrap_or(0);
+    let use_chat = args.chat || args.system.is_some();
+    let prompt_ids: Vec<i32> = if use_chat {
+        let resolved_template = detect_chat_template(
+            Some(resolved_base),
+            "qwen3_5",
+            &tokenizer,
+            &args.chat_template,
+        )?;
+        let mut messages = Vec::new();
+        if let Some(ref system_text) = args.system {
+            messages.push(serde_json::json!({"role": "system", "content": system_text}));
+        }
+        messages.push(serde_json::json!({"role": "user", "content": args.prompt}));
+        if let Some(turn_stop) = turn_stop_token_id(&resolved_template, &tokenizer) {
+            if !stop_tokens.contains(&turn_stop) {
+                stop_tokens.push(turn_stop);
+            }
+        }
+        encode_chat_prompt_with_options(
+            &serde_json::Value::Array(messages),
+            &tokenizer,
+            primary_eos,
+            &resolved_template,
+            args.no_think,
+        )?
+    } else {
+        tokenizer
+            .encode(args.prompt.as_str(), false)
+            .map_err(|err| anyhow::anyhow!("Tokenize error: {err}"))?
+            .get_ids()
+            .iter()
+            .map(|id| *id as i32)
+            .collect()
+    };
+    if prompt_ids.is_empty() {
+        bail!("Prompt tokenized to zero tokens");
+    }
+    let total_length = args.length.unwrap_or_else(|| {
+        config
+            .max_position_embeddings
+            .min((prompt_ids.len() + args.max_new_tokens + 4).max(32))
+    });
+    if prompt_ids.len() >= total_length {
+        bail!(
+            "Prompt length {} must be less than context length {total_length}",
+            prompt_ids.len()
+        );
+    }
+    let use_nf4 = args.nf4 || args.fit;
+    let use_quant_head = use_nf4 && args.quantize_lm_head;
+    let auto_host_embed = args.fit
+        && !config.tie_word_embeddings
+        && config.vocab_size * config.hidden_size * 2 > 1_500_000_000;
+    let use_host_embed = args.host_embeddings || auto_host_embed;
+    let model = Qwen35Model::load(
+        resolved_base,
+        &config,
+        total_length,
+        use_nf4,
+        use_quant_head,
+        use_host_embed,
+        args.lib_override.as_deref(),
+    )?;
+
+    let limit = args.max_new_tokens.min(total_length - prompt_ids.len());
+    let mut rng = ChaCha8Rng::seed_from_u64(args.seed);
+    let mut token_ids = prompt_ids.clone();
+    let sampling = SamplingParams {
+        temperature: args.temperature,
+        top_k: args.top_k,
+        top_p: args.top_p,
+        repeat_penalty: args.repeat_penalty,
+    };
+    sampling.validate()?;
+
+    let started = Instant::now();
+    let prefill_started = Instant::now();
+    let mut logits = model.prefill(&prompt_ids)?;
+    let prefill_seconds = prefill_started.elapsed().as_secs_f64();
+
+    let mut generated: Vec<u32> = Vec::new();
+    let mut emitted_text = String::new();
+    let mut stop_reason = "length".to_string();
+    let decode_started = Instant::now();
+    for step_index in 0..limit {
+        let next_token = sample_next_token_with_history(&logits, &token_ids, sampling, &mut rng)?;
+        if args.stop_on_eos && stop_tokens.contains(&next_token) {
+            stop_reason = "eos".to_string();
+            break;
+        }
+        token_ids.push(next_token as i32);
+        generated.push(next_token as u32);
+        if args.stream {
+            let decoded = tokenizer
+                .decode(&generated, true)
+                .map_err(|err| anyhow::anyhow!("Decode error: {err}"))?;
+            if let Some(delta) = decoded.strip_prefix(emitted_text.as_str()) {
+                if !delta.is_empty() {
+                    print!("{delta}");
+                    let _ = io::stdout().flush();
+                }
+                emitted_text = decoded;
+            }
+        }
+        if step_index + 1 < limit {
+            logits = model.decode_step(next_token as i32)?;
+        }
+    }
+    let decode_seconds = decode_started.elapsed().as_secs_f64();
+    if args.stream {
+        println!();
+        let _ = io::stdout().flush();
+    }
+    let elapsed = started.elapsed().as_secs_f64();
+    let completion = tokenizer
+        .decode(&generated, true)
+        .map_err(|err| anyhow::anyhow!("Decode error: {err}"))?;
+    let all_u32: Vec<u32> = token_ids.iter().map(|id| *id as u32).collect();
+    let full_text = tokenizer
+        .decode(&all_u32, true)
+        .map_err(|err| anyhow::anyhow!("Decode error: {err}"))?;
+    Ok(GenerateReport {
+        ok: true,
+        base: args.base,
+        adapter: None,
+        prompt: args.prompt,
+        completion,
+        text: full_text,
+        prompt_tokens: prompt_ids.len(),
+        generated_tokens: generated.len(),
+        stop_reason,
+        seconds: elapsed,
+        prefill_seconds,
+        decode_seconds,
+        decode_tokens_per_second: if decode_seconds > 0.0 {
+            generated.len() as f64 / decode_seconds
+        } else {
+            0.0
+        },
+        tokens_per_second: if elapsed > 0.0 {
+            generated.len() as f64 / elapsed
+        } else {
+            0.0
+        },
+        kv_cache: true,
+        decode_graph: true,
+        quantize_lm_head: model.quantize_lm_head,
+        speculative_mode: None,
+        draft_model: None,
+        draft_tokens: 0,
+        verify_steps: 0,
+        total_drafted: 0,
+        total_accepted: 0,
+        mean_accepted_tokens: 0.0,
+        tokens_per_verify: 0.0,
+        fallback_decode_tokens: 0,
+        torch_imported: false,
+    })
+}
+
 pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
     if args.max_new_tokens == 0 {
         bail!("max_new_tokens must be positive");
@@ -524,6 +702,10 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
         args.cache_dir.as_deref(),
         None,
     )?;
+    let raw_cfg = read_config_value(&resolved_base)?;
+    if is_qwen35_raw_config(&raw_cfg) {
+        return generate_qwen35(args, &resolved_base, raw_cfg);
+    }
     let config = read_config(&resolved_base)?;
     let draft_resolved: Option<(PathBuf, crate::config::ModelConfig, Option<DFlashConfig>)> =
         if matches!(resolved_speculative, "draft" | "dflash") {

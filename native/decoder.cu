@@ -3091,6 +3091,7 @@ struct Decoder {
 
 };
 #include "dflash.cuh"
+#include "qwen35.cuh"
 } // namespace
 
 API const char* lm_embedding_source(void* handle,const char* path,int64_t offset) {
@@ -3662,4 +3663,43 @@ API const char* dflash_optimizer_step(void* dflash_handle,void* target_handle,
     });
 }
 API void dflash_close(void* dflash_handle) { delete static_cast<DFlashEngine*>(dflash_handle); }
+API const char* qwen35_create(void** out,const int* shape,const int* layer_is_linear,
+                              const float* rotary,float eps,int use_nf4,
+                              int quantize_lm_head,int host_embeddings) {
+    return guarded([&] {
+        auto engine=std::make_unique<Qwen35Engine>();
+        engine->init(shape,layer_is_linear,rotary,eps,use_nf4,quantize_lm_head,host_embeddings);
+        *out=engine.release();
+    });
+}
+API const char* qwen35_load_tensor(void* handle,const char* name,const void* data,
+                                   size_t count,int elem_bytes) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->load_tensor(name,data,count,elem_bytes);
+    });
+}
+API const char* qwen35_prefill(void* handle,const int* ids,int count,float* out_logits) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->prefill(ids,count,out_logits);
+    });
+}
+API const char* qwen35_prefill_append(void* handle,const int* ids,int count,float* out_logits) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->prefill_append(ids,count,out_logits);
+    });
+}
+API const char* qwen35_decode_step(void* handle,int token_id,float* out_logits) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->decode_step(token_id,out_logits);
+    });
+}
+API int qwen35_kv_len(void* handle) {
+    return static_cast<Qwen35Engine*>(handle)->kv_len;
+}
+API const char* qwen35_reset(void* handle) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->reset();
+    });
+}
+API void qwen35_close(void* handle) { delete static_cast<Qwen35Engine*>(handle); }
 API void lm_close(void* handle) { delete static_cast<Decoder*>(handle); }

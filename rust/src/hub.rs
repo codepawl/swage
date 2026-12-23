@@ -656,7 +656,16 @@ pub fn download_model(
     } else if siblings.contains_key("model.safetensors") {
         vec!["model.safetensors".to_string()]
     } else {
-        bail!("Repository {repo_id} does not contain safetensors weights.");
+        let mut fallback: Vec<String> = siblings
+            .keys()
+            .filter(|name| name.starts_with("model") && name.ends_with(".safetensors"))
+            .cloned()
+            .collect();
+        fallback.sort();
+        if fallback.is_empty() {
+            bail!("Repository {repo_id} does not contain safetensors weights.");
+        }
+        fallback
     };
     for weight_name in weight_names {
         let info = siblings.get(&weight_name).ok_or_else(|| {
