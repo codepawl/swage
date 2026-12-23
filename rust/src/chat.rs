@@ -106,11 +106,21 @@ fn run_chat_qwen35(args: ChatArgs, resolved_base: &std::path::Path, raw_cfg: ser
         let _ = model.load_lora_adapter(adapter_path, &config)?;
     }
     let interactive = io::stdin().is_terminal();
-    eprintln!(
-        "[chat] Ready ({}, model=qwen3_5, template={template_name}, spec={}, ctx={total_length}). Commands: /reset, /stats, /quit",
-        args.base,
-        if use_mtp { "mtp" } else { "none" },
-    );
+    if crate::ui::ui_enabled() {
+        crate::ui::print_chat_header(
+            &args.base,
+            "qwen3_5",
+            &template_name,
+            if use_mtp { "mtp" } else { "none" },
+            total_length,
+        );
+    } else {
+        eprintln!(
+            "[chat] Ready ({}, model=qwen3_5, template={template_name}, spec={}, ctx={total_length}). Commands: /reset, /stats, /quit",
+            args.base,
+            if use_mtp { "mtp" } else { "none" },
+        );
+    }
     let mut rng = ChaCha8Rng::seed_from_u64(args.seed);
     let mut token_ids: Vec<i32> = Vec::new();
     let mut total_generated = 0usize;
@@ -248,10 +258,28 @@ fn run_chat_qwen35(args: ChatArgs, resolved_base: &std::path::Path, raw_cfg: ser
         };
         if outcome.verify_steps > 0 {
             let acc = outcome.total_accepted as f64 / outcome.verify_steps as f64;
-            eprintln!(
-                "[{} tok | {tps:.1} tok/s | accept {acc:.2}/{effective_draft_tokens} | kv {}/{total_length}]",
+            if crate::ui::ui_enabled() {
+                crate::ui::print_chat_turn_footer(
+                    outcome.generated.len(),
+                    tps,
+                    model.kv_len(),
+                    total_length,
+                    Some(&format!("accept {acc:.2}/{effective_draft_tokens}")),
+                );
+            } else {
+                eprintln!(
+                    "[{} tok | {tps:.1} tok/s | accept {acc:.2}/{effective_draft_tokens} | kv {}/{total_length}]",
+                    outcome.generated.len(),
+                    model.kv_len(),
+                );
+            }
+        } else if crate::ui::ui_enabled() {
+            crate::ui::print_chat_turn_footer(
                 outcome.generated.len(),
+                tps,
                 model.kv_len(),
+                total_length,
+                None,
             );
         } else {
             eprintln!(
@@ -486,12 +514,25 @@ pub fn run_chat(args: ChatArgs) -> Result<()> {
     };
 
     let interactive = io::stdin().is_terminal();
-    eprintln!(
-        "[chat] Ready ({}, template={}, spec={}, ctx={total_length}). Commands: /reset, /stats, /quit",
-        args.base,
-        template_name,
-        drafter.as_ref().map(|active| active.mode_name()).unwrap_or("none"),
-    );
+    let spec_label = drafter
+        .as_ref()
+        .map(|active| active.mode_name())
+        .unwrap_or("none");
+    if crate::ui::ui_enabled() {
+        crate::ui::print_chat_header(
+            &args.base,
+            "decoder",
+            &template_name,
+            spec_label,
+            total_length,
+        );
+    } else {
+        eprintln!(
+            "[chat] Ready ({}, template={}, spec={spec_label}, ctx={total_length}). Commands: /reset, /stats, /quit",
+            args.base,
+            template_name,
+        );
+    }
 
     let mut rng = ChaCha8Rng::seed_from_u64(args.seed);
     let mut token_ids: Vec<i32> = Vec::new();
@@ -650,11 +691,32 @@ pub fn run_chat(args: ChatArgs) -> Result<()> {
         };
         if outcome.verify_steps > 0 {
             let acc = outcome.total_accepted as f64 / outcome.verify_steps as f64;
-            eprintln!(
-                "[{} tok | {tps:.1} tok/s | accept {acc:.2}/{effective_draft_tokens} | fb {} | kv {}/{total_length}]",
+            if crate::ui::ui_enabled() {
+                crate::ui::print_chat_turn_footer(
+                    outcome.generated.len(),
+                    tps,
+                    decoder.kv_len(),
+                    total_length,
+                    Some(&format!(
+                        "accept {acc:.2}/{effective_draft_tokens} fb {}",
+                        outcome.fallback_decode_tokens
+                    )),
+                );
+            } else {
+                eprintln!(
+                    "[{} tok | {tps:.1} tok/s | accept {acc:.2}/{effective_draft_tokens} | fb {} | kv {}/{total_length}]",
+                    outcome.generated.len(),
+                    outcome.fallback_decode_tokens,
+                    decoder.kv_len(),
+                );
+            }
+        } else if crate::ui::ui_enabled() {
+            crate::ui::print_chat_turn_footer(
                 outcome.generated.len(),
-                outcome.fallback_decode_tokens,
+                tps,
                 decoder.kv_len(),
+                total_length,
+                None,
             );
         } else {
             eprintln!(

@@ -27,11 +27,22 @@ else
     base_url="https://github.com/codepawl/swage/releases/download/${tag}"
 fi
 
+osc_progress() {
+    if [ -t 2 ] && [ "${SWAGE_NO_UI:-0}" != "1" ]; then
+        printf '\033]9;4;%s;%s\033\\' "$1" "$2" >&2
+    fi
+}
+
 download_file() {
     url="$1"
     dest="$2"
+    show_progress="${3:-0}"
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --retry 3 -o "$dest" "$url"
+        if [ "$show_progress" = "1" ] && [ -t 2 ] && [ "${SWAGE_NO_UI:-0}" != "1" ]; then
+            curl -fL --progress-bar --retry 3 -o "$dest" "$url"
+        else
+            curl -fsSL --retry 3 -o "$dest" "$url"
+        fi
     elif command -v wget >/dev/null 2>&1; then
         wget -qO "$dest" "$url"
     else
@@ -55,13 +66,17 @@ compute_sha256() {
 asset_name="swage-linux-x64.tar.gz"
 temp_dir="$(mktemp -d "${TMPDIR:-/tmp}/swage-install.XXXXXX")"
 cleanup() {
+    osc_progress 0 0
     rm -rf "$temp_dir"
 }
 trap cleanup EXIT INT TERM
 
 echo "[swage] Downloading ${asset_name} from ${base_url}..."
-download_file "${base_url}/${asset_name}" "${temp_dir}/${asset_name}"
-download_file "${base_url}/SHA256SUMS.txt" "${temp_dir}/SHA256SUMS.txt"
+osc_progress 3 0
+download_file "${base_url}/${asset_name}" "${temp_dir}/${asset_name}" 1
+download_file "${base_url}/SHA256SUMS.txt" "${temp_dir}/SHA256SUMS.txt" 0
+
+echo "[swage] Verifying SHA-256 and extracting..."
 
 expected_hash="$(awk -v target="$asset_name" '{
     name = $NF;

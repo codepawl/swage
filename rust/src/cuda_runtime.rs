@@ -363,12 +363,18 @@ fn download_wheel_with_sha256(
     temp_path: &Path,
 ) -> Result<()> {
     const MAX_ATTEMPTS: usize = 4;
+    let mut progress = crate::ui::DownloadProgress::new(
+        &wheel.filename,
+        wheel.size.filter(|value| *value > 0),
+        PROGRESS_STEP_BYTES,
+    );
     let mut last_error: Option<anyhow::Error> = None;
     for attempt in 1..=MAX_ATTEMPTS {
         let existing_bytes = fs::metadata(temp_path).map(|meta| meta.len()).unwrap_or(0);
         if let Some(expected_total) = wheel.size.filter(|value| *value > 0) {
             if existing_bytes == expected_total {
                 verify_file_sha256(temp_path, &wheel.sha256, &wheel.filename)?;
+                progress.finish_ok("cached");
                 return Ok(());
             }
             if existing_bytes > expected_total {
@@ -388,6 +394,10 @@ fn download_wheel_with_sha256(
                     wheel.url
                 )));
                 if attempt < MAX_ATTEMPTS {
+                    progress.set_warning(&format!(
+                        "{} (retry {attempt}/{MAX_ATTEMPTS})",
+                        wheel.filename
+                    ));
                     std::thread::sleep(Duration::from_secs(1u64 << (attempt - 1)));
                 }
                 continue;
@@ -407,7 +417,14 @@ fn download_wheel_with_sha256(
                 .and_then(|header| header.parse::<u64>().ok())
                 .or(wheel.size)
         };
+        if let Some(total) = expected_total.filter(|value| *value > 0) {
+            progress.set_total(total);
+        }
+        progress.set_active();
         let mut downloaded = if append_mode { resume_offset } else { 0 };
+        if downloaded > 0 {
+            progress.set_position(downloaded);
+        }
         let mut output = if append_mode {
             fs::OpenOptions::new()
                 .append(true)
@@ -419,7 +436,6 @@ fn download_wheel_with_sha256(
         };
         let mut reader = response.into_reader();
         let mut buffer = vec![0u8; STREAM_CHUNK_BYTES];
-        let mut next_report: u64 = downloaded.saturating_add(PROGRESS_STEP_BYTES);
         let mut stream_error: Option<anyhow::Error> = None;
         loop {
             match reader.read(&mut buffer) {
@@ -427,29 +443,7 @@ fn download_wheel_with_sha256(
                 Ok(count) => {
                     output.write_all(&buffer[..count])?;
                     downloaded += count as u64;
-                    if downloaded >= next_report {
-                        let done_mb = downloaded as f64 / (1024.0 * 1024.0);
-                        if let Some(total) = expected_total.filter(|value| *value > 0) {
-                            let total_mb = total as f64 / (1024.0 * 1024.0);
-                            let percent = (downloaded as f64 * 100.0) / (total as f64);
-                            let _ = writeln!(
-                                io::stderr(),
-                                "[swage] Downloading {}: {:.1} / {:.1} MB ({:.0}%)",
-                                wheel.filename,
-                                done_mb,
-                                total_mb,
-                                percent
-                            );
-                        } else {
-                            let _ = writeln!(
-                                io::stderr(),
-                                "[swage] Downloading {}: {:.1} MB",
-                                wheel.filename,
-                                done_mb
-                            );
-                        }
-                        next_report = downloaded.saturating_add(PROGRESS_STEP_BYTES);
-                    }
+                    progress.set_position(downloaded);
                 }
                 Err(error) => {
                     stream_error = Some(anyhow::Error::new(error).context(format!(
@@ -465,6 +459,10 @@ fn download_wheel_with_sha256(
         if let Some(error) = stream_error {
             last_error = Some(error);
             if attempt < MAX_ATTEMPTS {
+                progress.set_warning(&format!(
+                    "{} (retry {attempt}/{MAX_ATTEMPTS})",
+                    wheel.filename
+                ));
                 std::thread::sleep(Duration::from_secs(1u64 << (attempt - 1)));
             }
             continue;
@@ -476,14 +474,23 @@ fn download_wheel_with_sha256(
                     wheel.filename
                 ));
                 if attempt < MAX_ATTEMPTS {
+                    progress.set_warning(&format!(
+                        "{} (retry {attempt}/{MAX_ATTEMPTS})",
+                        wheel.filename
+                    ));
                     std::thread::sleep(Duration::from_secs(1u64 << (attempt - 1)));
                 }
                 continue;
             }
         }
-        verify_file_sha256(temp_path, &wheel.sha256, &wheel.filename)?;
+        if let Err(error) = verify_file_sha256(temp_path, &wheel.sha256, &wheel.filename) {
+            progress.finish_err("SHA-256 mismatch");
+            return Err(error);
+        }
+        progress.finish_ok(&crate::ui::format_bytes_decimal(downloaded));
         return Ok(());
     }
+    progress.finish_err("download failed");
     Err(last_error.unwrap_or_else(|| {
         anyhow::anyhow!("Failed to download {} after {MAX_ATTEMPTS} attempts", wheel.filename)
     }))

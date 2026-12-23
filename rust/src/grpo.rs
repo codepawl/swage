@@ -1298,6 +1298,7 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
     let mut total_verify_steps = 0usize;
     let mut total_accepted = 0usize;
     let mut last_eval = init_eval;
+    let mut progress = crate::ui::StepProgress::new("GRPO", args.steps);
 
     for step in 0..args.steps {
         let mut active_samples: Vec<(Vec<i32>, Vec<i32>, Vec<f32>, Vec<f32>, f32)> = Vec::new();
@@ -1466,11 +1467,17 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
         };
         if active_samples.is_empty() {
             skipped_steps += 1;
-            eprintln!(
-                "[qwen35-grpo] step {}/{}: reward={mean_reward:.3} pass={step_pass_count}/{step_reward_count} resampled={step_resampled} (skipped zero-variance)",
-                step + 1,
-                args.steps,
+            let message = format!(
+                "reward {mean_reward:.3}  pass {step_pass_count}/{step_reward_count}  skipped"
             );
+            progress.update(step + 1, &message, crate::ui::StatusTone::Warning);
+            if !progress.is_interactive() {
+                eprintln!(
+                    "[qwen35-grpo] step {}/{}: reward={mean_reward:.3} pass={step_pass_count}/{step_reward_count} resampled={step_resampled} (skipped zero-variance)",
+                    step + 1,
+                    args.steps,
+                );
+            }
         } else {
             let total_resp_tokens: usize = active_samples
                 .iter()
@@ -1506,22 +1513,33 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
             } else {
                 0.0
             };
-            eprintln!(
-                "[qwen35-grpo] step {}/{}: reward={mean_reward:.3} pass={step_pass_count}/{step_reward_count} groups={step_non_zero_groups} resampled={step_resampled} kl={mean_kl:.5} grad={last_grad_norm:.3} rollout={rollout_tps:.1} tok/s",
-                step + 1,
-                args.steps,
+            let message = format!(
+                "reward {mean_reward:.3}  pass {step_pass_count}/{step_reward_count}  {rollout_tps:.1} tok/s  kl {mean_kl:.4}"
             );
+            progress.update(step + 1, &message, crate::ui::StatusTone::Active);
+            if !progress.is_interactive() {
+                eprintln!(
+                    "[qwen35-grpo] step {}/{}: reward={mean_reward:.3} pass={step_pass_count}/{step_reward_count} groups={step_non_zero_groups} resampled={step_resampled} kl={mean_kl:.5} grad={last_grad_norm:.3} rollout={rollout_tps:.1} tok/s",
+                    step + 1,
+                    args.steps,
+                );
+            }
         }
 
         if args.eval_every > 0 && ((step + 1) % args.eval_every == 0 || step + 1 == args.steps) {
             if let Some((reward, pass_rate)) = eval_greedy(&model, &mut rng)? {
                 last_eval = Some((reward, pass_rate));
-                eprintln!(
-                    "[qwen35-grpo] eval@{}: reward={reward:.4} pass={:.1}%",
+                let improved = reward > best_reward || (reward == best_reward && pass_rate >= best_pass);
+                if improved {
+                    progress.set_status(crate::ui::StatusTone::Improved);
+                }
+                progress.log_line(&format!(
+                    "[qwen35-grpo] eval@{}: reward={reward:.4} pass={:.1}%{}",
                     step + 1,
                     pass_rate * 100.0,
-                );
-                if reward > best_reward || (reward == best_reward && pass_rate >= best_pass) {
+                    if improved { " (best)" } else { "" },
+                ));
+                if improved {
                     best_reward = reward;
                     best_pass = pass_rate;
                     model.save_lora_adapter(
@@ -1536,6 +1554,16 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
             }
         }
     }
+    progress.finish_summary(
+        &format!(
+            "{optimizer_steps} opt / {skipped_steps} skipped  resampled {resampled_groups}"
+        ),
+        if optimizer_steps > 0 {
+            crate::ui::StatusTone::Improved
+        } else {
+            crate::ui::StatusTone::Warning
+        },
+    );
     if !args.output.join("best").join("adapter_model.safetensors").is_file() {
         model.save_lora_adapter(
             &args.output.join("best"),
@@ -1932,6 +1960,7 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
     let mut total_decode_seconds = 0.0f64;
     let mut total_verify_steps = 0usize;
     let mut total_accepted_tokens = 0usize;
+    let mut progress = crate::ui::StepProgress::new("GRPO", args.steps);
 
     for step_idx in 1..=args.steps {
         let step_started = Instant::now();
@@ -2107,6 +2136,19 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
         } else {
             0.0
         };
+        let step_tone = if step_seqs.is_empty() {
+            crate::ui::StatusTone::Warning
+        } else {
+            crate::ui::StatusTone::Active
+        };
+        progress.update(
+            step_idx,
+            &format!(
+                "reward {mean_reward:.3}  pass {:.0}%  {rollout_tok_s:.1} tok/s",
+                pass_rate * 100.0
+            ),
+            step_tone,
+        );
         println!(
             "{}",
             json!({
@@ -2154,6 +2196,7 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
                     best_valid_reward = Some(val_rew);
                     best_valid_pass_rate = Some(val_pass);
                     decoder.export(&args.output.join("best"), &config, &base_label)?;
+                    progress.set_status(crate::ui::StatusTone::Improved);
                 }
                 println!(
                     "{}",
@@ -2170,8 +2213,19 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
         } else if mean_reward > best_score {
             best_score = mean_reward;
             decoder.export(&args.output.join("best"), &config, &base_label)?;
+            progress.set_status(crate::ui::StatusTone::Improved);
         }
     }
+    progress.finish_summary(
+        &format!(
+            "{optimizer_steps} opt / {skipped_steps} skipped  resampled {resampled_groups}"
+        ),
+        if optimizer_steps > 0 {
+            crate::ui::StatusTone::Improved
+        } else {
+            crate::ui::StatusTone::Warning
+        },
+    );
 
     decoder.export(&args.output, &config, &base_label)?;
     let mean_rollout_tok_s = if total_decode_seconds > 0.0 {

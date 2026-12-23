@@ -1044,6 +1044,9 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
             dpo_valid.len(),
             initial_acc * 100.0,
         );
+        let dpo_steps_est =
+            ((dpo_train.len() + accumulate - 1) / accumulate) * args.epochs.saturating_sub(start_epoch).max(1);
+        let mut progress = crate::ui::StepProgress::new("DPO", dpo_steps_est);
         for epoch in start_epoch..args.epochs {
             let order = epoch_order(args.seed, epoch, dpo_train.len());
             let mut epoch_loss = 0.0f64;
@@ -1087,6 +1090,11 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
                     epoch_loss += batch_loss;
                     epoch_pairs += chunk.len();
                     final_train_loss = batch_loss / denom;
+                    progress.update(
+                        global_step,
+                        &format!("ep {}/{}  loss {final_train_loss:.4}", epoch + 1, args.epochs),
+                        crate::ui::StatusTone::Active,
+                    );
                     if let Some(ref mut worker) = diloco_worker {
                         worker.after_step(&model, global_step)?;
                     }
@@ -1094,13 +1102,18 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
             }
             let train_loss = if epoch_pairs > 0 { epoch_loss / epoch_pairs as f64 } else { 0.0 };
             let (valid_loss, valid_acc) = eval_dpo(&model)?;
-            eprintln!(
-                "[qwen35-dpo] epoch {}/{} step {global_step} train_loss={train_loss:.4} valid_loss={valid_loss:.4} acc={:.1}%",
+            let improved = valid_loss < best_valid;
+            if improved {
+                progress.set_status(crate::ui::StatusTone::Improved);
+            }
+            progress.log_line(&format!(
+                "[qwen35-dpo] epoch {}/{} step {global_step} train_loss={train_loss:.4} valid_loss={valid_loss:.4} acc={:.1}%{}",
                 epoch + 1,
                 args.epochs,
                 valid_acc * 100.0,
-            );
-            if valid_loss < best_valid {
+                if improved { " (best)" } else { "" },
+            ));
+            if improved {
                 best_valid = valid_loss;
                 model.save_lora_adapter(
                     &args.output.join("best"),
@@ -1123,6 +1136,10 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
                 )?;
             }
         }
+        progress.finish_summary(
+            &format!("best valid_loss {best_valid:.4}  steps {global_step}"),
+            crate::ui::StatusTone::Improved,
+        );
     } else {
         let mut train_rows = read_records_with_options(
             &args.train,
@@ -1221,6 +1238,10 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
         }
         eprintln!("[qwen35-train] init valid_loss={initial_loss:.4}");
 
+        let sft_steps_est =
+            qwen35_build_groups(&epoch_order(args.seed, 0, train_count), &token_counts, accumulate, args.target_tokens_per_step).len().max(1)
+                * args.epochs.saturating_sub(start_epoch).max(1);
+        let mut progress = crate::ui::StepProgress::new("Training", sft_steps_est);
         for epoch in start_epoch..args.epochs {
             let order = epoch_order(args.seed, epoch, train_count);
             let groups = qwen35_build_groups(&order, &token_counts, accumulate, args.target_tokens_per_step);
@@ -1257,6 +1278,21 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
                     total_tokens += step_tokens;
                     final_train_loss = step_loss / step_tokens as f64;
                     global_step += 1;
+                    let elapsed = started.elapsed().as_secs_f64();
+                    let tok_s = if elapsed > 0.0 {
+                        total_tokens as f64 / elapsed
+                    } else {
+                        0.0
+                    };
+                    progress.update(
+                        global_step,
+                        &format!(
+                            "ep {}/{}  loss {final_train_loss:.4}  {tok_s:.1} tok/s",
+                            epoch + 1,
+                            args.epochs,
+                        ),
+                        crate::ui::StatusTone::Active,
+                    );
                     if let Some(ref mut worker) = diloco_worker {
                         worker.after_step(&model, global_step)?;
                     }
@@ -1274,12 +1310,17 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
             } else {
                 0.0
             };
-            eprintln!(
-                "[qwen35-train] epoch {}/{} step {global_step} train_loss={train_loss:.4} valid_loss={valid_loss:.4} tok/s={tok_s:.1}",
+            let improved = valid_loss < best_valid;
+            if improved {
+                progress.set_status(crate::ui::StatusTone::Improved);
+            }
+            progress.log_line(&format!(
+                "[qwen35-train] epoch {}/{} step {global_step} train_loss={train_loss:.4} valid_loss={valid_loss:.4} tok/s={tok_s:.1}{}",
                 epoch + 1,
                 args.epochs,
-            );
-            if valid_loss < best_valid {
+                if improved { " (best)" } else { "" },
+            ));
+            if improved {
                 best_valid = valid_loss;
                 model.save_lora_adapter(
                     &args.output.join("best"),
@@ -1302,6 +1343,10 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
                 )?;
             }
         }
+        progress.finish_summary(
+            &format!("best valid_loss {best_valid:.4}  steps {global_step}"),
+            crate::ui::StatusTone::Improved,
+        );
     }
 
     let diloco_summary = match diloco_worker.as_mut() {
@@ -2016,6 +2061,11 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
             } else {
                 (0usize, 0.0f64, 0usize, 0.0f64, 0.0f64)
             };
+        let dpo_steps_est = ((dpo_train.len() / shard_count.max(1)).max(1) + args.accumulate_steps - 1)
+            / args.accumulate_steps
+            * args.epochs.saturating_sub(history.len()).max(1);
+        let mut progress = crate::ui::StepProgress::new("DPO", dpo_steps_est);
+        let mut ui_step = 0usize;
         for epoch_index in (history.len() + 1)..=args.epochs {
             let mut order = epoch_order(args.seed, epoch_index, dpo_train.len());
             if shard_count > 1 {
@@ -2042,6 +2092,17 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
                     Some(rate as f32),
                     args.max_grad_norm as f32,
                 )?;
+                ui_step += 1;
+                progress.update(
+                    ui_step,
+                    &format!(
+                        "ep {epoch_index}/{}  loss {:.4}  acc {:.0}%",
+                        args.epochs,
+                        stats.loss,
+                        stats.accuracy * 100.0
+                    ),
+                    crate::ui::StatusTone::Active,
+                );
                 if let Some(ref mut worker) = diloco_worker {
                     worker.after_step(&decoder, decoder.step)?;
                 }
@@ -2172,9 +2233,17 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
             fs::rename(&metrics_tmp, args.output.join("metrics.json"))?;
             println!("{}", serde_json::to_string(&row)?);
             if args.stop_after > 0 && decoder.step == args.stop_after {
+                progress.finish_summary(
+                    &format!("stopped at step {}", decoder.step),
+                    crate::ui::StatusTone::Warning,
+                );
                 return Ok(());
             }
         }
+        progress.finish_summary(
+            &format!("best valid_loss {best_loss:.4}  steps {}", decoder.step),
+            crate::ui::StatusTone::Improved,
+        );
         return Ok(());
     }
     let initial_valid_loss = if let Some(ref rows) = packed_valid {
@@ -2206,6 +2275,10 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
                 .to_string()
         });
 
+    let mut sft_progress = crate::ui::StepProgress::new(
+        "Training",
+        args.epochs.saturating_sub(history.len()).max(1),
+    );
     for epoch_index in (history.len() + 1)..=args.epochs {
         let mut order = epoch_order(args.seed, epoch_index, train_len);
         if shard_count > 1 {
@@ -2354,7 +2427,8 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         } else {
             evaluate_epoch(&mut decoder, &valid_rows, args.batch, args.length)?
         };
-        if valid_loss < best_loss {
+        let improved = valid_loss < best_loss;
+        if improved {
             let best_dir = args.output.join("best");
             decoder.export(&best_dir, &config, &base_label)?;
             if args.rank == 0 {
@@ -2362,6 +2436,15 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
             }
             best_loss = valid_loss;
         }
+        sft_progress.update(
+            epoch_index,
+            &format!("ep {epoch_index}/{}  val {valid_loss:.4}", args.epochs),
+            if improved {
+                crate::ui::StatusTone::Improved
+            } else {
+                crate::ui::StatusTone::Active
+            },
+        );
         let mut row = json!({
             "epoch": epoch_index,
             "step": decoder.step,
@@ -2433,9 +2516,17 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         fs::rename(&temp_metrics, args.output.join("metrics.json"))?;
         println!("{}", row);
         if args.stop_after > 0 && decoder.step == args.stop_after {
+            sft_progress.finish_summary(
+                &format!("stopped at step {}", decoder.step),
+                crate::ui::StatusTone::Warning,
+            );
             return Ok(());
         }
     }
+    sft_progress.finish_summary(
+        &format!("best valid_loss {best_loss:.4}  steps {}", decoder.step),
+        crate::ui::StatusTone::Improved,
+    );
     Ok(())
 }
 

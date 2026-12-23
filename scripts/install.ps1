@@ -21,16 +21,30 @@ function Resolve-Setting {
 }
 
 function Get-RemoteFile {
-    param([string]$Url, [string]$Destination)
+    param([string]$Url, [string]$Destination, [switch]$ShowProgress)
     $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+    $useBar = $ShowProgress.IsPresent -and (-not [Console]::IsErrorRedirected) -and ($env:SWAGE_NO_UI -ne "1")
     if ($curl) {
-        & $curl.Source -fsSL --retry 3 --output $Destination $Url
+        if ($useBar) {
+            & $curl.Source -fL --progress-bar --retry 3 --output $Destination $Url
+        } else {
+            & $curl.Source -fsSL --retry 3 --output $Destination $Url
+        }
         if ($LASTEXITCODE -ne 0) {
             throw "Failed to download $Url (curl exit $LASTEXITCODE)"
         }
         return
     }
     Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $Destination
+}
+
+function Set-OscProgress {
+    param([int]$State, [int]$Percent)
+    if ([Console]::IsErrorRedirected -or ($env:SWAGE_NO_UI -eq "1")) {
+        return
+    }
+    $esc = [char]27
+    [Console]::Error.Write("${esc}]9;4;${State};${Percent}${esc}\")
 }
 
 function Get-ExpectedChecksum {
@@ -75,9 +89,11 @@ try {
     $extractPath = Join-Path $tempRoot "extracted"
 
     Write-Host "[swage] Downloading $assetName from $baseUrl..."
-    Get-RemoteFile -Url "$baseUrl/$assetName" -Destination $zipPath
+    Set-OscProgress -State 3 -Percent 0
+    Get-RemoteFile -Url "$baseUrl/$assetName" -Destination $zipPath -ShowProgress
     Get-RemoteFile -Url "$baseUrl/SHA256SUMS.txt" -Destination $sumsPath
 
+    Write-Host "[swage] Verifying SHA-256 and extracting..."
     $expectedHash = Get-ExpectedChecksum -SumsPath $sumsPath -AssetName $assetName
     $actualHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actualHash -ne $expectedHash) {
@@ -133,6 +149,7 @@ try {
     Write-Host "[swage] Installed $versionOutput to $targetDir"
     Write-Host "[swage] Run 'swage doctor' to verify CUDA."
 } finally {
+    Set-OscProgress -State 0 -Percent 0
     if (Test-Path -LiteralPath $tempRoot) {
         Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
     }

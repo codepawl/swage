@@ -563,6 +563,7 @@ pub fn run_train_draft(args: TrainDraftArgs) -> Result<()> {
     } else {
         total_steps_est
     };
+    let mut progress = crate::ui::StepProgress::new("Draft LoRA", total_steps_est);
 
     for epoch in 0..args.epochs {
         let epoch_started = Instant::now();
@@ -632,6 +633,12 @@ pub fn run_train_draft(args: TrainDraftArgs) -> Result<()> {
                 )?;
                 dflash.zero_grad(&target)?;
                 accum_count = 0;
+                let mean_loss = train_loss_sum / train_rows.max(1) as f64;
+                progress.update(
+                    global_step,
+                    &format!("ep {}/{}  loss {mean_loss:.4}", epoch + 1, args.epochs),
+                    crate::ui::StatusTone::Active,
+                );
             }
         }
 
@@ -666,9 +673,28 @@ pub fn run_train_draft(args: TrainDraftArgs) -> Result<()> {
             "seconds": epoch_started.elapsed().as_secs_f64(),
             "best": improved,
         });
-        eprintln!("{}", row);
+        progress.update(
+            global_step,
+            &format!(
+                "ep {}/{}  val {valid_loss:.4}  accept {accept:.2}",
+                epoch + 1,
+                args.epochs,
+                valid_loss = valid.loss,
+                accept = valid.expected_accept,
+            ),
+            if improved {
+                crate::ui::StatusTone::Improved
+            } else {
+                crate::ui::StatusTone::Active
+            },
+        );
+        progress.log_line(&row.to_string());
         history.push(row);
     }
+    progress.finish_summary(
+        &format!("best valid_loss {best_loss:.4}  expected_accept {best_expected_accept:.2}"),
+        crate::ui::StatusTone::Improved,
+    );
 
     dflash.write_lora_all(&target, &best_weights)?;
     dflash.save_lora_adapter(&target, &args.output, &args.draft_model, &args.base)?;

@@ -1737,14 +1737,27 @@ pub fn run_serve(args: ServeArgs) -> Result<()> {
     };
     let bind_label = bind_address.clone();
     let on_ready = Box::new(move |health: &Value| {
-        eprintln!(
-            "[serve] Listening on http://{bind_label}/v1 (model={}, template={}, tool_format={}, spec={}, ctx={}, max_queue={max_queue}, auth={auth_label})",
-            health["model"].as_str().unwrap_or(""),
-            health["template"].as_str().unwrap_or(""),
-            health["tool_format"].as_str().unwrap_or(""),
-            health["speculative"].as_str().unwrap_or(""),
-            health["context_length"].as_u64().unwrap_or(0),
-        );
+        if crate::ui::ui_enabled() {
+            crate::ui::print_serve_header(
+                &bind_label,
+                health["model"].as_str().unwrap_or(""),
+                health["template"].as_str().unwrap_or(""),
+                health["tool_format"].as_str().unwrap_or(""),
+                health["speculative"].as_str().unwrap_or(""),
+                health["context_length"].as_u64().unwrap_or(0) as usize,
+                max_queue,
+                auth_label,
+            );
+        } else {
+            eprintln!(
+                "[serve] Listening on http://{bind_label}/v1 (model={}, template={}, tool_format={}, spec={}, ctx={}, max_queue={max_queue}, auth={auth_label})",
+                health["model"].as_str().unwrap_or(""),
+                health["template"].as_str().unwrap_or(""),
+                health["tool_format"].as_str().unwrap_or(""),
+                health["speculative"].as_str().unwrap_or(""),
+                health["context_length"].as_u64().unwrap_or(0),
+            );
+        }
     });
     serve_listener_with_factory(
         listener,

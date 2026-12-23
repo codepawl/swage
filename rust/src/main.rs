@@ -17,6 +17,7 @@ mod serve;
 mod speculative;
 mod train;
 mod train_draft;
+mod ui;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -52,7 +53,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Run one NF4 update and print a JSON report
-    Doctor,
+    Doctor {
+        /// Force raw JSON output even on an interactive terminal
+        #[arg(long)]
+        json: bool,
+    },
     /// Download and cache a HuggingFace safetensors model
     Download {
         repo_id: String,
@@ -120,6 +125,9 @@ struct PlanCmd {
     dpo: bool,
     #[arg(long, default_value_t = 512)]
     reserve_mib: i64,
+    /// Force raw JSON output even on an interactive terminal
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -672,9 +680,31 @@ fn run_doctor(lib_override: Option<&std::path::Path>) -> Result<serde_json::Valu
 fn dispatch(cli: Cli) -> Result<()> {
     let lib_override = cli.lib;
     match cli.command {
-        Commands::Doctor => {
-            let report = run_doctor(lib_override.as_deref())?;
-            println!("{}", serde_json::to_string(&report)?);
+        Commands::Doctor { json } => {
+            let mut spinner = if ui::pretty_stdout_enabled(json) {
+                Some(ui::StageSpinner::new("Running CUDA smoke step..."))
+            } else {
+                None
+            };
+            let report = match run_doctor(lib_override.as_deref()) {
+                Ok(value) => {
+                    if let Some(ref mut active) = spinner {
+                        active.finish_ok("CUDA check complete");
+                    }
+                    value
+                }
+                Err(error) => {
+                    if let Some(ref mut active) = spinner {
+                        active.finish_err("CUDA check failed");
+                    }
+                    return Err(error);
+                }
+            };
+            if ui::pretty_stdout_enabled(json) {
+                ui::print_doctor_pretty(&report);
+            } else {
+                println!("{}", serde_json::to_string(&report)?);
+            }
         }
         Commands::Download {
             repo_id,
@@ -725,7 +755,11 @@ fn dispatch(cli: Cli) -> Result<()> {
                     ram_bytes,
                     lib_override.as_deref(),
                 )?;
-                println!("{}", serde_json::to_string(&report)?);
+                if ui::pretty_stdout_enabled(cmd.json) {
+                    ui::print_autofit_pretty(&cmd.base, &report);
+                } else {
+                    println!("{}", serde_json::to_string(&report)?);
+                }
             } else {
                 let report = plan(
                     &config,
@@ -745,7 +779,11 @@ fn dispatch(cli: Cli) -> Result<()> {
                         reserve_mib: cmd.reserve_mib,
                     },
                 )?;
-                println!("{}", serde_json::to_string(&report)?);
+                if ui::pretty_stdout_enabled(cmd.json) {
+                    ui::print_plan_pretty(&cmd.base, &report);
+                } else {
+                    println!("{}", serde_json::to_string(&report)?);
+                }
             }
         }
         Commands::Train(cmd) => {

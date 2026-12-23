@@ -376,7 +376,14 @@ fn download_file(
             };
             let mut reader = response.into_reader();
             let mut buffer = vec![0u8; CHUNK_BYTES];
-            let mut next_report = 0u64;
+            let mut progress = crate::ui::DownloadProgress::new(
+                filename,
+                total.filter(|value| *value > 0),
+                PROGRESS_THRESHOLD,
+            );
+            if received > 0 {
+                progress.set_position(received);
+            }
             loop {
                 let count = reader.read(&mut buffer)?;
                 if count == 0 {
@@ -387,22 +394,13 @@ fn download_file(
                     h.update(&buffer[..count]);
                 }
                 received += count as u64;
-                if let Some(total_bytes) = total {
-                    if total_bytes >= PROGRESS_THRESHOLD && received >= next_report {
-                        let percent = 100.0 * received as f64 / total_bytes as f64;
-                        eprintln!(
-                            "[download] {filename}: {percent:5.1}% ({:.1} / {:.1} MB)",
-                            received as f64 / 1e6,
-                            total_bytes as f64 / 1e6
-                        );
-                        next_report = received + PROGRESS_THRESHOLD;
-                    }
-                }
+                progress.set_position(received);
             }
             file.flush()?;
             drop(file);
             if let Some(size) = expected_size {
                 if received != size {
+                    progress.finish_err("size mismatch");
                     let _ = fs::remove_file(&part_path);
                     bail!("Size mismatch for {filename}: expected {size}, got {received}");
                 }
@@ -413,10 +411,12 @@ fn download_file(
                     None => file_sha256(&part_path)?,
                 };
                 if !actual.eq_ignore_ascii_case(expected) {
+                    progress.finish_err("checksum mismatch");
                     let _ = fs::remove_file(&part_path);
                     bail!("Checksum mismatch for {filename}: expected {expected}, got {actual}");
                 }
             }
+            progress.finish_ok(&crate::ui::format_bytes_decimal(received));
         }
         Err(ureq::Error::Status(416, _))
             if expected_size.is_some() && expected_size == Some(offset) =>
