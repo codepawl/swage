@@ -125,6 +125,7 @@ impl Qwen35Model {
         use_nf4: bool,
         quantize_lm_head: bool,
         host_embeddings: bool,
+        load_mtp: bool,
         lib_override: Option<&Path>,
     ) -> Result<Self> {
         let library = NativeLib::load(lib_override)?;
@@ -191,7 +192,7 @@ impl Qwen35Model {
             let mmap = unsafe { Mmap::map(&file)? };
             let tensors = SafeTensors::deserialize(&mmap)?;
             for name in tensors.names() {
-                if name.starts_with("model.visual.") || name.starts_with("mtp.") {
+                if name.starts_with("model.visual.") || (!load_mtp && name.starts_with("mtp.")) {
                     continue;
                 }
                 let view = tensors.tensor(name)?;
@@ -287,6 +288,101 @@ impl Qwen35Model {
             .qwen35_kv_len
             .map(|len_fn| unsafe { len_fn(self.handle).max(0) as usize })
             .unwrap_or(0)
+    }
+
+    pub fn has_mtp(&self) -> bool {
+        self.library
+            .qwen35_has_mtp
+            .map(|has_fn| unsafe { has_fn(self.handle) != 0 })
+            .unwrap_or(false)
+    }
+
+    pub fn mtp_step_greedy(&self, cur_token: i32, draft_k: usize) -> Result<(Vec<i32>, usize, i32)> {
+        let step_fn = self
+            .library
+            .qwen35_mtp_step_greedy
+            .context("Rebuild the native library for Qwen 3.5 MTP support")?;
+        if !(1..=4).contains(&draft_k) {
+            bail!("Qwen 3.5 MTP draft_k must be between 1 and 4");
+        }
+        let mut draft_ids = vec![0i32; draft_k];
+        let mut accepted = 0i32;
+        let mut bonus = 0i32;
+        unsafe {
+            check_status(step_fn(
+                self.handle,
+                cur_token,
+                draft_k as i32,
+                draft_ids.as_mut_ptr(),
+                &mut accepted,
+                &mut bonus,
+            ))?;
+        }
+        Ok((draft_ids, accepted.max(0) as usize, bonus))
+    }
+
+    pub fn mtp_draft_logits(&self, token_id: i32, step_idx: usize) -> Result<Vec<f32>> {
+        let draft_fn = self
+            .library
+            .qwen35_mtp_draft_logits
+            .context("Rebuild the native library for Qwen 3.5 MTP support")?;
+        let mut output = vec![0.0f32; self.vocab];
+        unsafe {
+            check_status(draft_fn(
+                self.handle,
+                token_id,
+                step_idx as i32,
+                output.as_mut_ptr(),
+            ))?;
+        }
+        if output.iter().any(|entry| !entry.is_finite()) {
+            bail!("Nonfinite Qwen 3.5 MTP draft logits");
+        }
+        Ok(output)
+    }
+
+    pub fn verify_step_logits(&self, ids: &[i32]) -> Result<Vec<f32>> {
+        let verify_fn = self
+            .library
+            .qwen35_verify_step_logits
+            .context("Rebuild the native library for Qwen 3.5 MTP support")?;
+        if ids.is_empty() || ids.len() > 5 {
+            bail!("Invalid Qwen 3.5 verify length {}", ids.len());
+        }
+        let mut output = vec![0.0f32; ids.len() * self.vocab];
+        unsafe {
+            check_status(verify_fn(
+                self.handle,
+                ids.as_ptr(),
+                ids.len() as i32,
+                output.as_mut_ptr(),
+            ))?;
+        }
+        if output.iter().any(|entry| !entry.is_finite()) {
+            bail!("Nonfinite Qwen 3.5 verify logits");
+        }
+        Ok(output)
+    }
+
+    pub fn mtp_commit(&self, accepted_draft_ids: &[i32], draft_k: usize) -> Result<()> {
+        let commit_fn = self
+            .library
+            .qwen35_mtp_commit
+            .context("Rebuild the native library for Qwen 3.5 MTP support")?;
+        let draft_ptr = if accepted_draft_ids.is_empty() {
+            std::ptr::null()
+        } else {
+            accepted_draft_ids.as_ptr()
+        };
+        unsafe {
+            check_status(commit_fn(
+                self.handle,
+                draft_ptr,
+                accepted_draft_ids.len() as i32,
+                draft_k as i32,
+            ))?;
+        }
+        Ok(())
     }
 
     #[allow(dead_code)]
@@ -714,7 +810,7 @@ mod tests {
         }
 
         // Compare FP32 GPU prefill + 5 decode steps (exercises CUDA Graph!) + prefill_append.
-        let model_fp32 = Qwen35Model::load(&temp_dir, &parsed_cfg, 64, false, false, false, None).unwrap();
+        let model_fp32 = Qwen35Model::load(&temp_dir, &parsed_cfg, 64, false, false, false, false, None).unwrap();
         let prefill_logits = model_fp32.prefill(&sequence[..4]).unwrap();
         let max_prefill_err = prefill_logits
             .iter()
@@ -745,7 +841,7 @@ mod tests {
         assert!(max_append_err < 2e-3, "prefill_append max_err={max_append_err}");
 
         // Compare NF4+Marlin against FP32 reference.
-        let model_nf4 = Qwen35Model::load(&temp_dir, &parsed_cfg, 64, true, true, false, None).unwrap();
+        let model_nf4 = Qwen35Model::load(&temp_dir, &parsed_cfg, 64, true, true, false, false, None).unwrap();
         let nf4_prefill = model_nf4.prefill(&sequence[..4]).unwrap();
         let dot: f64 = nf4_prefill
             .iter()
@@ -769,6 +865,500 @@ mod tests {
             nf4_self_diff < 5e-2,
             "NF4 prefill(5) vs prefill(4)+decode(1) mismatch: {nf4_self_diff}"
         );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn qwen35_mtp_gpu_reference_and_speculative_parity() {
+        let hidden = 128usize;
+        let intermediate = 256usize;
+        let vocab = 64usize;
+        let attn_heads = 2usize;
+        let kv_heads = 1usize;
+        let head_dim = 256usize;
+        let rotary_dim = 64usize;
+        let lin_k_heads = 2usize;
+        let lin_v_heads = 4usize;
+        let lin_kd = 128usize;
+        let lin_vd = 128usize;
+        let conv_k = 4usize;
+        let q_dim = attn_heads * head_dim;
+        let kv_dim = kv_heads * head_dim;
+        let key_dim = lin_k_heads * lin_kd;
+        let val_dim = lin_v_heads * lin_vd;
+        let conv_dim = 2 * key_dim + val_dim;
+        let eps = 1e-6f32;
+        let theta = 10000.0f64;
+
+        let raw_cfg = json!({
+            "model_type": "qwen3_5",
+            "tie_word_embeddings": true,
+            "text_config": {
+                "model_type": "qwen3_5_text",
+                "hidden_size": hidden,
+                "intermediate_size": intermediate,
+                "num_hidden_layers": 4,
+                "num_attention_heads": attn_heads,
+                "num_key_value_heads": kv_heads,
+                "head_dim": head_dim,
+                "vocab_size": vocab,
+                "rms_norm_eps": eps,
+                "max_position_embeddings": 64,
+                "eos_token_id": 0,
+                "tie_word_embeddings": true,
+                "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+                "linear_conv_kernel_dim": conv_k,
+                "linear_key_head_dim": lin_kd,
+                "linear_value_head_dim": lin_vd,
+                "linear_num_key_heads": lin_k_heads,
+                "linear_num_value_heads": lin_v_heads,
+                "rope_parameters": {
+                    "rope_theta": theta,
+                    "partial_rotary_factor": 0.25
+                }
+            }
+        });
+        let parsed_cfg = parse_qwen35_config(raw_cfg).unwrap();
+
+        let mut rng_state = 99887766u64;
+        let mut owned: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+        let mut weights_map = std::collections::BTreeMap::<String, Vec<f32>>::new();
+        let mut push_vec = |name: String, shape: Vec<usize>, scale: f32, offset: f32| {
+            let count: usize = shape.iter().product();
+            let values: Vec<f32> = (0..count).map(|_| offset + next_rand(&mut rng_state, scale)).collect();
+            let mut raw = Vec::with_capacity(count * 4);
+            for value in &values {
+                raw.extend_from_slice(&value.to_le_bytes());
+            }
+            weights_map.insert(name.clone(), values);
+            owned.push((name, shape, raw));
+        };
+
+        push_vec("model.language_model.embed_tokens.weight".into(), vec![vocab, hidden], 0.12, 0.0);
+        for layer_idx in 0..4 {
+            let prefix = format!("model.language_model.layers.{layer_idx}");
+            push_vec(format!("{prefix}.input_layernorm.weight"), vec![hidden], 0.08, 0.0);
+            push_vec(format!("{prefix}.post_attention_layernorm.weight"), vec![hidden], 0.08, 0.0);
+            push_vec(format!("{prefix}.mlp.gate_proj.weight"), vec![intermediate, hidden], 0.08, 0.0);
+            push_vec(format!("{prefix}.mlp.up_proj.weight"), vec![intermediate, hidden], 0.08, 0.0);
+            push_vec(format!("{prefix}.mlp.down_proj.weight"), vec![hidden, intermediate], 0.08, 0.0);
+            if layer_idx < 3 {
+                push_vec(format!("{prefix}.linear_attn.in_proj_qkv.weight"), vec![conv_dim, hidden], 0.07, 0.0);
+                push_vec(format!("{prefix}.linear_attn.in_proj_z.weight"), vec![val_dim, hidden], 0.07, 0.0);
+                push_vec(format!("{prefix}.linear_attn.in_proj_b.weight"), vec![lin_v_heads, hidden], 0.15, 0.0);
+                push_vec(format!("{prefix}.linear_attn.in_proj_a.weight"), vec![lin_v_heads, hidden], 0.15, 0.0);
+                push_vec(format!("{prefix}.linear_attn.out_proj.weight"), vec![hidden, val_dim], 0.07, 0.0);
+                push_vec(format!("{prefix}.linear_attn.conv1d.weight"), vec![conv_dim, 1, conv_k], 0.25, 0.0);
+                push_vec(format!("{prefix}.linear_attn.A_log"), vec![lin_v_heads], 0.5, -1.0);
+                push_vec(format!("{prefix}.linear_attn.dt_bias"), vec![lin_v_heads], 0.2, 0.1);
+                push_vec(format!("{prefix}.linear_attn.norm.weight"), vec![lin_vd], 0.1, 1.0);
+            } else {
+                push_vec(format!("{prefix}.self_attn.q_proj.weight"), vec![2 * q_dim, hidden], 0.06, 0.0);
+                push_vec(format!("{prefix}.self_attn.k_proj.weight"), vec![kv_dim, hidden], 0.06, 0.0);
+                push_vec(format!("{prefix}.self_attn.v_proj.weight"), vec![kv_dim, hidden], 0.06, 0.0);
+                push_vec(format!("{prefix}.self_attn.o_proj.weight"), vec![hidden, q_dim], 0.06, 0.0);
+                push_vec(format!("{prefix}.self_attn.q_norm.weight"), vec![head_dim], 0.08, 0.0);
+                push_vec(format!("{prefix}.self_attn.k_norm.weight"), vec![head_dim], 0.08, 0.0);
+            }
+        }
+        push_vec("model.language_model.norm.weight".into(), vec![hidden], 0.08, 0.0);
+        // Full 15-tensor Qwen 3.5 MTP block.
+        push_vec("mtp.pre_fc_norm_embedding.weight".into(), vec![hidden], 0.08, 0.0);
+        push_vec("mtp.pre_fc_norm_hidden.weight".into(), vec![hidden], 0.08, 0.0);
+        push_vec("mtp.fc.weight".into(), vec![hidden, 2 * hidden], 0.06, 0.0);
+        push_vec("mtp.norm.weight".into(), vec![hidden], 0.08, 0.0);
+        push_vec("mtp.layers.0.input_layernorm.weight".into(), vec![hidden], 0.08, 0.0);
+        push_vec("mtp.layers.0.post_attention_layernorm.weight".into(), vec![hidden], 0.08, 0.0);
+        push_vec("mtp.layers.0.self_attn.q_proj.weight".into(), vec![2 * q_dim, hidden], 0.06, 0.0);
+        push_vec("mtp.layers.0.self_attn.k_proj.weight".into(), vec![kv_dim, hidden], 0.06, 0.0);
+        push_vec("mtp.layers.0.self_attn.v_proj.weight".into(), vec![kv_dim, hidden], 0.06, 0.0);
+        push_vec("mtp.layers.0.self_attn.o_proj.weight".into(), vec![hidden, q_dim], 0.06, 0.0);
+        push_vec("mtp.layers.0.self_attn.q_norm.weight".into(), vec![head_dim], 0.08, 0.0);
+        push_vec("mtp.layers.0.self_attn.k_norm.weight".into(), vec![head_dim], 0.08, 0.0);
+        push_vec("mtp.layers.0.mlp.gate_proj.weight".into(), vec![intermediate, hidden], 0.08, 0.0);
+        push_vec("mtp.layers.0.mlp.up_proj.weight".into(), vec![intermediate, hidden], 0.08, 0.0);
+        push_vec("mtp.layers.0.mlp.down_proj.weight".into(), vec![hidden, intermediate], 0.08, 0.0);
+
+        let temp_dir = std::env::temp_dir().join(format!("swage-qwen35-mtp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let views: Vec<(String, TensorView<'_>)> = owned
+            .iter()
+            .map(|(name, shape_vec, raw)| {
+                (
+                    name.clone(),
+                    TensorView::new(Dtype::F32, shape_vec.clone(), raw.as_slice()).unwrap(),
+                )
+            })
+            .collect();
+        let serialized = safetensors::tensor::serialize(
+            views.iter().map(|(name, view)| (name.as_str(), view.clone())),
+            &None,
+        )
+        .unwrap();
+        fs::write(temp_dir.join("model.safetensors"), serialized).unwrap();
+
+        let rope_table = compute_partial_rope(64, rotary_dim, theta);
+        let run_full_attn_ref = |prefix: &str,
+                                 input_vec: &[f32],
+                                 pos: usize,
+                                 k_cache: &mut Vec<Vec<f32>>,
+                                 v_cache: &mut Vec<Vec<f32>>|
+         -> Vec<f32> {
+            let mut hidden_vec = input_vec.to_vec();
+            let normed = ref_rmsnorm_zero_centered(
+                &hidden_vec,
+                &weights_map[&format!("{prefix}.input_layernorm.weight")],
+                eps,
+            );
+            let q_raw = ref_linear(&normed, &weights_map[&format!("{prefix}.self_attn.q_proj.weight")], 2 * q_dim, hidden);
+            let k_raw = ref_linear(&normed, &weights_map[&format!("{prefix}.self_attn.k_proj.weight")], kv_dim, hidden);
+            let v_raw = ref_linear(&normed, &weights_map[&format!("{prefix}.self_attn.v_proj.weight")], kv_dim, hidden);
+            let q_norm_w = &weights_map[&format!("{prefix}.self_attn.q_norm.weight")];
+            let k_norm_w = &weights_map[&format!("{prefix}.self_attn.k_norm.weight")];
+            let half = rotary_dim / 2;
+            let mut q_rot = vec![0.0f32; q_dim];
+            let mut gate_vec = vec![0.0f32; q_dim];
+            for head_idx in 0..attn_heads {
+                let q_part = &q_raw[head_idx * 2 * head_dim..head_idx * 2 * head_dim + head_dim];
+                let g_part = &q_raw[head_idx * 2 * head_dim + head_dim..(head_idx + 1) * 2 * head_dim];
+                let q_n = ref_rmsnorm_zero_centered(q_part, q_norm_w, eps);
+                gate_vec[head_idx * head_dim..(head_idx + 1) * head_dim].copy_from_slice(g_part);
+                for col in 0..head_dim {
+                    if col < rotary_dim {
+                        let shift = if col < half { half as isize } else { -(half as isize) };
+                        let j_half = if col < half { col } else { col - half };
+                        let cos_val = rope_table[pos * rotary_dim + j_half];
+                        let sin_val = rope_table[pos * rotary_dim + j_half + half] * if shift > 0 { -1.0 } else { 1.0 };
+                        q_rot[head_idx * head_dim + col] =
+                            cos_val * q_n[col] + sin_val * q_n[(col as isize + shift) as usize];
+                    } else {
+                        q_rot[head_idx * head_dim + col] = q_n[col];
+                    }
+                }
+            }
+            let mut k_rot = vec![0.0f32; kv_dim];
+            for head_idx in 0..kv_heads {
+                let k_part = &k_raw[head_idx * head_dim..(head_idx + 1) * head_dim];
+                let k_n = ref_rmsnorm_zero_centered(k_part, k_norm_w, eps);
+                for col in 0..head_dim {
+                    if col < rotary_dim {
+                        let shift = if col < half { half as isize } else { -(half as isize) };
+                        let j_half = if col < half { col } else { col - half };
+                        let cos_val = rope_table[pos * rotary_dim + j_half];
+                        let sin_val = rope_table[pos * rotary_dim + j_half + half] * if shift > 0 { -1.0 } else { 1.0 };
+                        k_rot[head_idx * head_dim + col] =
+                            cos_val * k_n[col] + sin_val * k_n[(col as isize + shift) as usize];
+                    } else {
+                        k_rot[head_idx * head_dim + col] = k_n[col];
+                    }
+                }
+            }
+            if pos < k_cache.len() {
+                k_cache[pos] = k_rot;
+                v_cache[pos] = v_raw;
+            } else {
+                k_cache.push(k_rot);
+                v_cache.push(v_raw);
+            }
+            let scale = 1.0 / (head_dim as f32).sqrt();
+            let mut attn_out = vec![0.0f32; q_dim];
+            for head_idx in 0..attn_heads {
+                let kv_head = head_idx / (attn_heads / kv_heads);
+                let q_slice = &q_rot[head_idx * head_dim..(head_idx + 1) * head_dim];
+                let mut scores = Vec::with_capacity(pos + 1);
+                let mut max_score = f32::NEG_INFINITY;
+                for key_idx in 0..=pos {
+                    let k_slice = &k_cache[key_idx][kv_head * head_dim..(kv_head + 1) * head_dim];
+                    let mut dot = 0.0f32;
+                    for col in 0..head_dim {
+                        dot += q_slice[col] * k_slice[col];
+                    }
+                    let score = dot * scale;
+                    max_score = max_score.max(score);
+                    scores.push(score);
+                }
+                let exps: Vec<f32> = scores.iter().map(|score| (score - max_score).exp()).collect();
+                let exp_sum: f32 = exps.iter().sum();
+                for col in 0..head_dim {
+                    let mut weighted = 0.0f32;
+                    for key_idx in 0..=pos {
+                        weighted += (exps[key_idx] / exp_sum) * v_cache[key_idx][kv_head * head_dim + col];
+                    }
+                    let sig = 1.0 / (1.0 + (-gate_vec[head_idx * head_dim + col]).exp());
+                    attn_out[head_idx * head_dim + col] = weighted * sig;
+                }
+            }
+            let o_out = ref_linear(&attn_out, &weights_map[&format!("{prefix}.self_attn.o_proj.weight")], hidden, q_dim);
+            for idx_h in 0..hidden {
+                hidden_vec[idx_h] += o_out[idx_h];
+            }
+            let post_normed = ref_rmsnorm_zero_centered(
+                &hidden_vec,
+                &weights_map[&format!("{prefix}.post_attention_layernorm.weight")],
+                eps,
+            );
+            let gate_out = ref_linear(&post_normed, &weights_map[&format!("{prefix}.mlp.gate_proj.weight")], intermediate, hidden);
+            let up_out = ref_linear(&post_normed, &weights_map[&format!("{prefix}.mlp.up_proj.weight")], intermediate, hidden);
+            let act: Vec<f32> = gate_out.iter().zip(up_out.iter()).map(|(&g_val, &u_val)| ref_silu(g_val) * u_val).collect();
+            let mlp_out = ref_linear(&act, &weights_map[&format!("{prefix}.mlp.down_proj.weight")], hidden, intermediate);
+            for idx_h in 0..hidden {
+                hidden_vec[idx_h] += mlp_out[idx_h];
+            }
+            hidden_vec
+        };
+
+        // 1. Pure-Rust FP32 reference for prefill + 3-step MTP forward.
+        let prompt = vec![3i32, 7, 11, 19];
+        let mut conv_states = vec![vec![0.0f32; conv_dim * 3]; 3];
+        let mut ssm_states = vec![vec![0.0f32; lin_v_heads * lin_kd * lin_vd]; 3];
+        let mut k_cache: Vec<Vec<f32>> = Vec::new();
+        let mut v_cache: Vec<Vec<f32>> = Vec::new();
+        let mut target_hiddens: Vec<Vec<f32>> = Vec::new();
+        let embed = &weights_map["model.language_model.embed_tokens.weight"];
+
+        for (pos, &tok) in prompt.iter().enumerate() {
+            let mut hidden_vec = embed[tok as usize * hidden..(tok as usize + 1) * hidden].to_vec();
+            for layer_idx in 0..4 {
+                let prefix = format!("model.language_model.layers.{layer_idx}");
+                if layer_idx < 3 {
+                    let normed = ref_rmsnorm_zero_centered(
+                        &hidden_vec,
+                        &weights_map[&format!("{prefix}.input_layernorm.weight")],
+                        eps,
+                    );
+                    let qkv_raw = ref_linear(&normed, &weights_map[&format!("{prefix}.linear_attn.in_proj_qkv.weight")], conv_dim, hidden);
+                    let z_vec = ref_linear(&normed, &weights_map[&format!("{prefix}.linear_attn.in_proj_z.weight")], val_dim, hidden);
+                    let a_vec = ref_linear(&normed, &weights_map[&format!("{prefix}.linear_attn.in_proj_a.weight")], lin_v_heads, hidden);
+                    let b_vec = ref_linear(&normed, &weights_map[&format!("{prefix}.linear_attn.in_proj_b.weight")], lin_v_heads, hidden);
+                    let conv_w = &weights_map[&format!("{prefix}.linear_attn.conv1d.weight")];
+                    let conv_state = &mut conv_states[layer_idx];
+                    let mut qkv_act = vec![0.0f32; conv_dim];
+                    for ch in 0..conv_dim {
+                        let s0 = conv_state[ch * 3];
+                        let s1 = conv_state[ch * 3 + 1];
+                        let s2 = conv_state[ch * 3 + 2];
+                        let current = qkv_raw[ch];
+                        qkv_act[ch] = ref_silu(s0 * conv_w[ch * 4] + s1 * conv_w[ch * 4 + 1] + s2 * conv_w[ch * 4 + 2] + current * conv_w[ch * 4 + 3]);
+                        conv_state[ch * 3] = s1;
+                        conv_state[ch * 3 + 1] = s2;
+                        conv_state[ch * 3 + 2] = current;
+                    }
+                    let a_log = &weights_map[&format!("{prefix}.linear_attn.A_log")];
+                    let dt_bias = &weights_map[&format!("{prefix}.linear_attn.dt_bias")];
+                    let lin_norm_w = &weights_map[&format!("{prefix}.linear_attn.norm.weight")];
+                    let ssm = &mut ssm_states[layer_idx];
+                    let mut out_flat = vec![0.0f32; val_dim];
+                    let group = lin_v_heads / lin_k_heads;
+                    for hv in 0..lin_v_heads {
+                        let hk = hv / group;
+                        let q_slice = &qkv_act[hk * lin_kd..(hk + 1) * lin_kd];
+                        let k_slice = &qkv_act[key_dim + hk * lin_kd..key_dim + (hk + 1) * lin_kd];
+                        let v_slice = &qkv_act[2 * key_dim + hv * lin_vd..2 * key_dim + (hv + 1) * lin_vd];
+                        let q_sq: f32 = q_slice.iter().map(|entry| entry * entry).sum();
+                        let k_sq: f32 = k_slice.iter().map(|entry| entry * entry).sum();
+                        let q_scale = 1.0 / ((q_sq + 1e-6).sqrt() * (lin_kd as f32).sqrt());
+                        let k_scale = 1.0 / (k_sq + 1e-6).sqrt();
+                        let q_norm: Vec<f32> = q_slice.iter().map(|entry| entry * q_scale).collect();
+                        let k_norm: Vec<f32> = k_slice.iter().map(|entry| entry * k_scale).collect();
+                        let xa = a_vec[hv] + dt_bias[hv];
+                        let sp = if xa > 20.0 { xa } else { (1.0 + xa.exp()).ln() };
+                        let decay = (-a_log[hv].exp() * sp).exp();
+                        let beta = 1.0 / (1.0 + (-b_vec[hv]).exp());
+                        let s_base = hv * lin_kd * lin_vd;
+                        let mut head_out = vec![0.0f32; lin_vd];
+                        for col in 0..lin_vd {
+                            let mut kv_mem = 0.0f32;
+                            for row in 0..lin_kd {
+                                let sval = ssm[s_base + row * lin_vd + col] * decay;
+                                ssm[s_base + row * lin_vd + col] = sval;
+                                kv_mem += sval * k_norm[row];
+                            }
+                            let delta_v = (v_slice[col] - kv_mem) * beta;
+                            let mut acc = 0.0f32;
+                            for row in 0..lin_kd {
+                                let sval = ssm[s_base + row * lin_vd + col] + k_norm[row] * delta_v;
+                                ssm[s_base + row * lin_vd + col] = sval;
+                                acc += sval * q_norm[row];
+                            }
+                            head_out[col] = acc;
+                        }
+                        let mean_sq: f32 = head_out.iter().map(|entry| entry * entry).sum::<f32>() / lin_vd as f32;
+                        let inv = 1.0 / (mean_sq + eps).sqrt();
+                        for col in 0..lin_vd {
+                            out_flat[hv * lin_vd + col] =
+                                head_out[col] * inv * lin_norm_w[col] * ref_silu(z_vec[hv * lin_vd + col]);
+                        }
+                    }
+                    let delta = ref_linear(&out_flat, &weights_map[&format!("{prefix}.linear_attn.out_proj.weight")], hidden, val_dim);
+                    for idx_h in 0..hidden {
+                        hidden_vec[idx_h] += delta[idx_h];
+                    }
+                    let post_normed = ref_rmsnorm_zero_centered(
+                        &hidden_vec,
+                        &weights_map[&format!("{prefix}.post_attention_layernorm.weight")],
+                        eps,
+                    );
+                    let gate_out = ref_linear(&post_normed, &weights_map[&format!("{prefix}.mlp.gate_proj.weight")], intermediate, hidden);
+                    let up_out = ref_linear(&post_normed, &weights_map[&format!("{prefix}.mlp.up_proj.weight")], intermediate, hidden);
+                    let act: Vec<f32> = gate_out.iter().zip(up_out.iter()).map(|(&g_val, &u_val)| ref_silu(g_val) * u_val).collect();
+                    let mlp_out = ref_linear(&act, &weights_map[&format!("{prefix}.mlp.down_proj.weight")], hidden, intermediate);
+                    for idx_h in 0..hidden {
+                        hidden_vec[idx_h] += mlp_out[idx_h];
+                    }
+                } else {
+                    hidden_vec = run_full_attn_ref(&prefix, &hidden_vec, pos, &mut k_cache, &mut v_cache);
+                }
+            }
+            target_hiddens.push(ref_rmsnorm_zero_centered(&hidden_vec, &weights_map["model.language_model.norm.weight"], eps));
+        }
+
+        let mut mtp_k_cache: Vec<Vec<f32>> = Vec::new();
+        let mut mtp_v_cache: Vec<Vec<f32>> = Vec::new();
+        let mut mtp_step_ref = |tok: i32, hid_in: &[f32], pos: usize| -> (Vec<f32>, Vec<f32>) {
+            let emb_n = ref_rmsnorm_zero_centered(
+                &embed[tok as usize * hidden..(tok as usize + 1) * hidden],
+                &weights_map["mtp.pre_fc_norm_embedding.weight"],
+                eps,
+            );
+            let hid_n = ref_rmsnorm_zero_centered(hid_in, &weights_map["mtp.pre_fc_norm_hidden.weight"], eps);
+            let mut concat = Vec::with_capacity(2 * hidden);
+            concat.extend_from_slice(&emb_n);
+            concat.extend_from_slice(&hid_n);
+            let fc_out = ref_linear(&concat, &weights_map["mtp.fc.weight"], hidden, 2 * hidden);
+            let layer_out = run_full_attn_ref("mtp.layers.0", &fc_out, pos, &mut mtp_k_cache, &mut mtp_v_cache);
+            let normed_out = ref_rmsnorm_zero_centered(&layer_out, &weights_map["mtp.norm.weight"], eps);
+            let logits = ref_linear(&normed_out, embed, vocab, hidden);
+            (normed_out, logits)
+        };
+        for p in 0..(prompt.len() - 1) {
+            let _ = mtp_step_ref(prompt[p + 1], &target_hiddens[p], p);
+        }
+
+        let model_fp32 = Qwen35Model::load(&temp_dir, &parsed_cfg, 64, false, false, false, true, None).unwrap();
+        assert!(model_fp32.has_mtp());
+        let first_logits = model_fp32.prefill(&prompt).unwrap();
+        let draft_tokens_seq = [13i32, 17, 21];
+        let mut prev_h = target_hiddens[prompt.len() - 1].clone();
+        for (step_idx, &dtok) in draft_tokens_seq.iter().enumerate() {
+            let (next_h, ref_logits) = mtp_step_ref(dtok, &prev_h, prompt.len() - 1 + step_idx);
+            let gpu_logits = model_fp32.mtp_draft_logits(dtok, step_idx).unwrap();
+            let max_err = gpu_logits
+                .iter()
+                .zip(ref_logits.iter())
+                .map(|(a_val, b_val)| (a_val - b_val).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_err < 2e-3, "MTP draft step {step_idx} max_err={max_err}");
+            prev_h = next_h;
+        }
+
+        // 2. Vanilla greedy sequence (16 tokens) from FP32 model.
+        let argmax = |row: &[f32]| -> i32 {
+            row.iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                .unwrap()
+                .0 as i32
+        };
+        let mut vanilla_tokens = Vec::new();
+        let first_tok = argmax(&first_logits);
+        vanilla_tokens.push(first_tok);
+        let mut cur_tok = first_tok;
+        for _ in 1..16 {
+            let logits = model_fp32.decode_step(cur_tok).unwrap();
+            let next_tok = argmax(&logits);
+            vanilla_tokens.push(next_tok);
+            cur_tok = next_tok;
+        }
+
+        // 3. MTP speculative greedy must match vanilla bit-for-bit across K = 1, 2, 3.
+        for draft_k in [1usize, 2, 3] {
+            let p_logits = model_fp32.prefill(&prompt).unwrap();
+            let f_tok = argmax(&p_logits);
+            let mut spec_tokens = vec![f_tok];
+            let mut current_token = f_tok;
+            while spec_tokens.len() < 16 {
+                let rem = 16 - spec_tokens.len();
+                if rem == 1 {
+                    let logits = model_fp32.decode_step(current_token).unwrap();
+                    spec_tokens.push(argmax(&logits));
+                    break;
+                }
+                let k = draft_k.min(rem - 1);
+                let (drafted, accepted, bonus) = model_fp32.mtp_step_greedy(current_token, k).unwrap();
+                for &d_tok in &drafted[..accepted] {
+                    spec_tokens.push(d_tok);
+                }
+                if spec_tokens.len() < 16 {
+                    spec_tokens.push(bonus);
+                }
+                current_token = bonus;
+            }
+            assert_eq!(spec_tokens, vanilla_tokens, "MTP K={draft_k} diverged from vanilla greedy");
+        }
+
+        // 4. Multi-turn prefill_append + MTP must match full prefill + vanilla greedy.
+        let _ = model_fp32.prefill(&prompt[..2]).unwrap();
+        let append_logits = model_fp32.prefill_append(&prompt[2..]).unwrap();
+        let mut mt_tokens = vec![argmax(&append_logits)];
+        let mut current_token = mt_tokens[0];
+        while mt_tokens.len() < 16 {
+            let rem = 16 - mt_tokens.len();
+            if rem == 1 {
+                mt_tokens.push(argmax(&model_fp32.decode_step(current_token).unwrap()));
+                break;
+            }
+            let k = 2usize.min(rem - 1);
+            let (drafted, accepted, bonus) = model_fp32.mtp_step_greedy(current_token, k).unwrap();
+            mt_tokens.extend_from_slice(&drafted[..accepted]);
+            if mt_tokens.len() < 16 {
+                mt_tokens.push(bonus);
+            }
+            current_token = bonus;
+        }
+        assert_eq!(mt_tokens, vanilla_tokens, "prefill_append + MTP diverged from vanilla greedy");
+
+        // 5. Long-prompt (20 tokens) regression: verifies batched MTP prefill + rollback paths.
+        let long_prompt: Vec<i32> = (0..20).map(|i| ((i * 7 + 3) % vocab) as i32).collect();
+        let mut long_vanilla = vec![argmax(&model_fp32.prefill(&long_prompt).unwrap())];
+        let mut long_current = long_vanilla[0];
+        for _ in 1..16 {
+            let next_tok = argmax(&model_fp32.decode_step(long_current).unwrap());
+            long_vanilla.push(next_tok);
+            long_current = next_tok;
+        }
+        let mut long_spec = vec![argmax(&model_fp32.prefill(&long_prompt).unwrap())];
+        let mut long_spec_current = long_spec[0];
+        let mut saw_rollback = false;
+        while long_spec.len() < 16 {
+            let rem = 16 - long_spec.len();
+            if rem == 1 {
+                long_spec.push(argmax(&model_fp32.decode_step(long_spec_current).unwrap()));
+                break;
+            }
+            let k = 3usize.min(rem - 1);
+            let (drafted, accepted, bonus) = model_fp32.mtp_step_greedy(long_spec_current, k).unwrap();
+            if accepted < k {
+                saw_rollback = true;
+            }
+            long_spec.extend_from_slice(&drafted[..accepted]);
+            if long_spec.len() < 16 {
+                long_spec.push(bonus);
+            }
+            long_spec_current = bonus;
+        }
+        assert!(saw_rollback, "expected at least one rejection rollback in long-prompt test");
+        assert_eq!(long_spec, long_vanilla, "long-prompt MTP diverged from vanilla greedy");
+
+        // 6. NF4+Marlin MTP smoke check (exact finite logits + rollback).
+        let model_nf4 = Qwen35Model::load(&temp_dir, &parsed_cfg, 64, true, true, false, true, None).unwrap();
+        assert!(model_nf4.has_mtp());
+        let nf4_first = argmax(&model_nf4.prefill(&prompt).unwrap());
+        let (nf4_draft, nf4_acc, nf4_bonus) = model_nf4.mtp_step_greedy(nf4_first, 2).unwrap();
+        assert_eq!(nf4_draft.len(), 2);
+        assert!(nf4_acc <= 2);
+        assert!((0..vocab as i32).contains(&nf4_bonus));
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

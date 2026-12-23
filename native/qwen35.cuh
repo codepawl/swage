@@ -173,8 +173,10 @@ __global__ void qwen35_kv_attention_gated(const float* q, const T* k_cache, cons
 }
 
 // Causal depthwise conv1d (kernel_size=4) + SiLU reading/updating conv_state [conv_dim, 3].
+// When state_snap is non-null, writes post-token-t state for t in [0, m - 2] into snapshot slots.
 __global__ void qwen35_causal_conv1d_silu(const float* in, const float* weight, float* state,
-                                          float* out, int m, int conv_dim) {
+                                          float* out, int m, int conv_dim,
+                                          float* state_snap = nullptr, size_t snap_stride = 0) {
     int ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= conv_dim) return;
     float s0 = state[size_t(ch) * 3 + 0];
@@ -193,6 +195,12 @@ __global__ void qwen35_causal_conv1d_silu(const float* in, const float* weight, 
         s0 = s1;
         s1 = s2;
         s2 = cur;
+        if (state_snap && t < m - 1) {
+            float* snap = state_snap + size_t(t) * snap_stride + size_t(ch) * 3;
+            snap[0] = s0;
+            snap[1] = s1;
+            snap[2] = s2;
+        }
     }
     state[size_t(ch) * 3 + 0] = s0;
     state[size_t(ch) * 3 + 1] = s1;
@@ -202,10 +210,12 @@ __global__ void qwen35_causal_conv1d_silu(const float* in, const float* weight, 
 // Exact FP32 recurrent gated delta rule matching torch_recurrent_gated_delta_rule.
 // Grid: (num_v_heads), Block: (head_v_dim) (128 threads for Qwen 3.5).
 // State layout: [num_v_heads, head_k_dim, head_v_dim] so threads along j coalesce reads/writes.
+// When state_snap is non-null, writes post-token-t state for t in [0, m - 2] into snapshot slots.
 __global__ void qwen35_gated_delta_net(const float* qkv_act, const float* a_in, const float* b_in,
                                        const float* a_log, const float* dt_bias, float* state,
                                        float* out, int m, int num_k_heads, int num_v_heads,
-                                       int head_k_dim, int head_v_dim) {
+                                       int head_k_dim, int head_v_dim,
+                                       float* state_snap = nullptr, size_t snap_stride = 0) {
     extern __shared__ float smem[];
     float* s_q = smem;
     float* s_k = smem + head_k_dim;
@@ -283,9 +293,13 @@ __global__ void qwen35_gated_delta_net(const float* qkv_act, const float* a_in, 
         }
         float delta = (v_val - kv_mem) * beta;
         float acc = 0.f;
+        const size_t snap_base = size_t(hv) * size_t(head_k_dim) * size_t(head_v_dim) + j;
         for (int i = 0; i < head_k_dim; ++i) {
             float sval = fmaf(s_k[i], delta, state_h[size_t(i) * head_v_dim]);
             state_h[size_t(i) * head_v_dim] = sval;
+            if (state_snap && t < m - 1) {
+                state_snap[size_t(t) * snap_stride + snap_base + size_t(i) * head_v_dim] = sval;
+            }
             acc = fmaf(sval, s_q[i], acc);
         }
         out[(size_t(t) * num_v_heads + hv) * head_v_dim + j] = acc;
@@ -328,6 +342,15 @@ __global__ void qwen35_add_inplace(float* y, const float* x, int n) {
     if (i < n) y[i] += x[i];
 }
 
+__global__ void qwen35_concat_halves(const float* a, const float* b, float* out, int m, int h) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = m * 2 * h;
+    if (i >= total) return;
+    int row = i / (2 * h);
+    int col = i % (2 * h);
+    out[i] = (col < h) ? a[size_t(row) * h + col] : b[size_t(row) * h + (col - h)];
+}
+
 __global__ void qwen35_gather_bf16(const int* ids, const BF* table, float* out, int n, int h) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -352,11 +375,16 @@ __global__ void qwen35_f32_to_bf16_copy(const float* src, BF* dst, int n) {
 
 struct Qwen35Engine {
     static constexpr int kPrefillChunk = 64;
+    static constexpr int kMaxMtpDraft = 4;
+    static constexpr int kMaxMtpVerify = kMaxMtpDraft + 1;
 
     int max_time = 0;
     int h = 0;
     int ff = 0;
     int depth = 0;
+    int num_linear = 0;
+    size_t conv_layer_elems = 0;
+    size_t ssm_layer_elems = 0;
     int vocab = 0;
     int heads = 0;
     int kv_heads = 0;
@@ -387,6 +415,7 @@ struct Qwen35Engine {
 
     struct Layer {
         bool is_linear = false;
+        int linear_idx = -1;
         Buffer<float> in_norm;
         Buffer<float> post_norm;
         bool in_norm_loaded = false;
@@ -407,14 +436,41 @@ struct Qwen35Engine {
         bool a_log_loaded = false;
         bool dt_bias_loaded = false;
         bool lin_norm_loaded = false;
-        Buffer<float> conv_state;
-        Buffer<float> ssm_state;
 
         // SwiGLU MLP
         Q35Matrix gate_proj, up_proj, down_proj;
     };
 
+    struct MtpState {
+        bool allocated = false;
+        Buffer<float> pre_fc_norm_emb, pre_fc_norm_hid, norm;
+        bool pre_fc_norm_emb_loaded = false;
+        bool pre_fc_norm_hid_loaded = false;
+        bool norm_loaded = false;
+        Q35Matrix fc;
+        Layer layer;
+        int kv_len = 0;
+        int step_kv_len = 0;
+
+        Buffer<float> all_conv_snap;
+        Buffer<float> all_ssm_snap;
+        Buffer<float> last_target_hidden;
+        Buffer<float> prefill_hidden;
+        Buffer<float> verify_hidden;
+        Buffer<float> verify_logits;
+        Buffer<float> in_emb;
+        Buffer<float> in_hid;
+        Buffer<float> concat;
+        Buffer<float> mtp_x;
+        Buffer<float> step_hidden;
+        Buffer<int> verify_ids_dev;
+        int verify_ids_host[kMaxMtpVerify] = {};
+    };
+
     std::vector<std::unique_ptr<Layer>> layers;
+    Buffer<float> all_conv_state;
+    Buffer<float> all_ssm_state;
+    MtpState mtp;
     Q35Matrix embed_weight;
     Q35Matrix head_weight;
     std::vector<BF> host_embed_bf16;
@@ -552,6 +608,9 @@ struct Qwen35Engine {
         }
         final_norm.reserve(h);
 
+        conv_layer_elems = size_t(conv_dim) * 3;
+        ssm_layer_elems = size_t(lin_v_heads) * size_t(lin_kd) * size_t(lin_vd);
+        num_linear = 0;
         layers.reserve(depth);
         for (int l = 0; l < depth; ++l) {
             auto layer = std::make_unique<Layer>();
@@ -559,6 +618,7 @@ struct Qwen35Engine {
             layer->in_norm.reserve(h);
             layer->post_norm.reserve(h);
             if (layer->is_linear) {
+                layer->linear_idx = num_linear++;
                 alloc_matrix(layer->in_proj_qkv, conv_dim, h, use_nf4);
                 alloc_matrix(layer->in_proj_z, lin_val_dim, h, use_nf4);
                 // Keep tiny gate projections dense for stability and alignment.
@@ -569,8 +629,6 @@ struct Qwen35Engine {
                 layer->a_log.reserve(lin_v_heads);
                 layer->dt_bias.reserve(lin_v_heads);
                 layer->lin_norm.reserve(lin_vd);
-                layer->conv_state.reserve(size_t(conv_dim) * 3);
-                layer->ssm_state.reserve(size_t(lin_v_heads) * lin_kd * lin_vd);
             } else {
                 alloc_matrix(layer->q_proj, 2 * q_dim, h, use_nf4);
                 alloc_matrix(layer->k_proj, kv_dim, h, use_nf4);
@@ -591,6 +649,10 @@ struct Qwen35Engine {
             alloc_matrix(layer->up_proj, ff, h, use_nf4);
             alloc_matrix(layer->down_proj, h, ff, use_nf4);
             layers.push_back(std::move(layer));
+        }
+        if (num_linear > 0) {
+            all_conv_state.reserve(size_t(num_linear) * conv_layer_elems);
+            all_ssm_state.reserve(size_t(num_linear) * ssm_layer_elems);
         }
 
         rope.reserve(size_t(max_time) * rotary_dim);
@@ -623,22 +685,87 @@ struct Qwen35Engine {
         mlp_up.reserve(size_t(cap_m) * ff);
         mlp_act.reserve(size_t(cap_m) * ff);
         logits_dev.reserve(vocab);
-        size_t max_cols = size_t(std::max(h, std::max(ff, std::max(2 * q_dim, lin_val_dim))));
+        size_t max_cols = size_t(std::max(2 * h, std::max(ff, std::max(2 * q_dim, lin_val_dim))));
         tmp_in16.reserve(size_t(cap_m) * max_cols);
         size_t split_max = size_t(8) * size_t(Decoder::kMaxVerifyTokens) *
-                           size_t(std::max(h, std::max(2 * q_dim, std::max(ff, conv_dim))));
+                           size_t(std::max(2 * h, std::max(2 * q_dim, std::max(ff, conv_dim))));
         split_buf.reserve(split_max);
         check(cudaMallocHost(&logits_host, size_t(vocab) * sizeof(float)));
         reset();
     }
 
+    float* layer_conv_state(int lin_idx) {
+        return all_conv_state.p + size_t(lin_idx) * conv_layer_elems;
+    }
+
+    float* layer_ssm_state(int lin_idx) {
+        return all_ssm_state.p + size_t(lin_idx) * ssm_layer_elems;
+    }
+
+    void ensure_mtp_allocated() {
+        if (mtp.allocated) return;
+        mtp.pre_fc_norm_emb.reserve(h);
+        mtp.pre_fc_norm_hid.reserve(h);
+        mtp.norm.reserve(h);
+        alloc_matrix(mtp.fc, h, 2 * h, use_nf4);
+
+        mtp.layer.is_linear = false;
+        mtp.layer.in_norm.reserve(h);
+        mtp.layer.post_norm.reserve(h);
+        alloc_matrix(mtp.layer.q_proj, 2 * q_dim, h, use_nf4);
+        alloc_matrix(mtp.layer.k_proj, kv_dim, h, use_nf4);
+        alloc_matrix(mtp.layer.v_proj, kv_dim, h, use_nf4);
+        alloc_matrix(mtp.layer.o_proj, h, q_dim, use_nf4);
+        mtp.layer.q_norm.reserve(d);
+        mtp.layer.k_norm.reserve(d);
+        size_t kv_elems = size_t(kv_heads) * max_time * d;
+        if (use_nf4) {
+            mtp.layer.kv_k16.reserve(kv_elems);
+            mtp.layer.kv_v16.reserve(kv_elems);
+        } else {
+            mtp.layer.kv_k32.reserve(kv_elems);
+            mtp.layer.kv_v32.reserve(kv_elems);
+        }
+        alloc_matrix(mtp.layer.gate_proj, ff, h, use_nf4);
+        alloc_matrix(mtp.layer.up_proj, ff, h, use_nf4);
+        alloc_matrix(mtp.layer.down_proj, h, ff, use_nf4);
+
+        if (num_linear > 0) {
+            mtp.all_conv_snap.reserve(size_t(kMaxMtpDraft) * all_conv_state.capacity);
+            mtp.all_ssm_snap.reserve(size_t(kMaxMtpDraft) * all_ssm_state.capacity);
+        }
+        mtp.last_target_hidden.reserve(h);
+        mtp.prefill_hidden.reserve(size_t(kPrefillChunk) * h);
+        mtp.verify_hidden.reserve(size_t(kMaxMtpVerify) * h);
+        mtp.verify_logits.reserve(size_t(kMaxMtpVerify) * vocab);
+        mtp.in_emb.reserve(size_t(kPrefillChunk) * h);
+        mtp.in_hid.reserve(size_t(kPrefillChunk) * h);
+        mtp.concat.reserve(size_t(kPrefillChunk) * 2 * h);
+        mtp.mtp_x.reserve(size_t(kPrefillChunk) * h);
+        mtp.step_hidden.reserve(size_t(kPrefillChunk) * h);
+        mtp.verify_ids_dev.reserve(kMaxMtpVerify);
+        mtp.kv_len = 0;
+        mtp.step_kv_len = 0;
+        mtp.allocated = true;
+    }
+
+    bool has_mtp() const {
+        return mtp.allocated && mtp.pre_fc_norm_emb_loaded && mtp.pre_fc_norm_hid_loaded &&
+               mtp.norm_loaded && mtp.fc.loaded && mtp.layer.in_norm_loaded &&
+               mtp.layer.post_norm_loaded && mtp.layer.q_proj.loaded &&
+               mtp.layer.k_proj.loaded && mtp.layer.v_proj.loaded &&
+               mtp.layer.o_proj.loaded && mtp.layer.q_norm_loaded &&
+               mtp.layer.k_norm_loaded && mtp.layer.gate_proj.loaded &&
+               mtp.layer.up_proj.loaded && mtp.layer.down_proj.loaded;
+    }
+
     void reset() {
         kv_len = 0;
-        for (auto& layer : layers) {
-            if (layer->is_linear) {
-                check(cudaMemsetAsync(layer->conv_state.p, 0, layer->conv_state.capacity * sizeof(float), stream));
-                check(cudaMemsetAsync(layer->ssm_state.p, 0, layer->ssm_state.capacity * sizeof(float), stream));
-            }
+        mtp.kv_len = 0;
+        mtp.step_kv_len = 0;
+        if (num_linear > 0) {
+            check(cudaMemsetAsync(all_conv_state.p, 0, all_conv_state.capacity * sizeof(float), stream));
+            check(cudaMemsetAsync(all_ssm_state.p, 0, all_ssm_state.capacity * sizeof(float), stream));
         }
         check(cudaStreamSynchronize(stream));
     }
@@ -746,10 +873,46 @@ struct Qwen35Engine {
         flag = true;
     }
 
+    void load_mtp_tensor(const std::string& name, const void* data, size_t count, int elem_bytes) {
+        if (name == "mtp.pre_fc_norm_embedding.weight") {
+            ensure_mtp_allocated();
+            upload_f32_vec(mtp.pre_fc_norm_emb, mtp.pre_fc_norm_emb_loaded, data, count, elem_bytes, true);
+        } else if (name == "mtp.pre_fc_norm_hidden.weight") {
+            ensure_mtp_allocated();
+            upload_f32_vec(mtp.pre_fc_norm_hid, mtp.pre_fc_norm_hid_loaded, data, count, elem_bytes, true);
+        } else if (name == "mtp.fc.weight") {
+            ensure_mtp_allocated();
+            upload_matrix(mtp.fc, data, count, elem_bytes);
+        } else if (name == "mtp.norm.weight") {
+            ensure_mtp_allocated();
+            upload_f32_vec(mtp.norm, mtp.norm_loaded, data, count, elem_bytes, true);
+        } else if (name.rfind("mtp.layers.0.", 0) == 0) {
+            ensure_mtp_allocated();
+            std::string sub = name.substr(std::strlen("mtp.layers.0."));
+            auto& layer = mtp.layer;
+            if (sub == "input_layernorm.weight") upload_f32_vec(layer.in_norm, layer.in_norm_loaded, data, count, elem_bytes, true);
+            else if (sub == "post_attention_layernorm.weight") upload_f32_vec(layer.post_norm, layer.post_norm_loaded, data, count, elem_bytes, true);
+            else if (sub == "self_attn.q_proj.weight") upload_matrix(layer.q_proj, data, count, elem_bytes);
+            else if (sub == "self_attn.k_proj.weight") upload_matrix(layer.k_proj, data, count, elem_bytes);
+            else if (sub == "self_attn.v_proj.weight") upload_matrix(layer.v_proj, data, count, elem_bytes);
+            else if (sub == "self_attn.o_proj.weight") upload_matrix(layer.o_proj, data, count, elem_bytes);
+            else if (sub == "self_attn.q_norm.weight") upload_f32_vec(layer.q_norm, layer.q_norm_loaded, data, count, elem_bytes, true);
+            else if (sub == "self_attn.k_norm.weight") upload_f32_vec(layer.k_norm, layer.k_norm_loaded, data, count, elem_bytes, true);
+            else if (sub == "mlp.gate_proj.weight") upload_matrix(layer.gate_proj, data, count, elem_bytes);
+            else if (sub == "mlp.up_proj.weight") upload_matrix(layer.up_proj, data, count, elem_bytes);
+            else if (sub == "mlp.down_proj.weight") upload_matrix(layer.down_proj, data, count, elem_bytes);
+            else require(false, ("Unexpected Qwen 3.5 MTP layer tensor: " + name).c_str());
+        }
+    }
+
     void load_tensor(const char* raw_name, const void* data, size_t count, int elem_bytes) {
         require(raw_name && data, "Invalid Qwen 3.5 tensor load arguments");
         std::string name(raw_name);
-        if (name.rfind("model.visual.", 0) == 0 || name.rfind("mtp.", 0) == 0) return;
+        if (name.rfind("model.visual.", 0) == 0) return;
+        if (name.rfind("mtp.", 0) == 0) {
+            load_mtp_tensor(name, data, count, elem_bytes);
+            return;
+        }
         if (name.rfind("model.language_model.", 0) == 0) {
             name = name.substr(std::strlen("model.language_model."));
         } else if (name.rfind("model.", 0) == 0) {
@@ -870,6 +1033,10 @@ struct Qwen35Engine {
                     nf4::gemv<4, false><<<(mat.rows + 15) / 16, 128, 0, stream>>>(
                         packed, mat.absmax.p, in, out, mat.rows, mat.cols);
                 }
+            } else if (!mat.marlin && m >= 2 && m <= Decoder::kMaxVerifyTokens && (mat.cols % 64) == 0) {
+                nf4::launch_gemm_small_m(
+                    reinterpret_cast<const unsigned*>(mat.codes.p), mat.absmax.p,
+                    in, out, m, mat.rows, mat.cols, stream);
             } else {
                 expand_w16.reserve(mat.numel());
                 if (mat.marlin) {
@@ -910,7 +1077,7 @@ struct Qwen35Engine {
         }
     }
 
-    void stage_inputs(const int* ids, int m) {
+    void stage_inputs_into(const int* ids, int m, float* dst) {
         if (host_embeddings) {
             if (host_embed_is_bf16) {
                 for (int t = 0; t < m; ++t) {
@@ -921,91 +1088,118 @@ struct Qwen35Engine {
                 check(cudaMemcpyAsync(embed_stage_dev.p, embed_stage_host_bf16,
                                       size_t(m) * h * sizeof(BF), cudaMemcpyHostToDevice, stream));
                 qwen35_bf16_to_f32_copy<<<blocks(m * h), threads, 0, stream>>>(
-                    embed_stage_dev.p, x.p, m * h);
+                    embed_stage_dev.p, dst, m * h);
             } else {
                 for (int t = 0; t < m; ++t) {
                     std::memcpy(embed_stage_host_f32 + size_t(t) * h,
                                 host_embed_f32.data() + size_t(ids[t]) * h,
                                 size_t(h) * sizeof(float));
                 }
-                check(cudaMemcpyAsync(x.p, embed_stage_host_f32,
+                check(cudaMemcpyAsync(dst, embed_stage_host_f32,
                                       size_t(m) * h * sizeof(float), cudaMemcpyHostToDevice, stream));
             }
         } else {
             check(cudaMemcpyAsync(token_ids_dev.p, ids, size_t(m) * sizeof(int), cudaMemcpyHostToDevice, stream));
             if (embed_weight.codes.p) {
                 gather_nf4<<<blocks(m * h), threads, 0, stream>>>(
-                    token_ids_dev.p, embed_weight.codes.p, embed_weight.absmax.p, x.p, m * h, h);
+                    token_ids_dev.p, embed_weight.codes.p, embed_weight.absmax.p, dst, m * h, h);
             } else if (embed_weight.low.p) {
                 qwen35_gather_bf16<<<blocks(m * h), threads, 0, stream>>>(
-                    token_ids_dev.p, embed_weight.low.p, x.p, m * h, h);
+                    token_ids_dev.p, embed_weight.low.p, dst, m * h, h);
             } else {
                 qwen35_gather_f32<<<blocks(m * h), threads, 0, stream>>>(
-                    token_ids_dev.p, embed_weight.f32.p, x.p, m * h, h);
+                    token_ids_dev.p, embed_weight.f32.p, dst, m * h, h);
             }
         }
     }
 
-    void launch_compute(int m, int base_pos, const int* pdev, bool emit_last_logits) {
+    void stage_inputs(const int* ids, int m) {
+        stage_inputs_into(ids, m, x.p);
+    }
+
+    void run_mlp_block(Layer& layer, float* x_ptr, int m) {
+        rms<false><<<m, threads, 0, stream>>>(
+            x_ptr, layer.post_norm.p, norm_buf.p, nullptr, nullptr, nullptr, h, eps);
+        linear(norm_buf.p, m, layer.gate_proj, mlp_gate.p);
+        linear(norm_buf.p, m, layer.up_proj, mlp_up.p);
+        swiglu<false><<<blocks(m * ff), threads, 0, stream>>>(
+            mlp_gate.p, mlp_up.p, mlp_act.p, nullptr, nullptr, nullptr, m * ff);
+        linear(mlp_act.p, m, layer.down_proj, delta_buf.p);
+        qwen35_add_inplace<<<blocks(m * h), threads, 0, stream>>>(x_ptr, delta_buf.p, m * h);
+    }
+
+    void run_full_attn_layer(Layer& layer, float* x_ptr, int m, int base_pos, const int* pdev) {
         const size_t attn_smem = size_t(16 + 8 * d) * sizeof(float);
+        rms<false><<<m, threads, 0, stream>>>(
+            x_ptr, layer.in_norm.p, norm_buf.p, nullptr, nullptr, nullptr, h, eps);
+        linear(norm_buf.p, m, layer.q_proj, q_raw.p);
+        qwen35_split_q_gate<<<blocks(m * q_dim), threads, 0, stream>>>(
+            q_raw.p, q_buf.p, gate_attn.p, m, heads, d);
+        rms_head<false><<<m * heads, 32, 0, stream>>>(
+            q_buf.p, layer.q_norm.p, q_buf.p, nullptr, nullptr, nullptr, m * heads, d, eps);
+        qwen35_partial_rope<<<blocks(m * q_dim), threads, 0, stream>>>(
+            q_buf.p, q_rot.p, rope.p, m, base_pos, heads, d, rotary_dim, pdev);
+        linear(norm_buf.p, m, layer.k_proj, k_buf.p);
+        rms_head<false><<<m * kv_heads, 32, 0, stream>>>(
+            k_buf.p, layer.k_norm.p, k_buf.p, nullptr, nullptr, nullptr, m * kv_heads, d, eps);
+        qwen35_partial_rope<<<blocks(m * kv_dim), threads, 0, stream>>>(
+            k_buf.p, k_rot.p, rope.p, m, base_pos, kv_heads, d, rotary_dim, pdev);
+        linear(norm_buf.p, m, layer.v_proj, v_buf.p);
+        if (use_nf4) {
+            qwen35_kv_write<BF><<<blocks(m * kv_dim), threads, 0, stream>>>(
+                k_rot.p, v_buf.p, layer.kv_k16.p, layer.kv_v16.p,
+                m, base_pos, max_time, kv_heads, d, pdev);
+            qwen35_kv_attention_gated<BF><<<dim3(m, heads), threads, attn_smem, stream>>>(
+                q_rot.p, layer.kv_k16.p, layer.kv_v16.p, gate_attn.p, attn_out.p,
+                base_pos, max_time, heads, kv_heads, d, pdev);
+        } else {
+            qwen35_kv_write<float><<<blocks(m * kv_dim), threads, 0, stream>>>(
+                k_rot.p, v_buf.p, layer.kv_k32.p, layer.kv_v32.p,
+                m, base_pos, max_time, kv_heads, d, pdev);
+            qwen35_kv_attention_gated<float><<<dim3(m, heads), threads, attn_smem, stream>>>(
+                q_rot.p, layer.kv_k32.p, layer.kv_v32.p, gate_attn.p, attn_out.p,
+                base_pos, max_time, heads, kv_heads, d, pdev);
+        }
+        linear(attn_out.p, m, layer.o_proj, delta_buf.p);
+        qwen35_add_inplace<<<blocks(m * h), threads, 0, stream>>>(x_ptr, delta_buf.p, m * h);
+        run_mlp_block(layer, x_ptr, m);
+    }
+
+    void launch_compute(int m, int base_pos, const int* pdev, bool emit_last_logits,
+                        bool save_snaps = false) {
         const size_t ssm_smem = size_t(2 * lin_kd + 16) * sizeof(float);
+        float* conv_snap_base = (save_snaps && num_linear > 0) ? mtp.all_conv_snap.p : nullptr;
+        float* ssm_snap_base = (save_snaps && num_linear > 0) ? mtp.all_ssm_snap.p : nullptr;
+        const size_t conv_snap_stride = all_conv_state.capacity;
+        const size_t ssm_snap_stride = all_ssm_state.capacity;
         for (int l = 0; l < depth; ++l) {
             auto& layer = *layers[l];
-            rms<false><<<m, threads, 0, stream>>>(
-                x.p, layer.in_norm.p, norm_buf.p, nullptr, nullptr, nullptr, h, eps);
             if (layer.is_linear) {
+                rms<false><<<m, threads, 0, stream>>>(
+                    x.p, layer.in_norm.p, norm_buf.p, nullptr, nullptr, nullptr, h, eps);
                 linear(norm_buf.p, m, layer.in_proj_qkv, lin_qkv.p);
                 linear(norm_buf.p, m, layer.in_proj_z, lin_z.p);
                 linear(norm_buf.p, m, layer.in_proj_a, lin_a.p);
                 linear(norm_buf.p, m, layer.in_proj_b, lin_b.p);
+                float* conv_state = layer_conv_state(layer.linear_idx);
+                float* ssm_state = layer_ssm_state(layer.linear_idx);
+                float* c_snap = conv_snap_base ? (conv_snap_base + size_t(layer.linear_idx) * conv_layer_elems) : nullptr;
+                float* s_snap = ssm_snap_base ? (ssm_snap_base + size_t(layer.linear_idx) * ssm_layer_elems) : nullptr;
                 qwen35_causal_conv1d_silu<<<blocks(conv_dim), threads, 0, stream>>>(
-                    lin_qkv.p, layer.conv_w.p, layer.conv_state.p, lin_qkv_act.p, m, conv_dim);
+                    lin_qkv.p, layer.conv_w.p, conv_state, lin_qkv_act.p, m, conv_dim,
+                    c_snap, conv_snap_stride);
                 qwen35_gated_delta_net<<<lin_v_heads, lin_vd, ssm_smem, stream>>>(
                     lin_qkv_act.p, lin_a.p, lin_b.p, layer.a_log.p, layer.dt_bias.p,
-                    layer.ssm_state.p, lin_out.p, m, lin_k_heads, lin_v_heads, lin_kd, lin_vd);
+                    ssm_state, lin_out.p, m, lin_k_heads, lin_v_heads, lin_kd, lin_vd,
+                    s_snap, ssm_snap_stride);
                 qwen35_rms_norm_gated<<<dim3(m, lin_v_heads), lin_vd, 0, stream>>>(
                     lin_out.p, lin_z.p, layer.lin_norm.p, lin_norm_out.p, lin_v_heads, lin_vd, eps);
                 linear(lin_norm_out.p, m, layer.out_proj, delta_buf.p);
+                qwen35_add_inplace<<<blocks(m * h), threads, 0, stream>>>(x.p, delta_buf.p, m * h);
+                run_mlp_block(layer, x.p, m);
             } else {
-                linear(norm_buf.p, m, layer.q_proj, q_raw.p);
-                qwen35_split_q_gate<<<blocks(m * q_dim), threads, 0, stream>>>(
-                    q_raw.p, q_buf.p, gate_attn.p, m, heads, d);
-                rms_head<false><<<m * heads, 32, 0, stream>>>(
-                    q_buf.p, layer.q_norm.p, q_buf.p, nullptr, nullptr, nullptr, m * heads, d, eps);
-                qwen35_partial_rope<<<blocks(m * q_dim), threads, 0, stream>>>(
-                    q_buf.p, q_rot.p, rope.p, m, base_pos, heads, d, rotary_dim, pdev);
-                linear(norm_buf.p, m, layer.k_proj, k_buf.p);
-                rms_head<false><<<m * kv_heads, 32, 0, stream>>>(
-                    k_buf.p, layer.k_norm.p, k_buf.p, nullptr, nullptr, nullptr, m * kv_heads, d, eps);
-                qwen35_partial_rope<<<blocks(m * kv_dim), threads, 0, stream>>>(
-                    k_buf.p, k_rot.p, rope.p, m, base_pos, kv_heads, d, rotary_dim, pdev);
-                linear(norm_buf.p, m, layer.v_proj, v_buf.p);
-                if (use_nf4) {
-                    qwen35_kv_write<BF><<<blocks(m * kv_dim), threads, 0, stream>>>(
-                        k_rot.p, v_buf.p, layer.kv_k16.p, layer.kv_v16.p,
-                        m, base_pos, max_time, kv_heads, d, pdev);
-                    qwen35_kv_attention_gated<BF><<<dim3(m, heads), threads, attn_smem, stream>>>(
-                        q_rot.p, layer.kv_k16.p, layer.kv_v16.p, gate_attn.p, attn_out.p,
-                        base_pos, max_time, heads, kv_heads, d, pdev);
-                } else {
-                    qwen35_kv_write<float><<<blocks(m * kv_dim), threads, 0, stream>>>(
-                        k_rot.p, v_buf.p, layer.kv_k32.p, layer.kv_v32.p,
-                        m, base_pos, max_time, kv_heads, d, pdev);
-                    qwen35_kv_attention_gated<float><<<dim3(m, heads), threads, attn_smem, stream>>>(
-                        q_rot.p, layer.kv_k32.p, layer.kv_v32.p, gate_attn.p, attn_out.p,
-                        base_pos, max_time, heads, kv_heads, d, pdev);
-                }
-                linear(attn_out.p, m, layer.o_proj, delta_buf.p);
+                run_full_attn_layer(layer, x.p, m, base_pos, pdev);
             }
-            qwen35_add_inplace<<<blocks(m * h), threads, 0, stream>>>(x.p, delta_buf.p, m * h);
-            rms<false><<<m, threads, 0, stream>>>(
-                x.p, layer.post_norm.p, norm_buf.p, nullptr, nullptr, nullptr, h, eps);
-            linear(norm_buf.p, m, layer.gate_proj, mlp_gate.p);
-            linear(norm_buf.p, m, layer.up_proj, mlp_up.p);
-            swiglu<false><<<blocks(m * ff), threads, 0, stream>>>(
-                mlp_gate.p, mlp_up.p, mlp_act.p, nullptr, nullptr, nullptr, m * ff);
-            linear(mlp_act.p, m, layer.down_proj, delta_buf.p);
-            qwen35_add_inplace<<<blocks(m * h), threads, 0, stream>>>(x.p, delta_buf.p, m * h);
         }
         if (emit_last_logits) {
             const float* last_h = x.p + size_t(m - 1) * h;
@@ -1016,16 +1210,54 @@ struct Qwen35Engine {
         }
     }
 
+    void run_mtp_forward(const int* ids, const float* hidden_in, int m, int base_pos,
+                         float* hidden_out) {
+        require(m >= 1 && m <= kPrefillChunk, "Invalid Qwen 3.5 MTP forward batch size");
+        stage_inputs_into(ids, m, mtp.in_emb.p);
+        rms<false><<<m, threads, 0, stream>>>(
+            mtp.in_emb.p, mtp.pre_fc_norm_emb.p, mtp.in_emb.p, nullptr, nullptr, nullptr, h, eps);
+        rms<false><<<m, threads, 0, stream>>>(
+            hidden_in, mtp.pre_fc_norm_hid.p, mtp.in_hid.p, nullptr, nullptr, nullptr, h, eps);
+        qwen35_concat_halves<<<blocks(m * 2 * h), threads, 0, stream>>>(
+            mtp.in_emb.p, mtp.in_hid.p, mtp.concat.p, m, h);
+        linear(mtp.concat.p, m, mtp.fc, mtp.mtp_x.p);
+        run_full_attn_layer(mtp.layer, mtp.mtp_x.p, m, base_pos, nullptr);
+        if (hidden_out) {
+            rms<false><<<m, threads, 0, stream>>>(
+                mtp.mtp_x.p, mtp.norm.p, hidden_out, nullptr, nullptr, nullptr, h, eps);
+        }
+    }
+
     void prefill_impl(const int* ids, int count, int start_pos, float* out_logits) {
         check_all_loaded();
         require(ids && out_logits && count > 0 && start_pos + count <= max_time,
                 "Invalid Qwen 3.5 prefill length");
         for (int i = 0; i < count; ++i) require(ids[i] >= 0 && ids[i] < vocab, "Invalid token id");
+        const bool track_mtp = has_mtp();
         for (int pos = 0; pos < count; pos += kPrefillChunk) {
             int m = std::min(kPrefillChunk, count - pos);
             bool last = (pos + m) == count;
             stage_inputs(ids + pos, m);
-            launch_compute(m, start_pos + pos, nullptr, last);
+            launch_compute(m, start_pos + pos, nullptr, last && !track_mtp, false);
+            if (track_mtp) {
+                rms<false><<<m, threads, 0, stream>>>(
+                    x.p, final_norm.p, mtp.prefill_hidden.p, nullptr, nullptr, nullptr, h, eps);
+                if (start_pos + pos > 0) {
+                    run_mtp_forward(ids + pos, mtp.last_target_hidden.p, 1, mtp.kv_len, nullptr);
+                    ++mtp.kv_len;
+                }
+                if (m >= 2) {
+                    run_mtp_forward(ids + pos + 1, mtp.prefill_hidden.p, m - 1, mtp.kv_len, nullptr);
+                    mtp.kv_len += m - 1;
+                }
+                check(cudaMemcpyAsync(mtp.last_target_hidden.p,
+                                      mtp.prefill_hidden.p + size_t(m - 1) * h,
+                                      size_t(h) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                if (last) {
+                    const Q35Matrix& head_mat = tied ? embed_weight : head_weight;
+                    linear(mtp.last_target_hidden.p, 1, head_mat, logits_dev.p);
+                }
+            }
         }
         check(cudaMemcpyAsync(logits_host, logits_dev.p, size_t(vocab) * sizeof(float),
                               cudaMemcpyDeviceToHost, stream));
@@ -1048,32 +1280,41 @@ struct Qwen35Engine {
         check_all_loaded();
         require(out_logits && kv_len > 0 && kv_len < max_time, "Call prefill first and stay within max_time");
         require(token_id >= 0 && token_id < vocab, "Invalid token id");
-        stage_inputs(&token_id, 1);
-        check(cudaMemcpyAsync(pos_dev.p, &kv_len, sizeof(int), cudaMemcpyHostToDevice, stream));
-        if (decode_graph_enabled) {
-            if (decode_graph) {
-                check(cudaGraphLaunch(decode_graph, stream));
-            } else if (!decode_warmed) {
-                launch_compute(1, 0, pos_dev.p, true);
-                decode_warmed = true;
-            } else {
-                cudaGraph_t recorded = nullptr;
-                check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-                try {
-                    launch_compute(1, 0, pos_dev.p, true);
-                } catch (...) {
-                    cudaStreamEndCapture(stream, &recorded);
-                    if (recorded) cudaGraphDestroy(recorded);
-                    throw;
-                }
-                check(cudaStreamEndCapture(stream, &recorded));
-                auto status = cudaGraphInstantiate(&decode_graph, recorded, 0);
-                cudaGraphDestroy(recorded);
-                check(status);
-                check(cudaGraphLaunch(decode_graph, stream));
-            }
+        if (has_mtp()) {
+            run_mtp_forward(&token_id, mtp.last_target_hidden.p, 1, mtp.kv_len, nullptr);
+            ++mtp.kv_len;
+            stage_inputs(&token_id, 1);
+            launch_compute(1, kv_len, nullptr, true, false);
+            check(cudaMemcpyAsync(mtp.last_target_hidden.p, norm_buf.p,
+                                  size_t(h) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
         } else {
-            launch_compute(1, 0, pos_dev.p, true);
+            stage_inputs(&token_id, 1);
+            check(cudaMemcpyAsync(pos_dev.p, &kv_len, sizeof(int), cudaMemcpyHostToDevice, stream));
+            if (decode_graph_enabled) {
+                if (decode_graph) {
+                    check(cudaGraphLaunch(decode_graph, stream));
+                } else if (!decode_warmed) {
+                    launch_compute(1, 0, pos_dev.p, true, false);
+                    decode_warmed = true;
+                } else {
+                    cudaGraph_t recorded = nullptr;
+                    check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+                    try {
+                        launch_compute(1, 0, pos_dev.p, true, false);
+                    } catch (...) {
+                        cudaStreamEndCapture(stream, &recorded);
+                        if (recorded) cudaGraphDestroy(recorded);
+                        throw;
+                    }
+                    check(cudaStreamEndCapture(stream, &recorded));
+                    auto status = cudaGraphInstantiate(&decode_graph, recorded, 0);
+                    cudaGraphDestroy(recorded);
+                    check(status);
+                    check(cudaGraphLaunch(decode_graph, stream));
+                }
+            } else {
+                launch_compute(1, 0, pos_dev.p, true, false);
+            }
         }
         check(cudaMemcpyAsync(logits_host, logits_dev.p, size_t(vocab) * sizeof(float),
                               cudaMemcpyDeviceToHost, stream));
@@ -1081,5 +1322,123 @@ struct Qwen35Engine {
         check(cudaGetLastError());
         check(cudaStreamSynchronize(stream));
         std::memcpy(out_logits, logits_host, size_t(vocab) * sizeof(float));
+    }
+
+    void mtp_commit_internal(const int* accepted_draft_ids, int accepted, int draft_k) {
+        require(accepted >= 0 && accepted <= draft_k, "Invalid MTP accepted count");
+        if (accepted < draft_k && num_linear > 0) {
+            check(cudaMemcpyAsync(all_conv_state.p,
+                                  mtp.all_conv_snap.p + size_t(accepted) * all_conv_state.capacity,
+                                  all_conv_state.capacity * sizeof(float),
+                                  cudaMemcpyDeviceToDevice, stream));
+            check(cudaMemcpyAsync(all_ssm_state.p,
+                                  mtp.all_ssm_snap.p + size_t(accepted) * all_ssm_state.capacity,
+                                  all_ssm_state.capacity * sizeof(float),
+                                  cudaMemcpyDeviceToDevice, stream));
+        }
+        kv_len += 1 + accepted;
+        // Slot (n - 1) already holds the exact pair (cur_token, h_{n-1}) from draft step 0.
+        mtp.kv_len += 1;
+        if (accepted >= 1) {
+            require(accepted_draft_ids != nullptr, "Missing accepted draft tokens for MTP commit");
+            run_mtp_forward(accepted_draft_ids, mtp.verify_hidden.p, accepted, mtp.kv_len, nullptr);
+            mtp.kv_len += accepted;
+        }
+        check(cudaMemcpyAsync(mtp.last_target_hidden.p,
+                              mtp.verify_hidden.p + size_t(accepted) * h,
+                              size_t(h) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        mtp.step_kv_len = 0;
+        check(cudaGetLastError());
+        check(cudaStreamSynchronize(stream));
+    }
+
+    void mtp_draft_logits(int token_id, int step_idx, float* out_logits) {
+        require(has_mtp(), "Qwen 3.5 MTP weights are not loaded");
+        require(out_logits && kv_len > 0 && step_idx >= 0 && step_idx < kMaxMtpDraft,
+                "Invalid MTP draft step");
+        require(mtp.kv_len + step_idx < max_time, "MTP draft exceeds max_time");
+        require(token_id >= 0 && token_id < vocab, "Invalid MTP draft token id");
+        const float* hid_in = (step_idx == 0) ? mtp.last_target_hidden.p : mtp.step_hidden.p;
+        run_mtp_forward(&token_id, hid_in, 1, mtp.kv_len + step_idx, mtp.step_hidden.p);
+        const Q35Matrix& head_mat = tied ? embed_weight : head_weight;
+        linear(mtp.step_hidden.p, 1, head_mat, logits_dev.p);
+        check(cudaMemcpyAsync(logits_host, logits_dev.p, size_t(vocab) * sizeof(float),
+                              cudaMemcpyDeviceToHost, stream));
+        check(cudaGetLastError());
+        check(cudaStreamSynchronize(stream));
+        std::memcpy(out_logits, logits_host, size_t(vocab) * sizeof(float));
+    }
+
+    void verify_step_logits(const int* ids, int count, float* out_logits) {
+        require(has_mtp(), "Qwen 3.5 MTP weights are not loaded");
+        require(ids && out_logits && count >= 1 && count <= kMaxMtpVerify,
+                "Invalid Qwen 3.5 verify count");
+        require(kv_len > 0 && kv_len + count <= max_time, "Qwen 3.5 verify exceeds max_time");
+        for (int i = 0; i < count; ++i) require(ids[i] >= 0 && ids[i] < vocab, "Invalid verify token id");
+        stage_inputs(ids, count);
+        launch_compute(count, kv_len, nullptr, false, count > 1);
+        rms<false><<<count, threads, 0, stream>>>(
+            x.p, final_norm.p, mtp.verify_hidden.p, nullptr, nullptr, nullptr, h, eps);
+        const Q35Matrix& head_mat = tied ? embed_weight : head_weight;
+        linear(mtp.verify_hidden.p, count, head_mat, mtp.verify_logits.p);
+        check(cudaMemcpyAsync(out_logits, mtp.verify_logits.p,
+                              size_t(count) * size_t(vocab) * sizeof(float),
+                              cudaMemcpyDeviceToHost, stream));
+        check(cudaGetLastError());
+        check(cudaStreamSynchronize(stream));
+    }
+
+    void mtp_commit(const int* accepted_draft_ids, int accepted, int draft_k) {
+        require(has_mtp(), "Qwen 3.5 MTP weights are not loaded");
+        mtp_commit_internal(accepted_draft_ids, accepted, draft_k);
+    }
+
+    void mtp_step_greedy(int cur_token, int draft_k, int* out_draft_ids,
+                         int* out_accepted, int* out_bonus_token) {
+        require(has_mtp(), "Qwen 3.5 MTP weights are not loaded");
+        require(out_draft_ids && out_accepted && out_bonus_token, "Invalid MTP output pointers");
+        require(draft_k >= 1 && draft_k <= kMaxMtpDraft, "draft_k must be in 1..4 for Qwen 3.5 MTP");
+        require(kv_len > 0 && kv_len + 1 + draft_k <= max_time, "Qwen 3.5 MTP exceeds max_time");
+        require(cur_token >= 0 && cur_token < vocab, "Invalid cur_token");
+
+        const Q35Matrix& head_mat = tied ? embed_weight : head_weight;
+        int prev_tok = cur_token;
+        for (int s = 0; s < draft_k; ++s) {
+            const float* hid_in = (s == 0) ? mtp.last_target_hidden.p : mtp.step_hidden.p;
+            run_mtp_forward(&prev_tok, hid_in, 1, mtp.kv_len + s, mtp.step_hidden.p);
+            linear(mtp.step_hidden.p, 1, head_mat, logits_dev.p);
+            argmax_rows<<<1, threads, 0, stream>>>(logits_dev.p, mtp.verify_ids_dev.p, vocab);
+            int drafted = 0;
+            check(cudaMemcpyAsync(&drafted, mtp.verify_ids_dev.p, sizeof(int),
+                                  cudaMemcpyDeviceToHost, stream));
+            check(cudaStreamSynchronize(stream));
+            out_draft_ids[s] = drafted;
+            prev_tok = drafted;
+        }
+
+        int verify_ids[kMaxMtpVerify];
+        verify_ids[0] = cur_token;
+        for (int s = 0; s < draft_k; ++s) verify_ids[s + 1] = out_draft_ids[s];
+        const int m = draft_k + 1;
+        stage_inputs(verify_ids, m);
+        launch_compute(m, kv_len, nullptr, false, true);
+        rms<false><<<m, threads, 0, stream>>>(
+            x.p, final_norm.p, mtp.verify_hidden.p, nullptr, nullptr, nullptr, h, eps);
+        linear(mtp.verify_hidden.p, m, head_mat, mtp.verify_logits.p);
+        argmax_rows<<<m, threads, 0, stream>>>(mtp.verify_logits.p, mtp.verify_ids_dev.p, vocab);
+        check(cudaMemcpyAsync(mtp.verify_ids_host, mtp.verify_ids_dev.p,
+                              size_t(m) * sizeof(int), cudaMemcpyDeviceToHost, stream));
+        check(cudaGetLastError());
+        check(cudaStreamSynchronize(stream));
+
+        int accepted = 0;
+        for (int s = 0; s < draft_k; ++s) {
+            if (mtp.verify_ids_host[s] == out_draft_ids[s]) ++accepted;
+            else break;
+        }
+        int bonus = mtp.verify_ids_host[accepted];
+        mtp_commit_internal(out_draft_ids, accepted, draft_k);
+        *out_accepted = accepted;
+        *out_bonus_token = bonus;
     }
 };

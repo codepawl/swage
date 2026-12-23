@@ -386,6 +386,15 @@ pub type FnQwen35PrefillAppend =
 pub type FnQwen35DecodeStep =
     unsafe extern "C" fn(*mut c_void, i32, *mut f32) -> *const c_char;
 pub type FnQwen35KvLen = unsafe extern "C" fn(*mut c_void) -> i32;
+pub type FnQwen35HasMtp = unsafe extern "C" fn(*mut c_void) -> i32;
+pub type FnQwen35MtpStepGreedy =
+    unsafe extern "C" fn(*mut c_void, i32, i32, *mut i32, *mut i32, *mut i32) -> *const c_char;
+pub type FnQwen35MtpDraftLogits =
+    unsafe extern "C" fn(*mut c_void, i32, i32, *mut f32) -> *const c_char;
+pub type FnQwen35VerifyStepLogits =
+    unsafe extern "C" fn(*mut c_void, *const i32, i32, *mut f32) -> *const c_char;
+pub type FnQwen35MtpCommit =
+    unsafe extern "C" fn(*mut c_void, *const i32, i32, i32) -> *const c_char;
 pub type FnQwen35Reset = unsafe extern "C" fn(*mut c_void) -> *const c_char;
 pub type FnQwen35Close = unsafe extern "C" fn(*mut c_void);
 pub type FnLmLogprob =
@@ -838,6 +847,11 @@ pub struct NativeLib {
     pub qwen35_prefill_append: Option<FnQwen35PrefillAppend>,
     pub qwen35_decode_step: Option<FnQwen35DecodeStep>,
     pub qwen35_kv_len: Option<FnQwen35KvLen>,
+    pub qwen35_has_mtp: Option<FnQwen35HasMtp>,
+    pub qwen35_mtp_step_greedy: Option<FnQwen35MtpStepGreedy>,
+    pub qwen35_mtp_draft_logits: Option<FnQwen35MtpDraftLogits>,
+    pub qwen35_verify_step_logits: Option<FnQwen35VerifyStepLogits>,
+    pub qwen35_mtp_commit: Option<FnQwen35MtpCommit>,
     pub qwen35_reset: Option<FnQwen35Reset>,
     pub qwen35_close: Option<FnQwen35Close>,
     pub lm_logprob: Option<FnLmLogprob>,
@@ -970,6 +984,23 @@ impl NativeLib {
                 ),
                 qwen35_decode_step: load_opt!(library, "qwen35_decode_step", FnQwen35DecodeStep),
                 qwen35_kv_len: load_opt!(library, "qwen35_kv_len", FnQwen35KvLen),
+                qwen35_has_mtp: load_opt!(library, "qwen35_has_mtp", FnQwen35HasMtp),
+                qwen35_mtp_step_greedy: load_opt!(
+                    library,
+                    "qwen35_mtp_step_greedy",
+                    FnQwen35MtpStepGreedy
+                ),
+                qwen35_mtp_draft_logits: load_opt!(
+                    library,
+                    "qwen35_mtp_draft_logits",
+                    FnQwen35MtpDraftLogits
+                ),
+                qwen35_verify_step_logits: load_opt!(
+                    library,
+                    "qwen35_verify_step_logits",
+                    FnQwen35VerifyStepLogits
+                ),
+                qwen35_mtp_commit: load_opt!(library, "qwen35_mtp_commit", FnQwen35MtpCommit),
                 qwen35_reset: load_opt!(library, "qwen35_reset", FnQwen35Reset),
                 qwen35_close: load_opt!(library, "qwen35_close", FnQwen35Close),
                 lm_logprob: load_opt!(library, "lm_logprob", FnLmLogprob),

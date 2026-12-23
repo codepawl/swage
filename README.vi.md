@@ -81,10 +81,16 @@ Gói release (`swage-windows-x64.zip` và `swage-linux-x64.tar.gz` kèm `SHA256S
    ```sh
    swage generate Qwen/Qwen3.5-9B "Compute 17 * 23. Reply with only the integer." \
      --fit --nf4 --quantize-lm-head --chat --no-think --max-new-tokens 16
-   swage chat Qwen/Qwen3.5-4B --no-think
+   swage generate Qwen/Qwen3.5-9B "Write a binary search function in Python." \
+     --fit --nf4 --quantize-lm-head --speculative mtp --chat --no-think --max-new-tokens 128
+   swage chat Qwen/Qwen3.5-4B --speculative mtp --no-think
    ```
 
-   Trên RTX 3060 12 GB (0 Python, 0 PyTorch), `Qwen3.5-0.8B` NF4 đạt `219.78 tok/s` decode (`84.78 tok/s` FP32). `Qwen3.5-4B` NF4 ăn `3,763 / 12,288 MiB` VRAM và decode tiếng Việt `74.76 tok/s`. `Qwen3.5-9B` NF4 (untied `lm_head` kèm `host_embeddings`) ăn `5,456 / 12,288 MiB` VRAM và decode tiếng Việt `44.79 tok/s` (`44.09 tok/s` coding). Cả 3 bản đều giữ state chuẩn qua bài chat 2 lượt.
+   Trên RTX 3060 12 GB (0 Python, 0 PyTorch), `Qwen3.5-0.8B` NF4 đạt `219.78 tok/s` decode (`84.78 tok/s` FP32). `Qwen3.5-4B` NF4 ăn `3,763 / 12,288 MiB` VRAM và decode tiếng Việt `74.76 tok/s`. `Qwen3.5-9B` NF4 (untied `lm_head` kèm `host_embeddings`) ăn `5,456 / 12,288 MiB` VRAM và decode tiếng Việt `44.79 tok/s` (`44.09 tok/s` coding).
+
+   Thêm `--speculative mtp` để nạp sẵn `15` tensor `mtp.*` có trong checkpoint kèm rollback snapshot liên tục cho Gated DeltaNet (mặc định `--draft-tokens 2`, hỗ trợ `1..4`, không cần model draft ngoài). Trên `Qwen3.5-9B` NF4 (`6.22` đến `6.37 GB` VRAM, `12/12` lượt `exact=True`), coding tăng từ `45.32` lên `92.92 tok/s` ở `K=2` (accept `83/87`, `2.05x`) và `102.24 tok/s` ở `K=3` (`93/102`, `2.26x`). Tiếng Việt tăng từ `43.99` lên `73.66 tok/s` (`K=2`, `53/84`, `1.67x`), toán từ `43.67` lên `70.65 tok/s` (`K=2`, `35/56`, `1.62x`).
+
+   Trên `Qwen3.5-4B` NF4 (`4.13` đến `4.50 GB` VRAM), tiếng Việt tăng từ `72.08` lên `105.30 tok/s` (`K=2`, `exact=True`), toán từ `73.96` lên `106.30 tok/s` (`K=2`, `exact=True`), coding từ `74.27` lên `121.30 tok/s` (`K=2`, `81/92`, đạt `126.93 tok/s` ở `K=4` với 1 khoảng trắng lệch nhẹ do làm tròn BF16 MMA). Trên `Qwen3.5-0.8B` FP32, `K=2` khớp từng byte với vanilla (`87.7` lên `119.9 tok/s` coding, `85.8` lên `88.9 tok/s` tiếng Việt, `88.2` lên `109.0 tok/s` toán). Ở bản `0.8B` NF4, sai số làm tròn BF16 TensorCore lúc verify có thể đảo argmax sít sao nên dùng FP32 khi cần khớp tuyệt đối. Bài `swage chat Qwen3.5-4B --speculative mtp` 2 lượt nhớ chuẩn `7419` ở `103.6 tok/s` (accept `2.00/2`).
 
 Xem [native/LLM.md](native/LLM.md) cho dừng/tiếp tục giữa epoch, cờ bộ nhớ thủ công, sequence packing, cache HuggingFace và định dạng JSONL. Xem [native/BENCHMARKS.md](native/BENCHMARKS.md) để chạy lại các bài so sánh.
 
@@ -97,7 +103,7 @@ Xem [native/LLM.md](native/LLM.md) cho dừng/tiếp tục giữa epoch, cờ b�
 - Hỗ trợ `--pack` đóng gói nhiều mẫu ngắn với block-diagonal FlashAttention, reset vị trí RoPE và `--target-tokens-per-step` tự gom theo ngân sách token.
 - Hỗ trợ `--dpo` trên 1 GPU (`--beta`, JSONL `prompt`/`chosen`/`rejected`) dùng lại đúng 1 bản trọng số NF4 làm reference model.
 - Hỗ trợ RL on-policy `swage grpo` gốc trên 1 GPU (verifier `math`, `json`, `exact`, `contains`, PPO clip, KL Schulman và rollout `DFlash`) dùng chung trọng số NF4 Marlin.
-- Hỗ trợ inference gốc dòng `Qwen 3.5` Dense hybrid (`0.8B` đến `9B`, Gated DeltaNet kèm attention `head_dim=256` partial-RoPE có gate), CUDA Graph decode và tự bật `host_embeddings` cho `9B` untied.
+- Hỗ trợ inference gốc dòng `Qwen 3.5` Dense hybrid (`0.8B` đến `9B`, Gated DeltaNet kèm attention `head_dim=256` partial-RoPE có gate), CUDA Graph decode, tự bật `host_embeddings` cho `9B` untied và `--speculative mtp` dùng sẵn `15` tensor `mtp.*` có rollback state liên tục.
 - Streaming DiLoCo (`swage coordinator` và `--diloco`) giúp nhiều máy qua LAN hoặc Tailscale train bất đồng bộ bằng mảnh LoRA BF16 chạy nền chồng lấp với bước GPU.
 - Lệnh `generate` và `chat` nhiều lượt có KV-cache, fused `nf4::gemv` khi decode, live streaming, `--chat`, `--system` và `--no-think`.
 - Giải mã suy đoán bằng `--speculative suffix`, `--draft-model` hoặc `DFlash` NF4+Marlin gốc, kèm tự lùi (adaptive fallback) và `--draft-adapter`.

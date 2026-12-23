@@ -451,7 +451,7 @@ struct GenerateCmd {
     /// Quantize lm_head to NF4 during inference to speed up decode and save VRAM
     #[arg(long)]
     quantize_lm_head: bool,
-    /// Speculative decoding mode: none, suffix, draft, or dflash
+    /// Speculative decoding mode: none, suffix, draft, dflash, or mtp (Qwen 3.5 built-in)
     #[arg(long, default_value = "none")]
     speculative: String,
     /// Draft model local path or HuggingFace repo ID for speculative decoding
@@ -460,7 +460,7 @@ struct GenerateCmd {
     /// Optional DFlash LoRA draft adapter directory produced by `swage train-draft`
     #[arg(long)]
     draft_adapter: Option<PathBuf>,
-    /// Number of speculative draft tokens per verification pass (1..=15; defaults to 7 for dflash, 5 otherwise)
+    /// Number of speculative draft tokens per verification pass (1..=15; defaults to 7 for dflash, 2 for mtp, 5 otherwise)
     #[arg(long)]
     draft_tokens: Option<usize>,
     #[arg(long)]

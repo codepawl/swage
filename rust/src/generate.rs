@@ -25,7 +25,7 @@ use crate::memory_plan::auto_fit;
 use crate::qwen35::Qwen35Model;
 use crate::speculative::{
     apply_repeat_penalty, sampling_sparse, verify_proposal, AdaptiveFallback, DFlashDrafter,
-    Drafter, ModelDrafter, SamplingParams, SuffixDrafter,
+    DraftProposal, Drafter, ModelDrafter, SamplingParams, SuffixDrafter,
 };
 
 #[derive(Debug, Clone)]
@@ -502,13 +502,212 @@ pub fn load_adapter_metadata(adapter_path: &Path) -> Result<(PathBuf, usize, f64
     Ok((weights_path, rank, alpha, targets))
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn run_qwen35_turn(
+    model: &Qwen35Model,
+    tokenizer: &Tokenizer,
+    initial_logits: Vec<f32>,
+    token_ids: &mut Vec<i32>,
+    limit: usize,
+    total_length: usize,
+    use_mtp: bool,
+    draft_tokens: usize,
+    sampling: SamplingParams,
+    stop_tokens: &[usize],
+    stop_on_eos: bool,
+    stream: bool,
+    rng: &mut ChaCha8Rng,
+) -> Result<TurnOutcome> {
+    sampling.validate()?;
+    let mut generated: Vec<u32> = Vec::new();
+    let mut emitted_text = String::new();
+    let mut stop_reason = "length".to_string();
+    let mut verify_steps = 0usize;
+    let mut total_drafted = 0usize;
+    let mut total_accepted = 0usize;
+
+    let emit_token = |token_id: usize,
+                      token_ids: &mut Vec<i32>,
+                      generated: &mut Vec<u32>,
+                      emitted_text: &mut String,
+                      stop_reason: &mut String|
+     -> Result<bool> {
+        if stop_on_eos && stop_tokens.contains(&token_id) {
+            *stop_reason = "eos".into();
+            return Ok(true);
+        }
+        token_ids.push(token_id as i32);
+        generated.push(token_id as u32);
+        if stream {
+            let decoded = tokenizer
+                .decode(generated, true)
+                .map_err(|err| anyhow::anyhow!("Decode error: {err}"))?;
+            if let Some(delta) = decoded.strip_prefix(emitted_text.as_str()) {
+                if !delta.is_empty() {
+                    print!("{delta}");
+                    let _ = io::stdout().flush();
+                }
+                *emitted_text = decoded;
+            }
+        }
+        Ok(generated.len() >= limit)
+    };
+
+    let decode_started = Instant::now();
+    if use_mtp {
+        let first_token =
+            sample_next_token_with_history(&initial_logits, token_ids, sampling, rng)?;
+        let mut stopped = emit_token(
+            first_token,
+            token_ids,
+            &mut generated,
+            &mut emitted_text,
+            &mut stop_reason,
+        )?;
+        let mut current_token = first_token as i32;
+        let greedy_no_penalty =
+            sampling.is_greedy() && (sampling.repeat_penalty - 1.0).abs() <= 1e-6;
+
+        while !stopped {
+            let remaining = limit - generated.len();
+            let room = total_length.saturating_sub(model.kv_len() + 1);
+            if remaining == 1 || room == 0 {
+                let final_logits = model.decode_step(current_token)?;
+                let final_token =
+                    sample_next_token_with_history(&final_logits, token_ids, sampling, rng)?;
+                let _ = emit_token(
+                    final_token,
+                    token_ids,
+                    &mut generated,
+                    &mut emitted_text,
+                    &mut stop_reason,
+                )?;
+                break;
+            }
+            let max_k = draft_tokens.min(remaining - 1).min(room);
+            let (drafted_tokens, accepted_count, bonus_token) = if greedy_no_penalty {
+                model.mtp_step_greedy(current_token, max_k)?
+            } else {
+                let mut drafted = Vec::with_capacity(max_k);
+                let mut draft_dists = Vec::with_capacity(max_k);
+                let mut draft_history = token_ids.clone();
+                let mut prev_token = current_token;
+                for step_index in 0..max_k {
+                    let draft_logits = model.mtp_draft_logits(prev_token, step_index)?;
+                    let dist = if sampling.repeat_penalty > 1.0 {
+                        let mut adjusted = draft_logits;
+                        apply_repeat_penalty(&mut adjusted, &draft_history, sampling.repeat_penalty);
+                        sampling_sparse(&adjusted, sampling)?
+                    } else {
+                        sampling_sparse(&draft_logits, sampling)?
+                    };
+                    let next_draft = dist.sample(rng) as i32;
+                    drafted.push(next_draft);
+                    draft_dists.push(dist);
+                    draft_history.push(next_draft);
+                    prev_token = next_draft;
+                }
+                let proposal = DraftProposal {
+                    tokens: drafted.clone(),
+                    distributions: Some(draft_dists),
+                };
+                let mut verify_ids = Vec::with_capacity(max_k + 1);
+                verify_ids.push(current_token);
+                verify_ids.extend_from_slice(&drafted);
+                let all_logits = model.verify_step_logits(&verify_ids)?;
+                let (accepted, bonus) = verify_proposal(
+                    &proposal,
+                    &all_logits,
+                    model.vocab,
+                    token_ids,
+                    sampling,
+                    rng,
+                )?;
+                model.mtp_commit(&drafted[..accepted], max_k)?;
+                (drafted, accepted, bonus)
+            };
+            verify_steps += 1;
+            total_drafted += drafted_tokens.len();
+            total_accepted += accepted_count;
+
+            for &accepted_id in &drafted_tokens[..accepted_count] {
+                stopped = emit_token(
+                    accepted_id as usize,
+                    token_ids,
+                    &mut generated,
+                    &mut emitted_text,
+                    &mut stop_reason,
+                )?;
+                if stopped {
+                    break;
+                }
+            }
+            if !stopped {
+                stopped = emit_token(
+                    bonus_token as usize,
+                    token_ids,
+                    &mut generated,
+                    &mut emitted_text,
+                    &mut stop_reason,
+                )?;
+            }
+            current_token = bonus_token;
+        }
+    } else {
+        let mut logits = initial_logits;
+        for step_index in 0..limit {
+            let next_token = sample_next_token_with_history(&logits, token_ids, sampling, rng)?;
+            let stopped = emit_token(
+                next_token,
+                token_ids,
+                &mut generated,
+                &mut emitted_text,
+                &mut stop_reason,
+            )?;
+            if stopped {
+                break;
+            }
+            if step_index + 1 < limit && model.kv_len() < total_length {
+                logits = model.decode_step(next_token as i32)?;
+            }
+        }
+    }
+    let decode_seconds = decode_started.elapsed().as_secs_f64();
+    let completion = tokenizer
+        .decode(&generated, true)
+        .map_err(|err| anyhow::anyhow!("Decode error: {err}"))?;
+    Ok(TurnOutcome {
+        generated,
+        completion,
+        stop_reason,
+        decode_seconds,
+        verify_steps,
+        total_drafted,
+        total_accepted,
+        fallback_decode_tokens: 0,
+    })
+}
+
 fn generate_qwen35(args: GenerateArgs, resolved_base: &Path, raw_cfg: Value) -> Result<GenerateReport> {
     if args.adapter.is_some() {
         bail!("LoRA --adapter loading is not yet supported for Qwen 3.5 Dense inference");
     }
-    if args.draft_model.is_some() || !args.speculative.eq_ignore_ascii_case("none") {
-        bail!("Speculative decoding is not yet supported for Qwen 3.5 Dense inference");
+    let spec_mode = args.speculative.trim().to_ascii_lowercase();
+    if args.draft_model.is_some() || !matches!(spec_mode.as_str(), "none" | "mtp") {
+        bail!(
+            "Qwen 3.5 Dense supports --speculative none or --speculative mtp (built-in MTP head)"
+        );
     }
+    let use_mtp = spec_mode == "mtp";
+    let effective_draft_tokens = if use_mtp {
+        let value = args.draft_tokens.unwrap_or(2);
+        if !(1..=4).contains(&value) {
+            bail!("--draft-tokens must be between 1 and 4 for Qwen 3.5 MTP");
+        }
+        value
+    } else {
+        0
+    };
     let config = parse_qwen35_config(raw_cfg)?;
     let mut tokenizer = Tokenizer::from_file(resolved_base.join("tokenizer.json"))
         .map_err(|err| anyhow::anyhow!("Failed to load tokenizer.json: {err}"))?;
@@ -553,10 +752,11 @@ fn generate_qwen35(args: GenerateArgs, resolved_base: &Path, raw_cfg: Value) -> 
     if prompt_ids.is_empty() {
         bail!("Prompt tokenized to zero tokens");
     }
+    let spec_headroom = if use_mtp { effective_draft_tokens + 1 } else { 4 };
     let total_length = args.length.unwrap_or_else(|| {
         config
             .max_position_embeddings
-            .min((prompt_ids.len() + args.max_new_tokens + 4).max(32))
+            .min((prompt_ids.len() + args.max_new_tokens + spec_headroom).max(32))
     });
     if prompt_ids.len() >= total_length {
         bail!(
@@ -577,8 +777,12 @@ fn generate_qwen35(args: GenerateArgs, resolved_base: &Path, raw_cfg: Value) -> 
         use_nf4,
         use_quant_head,
         use_host_embed,
+        use_mtp,
         args.lib_override.as_deref(),
     )?;
+    if use_mtp && !model.has_mtp() {
+        bail!("This Qwen 3.5 checkpoint does not contain complete built-in mtp.* tensors");
+    }
 
     let limit = args.max_new_tokens.min(total_length - prompt_ids.len());
     let mut rng = ChaCha8Rng::seed_from_u64(args.seed);
@@ -593,84 +797,78 @@ fn generate_qwen35(args: GenerateArgs, resolved_base: &Path, raw_cfg: Value) -> 
 
     let started = Instant::now();
     let prefill_started = Instant::now();
-    let mut logits = model.prefill(&prompt_ids)?;
+    let initial_logits = model.prefill(&prompt_ids)?;
     let prefill_seconds = prefill_started.elapsed().as_secs_f64();
 
-    let mut generated: Vec<u32> = Vec::new();
-    let mut emitted_text = String::new();
-    let mut stop_reason = "length".to_string();
-    let decode_started = Instant::now();
-    for step_index in 0..limit {
-        let next_token = sample_next_token_with_history(&logits, &token_ids, sampling, &mut rng)?;
-        if args.stop_on_eos && stop_tokens.contains(&next_token) {
-            stop_reason = "eos".to_string();
-            break;
-        }
-        token_ids.push(next_token as i32);
-        generated.push(next_token as u32);
-        if args.stream {
-            let decoded = tokenizer
-                .decode(&generated, true)
-                .map_err(|err| anyhow::anyhow!("Decode error: {err}"))?;
-            if let Some(delta) = decoded.strip_prefix(emitted_text.as_str()) {
-                if !delta.is_empty() {
-                    print!("{delta}");
-                    let _ = io::stdout().flush();
-                }
-                emitted_text = decoded;
-            }
-        }
-        if step_index + 1 < limit {
-            logits = model.decode_step(next_token as i32)?;
-        }
-    }
-    let decode_seconds = decode_started.elapsed().as_secs_f64();
+    let outcome = run_qwen35_turn(
+        &model,
+        &tokenizer,
+        initial_logits,
+        &mut token_ids,
+        limit,
+        total_length,
+        use_mtp,
+        effective_draft_tokens,
+        sampling,
+        &stop_tokens,
+        args.stop_on_eos,
+        args.stream,
+        &mut rng,
+    )?;
     if args.stream {
         println!();
         let _ = io::stdout().flush();
     }
     let elapsed = started.elapsed().as_secs_f64();
-    let completion = tokenizer
-        .decode(&generated, true)
-        .map_err(|err| anyhow::anyhow!("Decode error: {err}"))?;
     let all_u32: Vec<u32> = token_ids.iter().map(|id| *id as u32).collect();
     let full_text = tokenizer
         .decode(&all_u32, true)
         .map_err(|err| anyhow::anyhow!("Decode error: {err}"))?;
+    let generated_len = outcome.generated.len();
+    let mean_accepted_tokens = if outcome.verify_steps > 0 {
+        outcome.total_accepted as f64 / outcome.verify_steps as f64
+    } else {
+        0.0
+    };
+    let tokens_per_verify = if outcome.verify_steps > 0 {
+        (outcome.total_accepted + outcome.verify_steps) as f64 / outcome.verify_steps as f64
+    } else {
+        0.0
+    };
     Ok(GenerateReport {
         ok: true,
         base: args.base,
         adapter: None,
         prompt: args.prompt,
-        completion,
+        completion: outcome.completion,
         text: full_text,
         prompt_tokens: prompt_ids.len(),
-        generated_tokens: generated.len(),
-        stop_reason,
+        generated_tokens: generated_len,
+        stop_reason: outcome.stop_reason,
         seconds: elapsed,
         prefill_seconds,
-        decode_seconds,
-        decode_tokens_per_second: if decode_seconds > 0.0 {
-            generated.len() as f64 / decode_seconds
+        decode_seconds: outcome.decode_seconds,
+        decode_tokens_per_second: if outcome.decode_seconds > 0.0 {
+            generated_len as f64 / outcome.decode_seconds
         } else {
             0.0
         },
         tokens_per_second: if elapsed > 0.0 {
-            generated.len() as f64 / elapsed
+            generated_len as f64 / elapsed
         } else {
             0.0
         },
         kv_cache: true,
-        decode_graph: true,
+        decode_graph: !use_mtp,
         quantize_lm_head: model.quantize_lm_head,
-        speculative_mode: None,
+        speculative_mode: if use_mtp { Some("mtp".into()) } else { None },
         draft_model: None,
-        draft_tokens: 0,
-        verify_steps: 0,
-        total_drafted: 0,
-        total_accepted: 0,
-        mean_accepted_tokens: 0.0,
-        tokens_per_verify: 0.0,
+        draft_tokens: effective_draft_tokens,
+        verify_steps: outcome.verify_steps,
+        total_drafted: outcome.total_drafted,
+        total_accepted: outcome.total_accepted,
+        mean_accepted_tokens,
+        tokens_per_verify,
         fallback_decode_tokens: 0,
         torch_imported: false,
     })
@@ -689,8 +887,9 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
         "suffix" => "suffix",
         "draft" => "draft",
         "dflash" => "dflash",
+        "mtp" => "mtp",
         other => {
-            bail!("Unsupported --speculative mode `{other}` (use none, suffix, draft, or dflash)")
+            bail!("Unsupported --speculative mode `{other}` (use none, suffix, draft, dflash, or mtp)")
         }
     };
     if matches!(resolved_speculative, "draft" | "dflash") && args.draft_model.is_none() {
@@ -705,6 +904,9 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
     let raw_cfg = read_config_value(&resolved_base)?;
     if is_qwen35_raw_config(&raw_cfg) {
         return generate_qwen35(args, &resolved_base, raw_cfg);
+    }
+    if resolved_speculative == "mtp" {
+        bail!("--speculative mtp is only supported for Qwen 3.5 Dense models with built-in mtp.* tensors");
     }
     let config = read_config(&resolved_base)?;
     let draft_resolved: Option<(PathBuf, crate::config::ModelConfig, Option<DFlashConfig>)> =

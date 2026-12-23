@@ -3696,6 +3696,32 @@ API const char* qwen35_decode_step(void* handle,int token_id,float* out_logits) 
 API int qwen35_kv_len(void* handle) {
     return static_cast<Qwen35Engine*>(handle)->kv_len;
 }
+API int qwen35_has_mtp(void* handle) {
+    return static_cast<Qwen35Engine*>(handle)->has_mtp() ? 1 : 0;
+}
+API const char* qwen35_mtp_step_greedy(void* handle,int cur_token,int draft_k,
+                                       int* out_draft_ids,int* out_accepted,
+                                       int* out_bonus_token) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->mtp_step_greedy(
+            cur_token,draft_k,out_draft_ids,out_accepted,out_bonus_token);
+    });
+}
+API const char* qwen35_mtp_draft_logits(void* handle,int token_id,int step_idx,float* out_logits) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->mtp_draft_logits(token_id,step_idx,out_logits);
+    });
+}
+API const char* qwen35_verify_step_logits(void* handle,const int* ids,int count,float* out_logits) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->verify_step_logits(ids,count,out_logits);
+    });
+}
+API const char* qwen35_mtp_commit(void* handle,const int* accepted_draft_ids,int accepted,int draft_k) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->mtp_commit(accepted_draft_ids,accepted,draft_k);
+    });
+}
 API const char* qwen35_reset(void* handle) {
     return guarded([&] {
         static_cast<Qwen35Engine*>(handle)->reset();

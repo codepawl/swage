@@ -83,10 +83,16 @@ Release bundles (`swage-windows-x64.zip` and `swage-linux-x64.tar.gz` with `SHA2
    ```sh
    swage generate Qwen/Qwen3.5-9B "Compute 17 * 23. Reply with only the integer." \
      --fit --nf4 --quantize-lm-head --chat --no-think --max-new-tokens 16
-   swage chat Qwen/Qwen3.5-4B --no-think
+   swage generate Qwen/Qwen3.5-9B "Write a binary search function in Python." \
+     --fit --nf4 --quantize-lm-head --speculative mtp --chat --no-think --max-new-tokens 128
+   swage chat Qwen/Qwen3.5-4B --speculative mtp --no-think
    ```
 
-   On RTX 3060 12 GB with zero Python and zero PyTorch, `Qwen3.5-0.8B` NF4 reaches `219.78 tok/s` decode (`84.78 tok/s` FP32). `Qwen3.5-4B` NF4 uses `3,763 / 12,288 MiB` VRAM and decodes Vietnamese at `74.76 tok/s`. `Qwen3.5-9B` NF4 (untied `lm_head` with `host_embeddings`) uses `5,456 / 12,288 MiB` VRAM and decodes Vietnamese at `44.79 tok/s` (`44.09 tok/s` coding). All three pass 2-turn `swage chat` state checks.
+   On RTX 3060 12 GB with zero Python and zero PyTorch, `Qwen3.5-0.8B` NF4 reaches `219.78 tok/s` decode (`84.78 tok/s` FP32). `Qwen3.5-4B` NF4 uses `3,763 / 12,288 MiB` VRAM and decodes Vietnamese at `74.76 tok/s`. `Qwen3.5-9B` NF4 (untied `lm_head` with `host_embeddings`) uses `5,456 / 12,288 MiB` VRAM and decodes Vietnamese at `44.79 tok/s` (`44.09 tok/s` coding).
+
+   Adding `--speculative mtp` loads the checkpoint's built-in 15-tensor `mtp.*` head with contiguous Gated DeltaNet snapshot rollback (default `--draft-tokens 2`, supports `1..4`, zero external draft model). On `Qwen3.5-9B` NF4 (`6.22` to `6.37 GB` VRAM, `12/12` runs verbatim `exact=True`), coding climbs from `45.32` to `92.92 tok/s` at `K=2` (`83/87` accepted, `2.05x`) and `102.24 tok/s` at `K=3` (`93/102` accepted, `2.26x`). Vietnamese climbs from `43.99` to `73.66 tok/s` (`K=2`, `53/84` accepted, `1.67x`) and math from `43.67` to `70.65 tok/s` (`K=2`, `35/56` accepted, `1.62x`).
+
+   On `Qwen3.5-4B` NF4 (`4.13` to `4.50 GB` VRAM), Vietnamese climbs from `72.08` to `105.30 tok/s` (`K=2`, `exact=True`), math from `73.96` to `106.30 tok/s` (`K=2`, `exact=True`), and coding from `74.27` to `121.30 tok/s` (`K=2`, `81/92` accepted, reaching `126.93 tok/s` at `K=4` with one whitespace tie-break vs vanilla). On `Qwen3.5-0.8B` FP32, `K=2` matches vanilla verbatim (`87.7` to `119.9 tok/s` coding, `85.8` to `88.9 tok/s` Vietnamese, `88.2` to `109.0 tok/s` math). In NF4 on `0.8B`, BF16 TensorCore verify rounding can flip close argmax tokens, so prefer FP32 on `0.8B` when exact parity matters. Two-turn `swage chat Qwen3.5-4B --speculative mtp` recalls `7419` at `103.6 tok/s` (`2.00/2` accepted).
 
 See [native/LLM.md](native/LLM.md) for checkpoint resume, manual offload flags, sequence packing, HuggingFace caching, and JSONL formatting. See [native/BENCHMARKS.md](native/BENCHMARKS.md) to reproduce the engine comparisons.
 
@@ -99,7 +105,7 @@ See [native/LLM.md](native/LLM.md) for checkpoint resume, manual offload flags, 
 - Optional `--pack` SFT sequence packing with block-diagonal FlashAttention, RoPE position resets, and `--target-tokens-per-step` dynamic accumulation.
 - Single-GPU `--dpo` alignment (`--beta`, `prompt`/`chosen`/`rejected` JSONL) reusing one frozen base model as the reference.
 - Native single-GPU on-policy `swage grpo` RL (`math`, `json`, `exact`, and `contains` verifiers, PPO clip, Schulman KL, and optional DFlash rollouts) reusing the same Marlin NF4 base.
-- Native `Qwen 3.5` Dense hybrid inference (`0.8B` to `9B`, Gated DeltaNet plus `head_dim=256` partial-RoPE gated attention) with CUDA Graph decode and automatic `host_embeddings` for untied `9B`.
+- Native `Qwen 3.5` Dense hybrid inference (`0.8B` to `9B`, Gated DeltaNet plus `head_dim=256` partial-RoPE gated attention) with CUDA Graph decode, automatic `host_embeddings` for untied `9B`, and built-in `--speculative mtp` decoding (`15` `mtp.*` tensors, contiguous state rollback).
 - Streaming DiLoCo (`swage coordinator` and `--diloco`) for asynchronous multi-machine training over LAN or Tailscale with BF16 fragment transfers and background I/O overlap.
 - Native KV-cache `generate` and multi-turn `chat` with fused `nf4::gemv` decode, live token streaming, `--chat`, `--system`, and `--no-think`.
 - Speculative decoding with `--speculative suffix`, `--draft-model`, or native `DFlash` NF4+Marlin draft models, adaptive fallback, and `--draft-adapter` LoRA loading.

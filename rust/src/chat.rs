@@ -18,7 +18,7 @@ use crate::config::{
     read_config_value, DFlashConfig,
 };
 use crate::decoder::{DFlashModel, Decoder, DecoderOptions};
-use crate::generate::{load_adapter_metadata, run_generation_turn, sample_next_token_with_history};
+use crate::generate::{load_adapter_metadata, run_generation_turn, run_qwen35_turn};
 use crate::hub::resolve_model;
 use crate::memory_plan::auto_fit;
 use crate::qwen35::Qwen35Model;
@@ -54,9 +54,20 @@ fn run_chat_qwen35(args: ChatArgs, resolved_base: &std::path::Path, raw_cfg: ser
     if args.adapter.is_some() {
         bail!("LoRA --adapter loading is not yet supported for Qwen 3.5 Dense chat");
     }
-    if args.draft_model.is_some() || !args.speculative.eq_ignore_ascii_case("none") {
-        bail!("Speculative decoding is not yet supported for Qwen 3.5 Dense chat");
+    let spec_mode = args.speculative.trim().to_ascii_lowercase();
+    if args.draft_model.is_some() || !matches!(spec_mode.as_str(), "none" | "mtp") {
+        bail!("Qwen 3.5 Dense chat supports --speculative none or --speculative mtp");
     }
+    let use_mtp = spec_mode == "mtp";
+    let effective_draft_tokens = if use_mtp {
+        let value = args.draft_tokens.unwrap_or(2);
+        if !(1..=4).contains(&value) {
+            bail!("--draft-tokens must be between 1 and 4 for Qwen 3.5 MTP");
+        }
+        value
+    } else {
+        0
+    };
     let sampling = SamplingParams {
         temperature: args.temperature,
         top_k: args.top_k,
@@ -88,17 +99,24 @@ fn run_chat_qwen35(args: ChatArgs, resolved_base: &std::path::Path, raw_cfg: ser
         args.nf4,
         args.nf4 && args.quantize_lm_head,
         auto_host_embed,
+        use_mtp,
         args.lib_override.as_deref(),
     )?;
+    if use_mtp && !model.has_mtp() {
+        bail!("This Qwen 3.5 checkpoint does not contain complete built-in mtp.* tensors");
+    }
     let interactive = io::stdin().is_terminal();
     eprintln!(
-        "[chat] Ready ({}, model=qwen3_5, template={template_name}, ctx={total_length}). Commands: /reset, /stats, /quit",
+        "[chat] Ready ({}, model=qwen3_5, template={template_name}, spec={}, ctx={total_length}). Commands: /reset, /stats, /quit",
         args.base,
+        if use_mtp { "mtp" } else { "none" },
     );
     let mut rng = ChaCha8Rng::seed_from_u64(args.seed);
     let mut token_ids: Vec<i32> = Vec::new();
     let mut total_generated = 0usize;
     let mut total_decode_s = 0.0f64;
+    let mut total_verify = 0usize;
+    let mut total_accepted = 0usize;
     let mut turn_count = 0usize;
     let stdin = io::stdin();
     let mut handle = stdin.lock();
@@ -124,6 +142,8 @@ fn run_chat_qwen35(args: ChatArgs, resolved_base: &std::path::Path, raw_cfg: ser
                 turn_count = 0;
                 total_generated = 0;
                 total_decode_s = 0.0;
+                total_verify = 0;
+                total_accepted = 0;
                 eprintln!("[chat] Conversation, KV-cache, and Gated DeltaNet states reset.");
                 continue;
             }
@@ -133,15 +153,23 @@ fn run_chat_qwen35(args: ChatArgs, resolved_base: &std::path::Path, raw_cfg: ser
                 } else {
                     0.0
                 };
-                eprintln!(
-                    "[stats] turns={turn_count} gen={total_generated} tok avg={avg_tps:.1} tok/s kv={}/{total_length}",
-                    model.kv_len(),
-                );
+                if total_verify > 0 {
+                    let avg_acc = total_accepted as f64 / total_verify as f64;
+                    eprintln!(
+                        "[stats] turns={turn_count} gen={total_generated} tok avg={avg_tps:.1} tok/s accept={avg_acc:.2}/{effective_draft_tokens} kv={}/{total_length}",
+                        model.kv_len(),
+                    );
+                } else {
+                    eprintln!(
+                        "[stats] turns={turn_count} gen={total_generated} tok avg={avg_tps:.1} tok/s kv={}/{total_length}",
+                        model.kv_len(),
+                    );
+                }
                 continue;
             }
             _ => {}
         }
-        let mut logits = if turn_count == 0 {
+        let initial_logits = if turn_count == 0 {
             let mut messages = Vec::new();
             if let Some(ref system_text) = args.system {
                 messages.push(json!({"role": "system", "content": system_text}));
@@ -191,46 +219,47 @@ fn run_chat_qwen35(args: ChatArgs, resolved_base: &std::path::Path, raw_cfg: ser
             eprintln!("[chat] Context full. Run /reset to continue.");
             continue;
         }
-        let mut generated: Vec<u32> = Vec::new();
-        let mut emitted = String::new();
-        let decode_started = std::time::Instant::now();
-        for step_index in 0..limit {
-            let next_token = sample_next_token_with_history(&logits, &token_ids, sampling, &mut rng)?;
-            if stop_tokens.contains(&next_token) {
-                break;
-            }
-            token_ids.push(next_token as i32);
-            generated.push(next_token as u32);
-            let decoded = tokenizer
-                .decode(&generated, true)
-                .map_err(|err| anyhow::anyhow!("Decode error: {err}"))?;
-            if let Some(delta) = decoded.strip_prefix(emitted.as_str()) {
-                if !delta.is_empty() {
-                    print!("{delta}");
-                    let _ = io::stdout().flush();
-                }
-                emitted = decoded;
-            }
-            if step_index + 1 < limit {
-                logits = model.decode_step(next_token as i32)?;
-            }
-        }
-        let decode_seconds = decode_started.elapsed().as_secs_f64();
+        let outcome = run_qwen35_turn(
+            &model,
+            &tokenizer,
+            initial_logits,
+            &mut token_ids,
+            limit,
+            total_length,
+            use_mtp,
+            effective_draft_tokens,
+            sampling,
+            &stop_tokens,
+            true,
+            true,
+            &mut rng,
+        )?;
         println!();
         let _ = io::stdout().flush();
         turn_count += 1;
-        total_generated += generated.len();
-        total_decode_s += decode_seconds;
-        let tps = if decode_seconds > 0.0 {
-            generated.len() as f64 / decode_seconds
+        total_generated += outcome.generated.len();
+        total_decode_s += outcome.decode_seconds;
+        total_verify += outcome.verify_steps;
+        total_accepted += outcome.total_accepted;
+        let tps = if outcome.decode_seconds > 0.0 {
+            outcome.generated.len() as f64 / outcome.decode_seconds
         } else {
             0.0
         };
-        eprintln!(
-            "[{} tok | {tps:.1} tok/s | kv {}/{total_length}]",
-            generated.len(),
-            model.kv_len(),
-        );
+        if outcome.verify_steps > 0 {
+            let acc = outcome.total_accepted as f64 / outcome.verify_steps as f64;
+            eprintln!(
+                "[{} tok | {tps:.1} tok/s | accept {acc:.2}/{effective_draft_tokens} | kv {}/{total_length}]",
+                outcome.generated.len(),
+                model.kv_len(),
+            );
+        } else {
+            eprintln!(
+                "[{} tok | {tps:.1} tok/s | kv {}/{total_length}]",
+                outcome.generated.len(),
+                model.kv_len(),
+            );
+        }
     }
     Ok(())
 }
@@ -249,8 +278,9 @@ pub fn run_chat(args: ChatArgs) -> Result<()> {
         "suffix" => "suffix",
         "draft" => "draft",
         "dflash" => "dflash",
+        "mtp" => "mtp",
         other => {
-            bail!("Unsupported --speculative mode `{other}` (use none, suffix, draft, or dflash)")
+            bail!("Unsupported --speculative mode `{other}` (use none, suffix, draft, dflash, or mtp)")
         }
     };
     if matches!(resolved_speculative, "draft" | "dflash") && args.draft_model.is_none() {
@@ -265,6 +295,9 @@ pub fn run_chat(args: ChatArgs) -> Result<()> {
     let raw_cfg = read_config_value(&resolved_base)?;
     if is_qwen35_raw_config(&raw_cfg) {
         return run_chat_qwen35(args, &resolved_base, raw_cfg);
+    }
+    if resolved_speculative == "mtp" {
+        bail!("--speculative mtp is only supported for Qwen 3.5 Dense models with built-in mtp.* tensors");
     }
     let config = read_config(&resolved_base)?;
     let draft_resolved: Option<(PathBuf, crate::config::ModelConfig, Option<DFlashConfig>)> =
