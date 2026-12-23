@@ -107,6 +107,12 @@ Reloading the `Qwen3.5-4B` SFT `best/` adapter with `--speculative mtp` produced
 
 We measured a 4-layer `Qwen2.5-7B` geometry (`rank=16`, `all` targets, `5,767,168` LoRA params) with a simulated `50 ms` LAN RTT. Splitting updates into four BF16 fragments cut per-sync burst size from `23.07 MB` to `2.88 MB` (`8.0x`). Background overlap cut wall time from `2,019.8 ms` to `1,580.0 ms` (`1.278x`, hiding `83.3%` of simulated network latency).
 
+### Linux x64 GPU end-to-end verification
+
+We ran `swage` commit `10a016e` on Ubuntu 24.04.1 LTS with CUDA 12.8 (`V12.8.93`), Rust `1.100.1`, and one NVIDIA L4 (`sm_89`, `23,034 MiB` VRAM). `bash native/build.sh --arch sm_89` built `libswage_native.so` (`2.8 MB`) in `32.71s`. `swage doctor` returned `ok: true`, `torch_imported: false`, and `python_runtime: false`.
+
+All `58/58` Rust GPU tests passed in `22.36s` with `--test-threads=1`. On `Qwen/Qwen3.5-0.8B`, NF4 decode with `--quantize-lm-head` reached `191.88 tok/s` (`decode_graph: true`). FP32 `--speculative mtp` (`K=2`) ran at `86.46 tok/s` (`35/55` accepted, `2.25 tok/verify`). A 4 train / 2 valid JSON SFT smoke (`rank=8`, `all`, `5.11M` params, 2 epochs) lowered `valid_loss` from `0.5807` to `0.0007` in `1.70s` (`55.15 tok/s`). Reloading `best/` emitted `{"name":"Bao","city":"London"}` at `99.82 tok/s` decode (`torch_imported: false`).
+
 ## NF4 memory and speed across seeds
 
 swage finished all seven updates faster than Unsloth in each of six paired runs. It also processed more tokens per second on the last three updates in each pair. Peak dedicated VRAM stayed below 6 GB.

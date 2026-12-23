@@ -137,7 +137,7 @@ swage-cuda doctor
 | Nền tảng | Phạm vi đã kiểm chứng |
 | --- | --- |
 | Windows x64 (`swage` / `swage-cuda`) | RTX 3060 12 GB, CUDA 13.5, Qwen2.5-7B 4K/8K QLoRA, Qwen2.5-14B lượt ngắn, Qwen3-1.7B parity |
-| Linux x64 (`swage` / `swage-cuda`) | `native/build.sh` và CI Ubuntu 24.04 cho build và test CPU đã xanh. Chưa kiểm thử GPU thật |
+| Linux x64 (`swage` / `swage-cuda`) | Ubuntu 24.04.1, CUDA 12.8, NVIDIA L4 (`sm_89`), `58/58` test Rust GPU, `Qwen3.5-0.8B` NF4/MTP/SFT đã kiểm chứng |
 | macOS Apple Silicon (`swage-train`) | Huấn luyện bảng trên CPU và MPS, fine-tune head, khôi phục và dự đoán trên M5 |
 | Ubuntu x64 và ARM64 (`swage-train`) | Huấn luyện CPU, khôi phục checkpoint, xuất và dự đoán |
 

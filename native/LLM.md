@@ -9,7 +9,7 @@ Use the standalone Rust `swage` binary (or the Python `swage-cuda` CLI) to fine-
 The current preview runs on one NVIDIA GPU per worker process.
 
 - Windows x64: verified on an RTX 3060 12 GB with CUDA 13.5 and Python 3.13.
-- Linux x64: build path and Ubuntu 24.04 CPU CI pass. End-to-end GPU testing is pending.
+- Linux x64: verified on Ubuntu 24.04.1 with CUDA 12.8 and an NVIDIA L4 (`sm_89`). All `58/58` Rust GPU tests passed.
 - Supported models: Llama, Qwen2 (Q/K/V biases), Qwen3 (per-head RMSNorm and decoupled `head_dim`), `Qwen 3.5` Dense (`0.8B` to `9B`, Gated DeltaNet, `head_dim=256`, built-in `mtp.*`), and `DFlash` drafts.
 - Weight formats: local `model.safetensors`, sharded `model.safetensors.index.json`, or a HuggingFace repo ID.
 - CUDA runtime: `swage` fetches missing `cublas` and `cublasLt` wheels from PyPI automatically on first run. Set `SWAGE_NO_AUTO_CUDA=1` or `HF_HUB_OFFLINE=1` to disable it.

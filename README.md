@@ -139,7 +139,7 @@ swage-cuda doctor
 | Platform | Verified scope |
 | --- | --- |
 | Windows x64 (`swage` / `swage-cuda`) | RTX 3060 12 GB, CUDA 13.5, Qwen2.5-7B 4K/8K QLoRA, Qwen2.5-14B short run, Qwen3-1.7B parity |
-| Linux x64 (`swage` / `swage-cuda`) | `native/build.sh` and Ubuntu 24.04 CPU/build CI passing. End-to-end GPU testing is pending |
+| Linux x64 (`swage` / `swage-cuda`) | Ubuntu 24.04.1, CUDA 12.8, NVIDIA L4 (`sm_89`), `58/58` Rust GPU tests, `Qwen3.5-0.8B` NF4/MTP/SFT verified |
 | macOS Apple Silicon (`swage-train`) | CPU and MPS tabular training, head fine-tuning, restart, and prediction on an M5 |
 | Ubuntu x64 and ARM64 (`swage-train`) | CPU training, checkpoint restart, export, and prediction |
 
