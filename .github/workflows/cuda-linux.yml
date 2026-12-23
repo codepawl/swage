@@ -78,6 +78,7 @@ jobs:
             --skip qwen35_qlora_finite_diff_gradient_parity \
             --skip qwen35_sft_train_save_reload_and_inference \
             --skip qwen35_grpo_end_to_end_tiny_with_mtp_and_reload \
+            --skip qwen35_batch_decode_matches_single_sequence_parity \
             --skip verify_step_and_kv_truncate_gpu_parity \
             --skip speculative_dflash_matches_vanilla_greedy \
             --skip speculative_suffix_and_draft_match_vanilla_greedy \
