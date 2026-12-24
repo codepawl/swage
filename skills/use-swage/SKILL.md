@@ -22,6 +22,7 @@ license: MIT
 | --- | --- |
 | Check CUDA and runtime | `swage doctor` |
 | Pre-download safetensors weights | `swage download <repo-id>` |
+| Pre-pack a model into NF4-64 safetensors | `swage pack <base> <out>` |
 | Estimate VRAM and RAM fit | `swage plan <base> --length <N> --rank <R> --targets all --fit` |
 | Run SFT, packed SFT, DPO, or DiLoCo | `swage train <base> <train.jsonl> <valid.jsonl> <out>` |
 | Co-adapt a DFlash draft adapter | `swage train-draft <base> <draft> <train.jsonl> <valid.jsonl> <out>` |
@@ -33,7 +34,7 @@ license: MIT
 
 ## Hard rules
 
-- Require Ampere or newer GPUs (`sm_80`, `sm_86`, `sm_89`). Reject MoE, GGUF, and prequantized checkpoints.
+- Require Ampere or newer GPUs (`sm_80`, `sm_86`, `sm_89`). Support HuggingFace safetensors, `swage_nf4_v1` packed checkpoints, and GGUF (Llama, Qwen2, Qwen3, Mistral with 15 GGML quant types). Reject MoE and external AWQ/GPTQ/FP8 safetensors.
 - On `mistral`, keep `--length` less than or equal to `sliding_window`.
 - Keep `--batch 1` with `--dpo`. Do not combine `--dpo` with `--pack` or `--target-tokens-per-step`.
 - Do not combine `--target-tokens-per-step` with `--accumulate-steps` greater than `1`.

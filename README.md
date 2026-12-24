@@ -120,9 +120,12 @@ See [native/LLM.md](native/LLM.md) for checkpoint resume, manual offload flags, 
 
 ### What `swage` includes
 
-- Single Rust binary (`swage`, ~10 MB Windows release) linked to `swage_native.dll` or `libswage_native.so` with zero Python and zero PyTorch runtime.
+- Single Rust binary (`swage`, ~13 MB Windows release) linked to `swage_native.dll` or `libswage_native.so` with zero Python and zero PyTorch runtime.
+- Structured outputs via `llguidance` (`--json-object`, `--json-schema`, OpenAI `response_format`, `</think>` handoff, and matching controls in the web console).
+- Pre-packed `swage pack` checkpoints (`swage_nf4_v1` NF4-64 inside open `safetensors` with `swage_quant_config.json`), usable directly for both QLoRA training and inference.
+- Native GGUF loader supporting 15 GGML quant types (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`). It reads metadata, tokenizer, and chat template directly from the `.gguf` file across `plan`, `generate`, `chat`, `serve`, `train`, and `pack`.
 - Monochrome Telemetry terminal progress (`indicatif` + `OSC 9;4`, `SWAGE_NO_UI=1` opt-out, `--json` on `doctor`/`plan`).
-- OpenAI-compatible HTTP server (`swage serve`) with an embedded local web console at `GET /` (Chat SSE + `<think>`, read-only Runs SVG charts via `--runs-dir <dir>`, API snippets, `--no-ui` opt-out) and non-blocking `/health`, `/v1/models`, and `/v1/models/{id}`. It supports SSE completions, `--max-queue` (`503`), Bearer auth, CORS, dual `<tool_call>` formats, and KV/DeltaNet prefix cache reuse.
+- OpenAI-compatible HTTP server (`swage serve`) with an embedded local web console at `GET /` (Chat SSE + `<think>`, read-only Runs SVG charts via `--runs-dir <dir>`, API snippets, `--no-ui` opt-out) and non-blocking `/health`, `/v1/models`, and `/v1/models/{id}`. It supports SSE completions, `response_format`, `--max-queue` (`503`), Bearer auth, CORS, dual `<tool_call>` formats, and KV/DeltaNet prefix cache reuse.
 - Native 4-bit QLoRA (NF4-64) with BF16 compute and exact BF16 scales.
 - Configurable LoRA targets (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`, or presets `qv`, `attn`, `mlp`, `all`) and `--alpha`.
 - Automatic `--fit` planning, async checkpoint offload, streamed embeddings, RAM-prefetched frozen NF4 layers, and automatic cuBLASLt `--tune` (`--no-tune` opt-out).

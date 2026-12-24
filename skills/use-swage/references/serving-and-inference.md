@@ -10,6 +10,7 @@ swage generate Qwen/Qwen3.5-4B "Write binary search in Python." \
 - Pass `--adapter <dir>` to load a PEFT adapter (a parent run directory resolves to `<dir>/best`).
 - Pass `--speculative` with `none`, `suffix`, `draft`, `dflash`, or `mtp` (`Qwen 3.5` built-in `15`-tensor head).
 - Pass `--draft-tokens K` (`1..4` for `mtp`, default `2`). Use `1..15` for `dflash` (default `7`).
+- Pass `--json-object` or `--json-schema <path>` to constrain output with `llguidance` (defers enforcement until after `</think>` when thinking is active).
 - Pass `--json` to suppress token streaming and print timing fields including `prefill_seconds`, `decode_seconds`, and `decode_tokens_per_second`.
 - Set `SWAGE_NO_SPEC_FALLBACK=1` to disable adaptive fallback. Set `SWAGE_DFLASH_UNMERGED_LORA=1` to keep `--draft-adapter` unmerged.
 
@@ -35,11 +36,18 @@ swage serve Qwen/Qwen3.5-4B --speculative mtp --no-think \
 | `GET /ui/runs` | Lists training runs inside `--runs-dir <dir>` (requires Bearer auth when `--api-key` is set) |
 | `GET /ui/runs/{id}` | Returns normalized curves and summary JSON for one run inside `--runs-dir` (rejects traversal and requires Bearer auth when set) |
 | `OPTIONS *` | Returns `204` CORS preflight headers without waiting on the GPU worker |
-| `GET /health` | Returns `status`, `model`, `backend`, `template`, `tool_format`, `speculative`, `context_length`, `kv_len`, `active_requests`, and `queued_requests` without blocking |
+| `GET /health` | Returns `status`, `model`, `backend`, `template`, `tool_format`, `speculative`, `structured_outputs`, `context_length`, `kv_len`, `active_requests`, and `queued_requests` without blocking |
 | `GET /v1/models` | Lists the active `--model-name` (or repo ID) without blocking |
 | `GET /v1/models/{id}` | Returns `200` for the active model ID or `404` otherwise |
 | `POST /v1/completions` | Supports `stream: false` JSON, `stream: true` SSE with `stream_options.include_usage`, `stop`, and `cached_tokens` |
-| `POST /v1/chat/completions` | Supports `stream: false` JSON, `stream: true` SSE with `stream_options.include_usage`, `stop`, `reasoning_content`, and dual `<tool_call>` parsing |
+| `POST /v1/chat/completions` | Supports `stream: false` JSON, `stream: true` SSE with `stream_options.include_usage`, `response_format` (`json_object` and `json_schema`), `stop`, `reasoning_content`, and dual `<tool_call>` parsing |
+
+### Pre-packing and GGUF
+
+- Run `swage pack <base> <out>` to write pre-packed NF4-64 weights (`swage_nf4_v1`) inside open `safetensors` files with `swage_quant_config.json`. One packed directory runs both QLoRA training and inference.
+- Pass a local `.gguf` file directly as `<base>` to `plan`, `generate`, `chat`, `serve`, `train`, or `pack`. No external `config.json` or `tokenizer.json` is needed.
+- The GGUF loader supports `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, and `IQ4_XS`. It un-permutes interleaved RoPE rows for Llama and Mistral models automatically.
+- Do not pass `--stream-embeddings` with a GGUF file. In v1, GGUF tensors dequantize to BF16/NF4-64 during load.
 
 ### Runtime details
 

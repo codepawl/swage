@@ -118,9 +118,12 @@ Xem [native/LLM.md](native/LLM.md) cho dừng/tiếp tục giữa epoch, cờ b�
 
 ### Các tính năng chính của `swage`
 
-- Binary Rust duy nhất (`swage`, khoảng 10 MB trên Windows release) gọi thẳng `swage_native.dll` hoặc `libswage_native.so`, không cần Python hay PyTorch.
+- Binary Rust duy nhất (`swage`, khoảng 13 MB trên Windows release) gọi thẳng `swage_native.dll` hoặc `libswage_native.so`, không cần Python hay PyTorch.
+- Đầu ra JSON có ràng buộc qua `llguidance` (`--json-object`, `--json-schema`, `response_format` chuẩn OpenAI, tự nhường `</think>` trước khi khóa schema và có ô chọn trong web console).
+- Lệnh `swage pack` đóng gói NF4-64 (`swage_nf4_v1`) ngay trong file `safetensors` mở kèm `swage_quant_config.json`, dùng thẳng cho cả huấn luyện QLoRA lẫn inference.
+- Bộ nạp GGUF gốc hỗ trợ 15 kiểu quant GGML (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`). Nó tự đọc config, tokenizer và chat template trực tiếp từ file `.gguf` cho các lệnh `plan`, `generate`, `chat`, `serve`, `train` và `pack`.
 - Thanh tiến trình terminal Monochrome Telemetry (`indicatif` + `OSC 9;4`, tắt bằng `SWAGE_NO_UI=1`, hỗ trợ `--json` ở `doctor`/`plan`).
-- Server HTTP tương thích OpenAI (`swage serve`) kèm giao diện web cục bộ nhúng sẵn tại `GET /` (Chat SSE + `<think>`, chart SVG chỉ đọc cho training runs qua `--runs-dir <dir>`, mẫu API, tắt bằng `--no-ui`) và giữ `/health`, `/v1/models`, `/v1/models/{id}` không bị chặn khi GPU đang sinh. Hỗ trợ `/v1/chat/completions`, `/v1/completions`, `--max-queue` (`503`), Bearer auth, CORS, tool call XML/JSON và prefix cache cho tool nhiều tham số.
+- Server HTTP tương thích OpenAI (`swage serve`) kèm giao diện web cục bộ nhúng sẵn tại `GET /` (Chat SSE + `<think>`, chart SVG chỉ đọc cho training runs qua `--runs-dir <dir>`, mẫu API, tắt bằng `--no-ui`) và giữ `/health`, `/v1/models`, `/v1/models/{id}` không bị chặn khi GPU đang sinh. Hỗ trợ `/v1/chat/completions`, `/v1/completions`, `response_format`, `--max-queue` (`503`), Bearer auth, CORS, tool call XML/JSON và prefix cache cho tool nhiều tham số.
 - QLoRA 4-bit (NF4-64) tính bằng BF16 và lưu hệ số scale BF16 chính xác.
 - Chọn lớp LoRA linh hoạt (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`, preset `qv`, `attn`, `mlp`, `all`) kèm `--alpha`.
 - Tự căn `--fit`, offload checkpoint bất đồng bộ, stream embedding, nạp trước lớp NF4 đóng băng từ RAM và tự bật `--tune` (`--no-tune` để tắt).
