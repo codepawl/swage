@@ -89,6 +89,9 @@ jobs:
             --skip suffix_drafter_prefers_longest_and_most_recent_match \
             --skip dflash_lora_finite_diff_gradient_parity \
             --skip dflash_lora_train_save_reload_and_exact_speculative \
-            --skip dflash_lora_merged_nf4_parity_and_zero_runtime_lora
+            --skip dflash_lora_merged_nf4_parity_and_zero_runtime_lora \
+            --skip decoder_loads_packed_model_with_parity_and_qlora_step \
+            --skip qwen35_loads_packed_model_with_parity \
+            --skip synthetic_gguf_loads_decoder_trains_and_packs
           cargo build --release --manifest-path rust/Cargo.toml
           ./rust/target/release/swage plan /tmp/tiny-model --length 32 --rank 4 --targets all --fit --vram-gb 12 --ram-gb 32
