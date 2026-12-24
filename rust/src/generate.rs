@@ -27,6 +27,9 @@ use crate::speculative::{
     apply_repeat_penalty, sampling_sparse, verify_proposal, AdaptiveFallback, DFlashDrafter,
     DraftProposal, Drafter, ModelDrafter, SamplingParams, SuffixDrafter,
 };
+use crate::structured::{
+    load_cli_response_format, StructuredConstraint, StructuredEngine,
+};
 
 #[derive(Debug, Clone)]
 pub struct GenerateArgs {
@@ -65,6 +68,8 @@ pub struct GenerateArgs {
     pub draft_model: Option<String>,
     pub draft_adapter: Option<PathBuf>,
     pub draft_tokens: Option<usize>,
+    pub json_object: bool,
+    pub json_schema: Option<String>,
     pub lib_override: Option<PathBuf>,
 }
 
@@ -268,6 +273,48 @@ pub fn run_generation_turn_with_callback<F>(
     stop_on_eos: bool,
     stream: bool,
     stop_strings: &[String],
+    on_delta: F,
+    rng: &mut ChaCha8Rng,
+) -> Result<TurnOutcome>
+where
+    F: FnMut(&str) -> Result<bool>,
+{
+    run_generation_turn_with_constraint(
+        decoder,
+        drafter,
+        tokenizer,
+        initial_logits,
+        token_ids,
+        limit,
+        total_length,
+        draft_tokens,
+        sampling,
+        stop_tokens,
+        stop_on_eos,
+        stream,
+        stop_strings,
+        None,
+        on_delta,
+        rng,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_generation_turn_with_constraint<F>(
+    decoder: &Decoder,
+    drafter: Option<&mut Box<dyn Drafter>>,
+    tokenizer: &Tokenizer,
+    initial_logits: Vec<f32>,
+    token_ids: &mut Vec<i32>,
+    limit: usize,
+    total_length: usize,
+    draft_tokens: usize,
+    sampling: SamplingParams,
+    stop_tokens: &[usize],
+    stop_on_eos: bool,
+    stream: bool,
+    stop_strings: &[String],
+    constraint: Option<&mut StructuredConstraint>,
     mut on_delta: F,
     rng: &mut ChaCha8Rng,
 ) -> Result<TurnOutcome>
@@ -312,7 +359,67 @@ where
     };
 
     let decode_started = Instant::now();
-    if let Some(active_drafter) = drafter {
+    if let Some(active_constraint) = constraint {
+        let mut logits = initial_logits;
+        let mut active_drafter = drafter;
+        for step_index in 0..limit {
+            let Some(next_token) = active_constraint.sample_next(
+                &logits,
+                token_ids,
+                stop_tokens,
+                sampling,
+                rng,
+            )?
+            else {
+                stop_reason = "eos".into();
+                break;
+            };
+            if stop_on_eos
+                && (stop_tokens.contains(&next_token) || active_constraint.is_eos_token(next_token))
+            {
+                stop_reason = "eos".into();
+                break;
+            }
+            let stopped = emit_token(
+                next_token,
+                token_ids,
+                &mut generated,
+                &mut emitted_text,
+                &mut stop_reason,
+            )?;
+            let decoded_for_think = if active_constraint.waiting_for_close_think() {
+                tokenizer
+                    .decode(&generated, true)
+                    .map_err(|error| anyhow::anyhow!("Decode error: {error}"))?
+            } else {
+                String::new()
+            };
+            let grammar_stopped = active_constraint.commit_token(next_token, &decoded_for_think)?;
+            if grammar_stopped {
+                if !stopped {
+                    stop_reason = "eos".into();
+                }
+                break;
+            }
+            if stopped {
+                break;
+            }
+            if step_index + 1 < limit && decoder.kv_len() < total_length {
+                let uses_taps = active_drafter
+                    .as_ref()
+                    .map(|item| item.uses_target_taps())
+                    .unwrap_or(false);
+                logits = if uses_taps {
+                    decoder.decode_step_append_tap(next_token as i32)?
+                } else {
+                    decoder.decode_step(next_token as i32)?
+                };
+                if let Some(ref mut item) = active_drafter {
+                    item.on_fallback_token(next_token as i32)?;
+                }
+            }
+        }
+    } else if let Some(active_drafter) = drafter {
         let mut fallback = AdaptiveFallback::new(active_drafter.supports_adaptive_fallback());
         let first_token =
             sample_next_token_with_history(&initial_logits, token_ids, sampling, rng)?;
@@ -687,6 +794,48 @@ pub fn run_qwen35_turn_with_callback<F>(
     stop_on_eos: bool,
     stream: bool,
     stop_strings: &[String],
+    on_delta: F,
+    rng: &mut ChaCha8Rng,
+) -> Result<TurnOutcome>
+where
+    F: FnMut(&str) -> Result<bool>,
+{
+    run_qwen35_turn_with_constraint(
+        model,
+        tokenizer,
+        initial_logits,
+        token_ids,
+        limit,
+        total_length,
+        use_mtp,
+        draft_tokens,
+        sampling,
+        stop_tokens,
+        stop_on_eos,
+        stream,
+        stop_strings,
+        None,
+        on_delta,
+        rng,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_qwen35_turn_with_constraint<F>(
+    model: &Qwen35Model,
+    tokenizer: &Tokenizer,
+    initial_logits: Vec<f32>,
+    token_ids: &mut Vec<i32>,
+    limit: usize,
+    total_length: usize,
+    use_mtp: bool,
+    draft_tokens: usize,
+    sampling: SamplingParams,
+    stop_tokens: &[usize],
+    stop_on_eos: bool,
+    stream: bool,
+    stop_strings: &[String],
+    constraint: Option<&mut StructuredConstraint>,
     mut on_delta: F,
     rng: &mut ChaCha8Rng,
 ) -> Result<TurnOutcome>
@@ -729,7 +878,55 @@ where
     };
 
     let decode_started = Instant::now();
-    if use_mtp {
+    if let Some(active_constraint) = constraint {
+        let mut logits = initial_logits;
+        for step_index in 0..limit {
+            let Some(next_token) = active_constraint.sample_next(
+                &logits,
+                token_ids,
+                stop_tokens,
+                sampling,
+                rng,
+            )?
+            else {
+                stop_reason = "eos".into();
+                break;
+            };
+            if stop_on_eos
+                && (stop_tokens.contains(&next_token) || active_constraint.is_eos_token(next_token))
+            {
+                stop_reason = "eos".into();
+                break;
+            }
+            let stopped = emit_token(
+                next_token,
+                token_ids,
+                &mut generated,
+                &mut emitted_text,
+                &mut stop_reason,
+            )?;
+            let decoded_for_think = if active_constraint.waiting_for_close_think() {
+                tokenizer
+                    .decode(&generated, true)
+                    .map_err(|error| anyhow::anyhow!("Decode error: {error}"))?
+            } else {
+                String::new()
+            };
+            let grammar_stopped = active_constraint.commit_token(next_token, &decoded_for_think)?;
+            if grammar_stopped {
+                if !stopped {
+                    stop_reason = "eos".into();
+                }
+                break;
+            }
+            if stopped {
+                break;
+            }
+            if step_index + 1 < limit && model.kv_len() < total_length {
+                logits = model.decode_step(next_token as i32)?;
+            }
+        }
+    } else if use_mtp {
         let first_token =
             sample_next_token_with_history(&initial_logits, token_ids, sampling, rng)?;
         let mut stopped = emit_token(
@@ -986,12 +1183,21 @@ fn generate_qwen35(args: GenerateArgs, resolved_base: &Path, raw_cfg: Value) -> 
     };
     sampling.validate()?;
 
+    let response_format = load_cli_response_format(args.json_object, args.json_schema.as_deref())?;
+    let mut active_constraint = if response_format.is_constrained() {
+        let engine = StructuredEngine::from_tokenizer(&tokenizer, config.vocab_size)?;
+        let wait_for_close_think = use_chat && !args.no_think;
+        engine.create_constraint(&response_format, wait_for_close_think)?
+    } else {
+        None
+    };
+
     let started = Instant::now();
     let prefill_started = Instant::now();
     let initial_logits = model.prefill(&prompt_ids)?;
     let prefill_seconds = prefill_started.elapsed().as_secs_f64();
 
-    let outcome = run_qwen35_turn(
+    let outcome = run_qwen35_turn_with_constraint(
         &model,
         &tokenizer,
         initial_logits,
@@ -1004,6 +1210,13 @@ fn generate_qwen35(args: GenerateArgs, resolved_base: &Path, raw_cfg: Value) -> 
         &stop_tokens,
         args.stop_on_eos,
         args.stream,
+        &[],
+        active_constraint.as_mut(),
+        |delta| {
+            print!("{delta}");
+            let _ = io::stdout().flush();
+            Ok(true)
+        },
         &mut rng,
     )?;
     if args.stream {
@@ -1372,6 +1585,15 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
         _ => None,
     };
 
+    let response_format = load_cli_response_format(args.json_object, args.json_schema.as_deref())?;
+    let mut active_constraint = if response_format.is_constrained() {
+        let engine = StructuredEngine::from_tokenizer(&tokenizer, decoder.vocab)?;
+        let wait_for_close_think = use_chat && !args.no_think;
+        engine.create_constraint(&response_format, wait_for_close_think)?
+    } else {
+        None
+    };
+
     let started = Instant::now();
     let prefill_started = Instant::now();
     let logits = decoder.prefill(&prompt_ids)?;
@@ -1386,7 +1608,7 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
         repeat_penalty: args.repeat_penalty,
     };
 
-    let outcome = run_generation_turn(
+    let outcome = run_generation_turn_with_constraint(
         &decoder,
         drafter.as_mut(),
         &tokenizer,
@@ -1399,6 +1621,13 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
         &stop_tokens,
         args.stop_on_eos,
         args.stream,
+        &[],
+        active_constraint.as_mut(),
+        |delta| {
+            print!("{delta}");
+            let _ = io::stdout().flush();
+            Ok(true)
+        },
         &mut rng,
     )?;
     if args.stream {
@@ -1590,6 +1819,8 @@ mod tests {
             draft_model,
             draft_adapter: None,
             draft_tokens: Some(5),
+            json_object: false,
+            json_schema: None,
             lib_override: None,
         };
 
@@ -1797,6 +2028,8 @@ mod tests {
             draft_model,
             draft_adapter: None,
             draft_tokens: Some(3),
+            json_object: false,
+            json_schema: None,
             lib_override: None,
         };
 

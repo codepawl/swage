@@ -26,7 +26,8 @@ use crate::config::{
 };
 use crate::decoder::{DFlashModel, Decoder, DecoderOptions};
 use crate::generate::{
-    load_adapter_metadata, run_generation_turn_with_callback, run_qwen35_turn_with_callback,
+    load_adapter_metadata, run_generation_turn_with_constraint,
+    run_qwen35_turn_with_constraint,
 };
 use crate::hub::resolve_model;
 use crate::memory_plan::auto_fit;
@@ -42,6 +43,7 @@ use crate::serve::openai::{
     TextCompletionRequest, ToolFormat,
 };
 use crate::speculative::{DFlashDrafter, Drafter, ModelDrafter, SamplingParams, SuffixDrafter};
+use crate::structured::{parse_response_format, ResponseFormatSpec, StructuredEngine};
 
 #[derive(Debug, Clone)]
 pub struct ServeArgs {
@@ -440,6 +442,15 @@ fn handle_request(
                 "invalid_request_error",
             );
         }
+        if let Err(error) = parse_response_format(completion_request.response_format.as_ref()) {
+            return write_openai_error(
+                stream,
+                400,
+                "Bad Request",
+                &error.to_string(),
+                "invalid_request_error",
+            );
+        }
         if !try_acquire_queue_slot(&state.meta.queued_requests, state.max_queue) {
             return write_openai_error(
                 stream,
@@ -662,6 +673,15 @@ fn handle_request(
                 400,
                 "Bad Request",
                 "messages must be a non-empty array",
+                "invalid_request_error",
+            );
+        }
+        if let Err(error) = parse_response_format(completion_request.response_format.as_ref()) {
+            return write_openai_error(
+                stream,
+                400,
+                "Bad Request",
+                &error.to_string(),
                 "invalid_request_error",
             );
         }
@@ -1215,9 +1235,38 @@ struct LiveServeBackend {
     default_seed: u64,
     cached_token_ids: Vec<i32>,
     last_tool_turn: Option<(Vec<(String, String)>, String)>,
+    structured_engine: Option<StructuredEngine>,
 }
 
 impl LiveServeBackend {
+    fn model_vocab_size(&self) -> usize {
+        match &self.model {
+            ServeModel::Qwen35 { model, .. } => model.vocab,
+            ServeModel::Decoder { decoder, .. } => decoder.vocab,
+        }
+    }
+
+    fn ensure_constraint(
+        &mut self,
+        spec: &ResponseFormatSpec,
+        wait_for_close_think: bool,
+    ) -> std::result::Result<Option<crate::structured::StructuredConstraint>, (u16, &'static str, String)> {
+        if !spec.is_constrained() {
+            return Ok(None);
+        }
+        if self.structured_engine.is_none() {
+            let vocab_size = self.model_vocab_size();
+            let engine = StructuredEngine::from_tokenizer(&self.tokenizer, vocab_size)
+                .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+            self.structured_engine = Some(engine);
+        }
+        self.structured_engine
+            .as_ref()
+            .expect("structured_engine initialized")
+            .create_constraint(spec, wait_for_close_think)
+            .map_err(|error| (400, "Bad Request", error.to_string()))
+    }
+
     fn generate_with_prefix_cache(
         &mut self,
         prompt_ids: &[i32],
@@ -1227,6 +1276,7 @@ impl LiveServeBackend {
         seed: u64,
         is_streaming: bool,
         expect_think_open: bool,
+        response_format: &ResponseFormatSpec,
         on_delta: &mut dyn FnMut(&str) -> Result<bool>,
     ) -> std::result::Result<CompletionResult, (u16, &'static str, String)> {
         if prompt_ids.len() >= self.total_length {
@@ -1240,6 +1290,7 @@ impl LiveServeBackend {
                 ),
             ));
         }
+        let mut active_constraint = self.ensure_constraint(response_format, expect_think_open)?;
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let mut active_tokens = prompt_ids.to_vec();
 
@@ -1272,7 +1323,7 @@ impl LiveServeBackend {
                 if limit == 0 {
                     return Err((400, "Bad Request", "Context window exhausted".to_string()));
                 }
-                let outcome = run_qwen35_turn_with_callback(
+                let outcome = run_qwen35_turn_with_constraint(
                     model,
                     &self.tokenizer,
                     initial_logits,
@@ -1286,6 +1337,7 @@ impl LiveServeBackend {
                     true,
                     is_streaming,
                     stop_strings,
+                    active_constraint.as_mut(),
                     |delta| on_delta(delta),
                     &mut rng,
                 )
@@ -1348,7 +1400,7 @@ impl LiveServeBackend {
                 if limit == 0 {
                     return Err((400, "Bad Request", "Context window exhausted".to_string()));
                 }
-                let outcome = run_generation_turn_with_callback(
+                let outcome = run_generation_turn_with_constraint(
                     decoder,
                     drafter.as_mut(),
                     &self.tokenizer,
@@ -1362,6 +1414,7 @@ impl LiveServeBackend {
                     true,
                     is_streaming,
                     stop_strings,
+                    active_constraint.as_mut(),
                     |delta| on_delta(delta),
                     &mut rng,
                 )
@@ -1403,14 +1456,20 @@ impl ServeBackend for LiveServeBackend {
             "template": self.template_name,
             "tool_format": self.tool_format.name(),
             "speculative": self.speculative_name,
+            "structured_outputs": true,
             "context_length": self.total_length,
             "kv_len": self.kv_len(),
         })
     }
 
     fn expects_open_think(&self, request: &ChatCompletionRequest) -> bool {
-        let no_think = match request.enable_thinking {
+        let requested_think = request.resolved_enable_thinking();
+        let constrained = parse_response_format(request.response_format.as_ref())
+            .map(|spec| spec.is_constrained())
+            .unwrap_or(false);
+        let no_think = match requested_think {
             Some(enabled) => !enabled,
+            None if constrained => true,
             None => self.default_no_think,
         };
         self.template_name == "chatml" && !no_think && self.tool_format == ToolFormat::Qwen35Xml
@@ -1433,8 +1492,11 @@ impl ServeBackend for LiveServeBackend {
         if let Err(error) = sampling.validate() {
             return Err((400, "Bad Request", error.to_string()));
         }
-        let no_think = match request.enable_thinking {
+        let response_format = parse_response_format(request.response_format.as_ref())
+            .map_err(|error| (400, "Bad Request", error.to_string()))?;
+        let no_think = match request.resolved_enable_thinking() {
             Some(enabled) => !enabled,
+            None if response_format.is_constrained() => true,
             None => self.default_no_think,
         };
         let (prompt_ids, expect_think_open) = encode_openai_prompt_with_override(
@@ -1468,6 +1530,7 @@ impl ServeBackend for LiveServeBackend {
             request.seed.unwrap_or(self.default_seed),
             request.stream.unwrap_or(false),
             expect_think_open,
+            &response_format,
             on_delta,
         )?;
         let parsed = parse_assistant_output(
@@ -1511,6 +1574,8 @@ impl ServeBackend for LiveServeBackend {
         if prompt_ids.is_empty() {
             return Err((400, "Bad Request", "prompt tokenized to zero tokens".to_string()));
         }
+        let response_format = parse_response_format(request.response_format.as_ref())
+            .map_err(|error| (400, "Bad Request", error.to_string()))?;
         let stop_strings = request
             .stop
             .clone()
@@ -1525,6 +1590,7 @@ impl ServeBackend for LiveServeBackend {
             request.seed.unwrap_or(self.default_seed),
             request.stream.unwrap_or(false),
             false,
+            &response_format,
             on_delta,
         )
     }
@@ -1607,6 +1673,7 @@ fn load_qwen35_backend(
         default_seed: args.seed,
         cached_token_ids: Vec::new(),
         last_tool_turn: None,
+        structured_engine: None,
     })
 }
 
@@ -1832,6 +1899,7 @@ fn load_decoder_backend(
         default_seed: args.seed,
         cached_token_ids: Vec::new(),
         last_tool_turn: None,
+        structured_engine: None,
     })
 }
 
@@ -2432,5 +2500,73 @@ mod tests {
 
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn response_format_validation_accepts_valid_and_rejects_invalid() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let backend = MockBackend {
+                model: "schema-model".to_string(),
+                cached_prompt: Vec::new(),
+                delay_ms: 0,
+            };
+            serve_listener(listener, backend, None, 2, Some(3)).unwrap();
+        });
+
+        let bad_body = json!({
+            "model": "schema-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "unsupported_format"}
+        })
+        .to_string();
+        let bad_response = send_raw_http(
+            port,
+            &format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bad_body}",
+                bad_body.len()
+            ),
+        );
+        assert!(bad_response.starts_with("HTTP/1.1 400 Bad Request"));
+
+        let missing_schema_body = json!({
+            "model": "schema-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "json_schema"}
+        })
+        .to_string();
+        let missing_schema = send_raw_http(
+            port,
+            &format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{missing_schema_body}",
+                missing_schema_body.len()
+            ),
+        );
+        assert!(missing_schema.starts_with("HTTP/1.1 400 Bad Request"));
+
+        let valid_body = json!({
+            "model": "schema-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"enable_thinking": false},
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "reply",
+                    "strict": true,
+                    "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+                }
+            }
+        })
+        .to_string();
+        let valid_response = send_raw_http(
+            port,
+            &format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{valid_body}",
+                valid_body.len()
+            ),
+        );
+        assert!(valid_response.starts_with("HTTP/1.1 200 OK"));
+        server.join().unwrap();
     }
 }

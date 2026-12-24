@@ -2668,6 +2668,8 @@ mod tests {
             draft_model: Some(draft_dir.display().to_string()),
             draft_adapter: None,
             draft_tokens: Some(3),
+            json_object: false,
+            json_schema: None,
             lib_override: None,
         })
         .unwrap();

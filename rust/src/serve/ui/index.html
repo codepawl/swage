@@ -76,6 +76,19 @@
                     <input id="input-thinking" type="checkbox">
                     <span>Enable thinking</span>
                   </label>
+                  <div class="field schema-field">
+                    <label for="input-response-format">Response format</label>
+                    <select id="input-response-format">
+                      <option value="text">Text</option>
+                      <option value="json_object">JSON object</option>
+                      <option value="json_schema">JSON schema</option>
+                    </select>
+                  </div>
+                  <div class="field" id="schema-wrap" hidden>
+                    <label for="input-json-schema">JSON schema</label>
+                    <textarea id="input-json-schema" rows="5" placeholder='{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false}'></textarea>
+                    <p class="field-error" id="schema-error" hidden></p>
+                  </div>
                 </section>
 
                 <section class="rail-section">

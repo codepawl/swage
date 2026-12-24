@@ -125,6 +125,21 @@ pub struct ChatCompletionRequest {
     pub seed: Option<u64>,
     #[serde(default)]
     pub enable_thinking: Option<bool>,
+    #[serde(default)]
+    pub chat_template_kwargs: Option<Value>,
+    #[serde(default)]
+    pub response_format: Option<Value>,
+}
+
+impl ChatCompletionRequest {
+    pub fn resolved_enable_thinking(&self) -> Option<bool> {
+        self.enable_thinking.or_else(|| {
+            self.chat_template_kwargs
+                .as_ref()
+                .and_then(|kwargs| kwargs.get("enable_thinking"))
+                .and_then(Value::as_bool)
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -150,6 +165,8 @@ pub struct TextCompletionRequest {
     pub stop: Option<StopParam>,
     #[serde(default)]
     pub seed: Option<u64>,
+    #[serde(default)]
+    pub response_format: Option<Value>,
 }
 
 fn canonical_json_string(raw: Option<&Value>) -> String {

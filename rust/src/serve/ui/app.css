@@ -392,6 +392,7 @@ body {
 input[type="number"],
 input[type="password"],
 input[type="text"],
+select,
 textarea {
   width: 100%;
   padding: 7px 9px;
@@ -404,6 +405,22 @@ textarea {
   font-variant-numeric: tabular-nums;
 }
 
+select {
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+}
+
+.schema-field {
+  margin-top: 10px;
+}
+
+.field-error {
+  margin: 0;
+  color: var(--tone-error);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
 textarea {
   font-family: var(--font-sans);
   font-size: 13px;
@@ -411,6 +428,7 @@ textarea {
 }
 
 input:focus-visible,
+select:focus-visible,
 textarea:focus-visible {
   outline: 1.5px solid var(--ink);
   outline-offset: 0;

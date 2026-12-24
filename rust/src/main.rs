@@ -15,6 +15,7 @@ mod memory_plan;
 mod qwen35;
 mod serve;
 mod speculative;
+mod structured;
 mod train;
 mod train_draft;
 mod ui;
@@ -522,6 +523,12 @@ struct GenerateCmd {
     system: Option<String>,
     #[arg(long, default_value = "auto")]
     chat_template: String,
+    /// Constrain output to a valid JSON object
+    #[arg(long)]
+    json_object: bool,
+    /// Constrain output to a JSON schema (inline JSON string or path to a schema file)
+    #[arg(long)]
+    json_schema: Option<String>,
     #[arg(long)]
     json: bool,
 }
@@ -1009,6 +1016,8 @@ fn dispatch(cli: Cli) -> Result<()> {
                 draft_model: cmd.draft_model,
                 draft_adapter: cmd.draft_adapter,
                 draft_tokens: cmd.draft_tokens,
+                json_object: cmd.json_object,
+                json_schema: cmd.json_schema,
                 lib_override,
             })?;
             if cmd.json {

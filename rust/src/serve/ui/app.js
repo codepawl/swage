@@ -33,6 +33,10 @@
     inputTopK: document.getElementById("input-top-k"),
     inputTopP: document.getElementById("input-top-p"),
     inputThinking: document.getElementById("input-thinking"),
+    inputResponseFormat: document.getElementById("input-response-format"),
+    schemaWrap: document.getElementById("schema-wrap"),
+    inputJsonSchema: document.getElementById("input-json-schema"),
+    schemaError: document.getElementById("schema-error"),
     inputApiKey: document.getElementById("input-api-key"),
     buttonClear: document.getElementById("button-clear"),
     messagesScroll: document.getElementById("messages-scroll"),
@@ -428,6 +432,35 @@
     if (!text || state.activeAbort) {
       return;
     }
+    let responseFormatPayload = null;
+    const selectedFormat = dom.inputResponseFormat.value;
+    dom.schemaError.hidden = true;
+    dom.schemaError.textContent = "";
+    if (selectedFormat === "json_object") {
+      responseFormatPayload = { type: "json_object" };
+    } else if (selectedFormat === "json_schema") {
+      const schemaRaw = dom.inputJsonSchema.value.trim();
+      if (!schemaRaw) {
+        dom.schemaError.textContent = "Enter a valid JSON schema object.";
+        dom.schemaError.hidden = false;
+        return;
+      }
+      try {
+        const parsedSchema = JSON.parse(schemaRaw);
+        responseFormatPayload = {
+          type: "json_schema",
+          json_schema: {
+            name: "console_response",
+            strict: true,
+            schema: parsedSchema,
+          },
+        };
+      } catch (parseError) {
+        dom.schemaError.textContent = "Invalid schema JSON: " + parseError.message;
+        dom.schemaError.hidden = false;
+        return;
+      }
+    }
     dom.chatInput.value = "";
     appendUserBubble(text);
     const bubble = createAssistantBubble();
@@ -447,6 +480,9 @@
       top_p: Number(dom.inputTopP.value),
       chat_template_kwargs: { enable_thinking: dom.inputThinking.checked },
     };
+    if (responseFormatPayload) {
+      requestBody.response_format = responseFormatPayload;
+    }
 
     const startedAt = performance.now();
     let answerText = "";
@@ -902,6 +938,15 @@
     }
     dom.inputApiKey.addEventListener("input", function () {
       window.sessionStorage.setItem(SESSION_KEY_STORAGE, dom.inputApiKey.value);
+    });
+
+    dom.inputResponseFormat.addEventListener("change", function () {
+      const showSchema = dom.inputResponseFormat.value === "json_schema";
+      dom.schemaWrap.hidden = !showSchema;
+      if (!showSchema) {
+        dom.schemaError.hidden = true;
+        dom.schemaError.textContent = "";
+      }
     });
 
     dom.buttonClear.addEventListener("click", function () {
