@@ -12,6 +12,7 @@ mod generate;
 mod grpo;
 mod hub;
 mod memory_plan;
+mod pack;
 mod qwen35;
 mod serve;
 mod speculative;
@@ -69,6 +70,8 @@ enum Commands {
         #[arg(long)]
         output: Option<PathBuf>,
     },
+    /// Pre-pack a safetensors model into NF4-64 safetensors for train and inference
+    Pack(PackCmd),
     /// Estimate NF4 memory for a local model config or HuggingFace repo ID
     Plan(PlanCmd),
     /// Train a local decoder or HuggingFace repo ID
@@ -85,6 +88,21 @@ enum Commands {
     Chat(ChatCmd),
     /// Run an OpenAI-compatible HTTP server with streaming SSE, tool calls, and prefix cache reuse
     Serve(ServeCmd),
+}
+
+#[derive(Args)]
+struct PackCmd {
+    base: String,
+    output: PathBuf,
+    #[arg(long)]
+    revision: Option<String>,
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
+    #[arg(long, default_value_t = 4.0)]
+    max_shard_gb: f64,
+    /// Accepted for parity with other commands (pack always prints JSON)
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -743,6 +761,16 @@ fn dispatch(cli: Cli) -> Result<()> {
                     "cached": result.cached,
                 }))?
             );
+        }
+        Commands::Pack(cmd) => {
+            let report = crate::pack::pack_model(crate::pack::PackArgs {
+                base: cmd.base,
+                output: cmd.output,
+                revision: cmd.revision,
+                cache_dir: cmd.cache_dir,
+                max_shard_gb: cmd.max_shard_gb,
+            })?;
+            println!("{}", serde_json::to_string(&report)?);
         }
         Commands::Plan(cmd) => {
             let raw_config = fetch_config_value(

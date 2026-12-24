@@ -757,8 +757,12 @@ impl Decoder {
 
         let load_started = Instant::now();
         let owned_source;
+        let base_is_prepacked = options
+            .base
+            .map(|dir| dir.join(crate::pack::SWAGE_QUANT_CONFIG).is_file())
+            .unwrap_or(false);
         let active_source = if let Some(base_dir) = options.base {
-            if options.nf4_cache.is_some() {
+            if options.nf4_cache.is_some() && !base_is_prepacked {
                 if let Some(existing) = existing_source {
                     existing.verify(base_dir)?;
                     Some(existing)
@@ -924,12 +928,26 @@ impl Decoder {
             if disk_config != config.raw {
                 bail!("Base configuration mismatch");
             }
+            let quant_config = crate::pack::read_quant_config(base_dir)?;
+            let packed_set: BTreeSet<String> = quant_config
+                .as_ref()
+                .map(|quant| quant.packed_tensors.iter().cloned().collect())
+                .unwrap_or_default();
             let (paths, mapping) = weight_files(base_dir)?;
             let mut expected: BTreeSet<String> = self
                 .specs
                 .iter()
                 .filter(|item| !item.name.contains(".lora_"))
-                .map(|item| item.name.clone())
+                .flat_map(|item| {
+                    if packed_set.contains(&item.name) {
+                        vec![
+                            crate::pack::codes_tensor_name(&item.name),
+                            crate::pack::scales_tensor_name(&item.name),
+                        ]
+                    } else {
+                        vec![item.name.clone()]
+                    }
+                })
                 .collect();
             let head_name = "lm_head.weight";
             let embed_name = "model.embed_tokens.weight";
@@ -953,11 +971,52 @@ impl Decoder {
                 }
             }
 
+            // Build direct lm_packed_v2 layout when all NF4 projections are pre-packed.
+            let mut direct_packed_offsets: BTreeMap<String, (usize, usize, usize, usize)> =
+                BTreeMap::new();
+            let mut direct_codes_total = 0usize;
+            let mut direct_scales_total = 0usize;
+            let mut direct_packed_buf: Option<Vec<u8>> = None;
+            let mut direct_packed_seen = 0usize;
+            let mut direct_packed_expected = 0usize;
+            if self.nf4 && !packed_set.is_empty() && self.library.lm_packed_v2.is_some() {
+                let proj_specs: Vec<&crate::config::ParamSpec> = self
+                    .specs
+                    .iter()
+                    .filter(|item| {
+                        !item.name.contains(".lora_") && item.name.ends_with("_proj.weight")
+                    })
+                    .collect();
+                if !proj_specs.is_empty()
+                    && proj_specs
+                        .iter()
+                        .all(|item| packed_set.contains(&item.name) && item.numel() % 64 == 0)
+                {
+                    for spec in &proj_specs {
+                        let numel = spec.numel();
+                        let codes_len = numel / 2;
+                        let scales_len = numel / 32;
+                        direct_packed_offsets.insert(
+                            spec.name.clone(),
+                            (direct_codes_total, codes_len, direct_scales_total, scales_len),
+                        );
+                        direct_codes_total += codes_len;
+                        direct_scales_total += scales_len;
+                    }
+                    direct_packed_expected = proj_specs.len() * 2;
+                    direct_packed_buf = Some(vec![0u8; direct_codes_total + direct_scales_total]);
+                }
+            }
+            let mut pending_codes = BTreeMap::<String, Vec<u8>>::new();
+            let mut pending_scales = BTreeMap::<String, Vec<u8>>::new();
+
             let mut cache_hit = false;
-            if let Some(ref mut cache) = packed_cache {
-                let started = Instant::now();
-                cache_hit = cache.restore(|data, read| self.packed_transfer(data, read));
-                self.cache_read_s = started.elapsed().as_secs_f64();
+            if quant_config.is_none() {
+                if let Some(ref mut cache) = packed_cache {
+                    let started = Instant::now();
+                    cache_hit = cache.restore(|data, read| self.packed_transfer(data, read));
+                    self.cache_read_s = started.elapsed().as_secs_f64();
+                }
             }
 
             let mut tied_head_bytes: Option<(Dtype, Vec<usize>, Vec<u8>)> = None;
@@ -985,6 +1044,100 @@ impl Decoder {
                     bail!("Unexpected base weights or missing tensors");
                 }
                 for key in &present {
+                    if !packed_set.is_empty() {
+                        if let Some(base_key) = key.strip_suffix(".nf4_codes") {
+                            if packed_set.contains(base_key) {
+                                let view = tensors.tensor(key)?;
+                                if view.dtype() != Dtype::U8 {
+                                    bail!("Expected U8 dtype for {key}");
+                                }
+                                let spec_idx = *self
+                                    .spec_index
+                                    .get(base_key)
+                                    .with_context(|| format!("Unknown packed base tensor {base_key}"))?;
+                                let spec = &self.specs[spec_idx];
+                                let expected_shape = [spec.shape[0], spec.shape[1] / 2];
+                                if view.shape() != expected_shape {
+                                    bail!("Unexpected shape for {key}");
+                                }
+                                if let (Some(buf), Some(&(codes_off, codes_len, _, _))) = (
+                                    direct_packed_buf.as_mut(),
+                                    direct_packed_offsets.get(base_key),
+                                ) {
+                                    buf[codes_off..codes_off + codes_len]
+                                        .copy_from_slice(view.data());
+                                    direct_packed_seen += 1;
+                                } else {
+                                    pending_codes.insert(base_key.to_string(), view.data().to_vec());
+                                    if pending_scales.contains_key(base_key) {
+                                        let codes = pending_codes.remove(base_key).unwrap();
+                                        let scales = pending_scales.remove(base_key).unwrap();
+                                        let bf16_bytes =
+                                            crate::pack::dequantize_nf4_64_to_bf16(&codes, &scales)?;
+                                        let is_compact_2d = self.compact
+                                            && spec.shape.len() == 2
+                                            && !self.trainable_names.iter().any(|name| name == base_key);
+                                        if is_compact_2d {
+                                            self.transfer_raw_bf16(spec_idx as i32, &bf16_bytes)?;
+                                        } else {
+                                            let values: Vec<f32> = bf16_bytes
+                                                .chunks_exact(2)
+                                                .map(|pair| bf16::from_le_bytes([pair[0], pair[1]]).to_f32())
+                                                .collect();
+                                            self.write_f32(base_key, &values)?;
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                        } else if let Some(base_key) = key.strip_suffix(".nf4_scales") {
+                            if packed_set.contains(base_key) {
+                                let view = tensors.tensor(key)?;
+                                if view.dtype() != Dtype::BF16 {
+                                    bail!("Expected BF16 dtype for {key}");
+                                }
+                                let spec_idx = *self
+                                    .spec_index
+                                    .get(base_key)
+                                    .with_context(|| format!("Unknown packed base tensor {base_key}"))?;
+                                let spec = &self.specs[spec_idx];
+                                let expected_shape = [spec.shape[0], spec.shape[1] / 64];
+                                if view.shape() != expected_shape {
+                                    bail!("Unexpected shape for {key}");
+                                }
+                                crate::pack::validate_nf4_scales(view.data())?;
+                                if let (Some(buf), Some(&(_, _, scales_off, scales_len))) = (
+                                    direct_packed_buf.as_mut(),
+                                    direct_packed_offsets.get(base_key),
+                                ) {
+                                    let start = direct_codes_total + scales_off;
+                                    buf[start..start + scales_len].copy_from_slice(view.data());
+                                    direct_packed_seen += 1;
+                                } else {
+                                    pending_scales.insert(base_key.to_string(), view.data().to_vec());
+                                    if pending_codes.contains_key(base_key) {
+                                        let codes = pending_codes.remove(base_key).unwrap();
+                                        let scales = pending_scales.remove(base_key).unwrap();
+                                        let bf16_bytes =
+                                            crate::pack::dequantize_nf4_64_to_bf16(&codes, &scales)?;
+                                        let is_compact_2d = self.compact
+                                            && spec.shape.len() == 2
+                                            && !self.trainable_names.iter().any(|name| name == base_key);
+                                        if is_compact_2d {
+                                            self.transfer_raw_bf16(spec_idx as i32, &bf16_bytes)?;
+                                        } else {
+                                            let values: Vec<f32> = bf16_bytes
+                                                .chunks_exact(2)
+                                                .map(|pair| bf16::from_le_bytes([pair[0], pair[1]]).to_f32())
+                                                .collect();
+                                            self.write_f32(base_key, &values)?;
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     let is_projection = self.nf4 && key.ends_with("_proj.weight");
                     if cache_hit && is_projection {
                         continue;
@@ -1069,6 +1222,19 @@ impl Decoder {
                     }
                 }
             }
+            if let Some(mut packed_buf) = direct_packed_buf {
+                if direct_packed_seen != direct_packed_expected {
+                    bail!("Incomplete pre-packed NF4 checkpoint");
+                }
+                let started = Instant::now();
+                self.packed_transfer(&mut packed_buf, false)?;
+                let elapsed = started.elapsed().as_secs_f64();
+                self.base_transfer_s += elapsed;
+                self.pack_transfer_s += elapsed;
+            }
+            if !pending_codes.is_empty() || !pending_scales.is_empty() {
+                bail!("Incomplete NF4 packed tensor pair in checkpoint");
+            }
             if let (Some(left), Some(right)) = (tied_head_bytes, tied_embed_bytes) {
                 if left != right {
                     bail!("Tied output head differs from input embeddings");
@@ -1079,11 +1245,13 @@ impl Decoder {
                     check_status((self.library.lm_check_base)(self.handle))?;
                 }
             }
-            if let (Some(cache), Some(src)) = (packed_cache.as_deref_mut(), source) {
-                if !cache_hit {
-                    let started = Instant::now();
-                    cache.save(src, |data, read| self.packed_transfer(data, read));
-                    self.cache_write_s = started.elapsed().as_secs_f64();
+            if quant_config.is_none() {
+                if let (Some(cache), Some(src)) = (packed_cache.as_deref_mut(), source) {
+                    if !cache_hit {
+                        let started = Instant::now();
+                        cache.save(src, |data, read| self.packed_transfer(data, read));
+                        self.cache_write_s = started.elapsed().as_secs_f64();
+                    }
                 }
             }
         }

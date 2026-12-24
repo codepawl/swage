@@ -636,6 +636,23 @@ pub fn download_model(
             Some(fs::metadata(&dest)?.len()),
         );
     }
+    if let Some(info) = siblings.get(crate::pack::SWAGE_QUANT_CONFIG) {
+        let dest = target_dir.join(crate::pack::SWAGE_QUANT_CONFIG);
+        let changed = download_file(
+            repo_id,
+            &commit,
+            crate::pack::SWAGE_QUANT_CONFIG,
+            &dest,
+            info.size,
+            info.sha256.as_deref(),
+            token,
+        )?;
+        downloaded_any |= changed;
+        file_sizes.insert(
+            crate::pack::SWAGE_QUANT_CONFIG.to_string(),
+            Some(fs::metadata(&dest)?.len()),
+        );
+    }
     let weight_names = if let Some(index_info) = siblings.get("model.safetensors.index.json") {
         let index_path = target_dir.join("model.safetensors.index.json");
         let changed = download_file(

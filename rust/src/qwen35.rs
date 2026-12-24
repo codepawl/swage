@@ -1,6 +1,6 @@
 //! Native Qwen 3.5 Dense hybrid model loader, CUDA wrapper, and reference parity tests.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{c_void, CString};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -276,6 +276,13 @@ impl Qwen35Model {
             quantize_lm_head: effective_quant_head,
         };
 
+        let quant_config = crate::pack::read_quant_config(base_dir)?;
+        let packed_set: BTreeSet<String> = quant_config
+            .as_ref()
+            .map(|quant| quant.packed_tensors.iter().cloned().collect())
+            .unwrap_or_default();
+        let mut pending_codes = BTreeMap::<String, Vec<u8>>::new();
+        let mut pending_scales = BTreeMap::<String, Vec<u8>>::new();
         let shards = discover_shards(base_dir)?;
         let mut converted_buffer = Vec::<u8>::new();
         for shard_path in shards {
@@ -286,6 +293,59 @@ impl Qwen35Model {
             for name in tensors.names() {
                 if name.starts_with("model.visual.") || (!load_mtp && name.starts_with("mtp.")) {
                     continue;
+                }
+                if !packed_set.is_empty() {
+                    if let Some(base_name) = name.strip_suffix(".nf4_codes") {
+                        if packed_set.contains(base_name) {
+                            let view = tensors.tensor(name)?;
+                            if view.dtype() != Dtype::U8 {
+                                bail!("Expected U8 dtype for packed tensor `{name}`");
+                            }
+                            pending_codes.insert(base_name.to_string(), view.data().to_vec());
+                            if pending_scales.contains_key(base_name) {
+                                let codes = pending_codes.remove(base_name).unwrap();
+                                let scales = pending_scales.remove(base_name).unwrap();
+                                let bf16_bytes = crate::pack::dequantize_nf4_64_to_bf16(&codes, &scales)?;
+                                let count = bf16_bytes.len() / 2;
+                                let cname = CString::new(base_name)?;
+                                unsafe {
+                                    check_status(load_fn(
+                                        model.handle,
+                                        cname.as_ptr(),
+                                        bf16_bytes.as_ptr() as *const c_void,
+                                        count,
+                                        2,
+                                    ))?;
+                                }
+                            }
+                            continue;
+                        }
+                    } else if let Some(base_name) = name.strip_suffix(".nf4_scales") {
+                        if packed_set.contains(base_name) {
+                            let view = tensors.tensor(name)?;
+                            if view.dtype() != Dtype::BF16 {
+                                bail!("Expected BF16 dtype for packed scales `{name}`");
+                            }
+                            pending_scales.insert(base_name.to_string(), view.data().to_vec());
+                            if pending_codes.contains_key(base_name) {
+                                let codes = pending_codes.remove(base_name).unwrap();
+                                let scales = pending_scales.remove(base_name).unwrap();
+                                let bf16_bytes = crate::pack::dequantize_nf4_64_to_bf16(&codes, &scales)?;
+                                let count = bf16_bytes.len() / 2;
+                                let cname = CString::new(base_name)?;
+                                unsafe {
+                                    check_status(load_fn(
+                                        model.handle,
+                                        cname.as_ptr(),
+                                        bf16_bytes.as_ptr() as *const c_void,
+                                        count,
+                                        2,
+                                    ))?;
+                                }
+                            }
+                            continue;
+                        }
+                    }
                 }
                 let view = tensors.tensor(name)?;
                 let count: usize = view.shape().iter().product();
@@ -310,6 +370,9 @@ impl Qwen35Model {
                     check_status(load_fn(model.handle, cname.as_ptr(), data_ptr, count, elem_bytes))?;
                 }
             }
+        }
+        if !pending_codes.is_empty() || !pending_scales.is_empty() {
+            bail!("Incomplete NF4 packed tensor pair in Qwen 3.5 checkpoint");
         }
         Ok(model)
     }
