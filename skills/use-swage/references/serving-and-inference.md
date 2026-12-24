@@ -45,9 +45,9 @@ swage serve Qwen/Qwen3.5-4B --speculative mtp --no-think \
 ### Pre-packing and GGUF
 
 - Run `swage pack <base> <out>` to write pre-packed NF4-64 weights (`swage_nf4_v1`) inside open `safetensors` files with `swage_quant_config.json`. One packed directory runs both QLoRA training and inference.
-- Pass a local `.gguf` file directly as `<base>` to `plan`, `generate`, `chat`, `serve`, `train`, or `pack`. No external `config.json` or `tokenizer.json` is needed.
-- The GGUF loader supports `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, and `IQ4_XS`. It un-permutes interleaved RoPE rows for Llama and Mistral models automatically.
-- Do not pass `--stream-embeddings` with a GGUF file. In v1, GGUF tensors dequantize to BF16/NF4-64 during load.
+- Pass a local `.gguf` file or `<org>/<repo>:<quant>` as `<base>` to `download`, `plan`, `generate`, `chat`, `serve`, `train`, `grpo`, or `pack`. No external `config.json` or `tokenizer.json` is needed.
+- Supported GGUF architectures are `llama`, `mistral`, `qwen2`, `qwen3`, and `qwen35` (Gated DeltaNet hybrid). Supported types are `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, and `IQ4_XS`.
+- Do not pass `--stream-embeddings` with a GGUF file. GGUF tensors dequantize to BF16/NF4-64 during load.
 
 ### Runtime details
 

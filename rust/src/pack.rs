@@ -618,11 +618,17 @@ fn pack_gguf_model(
             });
             pending_bytes += est;
             packed_tensors.push(name);
-        } else if shape.len() == 1 {
+        } else if shape.len() == 1 || name.ends_with(".linear_attn.conv1d.weight") {
             let mut values = gguf_file.dequantize_to_f32(info)?;
             if unpermute {
                 values = crate::gguf::unpermute_rope_rows_f32(&values, head_dim)?;
             }
+            crate::gguf::transform_qwen35_gguf_f32(&arch, &name, &mut values)?;
+            let out_shape = if name.ends_with(".linear_attn.conv1d.weight") && shape.len() == 2 {
+                vec![shape[0], 1, shape[1]]
+            } else {
+                shape
+            };
             let mut raw = Vec::with_capacity(values.len() * 4);
             for value in values {
                 raw.extend_from_slice(&value.to_le_bytes());
@@ -638,7 +644,7 @@ fn pack_gguf_model(
             pending.push(PendingTensor {
                 name: name.clone(),
                 dtype: Dtype::F32,
-                shape,
+                shape: out_shape,
                 data: raw,
             });
             pending_bytes += est;

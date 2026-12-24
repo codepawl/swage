@@ -276,6 +276,56 @@ impl Qwen35Model {
             quantize_lm_head: effective_quant_head,
         };
 
+        if crate::gguf::is_gguf_path(base_dir) {
+            let gguf_file = crate::gguf::GgufFile::open(base_dir)?;
+            let arch = gguf_file.architecture()?.to_string();
+            let mut entries: Vec<(String, &crate::gguf::GgufTensorInfo)> =
+                crate::gguf::hf_tensor_map(&gguf_file).into_iter().collect();
+            entries.sort_by(|left, right| left.0.cmp(&right.0));
+            for (hf_name, info) in entries {
+                if hf_name.starts_with("model.visual.") || (!load_mtp && hf_name.starts_with("mtp.")) {
+                    continue;
+                }
+                let cname = CString::new(hf_name.as_str())?;
+                if info.dims.len() == 1 || hf_name.ends_with(".linear_attn.conv1d.weight") {
+                    let mut values = gguf_file.dequantize_to_f32(info)?;
+                    crate::gguf::transform_qwen35_gguf_f32(&arch, &hf_name, &mut values)?;
+                    unsafe {
+                        check_status(load_fn(
+                            model.handle,
+                            cname.as_ptr(),
+                            values.as_ptr() as *const c_void,
+                            values.len(),
+                            4,
+                        ))?;
+                    }
+                } else if use_nf4 {
+                    let bf16_bytes = gguf_file.dequantize_to_bf16(info)?;
+                    unsafe {
+                        check_status(load_fn(
+                            model.handle,
+                            cname.as_ptr(),
+                            bf16_bytes.as_ptr() as *const c_void,
+                            bf16_bytes.len() / 2,
+                            2,
+                        ))?;
+                    }
+                } else {
+                    let values = gguf_file.dequantize_to_f32(info)?;
+                    unsafe {
+                        check_status(load_fn(
+                            model.handle,
+                            cname.as_ptr(),
+                            values.as_ptr() as *const c_void,
+                            values.len(),
+                            4,
+                        ))?;
+                    }
+                }
+            }
+            return Ok(model);
+        }
+
         let quant_config = crate::pack::read_quant_config(base_dir)?;
         let packed_set: BTreeSet<String> = quant_config
             .as_ref()

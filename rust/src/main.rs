@@ -61,7 +61,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Download and cache a HuggingFace safetensors model
+    /// Download and cache a HuggingFace safetensors or GGUF (org/repo:quant) model
     Download {
         repo_id: String,
         #[arg(long, default_value = "main")]
@@ -71,7 +71,7 @@ enum Commands {
         #[arg(long)]
         output: Option<PathBuf>,
     },
-    /// Pre-pack a safetensors model into NF4-64 safetensors for train and inference
+    /// Pre-pack a safetensors or GGUF model into NF4-64 safetensors for train and inference
     Pack(PackCmd),
     /// Estimate NF4 memory for a local model config or HuggingFace repo ID
     Plan(PlanCmd),

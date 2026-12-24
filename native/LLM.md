@@ -1,8 +1,8 @@
 # Train and test language models with `swage` and `swage-cuda`
 
-Use the standalone Rust `swage` binary (or the Python `swage-cuda` CLI) to fine-tune and run Llama, Qwen2, Qwen3, and `Qwen 3.5` Dense models on NVIDIA GPUs without PyTorch. It downloads safetensors checkpoints directly and plans memory for your GPU and RAM. It also trains LoRA or 4-bit QLoRA adapters, runs on-policy GRPO RL, and performs KV-cached speculative generation.
+Use the standalone Rust `swage` binary (or the Python `swage-cuda` CLI) to fine-tune and run Llama, Mistral, Qwen2, Qwen3, and `Qwen 3.5` Dense models on NVIDIA GPUs without PyTorch. It downloads safetensors checkpoints or single-file GGUF quants (`org/repo:quant`) directly and plans memory for your GPU and RAM. It also trains LoRA or 4-bit QLoRA adapters and runs on-policy GRPO RL. It serves structured OpenAI-compatible HTTP endpoints with an embedded web console and KV-cached speculative generation.
 
-[Install](#install-swage-and-swage-cuda) | [QLoRA](#native-4-bit-qlora) | [Packing](#sequence-packing) | [DPO](#single-gpu-dpo) | [GRPO](#single-gpu-on-policy-grpo-swage-grpo) | [Chat and speculative](#multi-turn-chat-and-speculative-decoding) | [Qwen 3.5](#qwen-35-dense-hybrid-models) | [DiLoCo](#streaming-diloco-over-lan-or-tailscale) | [Benchmarks](../SWAGE-BENCH.md)
+[Install](#install-swage-and-swage-cuda) | [QLoRA](#native-4-bit-qlora) | [Pre-packed NF4](#pre-packed-nf4-checkpoints-swage-pack) | [GGUF](#native-gguf-loading-and-direct-hugging-face-pull) | [Packing](#sequence-packing) | [DPO](#single-gpu-dpo) | [GRPO](#single-gpu-on-policy-grpo-swage-grpo) | [Chat and speculative](#multi-turn-chat-and-speculative-decoding) | [Structured outputs](#structured-outputs) | [Serve](#openai-compatible-http-server-swage-serve) | [Qwen 3.5](#qwen-35-dense-hybrid-models) | [DiLoCo](#streaming-diloco-over-lan-or-tailscale) | [Benchmarks](../SWAGE-BENCH.md)
 
 ## Requirements
 
@@ -11,10 +11,10 @@ The current preview runs on one NVIDIA GPU per worker process.
 - Windows x64: verified on an RTX 3060 12 GB with CUDA 13.5 and Python 3.13.
 - Linux x64: verified on Ubuntu 24.04.1 with CUDA 12.8 and an NVIDIA L4 (`sm_89`). All `58/58` Rust GPU tests passed.
 - Supported models: Llama, Mistral (when `--length <= sliding_window`), Qwen2 (Q/K/V biases), Qwen3 (per-head RMSNorm and decoupled `head_dim`), `Qwen 3.5` Dense (`0.8B` to `9B`, Gated DeltaNet, `head_dim=256`, built-in `mtp.*`), and `DFlash` drafts.
-- Weight formats: local `model.safetensors`, sharded `model.safetensors.index.json`, or a HuggingFace repo ID.
+- Weight formats: local `model.safetensors`, sharded `model.safetensors.index.json`, HF repo IDs, `swage_nf4_v1` dirs (`swage pack`), local `.gguf`, or `org/repo:quant`.
 - CUDA runtime: `swage` fetches missing `cublas` and `cublasLt` wheels from PyPI automatically on first run. Set `SWAGE_NO_AUTO_CUDA=1` or `HF_HUB_OFFLINE=1` to disable it.
 
-Sliding-window overflow beyond `sliding_window`, MoE, GGUF, and prequantized checkpoints are outside this preview.
+Sliding-window overflow beyond `sliding_window`, MoE, split multi-part GGUF shards (`-00001-of-00002.gguf`), and third-party prequantized safetensors formats (AWQ/GPTQ) are outside this preview.
 
 ## Install `swage` and `swage-cuda`
 
@@ -88,6 +88,44 @@ Use `--fit` to pick the fastest NF4 configuration that fits your free VRAM and R
    ```
 
    Output streams token by token and uses KV-cache prefill plus fused `nf4::gemv` single-token decode. Pass `--temperature 0.7 --top-k 40 --top-p 0.95` for sampling. Pass `--json` to inspect `prefill_seconds`, `decode_seconds`, `decode_tokens_per_second`, `kv_cache`, and `"torch_imported": false`.
+
+## Pre-packed NF4 checkpoints (`swage pack`)
+
+Pack a safetensors checkpoint or `.gguf` file once into `swage_nf4_v1` (NF4-64 weights stored inside standard `.safetensors` shards alongside `swage_quant_config.json`):
+
+```sh
+swage pack Qwen/Qwen3-0.6B models/qwen3-0.6b-nf4
+swage pack unsloth/Qwen3.5-0.8B-GGUF:Q4_K_M models/qwen35-0.8b-nf4
+```
+
+One packed directory serves both inference (`generate`, `chat`, `serve`) and QLoRA training (`train`, `grpo`) without a proprietary container format. Pass `--max-shard-gb G` to control shard size (default `4.0`).
+
+## Native GGUF loading and direct Hugging Face pull
+
+Pass either a local `.gguf` file path or `<org>/<repo>:<quant>` directly to `download`, `plan`, `generate`, `chat`, `serve`, `train`, `grpo`, or `pack`. No external `config.json` or `tokenizer.json` is needed.
+
+```sh
+swage generate unsloth/Qwen3.5-0.8B-GGUF:Q4_K_M "What is 17 * 23?" --chat --no-think
+swage serve unsloth/Qwen3-0.6B-GGUF:UD-Q4_K_XL --port 8080 --no-think
+swage download unsloth/Qwen3.5-4B-GGUF:Q4_K_M
+```
+
+- Supported GGUF architectures: `llama`, `mistral`, `qwen2`, `qwen3`, and `qwen35` (Gated DeltaNet hybrid).
+- Supported GGML quantization types: `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, and `IQ4_XS`.
+- Selector matching checks exact filenames first and skips `mmproj*` during fuzzy search. It prefers non-`UD` suffix matches and rejects split multi-part shards.
+- `swage` un-permutes interleaved RoPE rows for Llama and Mistral automatically. For `qwen35`, it subtracts the pre-added `+1.0` offset from the five zero-centered RMSNorms (leaving `ssm_norm.weight` untouched) and converts `ssm_a` back to `A_log = ln(-ssm_a)`.
+- Downloads support HTTP `Range` resume, LFS SHA-256 verification, and `HF_HUB_OFFLINE=1` cache hits. Do not pass `--stream-embeddings` with a GGUF file because tensors dequantize to BF16/NF4-64 at load time.
+
+## Structured outputs
+
+Constrain generation to valid JSON using `llguidance` grammar masks on `generate` and `serve`:
+
+```sh
+swage generate Qwen/Qwen3-0.6B "Return weather for Hanoi in JSON." --chat --no-think --json-object
+swage generate Qwen/Qwen3-0.6B "Return weather for Hanoi." --chat --no-think --json-schema schema.json
+```
+
+In `swage serve`, pass `response_format: { "type": "json_object" }` or `response_format: { "type": "json_schema", "json_schema": { "schema": ... } }` on `POST /v1/chat/completions`. When thinking mode is active, grammar enforcement defers until after `</think>` so reasoning remains unconstrained.
 
 ## Sequence packing
 
@@ -185,14 +223,19 @@ Endpoints:
 
 | Endpoint | Behavior |
 | --- | --- |
+| `GET /` | Serves the embedded local web console (Chat SSE with `<think>`, read-only Runs SVG charts, and API snippets). Pass `--no-ui` to disable it. |
+| `GET /ui/runs` | Lists training runs inside `--runs-dir <dir>` (requires Bearer auth when `--api-key` is set) |
+| `GET /ui/runs/{id}` | Returns normalized curves and summary JSON for one run inside `--runs-dir` |
 | `OPTIONS *` | Returns `204` CORS preflight headers without waiting on the GPU worker |
-| `GET /health` | Returns loaded model ID, template, tool format, speculative mode, `kv_len`, `active_requests`, and `queued_requests` without blocking |
+| `GET /health` | Returns loaded model ID, template, tool format, speculative mode, `structured_outputs`, `kv_len`, `active_requests`, and `queued_requests` without blocking |
 | `GET /v1/models` | Lists the advertised `--model-name` (or repo ID) without blocking |
 | `GET /v1/models/{id}` | Returns metadata for the loaded model (`200`) or `404` for unknown IDs |
 | `POST /v1/completions` | Supports `stream: false` JSON, `stream: true` SSE with `stream_options.include_usage`, `stop`, and `cached_tokens` |
-| `POST /v1/chat/completions` | Supports `stream: false` JSON, `stream: true` SSE with `stream_options.include_usage`, `stop`, `<think>` `reasoning_content`, and dual `<tool_call>` parsing (`qwen35_xml` and `hermes_json`) |
+| `POST /v1/chat/completions` | Supports `stream: false` JSON, `stream: true` SSE with `stream_options.include_usage`, `response_format` (`json_object` and `json_schema`), `stop`, `<think>` `reasoning_content`, and dual `<tool_call>` parsing (`qwen35_xml` and `hermes_json`) |
 
-A dedicated GPU worker thread owns the model so metadata endpoints stay responsive under active generation. Generation requests over `--max-queue` (default `8`) receive `503 Service Unavailable`. Sockets enforce a 30-second read timeout. Set `--api-key` or `SWAGE_API_KEY` to enforce Bearer authentication on `/v1/*`. Consecutive turns that share a token prefix reuse the live KV cache (and Gated DeltaNet state on `Qwen 3.5` when appending to the cached prefix, preserving raw multi-parameter tool-call order) and report hits in `usage.prompt_tokens_details.cached_tokens`.
+Pass `--runs-dir <dir>` to browse `metrics.jsonl`, `metrics.json`, and `summary.json` read-only inside the embedded web console. Pass `--no-ui` to serve API routes only. A dedicated GPU worker thread owns the model so metadata endpoints stay responsive under active generation.
+
+Generation requests over `--max-queue` (default `8`) receive `503 Service Unavailable`. Sockets enforce a 30-second read timeout. Set `--api-key` or `SWAGE_API_KEY` to enforce Bearer authentication on `/v1/*` and `/ui/runs*`. Consecutive turns that share a token prefix reuse the live KV cache (and Gated DeltaNet state on `Qwen 3.5` when appending to the cached prefix, preserving raw multi-parameter tool-call order) and report hits in `usage.prompt_tokens_details.cached_tokens`.
 
 ## Streaming DiLoCo over LAN or Tailscale
 

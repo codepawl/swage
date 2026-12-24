@@ -1011,10 +1011,82 @@ pub fn gguf_to_hf_name(gguf_name: &str) -> Option<String> {
     Some(format!("model.layers.{layer}.{mapped}"))
 }
 
+pub fn gguf_to_hf_name_for_arch(arch: &str, gguf_name: &str) -> Option<String> {
+    if arch == "qwen35" {
+        match gguf_name {
+            "token_embd.weight" => return Some("model.language_model.embed_tokens.weight".into()),
+            "output_norm.weight" => return Some("model.language_model.norm.weight".into()),
+            "output.weight" => return Some("lm_head.weight".into()),
+            _ => {}
+        }
+        let rest = gguf_name.strip_prefix("blk.")?;
+        let (layer_str, suffix) = rest.split_once('.')?;
+        let layer: usize = layer_str.parse().ok()?;
+        let mapped = match suffix {
+            "attn_norm.weight" => "input_layernorm.weight",
+            "post_attention_norm.weight" | "ffn_norm.weight" => "post_attention_layernorm.weight",
+            "attn_q.weight" => "self_attn.q_proj.weight",
+            "attn_k.weight" => "self_attn.k_proj.weight",
+            "attn_v.weight" => "self_attn.v_proj.weight",
+            "attn_output.weight" => "self_attn.o_proj.weight",
+            "attn_q_norm.weight" => "self_attn.q_norm.weight",
+            "attn_k_norm.weight" => "self_attn.k_norm.weight",
+            "attn_qkv.weight" => "linear_attn.in_proj_qkv.weight",
+            "attn_gate.weight" => "linear_attn.in_proj_z.weight",
+            "ssm_alpha.weight" => "linear_attn.in_proj_a.weight",
+            "ssm_beta.weight" => "linear_attn.in_proj_b.weight",
+            "ssm_conv1d.weight" => "linear_attn.conv1d.weight",
+            "ssm_a" => "linear_attn.A_log",
+            "ssm_dt.bias" => "linear_attn.dt_bias",
+            "ssm_norm.weight" => "linear_attn.norm.weight",
+            "ssm_out.weight" => "linear_attn.out_proj.weight",
+            "ffn_gate.weight" => "mlp.gate_proj.weight",
+            "ffn_up.weight" => "mlp.up_proj.weight",
+            "ffn_down.weight" => "mlp.down_proj.weight",
+            _ => return None,
+        };
+        return Some(format!("model.language_model.layers.{layer}.{mapped}"));
+    }
+    gguf_to_hf_name(gguf_name)
+}
+
+/// Apply verified llama.cpp -> Qwen3.5Engine weight value transforms for Qwen 3.5 GGUF:
+/// - Subtract 1.0 from the 5 zero-centered RMSNorms because GGUF pre-adds +1.0 and
+///   `qwen35.cuh::load_tensor` adds +1.0 again (`ssm_norm.weight` stays untouched).
+/// - Convert `ssm_a = -exp(A_log)` back to `A_log = ln(-ssm_a)`.
+pub fn transform_qwen35_gguf_f32(arch: &str, hf_name: &str, values: &mut [f32]) -> Result<()> {
+    if arch != "qwen35" {
+        return Ok(());
+    }
+    let is_zero_centered_norm = hf_name == "model.language_model.norm.weight"
+        || hf_name == "model.norm.weight"
+        || hf_name.ends_with(".input_layernorm.weight")
+        || hf_name.ends_with(".post_attention_layernorm.weight")
+        || hf_name.ends_with(".self_attn.q_norm.weight")
+        || hf_name.ends_with(".self_attn.k_norm.weight");
+    if is_zero_centered_norm {
+        for value in values.iter_mut() {
+            *value -= 1.0;
+        }
+        return Ok(());
+    }
+    if hf_name.ends_with(".linear_attn.A_log") {
+        for value in values.iter_mut() {
+            if !value.is_finite() || *value >= 0.0 {
+                bail!(
+                    "Invalid Qwen 3.5 GGUF ssm_a value {value} in `{hf_name}` (expected finite negative float)"
+                );
+            }
+            *value = (-*value).ln();
+        }
+    }
+    Ok(())
+}
+
 pub fn read_config_value_from_file(file: &GgufFile) -> Result<Value> {
     let arch = file.architecture()?;
-    if !matches!(arch, "llama" | "qwen2" | "qwen3") {
-        bail!("Unsupported GGUF architecture `{arch}` (supported: llama, qwen2, qwen3)");
+    if !matches!(arch, "llama" | "qwen2" | "qwen3" | "qwen35") {
+        bail!("Unsupported GGUF architecture `{arch}` (supported: llama, qwen2, qwen3, qwen35)");
     }
     let hidden_size = file
         .get_meta_usize(&format!("{arch}.embedding_length"))
@@ -1043,14 +1115,6 @@ pub fn read_config_value_from_file(file: &GgufFile) -> Result<Value> {
     let max_position_embeddings = file
         .get_meta_usize(&format!("{arch}.context_length"))
         .unwrap_or(4096);
-    let sliding_window = file
-        .get_meta_usize(&format!("{arch}.attention.sliding_window"))
-        .filter(|&window| window > 0 && window < max_position_embeddings);
-    let model_type = if arch == "llama" && sliding_window.is_some() {
-        "mistral"
-    } else {
-        arch
-    };
     let vocab_size = file
         .tensors
         .get("token_embd.weight")
@@ -1064,7 +1128,6 @@ pub fn read_config_value_from_file(file: &GgufFile) -> Result<Value> {
         })
         .context("GGUF missing `token_embd.weight` and `tokenizer.ggml.tokens`")?;
     let tie_word_embeddings = !file.tensors.contains_key("output.weight");
-    let has_qkv_bias = file.tensors.contains_key("blk.0.attn_q.bias");
     let mut eos_ids: Vec<usize> = Vec::new();
     if let Some(eos) = file.get_meta_usize("tokenizer.ggml.eos_token_id") {
         eos_ids.push(eos);
@@ -1075,6 +1138,93 @@ pub fn read_config_value_from_file(file: &GgufFile) -> Result<Value> {
         }
     }
     let mut object = Map::new();
+    if arch == "qwen35" {
+        let rotary_dim = file
+            .get_meta_usize("qwen35.rope.dimension_count")
+            .unwrap_or(head_dim / 4);
+        let partial_rotary_factor = (rotary_dim as f64) / (head_dim as f64);
+        let linear_conv_kernel_dim = file.get_meta_usize("qwen35.ssm.conv_kernel").unwrap_or(4);
+        let linear_key_head_dim = file
+            .get_meta_usize("qwen35.ssm.state_size")
+            .context("GGUF missing `qwen35.ssm.state_size`")?;
+        let linear_num_key_heads = file
+            .get_meta_usize("qwen35.ssm.group_count")
+            .context("GGUF missing `qwen35.ssm.group_count`")?;
+        let linear_num_value_heads = file
+            .get_meta_usize("qwen35.ssm.time_step_rank")
+            .context("GGUF missing `qwen35.ssm.time_step_rank`")?;
+        let inner_size = file
+            .get_meta_usize("qwen35.ssm.inner_size")
+            .context("GGUF missing `qwen35.ssm.inner_size`")?;
+        if linear_num_value_heads == 0 || inner_size % linear_num_value_heads != 0 {
+            bail!(
+                "Invalid Qwen 3.5 GGUF ssm dimensions: inner_size={inner_size}, time_step_rank={linear_num_value_heads}"
+            );
+        }
+        let linear_value_head_dim = inner_size / linear_num_value_heads;
+        let interval = file
+            .get_meta_usize("qwen35.full_attention_interval")
+            .unwrap_or(4);
+        let layer_types: Vec<&'static str> = (0..num_hidden_layers)
+            .map(|layer| {
+                if file.tensors.contains_key(&format!("blk.{layer}.attn_q.weight")) {
+                    "full_attention"
+                } else if file.tensors.contains_key(&format!("blk.{layer}.attn_qkv.weight")) {
+                    "linear_attention"
+                } else if interval > 0 && (layer + 1) % interval == 0 {
+                    "full_attention"
+                } else {
+                    "linear_attention"
+                }
+            })
+            .collect();
+        object.insert("model_type".into(), json!("qwen3_5_text"));
+        object.insert("hidden_size".into(), json!(hidden_size));
+        object.insert("intermediate_size".into(), json!(intermediate_size));
+        object.insert("num_hidden_layers".into(), json!(num_hidden_layers));
+        object.insert("num_attention_heads".into(), json!(num_attention_heads));
+        object.insert("num_key_value_heads".into(), json!(num_key_value_heads));
+        object.insert("head_dim".into(), json!(head_dim));
+        object.insert("rms_norm_eps".into(), json!(rms_norm_eps));
+        object.insert(
+            "rope_parameters".into(),
+            json!({
+                "rope_theta": rope_theta,
+                "partial_rotary_factor": partial_rotary_factor,
+            }),
+        );
+        object.insert(
+            "max_position_embeddings".into(),
+            json!(max_position_embeddings),
+        );
+        object.insert("vocab_size".into(), json!(vocab_size));
+        object.insert("tie_word_embeddings".into(), json!(tie_word_embeddings));
+        object.insert("linear_conv_kernel_dim".into(), json!(linear_conv_kernel_dim));
+        object.insert("linear_num_key_heads".into(), json!(linear_num_key_heads));
+        object.insert("linear_num_value_heads".into(), json!(linear_num_value_heads));
+        object.insert("linear_key_head_dim".into(), json!(linear_key_head_dim));
+        object.insert("linear_value_head_dim".into(), json!(linear_value_head_dim));
+        object.insert("full_attention_interval".into(), json!(interval));
+        object.insert("layer_types".into(), json!(layer_types));
+        if let Some(bos) = file.get_meta_usize("tokenizer.ggml.bos_token_id") {
+            object.insert("bos_token_id".into(), json!(bos));
+        }
+        if eos_ids.len() == 1 {
+            object.insert("eos_token_id".into(), json!(eos_ids[0]));
+        } else if eos_ids.len() > 1 {
+            object.insert("eos_token_id".into(), json!(eos_ids));
+        }
+        return Ok(Value::Object(object));
+    }
+    let sliding_window = file
+        .get_meta_usize(&format!("{arch}.attention.sliding_window"))
+        .filter(|&window| window > 0 && window < max_position_embeddings);
+    let model_type = if arch == "llama" && sliding_window.is_some() {
+        "mistral"
+    } else {
+        arch
+    };
+    let has_qkv_bias = file.tensors.contains_key("blk.0.attn_q.bias");
     object.insert("model_type".into(), json!(model_type));
     object.insert("hidden_act".into(), json!("silu"));
     object.insert("hidden_size".into(), json!(hidden_size));
@@ -1298,9 +1448,10 @@ pub fn load_tokenizer(path: &Path) -> Result<Tokenizer> {
 
 /// Maps every HF tensor name present in the GGUF file back to its `GgufTensorInfo`.
 pub fn hf_tensor_map(file: &GgufFile) -> HashMap<String, &GgufTensorInfo> {
+    let arch = file.architecture().unwrap_or("");
     let mut map = HashMap::with_capacity(file.tensors.len());
     for (gguf_name, info) in &file.tensors {
-        if let Some(hf_name) = gguf_to_hf_name(gguf_name) {
+        if let Some(hf_name) = gguf_to_hf_name_for_arch(arch, gguf_name) {
             map.insert(hf_name, info);
         }
     }
@@ -1774,6 +1925,371 @@ mod tests {
         assert!(read_quant_config(&packed_dir).unwrap().is_some());
         assert!(packed_dir.join("tokenizer.json").is_file());
         assert!(packed_dir.join("config.json").is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn write_qwen35_synth_gguf(gguf_path: &Path) {
+        let hidden = 128usize;
+        let intermediate = 256usize;
+        let vocab = 128usize;
+        let layers = 4usize;
+        let heads = 2usize;
+        let kv_heads = 1usize;
+        let head_dim = 64usize;
+        let rotary_dim = 16usize;
+        let lin_k_heads = 2usize;
+        let lin_v_heads = 2usize;
+        let lin_kd = 64usize;
+        let lin_vd = 64usize;
+        let conv_k = 4usize;
+        let key_dim = lin_k_heads * lin_kd;
+        let val_dim = lin_v_heads * lin_vd;
+        let conv_dim = 2 * key_dim + val_dim;
+
+        let make_q8_matrix = |rows: usize, cols: usize, seed_byte: u8| -> Vec<u8> {
+            let blocks = (rows * cols) / QK_LEGACY;
+            let mut data = vec![0u8; blocks * 34];
+            for block_idx in 0..blocks {
+                let off = block_idx * 34;
+                data[off..off + 2].copy_from_slice(&f16::from_f32(0.01).to_le_bytes());
+                for lane in 0..32 {
+                    let raw = ((block_idx + lane + seed_byte as usize) % 7) as i8 - 3;
+                    data[off + 2 + lane] = raw as u8;
+                }
+            }
+            data
+        };
+        let make_f32_vec = |len: usize, value: f32| -> Vec<u8> {
+            let mut data = Vec::with_capacity(len * 4);
+            for _ in 0..len {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+            data
+        };
+
+        let mut tensor_entries: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
+        tensor_entries.push((
+            "token_embd.weight".into(),
+            vec![hidden as u64, vocab as u64],
+            GGML_TYPE_Q8_0,
+            make_q8_matrix(vocab, hidden, 1),
+        ));
+        // Stored pre-shifted by +1.0 just like llama.cpp GGUF exports.
+        tensor_entries.push((
+            "output_norm.weight".into(),
+            vec![hidden as u64],
+            GGML_TYPE_F32,
+            make_f32_vec(hidden, 1.25),
+        ));
+        for layer_idx in 0..layers {
+            let prefix = format!("blk.{layer_idx}.");
+            tensor_entries.push((
+                format!("{prefix}attn_norm.weight"),
+                vec![hidden as u64],
+                GGML_TYPE_F32,
+                make_f32_vec(hidden, 1.1),
+            ));
+            tensor_entries.push((
+                format!("{prefix}post_attention_norm.weight"),
+                vec![hidden as u64],
+                GGML_TYPE_F32,
+                make_f32_vec(hidden, 1.05),
+            ));
+            if (layer_idx + 1) % 4 == 0 {
+                tensor_entries.push((
+                    format!("{prefix}attn_q.weight"),
+                    vec![hidden as u64, (2 * heads * head_dim) as u64],
+                    GGML_TYPE_Q8_0,
+                    make_q8_matrix(2 * heads * head_dim, hidden, (layer_idx * 11 + 2) as u8),
+                ));
+                tensor_entries.push((
+                    format!("{prefix}attn_k.weight"),
+                    vec![hidden as u64, (kv_heads * head_dim) as u64],
+                    GGML_TYPE_Q8_0,
+                    make_q8_matrix(kv_heads * head_dim, hidden, (layer_idx * 11 + 3) as u8),
+                ));
+                tensor_entries.push((
+                    format!("{prefix}attn_v.weight"),
+                    vec![hidden as u64, (kv_heads * head_dim) as u64],
+                    GGML_TYPE_Q8_0,
+                    make_q8_matrix(kv_heads * head_dim, hidden, (layer_idx * 11 + 4) as u8),
+                ));
+                tensor_entries.push((
+                    format!("{prefix}attn_output.weight"),
+                    vec![(heads * head_dim) as u64, hidden as u64],
+                    GGML_TYPE_Q8_0,
+                    make_q8_matrix(hidden, heads * head_dim, (layer_idx * 11 + 5) as u8),
+                ));
+                tensor_entries.push((
+                    format!("{prefix}attn_q_norm.weight"),
+                    vec![head_dim as u64],
+                    GGML_TYPE_F32,
+                    make_f32_vec(head_dim, 1.15),
+                ));
+                tensor_entries.push((
+                    format!("{prefix}attn_k_norm.weight"),
+                    vec![head_dim as u64],
+                    GGML_TYPE_F32,
+                    make_f32_vec(head_dim, 1.2),
+                ));
+            } else {
+                tensor_entries.push((
+                    format!("{prefix}attn_qkv.weight"),
+                    vec![hidden as u64, conv_dim as u64],
+                    GGML_TYPE_Q8_0,
+                    make_q8_matrix(conv_dim, hidden, (layer_idx * 11 + 2) as u8),
+                ));
+                tensor_entries.push((
+                    format!("{prefix}attn_gate.weight"),
+                    vec![hidden as u64, val_dim as u64],
+                    GGML_TYPE_Q8_0,
+                    make_q8_matrix(val_dim, hidden, (layer_idx * 11 + 3) as u8),
+                ));
+                tensor_entries.push((
+                    format!("{prefix}ssm_alpha.weight"),
+                    vec![hidden as u64, lin_v_heads as u64],
+                    GGML_TYPE_Q8_0,
+                    make_q8_matrix(lin_v_heads, hidden, (layer_idx * 11 + 4) as u8),
+                ));
+                tensor_entries.push((
+                    format!("{prefix}ssm_beta.weight"),
+                    vec![hidden as u64, lin_v_heads as u64],
+                    GGML_TYPE_Q8_0,
+                    make_q8_matrix(lin_v_heads, hidden, (layer_idx * 11 + 5) as u8),
+                ));
+                tensor_entries.push((
+                    format!("{prefix}ssm_conv1d.weight"),
+                    vec![conv_k as u64, conv_dim as u64],
+                    GGML_TYPE_F32,
+                    make_f32_vec(conv_dim * conv_k, 0.25),
+                ));
+                tensor_entries.push((
+                    format!("{prefix}ssm_a"),
+                    vec![lin_v_heads as u64],
+                    GGML_TYPE_F32,
+                    make_f32_vec(lin_v_heads, -0.5),
+                ));
+                tensor_entries.push((
+                    format!("{prefix}ssm_dt.bias"),
+                    vec![lin_v_heads as u64],
+                    GGML_TYPE_F32,
+                    make_f32_vec(lin_v_heads, 0.1),
+                ));
+                // ssm_norm is already 1-centered in GGUF and must NOT be shifted.
+                tensor_entries.push((
+                    format!("{prefix}ssm_norm.weight"),
+                    vec![lin_vd as u64],
+                    GGML_TYPE_F32,
+                    make_f32_vec(lin_vd, 0.95),
+                ));
+                tensor_entries.push((
+                    format!("{prefix}ssm_out.weight"),
+                    vec![val_dim as u64, hidden as u64],
+                    GGML_TYPE_Q8_0,
+                    make_q8_matrix(hidden, val_dim, (layer_idx * 11 + 6) as u8),
+                ));
+            }
+            tensor_entries.push((
+                format!("{prefix}ffn_gate.weight"),
+                vec![hidden as u64, intermediate as u64],
+                GGML_TYPE_Q8_0,
+                make_q8_matrix(intermediate, hidden, (layer_idx * 11 + 7) as u8),
+            ));
+            tensor_entries.push((
+                format!("{prefix}ffn_up.weight"),
+                vec![hidden as u64, intermediate as u64],
+                GGML_TYPE_Q8_0,
+                make_q8_matrix(intermediate, hidden, (layer_idx * 11 + 8) as u8),
+            ));
+            tensor_entries.push((
+                format!("{prefix}ffn_down.weight"),
+                vec![intermediate as u64, hidden as u64],
+                GGML_TYPE_Q8_0,
+                make_q8_matrix(hidden, intermediate, (layer_idx * 11 + 9) as u8),
+            ));
+        }
+
+        let tokens: Vec<String> = (0..vocab)
+            .map(|token_index| match token_index {
+                0 => "<|endoftext|>".into(),
+                1 => "a".into(),
+                2 => "b".into(),
+                3 => "ab".into(),
+                _ => format!("t{token_index}"),
+            })
+            .collect();
+        let token_types: Vec<i32> = (0..vocab)
+            .map(|token_index| if token_index == 0 { 3 } else { 1 })
+            .collect();
+        let merges = vec!["a b".to_string()];
+
+        let mut header = Vec::new();
+        header.extend_from_slice(GGUF_MAGIC);
+        header.extend_from_slice(&3u32.to_le_bytes());
+        header.extend_from_slice(&(tensor_entries.len() as u64).to_le_bytes());
+        header.extend_from_slice(&22u64.to_le_bytes());
+        write_kv_str(&mut header, "general.architecture", "qwen35");
+        write_kv_u32(&mut header, "qwen35.embedding_length", hidden as u32);
+        write_kv_u32(&mut header, "qwen35.feed_forward_length", intermediate as u32);
+        write_kv_u32(&mut header, "qwen35.block_count", layers as u32);
+        write_kv_u32(&mut header, "qwen35.attention.head_count", heads as u32);
+        write_kv_u32(&mut header, "qwen35.attention.head_count_kv", kv_heads as u32);
+        write_kv_u32(&mut header, "qwen35.attention.key_length", head_dim as u32);
+        write_kv_u32(&mut header, "qwen35.rope.dimension_count", rotary_dim as u32);
+        write_kv_f32(&mut header, "qwen35.attention.layer_norm_rms_epsilon", 1e-6);
+        write_kv_f32(&mut header, "qwen35.rope.freq_base", 10_000_000.0);
+        write_kv_u32(&mut header, "qwen35.context_length", 256);
+        write_kv_u32(&mut header, "qwen35.ssm.conv_kernel", conv_k as u32);
+        write_kv_u32(&mut header, "qwen35.ssm.state_size", lin_kd as u32);
+        write_kv_u32(&mut header, "qwen35.ssm.group_count", lin_k_heads as u32);
+        write_kv_u32(&mut header, "qwen35.ssm.time_step_rank", lin_v_heads as u32);
+        write_kv_u32(&mut header, "qwen35.ssm.inner_size", val_dim as u32);
+        write_kv_u32(&mut header, "qwen35.full_attention_interval", 4);
+        write_kv_str(&mut header, "tokenizer.ggml.model", "gpt2");
+        write_kv_str(&mut header, "tokenizer.ggml.pre", "qwen35");
+        write_kv_str_array(&mut header, "tokenizer.ggml.tokens", &tokens);
+        write_kv_str_array(&mut header, "tokenizer.ggml.merges", &merges);
+        write_kv_i32_array(&mut header, "tokenizer.ggml.token_type", &token_types);
+
+        let mut data_section = Vec::new();
+        for (name, dims, ggml_type, payload) in &tensor_entries {
+            let offset = data_section.len() as u64;
+            write_string(&mut header, name);
+            header.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for dim in dims {
+                header.extend_from_slice(&dim.to_le_bytes());
+            }
+            header.extend_from_slice(&ggml_type.to_le_bytes());
+            header.extend_from_slice(&offset.to_le_bytes());
+            data_section.extend_from_slice(payload);
+            let pad = (32 - (data_section.len() % 32)) % 32;
+            data_section.resize(data_section.len() + pad, 0);
+        }
+        let pad_header = (32 - (header.len() % 32)) % 32;
+        header.resize(header.len() + pad_header, 0);
+
+        let mut out_file = File::create(gguf_path).unwrap();
+        out_file.write_all(&header).unwrap();
+        out_file.write_all(&data_section).unwrap();
+    }
+
+    #[test]
+    fn qwen35_gguf_config_mapping_and_transforms() {
+        let root = temp_dir("qwen35-meta");
+        let gguf_path = root.join("qwen35-tiny.gguf");
+        write_qwen35_synth_gguf(&gguf_path);
+
+        let file = GgufFile::open(&gguf_path).unwrap();
+        let cfg_val = read_config_value_from_file(&file).unwrap();
+        assert_eq!(cfg_val["model_type"], "qwen3_5_text");
+        let parsed = crate::config::parse_qwen35_config(cfg_val).unwrap();
+        assert_eq!(parsed.layer_is_linear, vec![true, true, true, false]);
+        assert_eq!(parsed.rotary_dim, 16);
+        assert_eq!(parsed.linear_num_key_heads, 2);
+        assert_eq!(parsed.linear_num_value_heads, 2);
+        assert_eq!(parsed.linear_key_head_dim, 64);
+        assert_eq!(parsed.linear_value_head_dim, 64);
+        assert!(parsed.tie_word_embeddings);
+
+        let map = hf_tensor_map(&file);
+        assert!(map.contains_key("model.language_model.layers.0.linear_attn.in_proj_qkv.weight"));
+        assert!(map.contains_key("model.language_model.layers.0.linear_attn.in_proj_z.weight"));
+        assert!(map.contains_key("model.language_model.layers.0.linear_attn.A_log"));
+        assert!(map.contains_key("model.language_model.layers.3.self_attn.q_proj.weight"));
+
+        let mut norm_vals = vec![1.25f32, 0.75];
+        transform_qwen35_gguf_f32(
+            "qwen35",
+            "model.language_model.layers.0.input_layernorm.weight",
+            &mut norm_vals,
+        )
+        .unwrap();
+        assert_close(&norm_vals, &[0.25, -0.25], 1e-6, "norm-shift");
+
+        let mut ssm_norm = vec![0.95f32, 1.05];
+        transform_qwen35_gguf_f32(
+            "qwen35",
+            "model.language_model.layers.0.linear_attn.norm.weight",
+            &mut ssm_norm,
+        )
+        .unwrap();
+        assert_close(&ssm_norm, &[0.95, 1.05], 1e-6, "ssm-norm-unshifted");
+
+        let mut a_vals = vec![-0.5f32, -2.0];
+        transform_qwen35_gguf_f32(
+            "qwen35",
+            "model.language_model.layers.0.linear_attn.A_log",
+            &mut a_vals,
+        )
+        .unwrap();
+        assert_close(&a_vals, &[0.5f32.ln(), 2.0f32.ln()], 1e-6, "a-log");
+
+        let mut bad_a = vec![0.2f32];
+        assert!(transform_qwen35_gguf_f32(
+            "qwen35",
+            "model.language_model.layers.0.linear_attn.A_log",
+            &mut bad_a,
+        )
+        .is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn synthetic_qwen35_gguf_loads_infers_trains_and_packs() {
+        if crate::ffi::NativeLib::load(None).is_err() {
+            return;
+        }
+        let root = temp_dir("qwen35-synth");
+        let gguf_path = root.join("qwen35-tiny.gguf");
+        let packed_dir = root.join("packed");
+        write_qwen35_synth_gguf(&gguf_path);
+
+        let cfg_val = read_config_value(&gguf_path).unwrap();
+        let qcfg = crate::config::parse_qwen35_config(cfg_val).unwrap();
+        let gguf_model =
+            crate::qwen35::Qwen35Model::load(&gguf_path, &qcfg, 32, true, false, false, false, None)
+                .unwrap();
+        let logits_gguf = gguf_model.prefill(&[1, 2, 3, 4]).unwrap();
+        assert_eq!(logits_gguf.len(), qcfg.vocab_size);
+        assert!(logits_gguf.iter().all(|v| v.is_finite()));
+        let next_logits = gguf_model.decode_step(5).unwrap();
+        assert!(next_logits.iter().all(|v| v.is_finite()));
+
+        let (_, mask) = crate::qwen35::resolve_qwen35_lora_targets(Some("qv")).unwrap();
+        gguf_model.init_lora(4, 8.0, mask, 42).unwrap();
+        let inputs: Vec<i32> = (0..16).map(|offset| offset + 1).collect();
+        let labels: Vec<i32> = (0..16).map(|offset| offset + 2).collect();
+        let (loss, valid) = gguf_model.train_sft_step(&inputs, &labels, 1.0, true).unwrap();
+        assert!(loss.is_finite() && loss > 0.0 && valid > 0);
+        gguf_model.optimizer_step(1e-3, 0.0, 1.0).unwrap();
+        drop(gguf_model);
+
+        let report = pack_model(PackArgs {
+            base: gguf_path.display().to_string(),
+            output: packed_dir.clone(),
+            revision: None,
+            cache_dir: None,
+            max_shard_gb: 4.0,
+        })
+        .unwrap();
+        assert!(report.packed_count > 0);
+        assert!(read_quant_config(&packed_dir).unwrap().is_some());
+        assert!(packed_dir.join("config.json").is_file());
+        assert!(packed_dir.join("tokenizer.json").is_file());
+
+        let packed_model =
+            crate::qwen35::Qwen35Model::load(&packed_dir, &qcfg, 32, true, false, false, false, None)
+                .unwrap();
+        let logits_packed = packed_model.prefill(&[1, 2, 3, 4]).unwrap();
+        assert_eq!(logits_packed.len(), logits_gguf.len());
+        let max_diff = logits_gguf
+            .iter()
+            .zip(logits_packed.iter())
+            .map(|(lhs, rhs)| (lhs - rhs).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 5e-2, "packed Qwen3.5 GGUF parity diff too high: {max_diff}");
 
         let _ = fs::remove_dir_all(&root);
     }

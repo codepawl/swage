@@ -483,6 +483,274 @@ fn validated_shards(index_path: &Path) -> Result<Vec<String>> {
     Ok(set.into_iter().collect())
 }
 
+pub fn parse_gguf_repo_spec(reference: &str) -> Option<(&str, &str)> {
+    if reference.is_empty() || Path::new(reference).exists() {
+        return None;
+    }
+    let (repo_id, selector) = reference.split_once(':')?;
+    if !is_repo_id(repo_id) {
+        return None;
+    }
+    if selector.is_empty()
+        || selector == "."
+        || selector == ".."
+        || selector.contains(['/', '\\', ':'])
+        || selector.contains("..")
+    {
+        return None;
+    }
+    Some((repo_id, selector))
+}
+
+fn is_split_gguf_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    if bytes.len() < 12 {
+        return false;
+    }
+    // Match "-00001-of-" style multi-part shard suffixes without regex.
+    for window in bytes.windows(10) {
+        if window[0] == b'-'
+            && window[1..6].iter().all(|b| b.is_ascii_digit())
+            && &window[6..10] == b"-of-"
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_gguf_ext(name: &str) -> &str {
+    if name.len() >= 5 && name[name.len() - 5..].eq_ignore_ascii_case(".gguf") {
+        &name[..name.len() - 5]
+    } else {
+        name
+    }
+}
+
+fn finalize_gguf_match(matches: &[String], selector: &str, repo_desc: &str) -> Result<String> {
+    if matches.len() == 1 {
+        let chosen = &matches[0];
+        if is_split_gguf_name(chosen) {
+            bail!(
+                "Split multi-part GGUF shard `{chosen}` in {repo_desc} is not supported yet. Choose a single-file .gguf quant."
+            );
+        }
+        return Ok(chosen.clone());
+    }
+    bail!(
+        "Selector `{selector}` is ambiguous in {repo_desc}. Matching files: {}",
+        matches.join(", ")
+    );
+}
+
+pub fn select_gguf_file<'a>(
+    filenames: impl Iterator<Item = &'a str>,
+    selector: &str,
+) -> Result<String> {
+    let mut ggufs: Vec<String> = filenames
+        .filter(|name| name.len() >= 5 && name[name.len() - 5..].eq_ignore_ascii_case(".gguf"))
+        .map(String::from)
+        .collect();
+    ggufs.sort();
+    if ggufs.is_empty() {
+        bail!("Repository contains no .gguf files.");
+    }
+
+    let sel_no_ext = strip_gguf_ext(selector);
+    if let Some(exact) = ggufs.iter().find(|name| {
+        name.eq_ignore_ascii_case(selector)
+            || strip_gguf_ext(name).eq_ignore_ascii_case(sel_no_ext)
+    }) {
+        if is_split_gguf_name(exact) {
+            bail!(
+                "Split multi-part GGUF shard `{exact}` is not supported yet. Choose a single-file .gguf quant."
+            );
+        }
+        return Ok(exact.clone());
+    }
+
+    let candidates: Vec<&String> = ggufs
+        .iter()
+        .filter(|name| !name.to_ascii_lowercase().starts_with("mmproj"))
+        .collect();
+    let sel_lower = sel_no_ext.to_ascii_lowercase();
+
+    let mut suffix_matches: Vec<String> = candidates
+        .iter()
+        .filter(|name| {
+            let stem = strip_gguf_ext(name).to_ascii_lowercase();
+            stem.ends_with(&format!("-{sel_lower}"))
+                || stem.ends_with(&format!(".{sel_lower}"))
+                || stem.ends_with(&format!("_{sel_lower}"))
+        })
+        .map(|name| (*name).clone())
+        .collect();
+    if suffix_matches.len() > 1 && !sel_lower.starts_with("ud-") {
+        let non_ud: Vec<String> = suffix_matches
+            .iter()
+            .filter(|name| {
+                !strip_gguf_ext(name)
+                    .to_ascii_lowercase()
+                    .ends_with(&format!("-ud-{sel_lower}"))
+            })
+            .cloned()
+            .collect();
+        if non_ud.len() == 1 {
+            suffix_matches = non_ud;
+        }
+    }
+    if !suffix_matches.is_empty() {
+        return finalize_gguf_match(&suffix_matches, selector, "repository");
+    }
+
+    let substr_matches: Vec<String> = candidates
+        .iter()
+        .filter(|name| strip_gguf_ext(name).to_ascii_lowercase().contains(&sel_lower))
+        .map(|name| (*name).clone())
+        .collect();
+    if !substr_matches.is_empty() {
+        return finalize_gguf_match(&substr_matches, selector, "repository");
+    }
+
+    let preview: Vec<&str> = ggufs.iter().take(25).map(String::as_str).collect();
+    let suffix = if ggufs.len() > 25 { ", ..." } else { "" };
+    bail!(
+        "No .gguf file matched selector `{selector}`. Available files: {}{suffix}",
+        preview.join(", ")
+    );
+}
+
+fn list_local_gguf_files(dir: &Path) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    if !dir.is_dir() {
+        return Ok(names);
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if !entry.path().is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.len() >= 5 && name[name.len() - 5..].eq_ignore_ascii_case(".gguf") {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn resolve_cached_gguf(
+    repo_id: &str,
+    selector: &str,
+    revision: &str,
+    cache_dir: Option<&Path>,
+) -> Result<Option<(String, PathBuf, String)>> {
+    let repo_root = repo_cache_root(repo_id, cache_dir);
+    let Some(cached) = resolve_cached_commit(&repo_root, revision)? else {
+        return Ok(None);
+    };
+    let dir = repo_root.join(&cached);
+    let files = list_local_gguf_files(&dir)?;
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let chosen = select_gguf_file(files.iter().map(String::as_str), selector)?;
+    Ok(Some((cached, dir.join(&chosen), chosen)))
+}
+
+fn download_gguf_model(
+    repo_id: &str,
+    selector: &str,
+    revision: &str,
+    cache_dir: Option<&Path>,
+    output: Option<&Path>,
+    token: Option<&str>,
+) -> Result<DownloadResult> {
+    let requested = if revision.is_empty() {
+        "main"
+    } else {
+        revision
+    };
+    let repo_root = repo_cache_root(repo_id, cache_dir);
+    if is_offline() {
+        if let Some(out) = output {
+            if crate::gguf::is_gguf_path(out) {
+                let file_name = out
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                return Ok(DownloadResult {
+                    repo_id: format!("{repo_id}:{selector}"),
+                    revision: requested.to_string(),
+                    path: out.display().to_string(),
+                    files: vec![file_name],
+                    cached: true,
+                });
+            }
+            if out.is_dir() {
+                let files = list_local_gguf_files(out)?;
+                let chosen = select_gguf_file(files.iter().map(String::as_str), selector)?;
+                return Ok(DownloadResult {
+                    repo_id: format!("{repo_id}:{selector}"),
+                    revision: requested.to_string(),
+                    path: out.join(&chosen).display().to_string(),
+                    files: vec![chosen],
+                    cached: true,
+                });
+            }
+        }
+        let Some((cached, file_path, chosen)) =
+            resolve_cached_gguf(repo_id, selector, requested, cache_dir)?
+        else {
+            bail!(
+                "GGUF model {repo_id}:{selector} ({requested}) is not cached and HF_HUB_OFFLINE is enabled."
+            );
+        };
+        return Ok(DownloadResult {
+            repo_id: format!("{repo_id}:{selector}"),
+            revision: cached,
+            path: file_path.display().to_string(),
+            files: vec![chosen],
+            cached: true,
+        });
+    }
+    let (commit, siblings) = fetch_metadata(repo_id, requested, token)?;
+    let chosen = select_gguf_file(siblings.keys().map(String::as_str), selector)?;
+    let info = &siblings[&chosen];
+    let dest = match output {
+        Some(out)
+            if out
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf")) =>
+        {
+            out.to_path_buf()
+        }
+        Some(out) => out.join(&chosen),
+        None => repo_root.join(&commit).join(&chosen),
+    };
+    let changed = download_file(
+        repo_id,
+        &commit,
+        &chosen,
+        &dest,
+        info.size,
+        info.sha256.as_deref(),
+        token,
+    )?;
+    if output.is_none() {
+        write_ref(&repo_root, requested, &commit)?;
+    }
+    Ok(DownloadResult {
+        repo_id: format!("{repo_id}:{selector}"),
+        revision: commit,
+        path: dest.display().to_string(),
+        files: vec![chosen],
+        cached: !changed,
+    })
+}
+
 pub fn fetch_config_value(
     reference: &str,
     revision: Option<&str>,
@@ -498,6 +766,16 @@ pub fn fetch_config_value(
         let text = fs::read_to_string(&path)
             .with_context(|| format!("Failed to read {}", path.display()))?;
         return Ok(serde_json::from_str(&text)?);
+    }
+    if let Some((repo_id, selector)) = parse_gguf_repo_spec(reference) {
+        let requested = revision.unwrap_or("main");
+        if let Ok(Some((_, cached_path, _))) =
+            resolve_cached_gguf(repo_id, selector, requested, cache_dir)
+        {
+            return crate::gguf::read_config_value(&cached_path);
+        }
+        let dl = download_gguf_model(repo_id, selector, requested, cache_dir, None, token)?;
+        return crate::gguf::read_config_value(Path::new(&dl.path));
     }
     if !is_repo_id(reference) {
         bail!("Local model directory not found: {reference}");
@@ -541,8 +819,11 @@ pub fn download_model(
     output: Option<&Path>,
     token: Option<&str>,
 ) -> Result<DownloadResult> {
+    if let Some((repo, selector)) = parse_gguf_repo_spec(repo_id) {
+        return download_gguf_model(repo, selector, revision, cache_dir, output, token);
+    }
     if !is_repo_id(repo_id) {
-        bail!("Expected a HuggingFace repo ID like org/model, got {repo_id:?}");
+        bail!("Expected a HuggingFace repo ID like org/model or org/model:quant, got {repo_id:?}");
     }
     let requested = if revision.is_empty() {
         "main"
@@ -735,7 +1016,7 @@ pub fn resolve_model(
     if local.exists() {
         return Ok((local.to_path_buf(), None, None));
     }
-    if is_repo_id(base) {
+    if is_repo_id(base) || parse_gguf_repo_spec(base).is_some() {
         let info = download_model(base, revision.unwrap_or("main"), cache_dir, None, token)?;
         return Ok((
             PathBuf::from(info.path),
@@ -917,6 +1198,121 @@ mod tests {
         env::set_var("HF_HUB_OFFLINE", "1");
         let cached_dl = download_model("org/tiny", "main", Some(&cache), None, None).unwrap();
         assert!(cached_dl.cached);
+        env::remove_var("HF_HUB_OFFLINE");
+        env::remove_var("HF_ENDPOINT");
+
+        stop_mock_server(&endpoint, handle);
+        let _ = fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn parse_and_select_gguf_repo_spec() {
+        assert_eq!(
+            parse_gguf_repo_spec("unsloth/Qwen3.5-0.8B-GGUF:Q4_K_M"),
+            Some(("unsloth/Qwen3.5-0.8B-GGUF", "Q4_K_M"))
+        );
+        assert_eq!(
+            parse_gguf_repo_spec("unsloth/Qwen3-0.6B-GGUF:UD-Q4_K_XL"),
+            Some(("unsloth/Qwen3-0.6B-GGUF", "UD-Q4_K_XL"))
+        );
+        assert_eq!(
+            parse_gguf_repo_spec("org/repo:model-Q4_K_M.gguf"),
+            Some(("org/repo", "model-Q4_K_M.gguf"))
+        );
+        assert_eq!(parse_gguf_repo_spec("C:\\path\\model.gguf"), None);
+        assert_eq!(parse_gguf_repo_spec("D:/path/model.gguf"), None);
+        assert_eq!(parse_gguf_repo_spec("./local:tag"), None);
+        assert_eq!(parse_gguf_repo_spec("org/repo:../evil.gguf"), None);
+        assert_eq!(parse_gguf_repo_spec("org/repo:"), None);
+
+        let files = [
+            "Qwen3.5-0.8B-Q4_K_M.gguf",
+            "Qwen3.5-0.8B-Q4_K_S.gguf",
+            "Qwen3.5-0.8B-UD-Q4_K_XL.gguf",
+            "Qwen3.5-0.8B-BF16.gguf",
+            "mmproj-F16.gguf",
+            "Qwen3.5-27B-Q4_K_M-00001-of-00002.gguf",
+        ];
+        assert_eq!(
+            select_gguf_file(files.iter().copied(), "Q4_K_M").unwrap(),
+            "Qwen3.5-0.8B-Q4_K_M.gguf"
+        );
+        assert_eq!(
+            select_gguf_file(files.iter().copied(), "UD-Q4_K_XL").unwrap(),
+            "Qwen3.5-0.8B-UD-Q4_K_XL.gguf"
+        );
+        assert_eq!(
+            select_gguf_file(files.iter().copied(), "Q4_K_S.gguf").unwrap(),
+            "Qwen3.5-0.8B-Q4_K_S.gguf"
+        );
+        assert_eq!(
+            select_gguf_file(files.iter().copied(), "mmproj-F16.gguf").unwrap(),
+            "mmproj-F16.gguf"
+        );
+        let ambig = select_gguf_file(files.iter().copied(), "Q4_K").unwrap_err().to_string();
+        assert!(ambig.contains("ambiguous"), "unexpected error: {ambig}");
+        let split_err = select_gguf_file(files.iter().copied(), "00001-of-00002")
+            .unwrap_err()
+            .to_string();
+        assert!(split_err.contains("Split"), "unexpected error: {split_err}");
+        let missing_err = select_gguf_file(files.iter().copied(), "Q9_K")
+            .unwrap_err()
+            .to_string();
+        assert!(missing_err.contains("Available files"), "unexpected error: {missing_err}");
+    }
+
+    #[test]
+    fn download_gguf_repo_resume_and_offline() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let cache = temp_dir("gguf-cache");
+        let commit = "abcdef0123456789abcdef0123456789abcdef01";
+        let gguf_name = "Tiny-Q4_K_M.gguf";
+        let gguf_bytes = b"GGUF\x03\x00\x00\x00payload-bytes-for-resume-check-12345".to_vec();
+        let gguf_sha = hex::encode(Sha256::digest(&gguf_bytes));
+        let meta = serde_json::json!({
+            "sha": commit,
+            "siblings": [
+                { "rfilename": "mmproj-F16.gguf", "size": 16 },
+                {
+                    "rfilename": gguf_name,
+                    "lfs": { "size": gguf_bytes.len(), "sha256": gguf_sha }
+                },
+                { "rfilename": "Tiny-Q8_0.gguf", "size": 32 }
+            ]
+        });
+        let mut routes = BTreeMap::new();
+        routes.insert(
+            "/api/models/org/gguf-repo/revision/main".to_string(),
+            (200, serde_json::to_vec(&meta).unwrap()),
+        );
+        routes.insert(
+            format!("/org/gguf-repo/resolve/{commit}/{gguf_name}"),
+            (200, gguf_bytes.clone()),
+        );
+        let (endpoint, handle) = spawn_mock_server(routes);
+        env::set_var("HF_ENDPOINT", &endpoint);
+        env::remove_var("HF_HUB_OFFLINE");
+
+        let partial_dir = cache.join("org--gguf-repo").join(commit);
+        fs::create_dir_all(&partial_dir).unwrap();
+        fs::write(partial_dir.join(format!("{gguf_name}.part")), &gguf_bytes[..12]).unwrap();
+
+        let (resolved, label, rev) =
+            resolve_model("org/gguf-repo:Q4_K_M", None, Some(&cache), None).unwrap();
+        assert_eq!(label.as_deref(), Some("org/gguf-repo:Q4_K_M"));
+        assert_eq!(rev.as_deref(), Some(commit));
+        assert!(resolved.is_file());
+        assert_eq!(resolved.file_name().and_then(|n| n.to_str()), Some(gguf_name));
+        assert_eq!(fs::read(&resolved).unwrap(), gguf_bytes);
+
+        let hit = download_model("org/gguf-repo:Q4_K_M", "main", Some(&cache), None, None).unwrap();
+        assert!(hit.cached);
+
+        env::set_var("HF_HUB_OFFLINE", "1");
+        let offline =
+            download_model("org/gguf-repo:Q4_K_M", "main", Some(&cache), None, None).unwrap();
+        assert!(offline.cached);
+        assert_eq!(PathBuf::from(&offline.path), resolved);
         env::remove_var("HF_HUB_OFFLINE");
         env::remove_var("HF_ENDPOINT");
 

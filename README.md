@@ -123,7 +123,7 @@ See [native/LLM.md](native/LLM.md) for checkpoint resume, manual offload flags, 
 - Single Rust binary (`swage`, ~13 MB Windows release) linked to `swage_native.dll` or `libswage_native.so` with zero Python and zero PyTorch runtime.
 - Structured outputs via `llguidance` (`--json-object`, `--json-schema`, OpenAI `response_format`, `</think>` handoff, and matching controls in the web console).
 - Pre-packed `swage pack` checkpoints (`swage_nf4_v1` NF4-64 inside open `safetensors` with `swage_quant_config.json`), usable directly for both QLoRA training and inference.
-- Native GGUF loader supporting 15 GGML quant types (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`). It reads metadata, tokenizer, and chat template directly from the `.gguf` file across `plan`, `generate`, `chat`, `serve`, `train`, and `pack`.
+- Native GGUF loader supporting 15 GGML quant types (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`) across `llama`, `mistral`, `qwen2`, `qwen3`, and `qwen35`. Pass local `.gguf` files or `org/repo:quant` specs across `download`, `plan`, `generate`, `chat`, `serve`, `train`, `grpo`, and `pack`.
 - Monochrome Telemetry terminal progress (`indicatif` + `OSC 9;4`, `SWAGE_NO_UI=1` opt-out, `--json` on `doctor`/`plan`).
 - OpenAI-compatible HTTP server (`swage serve`) with an embedded local web console at `GET /` (Chat SSE + `<think>`, read-only Runs SVG charts via `--runs-dir <dir>`, API snippets, `--no-ui` opt-out) and non-blocking `/health`, `/v1/models`, and `/v1/models/{id}`. It supports SSE completions, `response_format`, `--max-queue` (`503`), Bearer auth, CORS, dual `<tool_call>` formats, and KV/DeltaNet prefix cache reuse.
 - Native 4-bit QLoRA (NF4-64) with BF16 compute and exact BF16 scales.
@@ -162,7 +162,7 @@ swage-cuda doctor
 | macOS Apple Silicon (`swage-train`) | CPU and MPS tabular training, head fine-tuning, restart, and prediction on an M5 |
 | Ubuntu x64 and ARM64 (`swage-train`) | CPU training, checkpoint restart, export, and prediction |
 
-This alpha uses one GPU per worker process. Use `swage coordinator` and `--diloco` to connect multiple machines (such as RTX PCs over LAN or Tailscale) asynchronously. Inference serving is outside the current preview.
+This release uses one GPU per worker process. Use `swage coordinator` and `--diloco` to connect multiple machines asynchronously over LAN or Tailscale.
 
 ## Verify from a checkout
 

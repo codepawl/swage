@@ -33,6 +33,16 @@ impl ToolFormat {
 
 pub fn detect_tool_format(base_dir: Option<&Path>, is_qwen35: bool) -> ToolFormat {
     if let Some(directory) = base_dir {
+        if crate::gguf::is_gguf_path(directory) {
+            if let Some(template_text) = crate::gguf::read_chat_template(directory) {
+                if template_text.contains("<function=") {
+                    return ToolFormat::Qwen35Xml;
+                }
+                if template_text.contains("<tool_call>") {
+                    return ToolFormat::HermesJson;
+                }
+            }
+        }
         let config_path = directory.join("tokenizer_config.json");
         if let Ok(raw_text) = std::fs::read_to_string(config_path) {
             if let Ok(parsed) = serde_json::from_str::<Value>(&raw_text) {
