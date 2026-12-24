@@ -759,7 +759,10 @@ impl Decoder {
         let owned_source;
         let base_is_prepacked = options
             .base
-            .map(|dir| dir.join(crate::pack::SWAGE_QUANT_CONFIG).is_file())
+            .map(|dir| {
+                dir.join(crate::pack::SWAGE_QUANT_CONFIG).is_file()
+                    || crate::gguf::is_gguf_path(dir)
+            })
             .unwrap_or(false);
         let active_source = if let Some(base_dir) = options.base {
             if options.nf4_cache.is_some() && !base_is_prepacked {
@@ -913,6 +916,98 @@ impl Decoder {
         }
     }
 
+    fn initialize_from_gguf(&mut self, config: &ModelConfig, base_path: &Path) -> Result<()> {
+        if self.stream_embeddings {
+            bail!("--stream-embeddings requires an all-BF16 safetensors shard, not GGUF");
+        }
+        let gguf_file = crate::gguf::GgufFile::open(base_path)?;
+        let disk_config = crate::gguf::read_config_value_from_file(&gguf_file)?;
+        if disk_config != config.raw {
+            bail!("Base GGUF configuration mismatch");
+        }
+        let arch = gguf_file.architecture()?.to_string();
+        let hf_map = crate::gguf::hf_tensor_map(&gguf_file);
+        let head_name = "lm_head.weight";
+        let embed_name = "model.embed_tokens.weight";
+        let spec_count = self.specs.len();
+        for index in 0..spec_count {
+            let key = self.specs[index].name.clone();
+            if key.contains(".lora_") {
+                continue;
+            }
+            let expected_shape = self.specs[index].shape.clone();
+            let info = *hf_map
+                .get(&key)
+                .with_context(|| format!("GGUF missing required tensor `{key}`"))?;
+            if info.hf_shape() != expected_shape {
+                bail!(
+                    "Unexpected shape for GGUF tensor `{key}`: expected {expected_shape:?}, got {:?}",
+                    info.hf_shape()
+                );
+            }
+            let is_projection = self.nf4 && key.ends_with("_proj.weight");
+            let is_compact_2d = self.compact
+                && expected_shape.len() == 2
+                && !self.trainable_names.iter().any(|name| name == &key);
+            let unpermute = crate::gguf::needs_rope_unpermute(&arch, &key);
+            let started = Instant::now();
+            if is_compact_2d {
+                let mut raw_bf16 = gguf_file.dequantize_to_bf16(info)?;
+                if unpermute {
+                    raw_bf16 = crate::gguf::unpermute_rope_rows_bf16(
+                        &raw_bf16,
+                        expected_shape[0],
+                        expected_shape[1],
+                        self.dims.head_dim,
+                    )?;
+                }
+                if self.nf4
+                    && !config.tie_word_embeddings
+                    && (key == head_name || key == embed_name)
+                {
+                    if let Some(slice_fn) = self.library.lm_table_slice {
+                        let total_elems = raw_bf16.len() / 2;
+                        let mut start = 0usize;
+                        while start < total_elems {
+                            let chunk_elems = (total_elems - start).min(STREAM_WINDOW_ELEMENTS);
+                            let byte_slice = &raw_bf16[start * 2..(start + chunk_elems) * 2];
+                            unsafe {
+                                check_status(slice_fn(
+                                    self.handle,
+                                    index as i32,
+                                    byte_slice.as_ptr() as *const c_void,
+                                    start as i32,
+                                    chunk_elems as i32,
+                                ))?;
+                            }
+                            start += chunk_elems;
+                        }
+                        self.base_transfer_s += started.elapsed().as_secs_f64();
+                        continue;
+                    }
+                }
+                self.transfer_raw_bf16(index as i32, &raw_bf16)?;
+            } else {
+                let mut values = gguf_file.dequantize_to_f32(info)?;
+                if unpermute {
+                    values = crate::gguf::unpermute_rope_rows_f32(&values, self.dims.head_dim)?;
+                }
+                self.write_f32(&key, &values)?;
+            }
+            let elapsed = started.elapsed().as_secs_f64();
+            self.base_transfer_s += elapsed;
+            if is_projection {
+                self.pack_transfer_s += elapsed;
+            }
+        }
+        if self.compact {
+            unsafe {
+                check_status((self.library.lm_check_base)(self.handle))?;
+            }
+        }
+        Ok(())
+    }
+
     fn initialize(
         &mut self,
         config: &ModelConfig,
@@ -924,6 +1019,9 @@ impl Decoder {
     ) -> Result<()> {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         if let Some(base_dir) = base {
+            if crate::gguf::is_gguf_path(base_dir) {
+                self.initialize_from_gguf(config, base_dir)?;
+            } else {
             let disk_config = read_config_value(base_dir)?;
             if disk_config != config.raw {
                 bail!("Base configuration mismatch");
@@ -1253,6 +1351,7 @@ impl Decoder {
                         self.cache_write_s = started.elapsed().as_secs_f64();
                     }
                 }
+            }
             }
         }
 

@@ -1618,8 +1618,7 @@ fn load_qwen35_backend(
         0
     };
     let config = parse_qwen35_config(raw_config)?;
-    let mut tokenizer = Tokenizer::from_file(resolved_base.join("tokenizer.json"))
-        .map_err(|error| anyhow::anyhow!("Failed to load tokenizer.json: {error}"))?;
+    let mut tokenizer = crate::gguf::load_tokenizer_from_base(resolved_base)?;
     let _ = tokenizer.with_truncation(None);
     tokenizer.with_padding(None);
     let template_name =
@@ -1732,8 +1731,7 @@ fn load_decoder_backend(
         _ => 0,
     };
 
-    let mut tokenizer = Tokenizer::from_file(resolved_base.join("tokenizer.json"))
-        .map_err(|error| anyhow::anyhow!("Failed to load tokenizer.json: {error}"))?;
+    let mut tokenizer = crate::gguf::load_tokenizer_from_base(resolved_base)?;
     let _ = tokenizer.with_truncation(None);
     tokenizer.with_padding(None);
     let template_name = detect_chat_template(

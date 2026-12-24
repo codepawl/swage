@@ -386,8 +386,7 @@ pub fn run_train_draft(args: TrainDraftArgs) -> Result<()> {
     let dflash_cfg = parse_dflash_config(&draft_config, &config)?
         .context("draft_model must be a DFlashDraftModel checkpoint")?;
 
-    let mut tokenizer = Tokenizer::from_file(resolved_base.join("tokenizer.json"))
-        .map_err(|err| anyhow::anyhow!("Failed to load tokenizer.json: {err}"))?;
+    let mut tokenizer = crate::gguf::load_tokenizer_from_base(&resolved_base)?;
     let _ = tokenizer.with_truncation(None);
     tokenizer.with_padding(None);
     let template_name = detect_chat_template(

@@ -15,6 +15,9 @@ fn read_template_hint(base_dir: Option<&Path>) -> String {
     let Some(dir) = base_dir else {
         return String::new();
     };
+    if crate::gguf::is_gguf_path(dir) {
+        return crate::gguf::read_chat_template(dir).unwrap_or_default();
+    }
     let path = dir.join("tokenizer_config.json");
     let Ok(raw_text) = fs::read_to_string(path) else {
         return String::new();

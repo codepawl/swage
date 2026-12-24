@@ -1094,8 +1094,7 @@ fn generate_qwen35(args: GenerateArgs, resolved_base: &Path, raw_cfg: Value) -> 
         0
     };
     let config = parse_qwen35_config(raw_cfg)?;
-    let mut tokenizer = Tokenizer::from_file(resolved_base.join("tokenizer.json"))
-        .map_err(|err| anyhow::anyhow!("Failed to load tokenizer.json: {err}"))?;
+    let mut tokenizer = crate::gguf::load_tokenizer_from_base(resolved_base)?;
     let _ = tokenizer.with_truncation(None);
     tokenizer.with_padding(None);
     let mut stop_tokens = config.eos_token_ids.clone();
@@ -1344,8 +1343,7 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
     if resolved_speculative != "none" && !(1..=15).contains(&effective_draft_tokens) {
         bail!("--draft-tokens must be between 1 and 15");
     }
-    let mut tokenizer = Tokenizer::from_file(resolved_base.join("tokenizer.json"))
-        .map_err(|err| anyhow::anyhow!("Failed to load tokenizer.json: {err}"))?;
+    let mut tokenizer = crate::gguf::load_tokenizer_from_base(&resolved_base)?;
     let _ = tokenizer.with_truncation(None);
     tokenizer.with_padding(None);
     let mut stop_tokens: Vec<usize> = config.eos_token_ids.clone();

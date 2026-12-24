@@ -389,6 +389,9 @@ pub fn pack_model(args: PackArgs) -> Result<PackReport> {
         args.cache_dir.as_deref(),
         None,
     )?;
+    if crate::gguf::is_gguf_path(&base_dir) {
+        return pack_gguf_model(&base_dir, &args, max_shard_bytes, started);
+    }
     if read_quant_config(&base_dir)?.is_some() {
         bail!("Model at {} is already packed with {SWAGE_QUANT_CONFIG}", base_dir.display());
     }
@@ -536,6 +539,211 @@ pub fn pack_model(args: PackArgs) -> Result<PackReport> {
     Ok(PackReport {
         ok: true,
         input: base_dir.display().to_string(),
+        output: args.output.display().to_string(),
+        format: SWAGE_NF4_FORMAT_V1.to_string(),
+        group_size: NF4_GROUP_SIZE,
+        packed_count: packed_tensors.len(),
+        skipped_count: skipped_tensors.len(),
+        input_bytes,
+        output_bytes,
+        ratio,
+        shards: final_shards,
+        elapsed_s: started.elapsed().as_secs_f64(),
+    })
+}
+
+fn pack_gguf_model(
+    base_path: &Path,
+    args: &PackArgs,
+    max_shard_bytes: u64,
+    started: Instant,
+) -> Result<PackReport> {
+    let gguf_file = crate::gguf::GgufFile::open(base_path)?;
+    let arch = gguf_file.architecture()?.to_string();
+    let config_value = crate::gguf::read_config_value_from_file(&gguf_file)?;
+    let head_dim = config_value
+        .get("head_dim")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as usize;
+    let input_bytes = fs::metadata(base_path)?.len();
+    fs::create_dir_all(&args.output)
+        .with_context(|| format!("Failed to create {}", args.output.display()))?;
+
+    let mut entries: Vec<(String, &crate::gguf::GgufTensorInfo)> = crate::gguf::hf_tensor_map(&gguf_file)
+        .into_iter()
+        .collect();
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let mut pending = Vec::<PendingTensor>::new();
+    let mut pending_bytes = 0u64;
+    let mut temp_shards = Vec::<String>::new();
+    let mut weight_map = BTreeMap::<String, String>::new();
+    let mut packed_tensors = Vec::<String>::new();
+    let mut skipped_tensors = Vec::<String>::new();
+    let mut output_bytes = 0u64;
+
+    for (name, info) in entries {
+        let shape = info.hf_shape();
+        let unpermute = crate::gguf::needs_rope_unpermute(&arch, &name);
+        if should_pack_tensor(&name, &shape, Dtype::BF16) {
+            let mut bf16_bytes = gguf_file.dequantize_to_bf16(info)?;
+            if unpermute {
+                bf16_bytes = crate::gguf::unpermute_rope_rows_bf16(
+                    &bf16_bytes,
+                    shape[0],
+                    shape[1],
+                    head_dim,
+                )?;
+            }
+            let (codes, scales) = quantize_bf16_to_nf4_64(&bf16_bytes)?;
+            let est = (codes.len() + scales.len()) as u64;
+            if !pending.is_empty() && pending_bytes + est > max_shard_bytes {
+                let temp_name = format!("shard-{:05}.safetensors.tmp", temp_shards.len() + 1);
+                output_bytes += flush_shard(&args.output, &temp_name, &pending, &mut weight_map)?;
+                temp_shards.push(temp_name);
+                pending.clear();
+                pending_bytes = 0;
+            }
+            pending.push(PendingTensor {
+                name: codes_tensor_name(&name),
+                dtype: Dtype::U8,
+                shape: vec![shape[0], shape[1] / 2],
+                data: codes,
+            });
+            pending.push(PendingTensor {
+                name: scales_tensor_name(&name),
+                dtype: Dtype::BF16,
+                shape: vec![shape[0], shape[1] / NF4_GROUP_SIZE],
+                data: scales,
+            });
+            pending_bytes += est;
+            packed_tensors.push(name);
+        } else if shape.len() == 1 {
+            let mut values = gguf_file.dequantize_to_f32(info)?;
+            if unpermute {
+                values = crate::gguf::unpermute_rope_rows_f32(&values, head_dim)?;
+            }
+            let mut raw = Vec::with_capacity(values.len() * 4);
+            for value in values {
+                raw.extend_from_slice(&value.to_le_bytes());
+            }
+            let est = raw.len() as u64;
+            if !pending.is_empty() && pending_bytes + est > max_shard_bytes {
+                let temp_name = format!("shard-{:05}.safetensors.tmp", temp_shards.len() + 1);
+                output_bytes += flush_shard(&args.output, &temp_name, &pending, &mut weight_map)?;
+                temp_shards.push(temp_name);
+                pending.clear();
+                pending_bytes = 0;
+            }
+            pending.push(PendingTensor {
+                name: name.clone(),
+                dtype: Dtype::F32,
+                shape,
+                data: raw,
+            });
+            pending_bytes += est;
+            skipped_tensors.push(name);
+        } else {
+            let mut bf16_bytes = gguf_file.dequantize_to_bf16(info)?;
+            if unpermute {
+                bf16_bytes = crate::gguf::unpermute_rope_rows_bf16(
+                    &bf16_bytes,
+                    shape[0],
+                    shape[1],
+                    head_dim,
+                )?;
+            }
+            let est = bf16_bytes.len() as u64;
+            if !pending.is_empty() && pending_bytes + est > max_shard_bytes {
+                let temp_name = format!("shard-{:05}.safetensors.tmp", temp_shards.len() + 1);
+                output_bytes += flush_shard(&args.output, &temp_name, &pending, &mut weight_map)?;
+                temp_shards.push(temp_name);
+                pending.clear();
+                pending_bytes = 0;
+            }
+            pending.push(PendingTensor {
+                name: name.clone(),
+                dtype: Dtype::BF16,
+                shape,
+                data: bf16_bytes,
+            });
+            pending_bytes += est;
+            skipped_tensors.push(name);
+        }
+    }
+
+    if !pending.is_empty() {
+        let temp_name = format!("shard-{:05}.safetensors.tmp", temp_shards.len() + 1);
+        output_bytes += flush_shard(&args.output, &temp_name, &pending, &mut weight_map)?;
+        temp_shards.push(temp_name);
+    }
+
+    let mut final_shards = Vec::<String>::with_capacity(temp_shards.len());
+    if temp_shards.len() == 1 {
+        let final_name = "model.safetensors".to_string();
+        fs::rename(args.output.join(&temp_shards[0]), args.output.join(&final_name))?;
+        final_shards.push(final_name);
+    } else {
+        let total = temp_shards.len();
+        let mut rename_map = BTreeMap::<String, String>::new();
+        for (index, temp_name) in temp_shards.iter().enumerate() {
+            let final_name = format!("model-{:05}-of-{:05}.safetensors", index + 1, total);
+            fs::rename(args.output.join(temp_name), args.output.join(&final_name))?;
+            rename_map.insert(temp_name.clone(), final_name.clone());
+            final_shards.push(final_name);
+        }
+        let mut final_weight_map = BTreeMap::<String, String>::new();
+        for (tensor, temp_name) in weight_map {
+            final_weight_map.insert(tensor, rename_map[&temp_name].clone());
+        }
+        let index_json = json!({
+            "metadata": { "total_size": output_bytes },
+            "weight_map": final_weight_map,
+        });
+        fs::write(
+            args.output.join("model.safetensors.index.json"),
+            serde_json::to_string_pretty(&index_json)?,
+        )?;
+    }
+
+    fs::write(
+        args.output.join("config.json"),
+        serde_json::to_string_pretty(&config_value)?,
+    )?;
+    let tokenizer_json = crate::gguf::synthesize_tokenizer_json(&gguf_file)?;
+    fs::write(
+        args.output.join("tokenizer.json"),
+        serde_json::to_string(&tokenizer_json)?,
+    )?;
+    if let Some(chat_template) = gguf_file.get_meta_str("tokenizer.chat_template") {
+        let tokenizer_config = json!({ "chat_template": chat_template });
+        fs::write(
+            args.output.join("tokenizer_config.json"),
+            serde_json::to_string_pretty(&tokenizer_config)?,
+        )?;
+    }
+
+    let quant_cfg = SwageQuantConfig {
+        format: SWAGE_NF4_FORMAT_V1.to_string(),
+        quant_method: "nf4".to_string(),
+        group_size: NF4_GROUP_SIZE,
+        dtype: "bf16".to_string(),
+        packed_tensors: packed_tensors.clone(),
+        skipped_tensors: skipped_tensors.clone(),
+    };
+    fs::write(
+        args.output.join(SWAGE_QUANT_CONFIG),
+        serde_json::to_string_pretty(&quant_cfg)?,
+    )?;
+
+    let ratio = if output_bytes > 0 {
+        input_bytes as f64 / output_bytes as f64
+    } else {
+        0.0
+    };
+    Ok(PackReport {
+        ok: true,
+        input: base_path.display().to_string(),
         output: args.output.display().to_string(),
         format: SWAGE_NF4_FORMAT_V1.to_string(),
         group_size: NF4_GROUP_SIZE,

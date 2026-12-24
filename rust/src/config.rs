@@ -271,6 +271,9 @@ fn req_usize(raw: &Value, key: &str) -> Result<usize> {
 }
 
 pub fn read_config_value(folder: &Path) -> Result<Value> {
+    if crate::gguf::is_gguf_path(folder) {
+        return crate::gguf::read_config_value(folder);
+    }
     let path = folder.join("config.json");
     let text = fs::read_to_string(&path)
         .with_context(|| format!("Failed to read {}", path.display()))?;

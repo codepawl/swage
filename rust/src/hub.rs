@@ -490,6 +490,9 @@ pub fn fetch_config_value(
     token: Option<&str>,
 ) -> Result<Value> {
     let local = Path::new(reference);
+    if crate::gguf::is_gguf_path(local) {
+        return crate::gguf::read_config_value(local);
+    }
     if local.is_dir() {
         let path = local.join("config.json");
         let text = fs::read_to_string(&path)

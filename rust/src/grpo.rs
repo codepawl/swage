@@ -1109,8 +1109,7 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
         bail!("--draft-tokens must be 0 (disable MTP) or 1..=4 for Qwen 3.5 GRPO");
     }
 
-    let mut tokenizer = Tokenizer::from_file(base_path.join("tokenizer.json"))
-        .map_err(|err| anyhow::anyhow!("Failed to load tokenizer.json: {err}"))?;
+    let mut tokenizer = crate::gguf::load_tokenizer_from_base(base_path)?;
     let _ = tokenizer.with_truncation(None);
     tokenizer.with_padding(None);
     let mut stop_tokens = config.eos_token_ids.clone();
@@ -1820,8 +1819,7 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
         depth,
     )?;
 
-    let mut tokenizer = Tokenizer::from_file(base_path.join("tokenizer.json"))
-        .map_err(|err| anyhow::anyhow!("Failed to load tokenizer.json: {err}"))?;
+    let mut tokenizer = crate::gguf::load_tokenizer_from_base(&base_path)?;
     let _ = tokenizer.with_truncation(None);
     tokenizer.with_padding(None);
 

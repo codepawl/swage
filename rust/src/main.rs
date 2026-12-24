@@ -9,6 +9,7 @@ mod decoder;
 mod diloco;
 mod ffi;
 mod generate;
+mod gguf;
 mod grpo;
 mod hub;
 mod memory_plan;

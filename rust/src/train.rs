@@ -866,8 +866,7 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
     let use_host_embed = args.host_embeddings || auto_host_embed;
     let length = args.length.min(config.max_position_embeddings).max(16);
 
-    let mut tokenizer = Tokenizer::from_file(base_path.join("tokenizer.json"))
-        .map_err(|err| anyhow::anyhow!("Failed to load tokenizer.json: {err}"))?;
+    let mut tokenizer = crate::gguf::load_tokenizer_from_base(base_path)?;
     let _ = tokenizer.with_truncation(None);
     tokenizer.with_padding(None);
     let primary_eos = config.eos_token_id.unwrap_or(0);
@@ -1679,8 +1678,7 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         .copied()
         .filter(|_| config.eos_token_ids.iter().all(|&token| token < config.vocab_size))
         .context("Expected one EOS token ID or a non-empty list of EOS token IDs")?;
-    let mut tokenizer = Tokenizer::from_file(base_path.join("tokenizer.json"))
-        .map_err(|err| anyhow::anyhow!("Failed to load tokenizer.json: {err}"))?;
+    let mut tokenizer = crate::gguf::load_tokenizer_from_base(&base_path)?;
     let max_vocab_id = tokenizer.get_vocab(true).into_values().max().unwrap_or(0) as usize;
     if max_vocab_id >= config.vocab_size {
         bail!("Tokenizer emits IDs outside the model vocabulary");
@@ -1779,13 +1777,17 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
             .unwrap_or(train_rows.len())
     };
 
-    let weight_source = if args.scratch {
+    let weight_source = if args.scratch || crate::gguf::is_gguf_path(&base_path) {
         None
     } else {
         Some(WeightSource::open(&base_path)?)
     };
     let base_hashes = match weight_source {
         Some(ref source) => source.hashes.clone(),
+        None if crate::gguf::is_gguf_path(&base_path) => {
+            let digest = fingerprints(&[base_path.clone()])?;
+            vec![digest[0].clone(), digest[0].clone()]
+        }
         None => fingerprints(&[base_path.join("config.json"), base_path.join("tokenizer.json")])?,
     };
     let dataset_hashes = fingerprints(&[args.train.clone(), args.valid.clone()])?;
@@ -2465,7 +2467,13 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
             let best_dir = args.output.join("best");
             decoder.export(&best_dir, &config, &base_label)?;
             if args.rank == 0 {
-                fs::copy(base_path.join("tokenizer.json"), best_dir.join("tokenizer.json"))?;
+                if crate::gguf::is_gguf_path(&base_path) {
+                    let gguf_file = crate::gguf::GgufFile::open(&base_path)?;
+                    let tok_json = crate::gguf::synthesize_tokenizer_json(&gguf_file)?;
+                    fs::write(best_dir.join("tokenizer.json"), serde_json::to_string(&tok_json)?)?;
+                } else {
+                    fs::copy(base_path.join("tokenizer.json"), best_dir.join("tokenizer.json"))?;
+                }
             }
             best_loss = valid_loss;
         }

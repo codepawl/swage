@@ -1,0 +1,1780 @@
+//! Native GGUF v2/v3 parser, GGML dequantizers, metadata mapper, and tokenizer loader.
+//!
+//! Supports direct loading of community GGUF models (F32, F16, BF16, Q4_0, Q4_1, Q5_0,
+//! Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS) without Python or external
+//! `config.json` / `tokenizer.json` files.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::path::Path;
+
+use anyhow::{bail, Context, Result};
+use half::{bf16, f16};
+use memmap2::Mmap;
+use rayon::prelude::*;
+use serde_json::{json, Map, Value};
+use tokenizers::Tokenizer;
+
+const GGUF_MAGIC: &[u8; 4] = b"GGUF";
+const DEFAULT_ALIGNMENT: u64 = 32;
+const QK_LEGACY: usize = 32;
+const QK_K: usize = 256;
+
+const KVALUES_IQ4NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
+pub const GGML_TYPE_F32: u32 = 0;
+pub const GGML_TYPE_F16: u32 = 1;
+pub const GGML_TYPE_Q4_0: u32 = 2;
+pub const GGML_TYPE_Q4_1: u32 = 3;
+pub const GGML_TYPE_Q5_0: u32 = 6;
+pub const GGML_TYPE_Q5_1: u32 = 7;
+pub const GGML_TYPE_Q8_0: u32 = 8;
+pub const GGML_TYPE_Q2_K: u32 = 10;
+pub const GGML_TYPE_Q3_K: u32 = 11;
+pub const GGML_TYPE_Q4_K: u32 = 12;
+pub const GGML_TYPE_Q5_K: u32 = 13;
+pub const GGML_TYPE_Q6_K: u32 = 14;
+pub const GGML_TYPE_IQ4_NL: u32 = 20;
+pub const GGML_TYPE_IQ4_XS: u32 = 23;
+pub const GGML_TYPE_BF16: u32 = 30;
+
+pub fn is_gguf_path(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.eq_ignore_ascii_case("gguf"))
+            .unwrap_or(false)
+}
+
+pub fn load_tokenizer_from_base(base: &Path) -> Result<Tokenizer> {
+    if is_gguf_path(base) {
+        load_tokenizer(base)
+    } else {
+        Tokenizer::from_file(base.join("tokenizer.json"))
+            .map_err(|error| anyhow::anyhow!("Failed to load tokenizer: {error}"))
+    }
+}
+
+pub fn ggml_type_name(ggml_type: u32) -> &'static str {
+    match ggml_type {
+        GGML_TYPE_F32 => "F32",
+        GGML_TYPE_F16 => "F16",
+        GGML_TYPE_Q4_0 => "Q4_0",
+        GGML_TYPE_Q4_1 => "Q4_1",
+        GGML_TYPE_Q5_0 => "Q5_0",
+        GGML_TYPE_Q5_1 => "Q5_1",
+        GGML_TYPE_Q8_0 => "Q8_0",
+        GGML_TYPE_Q2_K => "Q2_K",
+        GGML_TYPE_Q3_K => "Q3_K",
+        GGML_TYPE_Q4_K => "Q4_K",
+        GGML_TYPE_Q5_K => "Q5_K",
+        GGML_TYPE_Q6_K => "Q6_K",
+        GGML_TYPE_IQ4_NL => "IQ4_NL",
+        GGML_TYPE_IQ4_XS => "IQ4_XS",
+        GGML_TYPE_BF16 => "BF16",
+        _ => "UNKNOWN",
+    }
+}
+
+/// Returns `(block_elements, block_bytes)` for supported GGML tensor types.
+pub fn ggml_type_geometry(ggml_type: u32) -> Result<(usize, usize)> {
+    match ggml_type {
+        GGML_TYPE_F32 => Ok((1, 4)),
+        GGML_TYPE_F16 => Ok((1, 2)),
+        GGML_TYPE_BF16 => Ok((1, 2)),
+        GGML_TYPE_Q4_0 => Ok((QK_LEGACY, 18)),
+        GGML_TYPE_Q4_1 => Ok((QK_LEGACY, 20)),
+        GGML_TYPE_Q5_0 => Ok((QK_LEGACY, 22)),
+        GGML_TYPE_Q5_1 => Ok((QK_LEGACY, 24)),
+        GGML_TYPE_Q8_0 => Ok((QK_LEGACY, 34)),
+        GGML_TYPE_Q2_K => Ok((QK_K, 84)),
+        GGML_TYPE_Q3_K => Ok((QK_K, 110)),
+        GGML_TYPE_Q4_K => Ok((QK_K, 144)),
+        GGML_TYPE_Q5_K => Ok((QK_K, 176)),
+        GGML_TYPE_Q6_K => Ok((QK_K, 210)),
+        GGML_TYPE_IQ4_NL => Ok((QK_LEGACY, 18)),
+        GGML_TYPE_IQ4_XS => Ok((QK_K, 136)),
+        other => bail!(
+            "Unsupported GGUF tensor quantization type id {other} ({})",
+            ggml_type_name(other)
+        ),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum GgufArray {
+    Strings(Vec<String>),
+    I32s(Vec<i32>),
+    U32s(Vec<u32>),
+    #[allow(dead_code)]
+    F32s(Vec<f32>),
+    #[allow(dead_code)]
+    Other(usize),
+}
+
+#[derive(Debug, Clone)]
+pub enum GgufValue {
+    Uint(u64),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    String(String),
+    Array(GgufArray),
+}
+
+impl GgufValue {
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(text) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::Uint(number) => Some(*number),
+            Self::Int(number) if *number >= 0 => Some(*number as u64),
+            _ => None,
+        }
+    }
+
+    pub fn as_usize(&self) -> Option<usize> {
+        self.as_u64().and_then(|number| usize::try_from(number).ok())
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Float(number) => Some(*number),
+            Self::Uint(number) => Some(*number as f64),
+            Self::Int(number) => Some(*number as f64),
+            _ => None,
+        }
+    }
+
+    pub fn as_string_slice(&self) -> Option<&[String]> {
+        match self {
+            Self::Array(GgufArray::Strings(items)) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_i32_slice(&self) -> Option<&[i32]> {
+        match self {
+            Self::Array(GgufArray::I32s(items)) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_u32_slice(&self) -> Option<&[u32]> {
+        match self {
+            Self::Array(GgufArray::U32s(items)) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GgufTensorInfo {
+    pub name: String,
+    /// GGML dimension order: `[cols, rows, ...]` (innermost first).
+    pub dims: Vec<u64>,
+    pub ggml_type: u32,
+    pub offset: u64,
+}
+
+impl GgufTensorInfo {
+    pub fn hf_shape(&self) -> Vec<usize> {
+        self.dims
+            .iter()
+            .rev()
+            .map(|dim| *dim as usize)
+            .collect()
+    }
+
+    pub fn numel(&self) -> Result<usize> {
+        let mut total = 1usize;
+        for &dim in &self.dims {
+            let dim_usize = usize::try_from(dim)
+                .with_context(|| format!("Tensor `{}` dimension overflow", self.name))?;
+            total = total
+                .checked_mul(dim_usize)
+                .with_context(|| format!("Tensor `{}` element count overflow", self.name))?;
+        }
+        Ok(total)
+    }
+
+    pub fn byte_len(&self) -> Result<usize> {
+        let (block_elems, block_bytes) = ggml_type_geometry(self.ggml_type)?;
+        let count = self.numel()?;
+        if count % block_elems != 0 {
+            bail!(
+                "Tensor `{}` element count {count} not divisible by {} block size {block_elems}",
+                self.name,
+                ggml_type_name(self.ggml_type)
+            );
+        }
+        (count / block_elems)
+            .checked_mul(block_bytes)
+            .with_context(|| format!("Tensor `{}` byte length overflow", self.name))
+    }
+}
+
+struct ByteCursor<'a> {
+    bytes: &'a [u8],
+    position: usize,
+}
+
+impl<'a> ByteCursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, position: 0 }
+    }
+
+    fn take(&mut self, len: usize) -> Result<&'a [u8]> {
+        let end = self
+            .position
+            .checked_add(len)
+            .context("GGUF cursor overflow")?;
+        if end > self.bytes.len() {
+            bail!("Unexpected end of GGUF file at byte {}", self.position);
+        }
+        let slice = &self.bytes[self.position..end];
+        self.position = end;
+        Ok(slice)
+    }
+
+    fn read_u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn read_i8(&mut self) -> Result<i8> {
+        Ok(self.take(1)?[0] as i8)
+    }
+
+    fn read_u16(&mut self) -> Result<u16> {
+        let slice = self.take(2)?;
+        Ok(u16::from_le_bytes([slice[0], slice[1]]))
+    }
+
+    fn read_i16(&mut self) -> Result<i16> {
+        let slice = self.take(2)?;
+        Ok(i16::from_le_bytes([slice[0], slice[1]]))
+    }
+
+    fn read_u32(&mut self) -> Result<u32> {
+        let slice = self.take(4)?;
+        Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    }
+
+    fn read_i32(&mut self) -> Result<i32> {
+        let slice = self.take(4)?;
+        Ok(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    }
+
+    fn read_u64(&mut self) -> Result<u64> {
+        let slice = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+        ]))
+    }
+
+    fn read_i64(&mut self) -> Result<i64> {
+        let slice = self.take(8)?;
+        Ok(i64::from_le_bytes([
+            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+        ]))
+    }
+
+    fn read_f32(&mut self) -> Result<f32> {
+        let slice = self.take(4)?;
+        Ok(f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    }
+
+    fn read_f64(&mut self) -> Result<f64> {
+        let slice = self.take(8)?;
+        Ok(f64::from_le_bytes([
+            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+        ]))
+    }
+
+    fn read_string(&mut self) -> Result<String> {
+        let len = usize::try_from(self.read_u64()?).context("GGUF string length overflow")?;
+        let slice = self.take(len)?;
+        String::from_utf8(slice.to_vec()).context("Invalid UTF-8 in GGUF string")
+    }
+
+    fn read_scalar_value(&mut self, value_type: u32) -> Result<GgufValue> {
+        match value_type {
+            0 => Ok(GgufValue::Uint(self.read_u8()? as u64)),
+            1 => Ok(GgufValue::Int(self.read_i8()? as i64)),
+            2 => Ok(GgufValue::Uint(self.read_u16()? as u64)),
+            3 => Ok(GgufValue::Int(self.read_i16()? as i64)),
+            4 => Ok(GgufValue::Uint(self.read_u32()? as u64)),
+            5 => Ok(GgufValue::Int(self.read_i32()? as i64)),
+            6 => Ok(GgufValue::Float(self.read_f32()? as f64)),
+            7 => Ok(GgufValue::Bool(self.read_u8()? != 0)),
+            8 => Ok(GgufValue::String(self.read_string()?)),
+            9 => Ok(GgufValue::Array(self.read_array()?)),
+            10 => Ok(GgufValue::Uint(self.read_u64()?)),
+            11 => Ok(GgufValue::Int(self.read_i64()?)),
+            12 => Ok(GgufValue::Float(self.read_f64()?)),
+            other => bail!("Unsupported GGUF metadata value type {other}"),
+        }
+    }
+
+    fn read_array(&mut self) -> Result<GgufArray> {
+        let element_type = self.read_u32()?;
+        let count = usize::try_from(self.read_u64()?).context("GGUF array length overflow")?;
+        match element_type {
+            8 => {
+                let mut items = Vec::with_capacity(count);
+                for _ in 0..count {
+                    items.push(self.read_string()?);
+                }
+                Ok(GgufArray::Strings(items))
+            }
+            5 => {
+                let mut items = Vec::with_capacity(count);
+                for _ in 0..count {
+                    items.push(self.read_i32()?);
+                }
+                Ok(GgufArray::I32s(items))
+            }
+            4 => {
+                let mut items = Vec::with_capacity(count);
+                for _ in 0..count {
+                    items.push(self.read_u32()?);
+                }
+                Ok(GgufArray::U32s(items))
+            }
+            6 => {
+                let mut items = Vec::with_capacity(count);
+                for _ in 0..count {
+                    items.push(self.read_f32()?);
+                }
+                Ok(GgufArray::F32s(items))
+            }
+            0 | 1 | 7 => {
+                let _ = self.take(count)?;
+                Ok(GgufArray::Other(count))
+            }
+            2 | 3 => {
+                let _ = self.take(count.checked_mul(2).context("GGUF array byte overflow")?)?;
+                Ok(GgufArray::Other(count))
+            }
+            10 | 11 | 12 => {
+                let _ = self.take(count.checked_mul(8).context("GGUF array byte overflow")?)?;
+                Ok(GgufArray::Other(count))
+            }
+            9 => {
+                for _ in 0..count {
+                    let _ = self.read_array()?;
+                }
+                Ok(GgufArray::Other(count))
+            }
+            other => bail!("Unsupported GGUF array element type {other}"),
+        }
+    }
+}
+
+pub struct GgufFile {
+    mmap: Mmap,
+    #[allow(dead_code)]
+    pub version: u32,
+    pub metadata: BTreeMap<String, GgufValue>,
+    pub tensors: BTreeMap<String, GgufTensorInfo>,
+    pub data_offset: u64,
+}
+
+impl GgufFile {
+    pub fn open(path: &Path) -> Result<Self> {
+        let file = File::open(path)
+            .with_context(|| format!("Failed to open GGUF file {}", path.display()))?;
+        let mmap = unsafe { Mmap::map(&file)? };
+        let mut cursor = ByteCursor::new(&mmap);
+        let magic = cursor.take(4)?;
+        if magic != GGUF_MAGIC {
+            bail!("Invalid GGUF magic header in {}", path.display());
+        }
+        let version = cursor.read_u32()?;
+        if !matches!(version, 2 | 3) {
+            bail!("Unsupported GGUF version {version} (expected 2 or 3)");
+        }
+        let tensor_count =
+            usize::try_from(cursor.read_u64()?).context("GGUF tensor_count overflow")?;
+        let kv_count = usize::try_from(cursor.read_u64()?).context("GGUF kv_count overflow")?;
+
+        let mut metadata = BTreeMap::new();
+        for _ in 0..kv_count {
+            let key = cursor.read_string()?;
+            let value_type = cursor.read_u32()?;
+            let value = cursor.read_scalar_value(value_type)?;
+            metadata.insert(key, value);
+        }
+
+        let mut tensors = BTreeMap::new();
+        for _ in 0..tensor_count {
+            let name = cursor.read_string()?;
+            let n_dims = cursor.read_u32()? as usize;
+            if n_dims > 8 {
+                bail!("Tensor `{name}` has excessive rank {n_dims}");
+            }
+            let mut dims = Vec::with_capacity(n_dims);
+            for _ in 0..n_dims {
+                dims.push(cursor.read_u64()?);
+            }
+            let ggml_type = cursor.read_u32()?;
+            let offset = cursor.read_u64()?;
+            tensors.insert(
+                name.clone(),
+                GgufTensorInfo {
+                    name,
+                    dims,
+                    ggml_type,
+                    offset,
+                },
+            );
+        }
+
+        let alignment = metadata
+            .get("general.alignment")
+            .and_then(GgufValue::as_u64)
+            .filter(|&value| value > 0)
+            .unwrap_or(DEFAULT_ALIGNMENT);
+        let pos = cursor.position as u64;
+        let remainder = pos % alignment;
+        let data_offset = if remainder == 0 {
+            pos
+        } else {
+            pos.checked_add(alignment - remainder)
+                .context("GGUF data_offset overflow")?
+        };
+        if data_offset > mmap.len() as u64 {
+            bail!("GGUF data section starts past end of file");
+        }
+
+        Ok(Self {
+            mmap,
+            version,
+            metadata,
+            tensors,
+            data_offset,
+        })
+    }
+
+    pub fn architecture(&self) -> Result<&str> {
+        self.metadata
+            .get("general.architecture")
+            .and_then(GgufValue::as_str)
+            .context("GGUF missing `general.architecture` metadata")
+    }
+
+    pub fn get_meta_usize(&self, key: &str) -> Option<usize> {
+        self.metadata.get(key).and_then(GgufValue::as_usize)
+    }
+
+    pub fn get_meta_f64(&self, key: &str) -> Option<f64> {
+        self.metadata.get(key).and_then(GgufValue::as_f64)
+    }
+
+    pub fn get_meta_str(&self, key: &str) -> Option<&str> {
+        self.metadata.get(key).and_then(GgufValue::as_str)
+    }
+
+    pub fn tensor_bytes(&self, info: &GgufTensorInfo) -> Result<&[u8]> {
+        let len = info.byte_len()?;
+        let start = self
+            .data_offset
+            .checked_add(info.offset)
+            .and_then(|value| usize::try_from(value).ok())
+            .with_context(|| format!("Tensor `{}` offset overflow", info.name))?;
+        let end = start
+            .checked_add(len)
+            .with_context(|| format!("Tensor `{}` end offset overflow", info.name))?;
+        if end > self.mmap.len() {
+            bail!("Tensor `{}` extends past end of GGUF file", info.name);
+        }
+        Ok(&self.mmap[start..end])
+    }
+
+    pub fn dequantize_to_f32(&self, info: &GgufTensorInfo) -> Result<Vec<f32>> {
+        let raw = self.tensor_bytes(info)?;
+        let count = info.numel()?;
+        dequantize_bytes_to_f32(raw, count, info.ggml_type)
+    }
+
+    pub fn dequantize_to_bf16(&self, info: &GgufTensorInfo) -> Result<Vec<u8>> {
+        let raw = self.tensor_bytes(info)?;
+        let count = info.numel()?;
+        dequantize_bytes_to_bf16(raw, count, info.ggml_type)
+    }
+}
+
+#[inline]
+fn read_f16_le(bytes: &[u8]) -> f32 {
+    f16::from_le_bytes([bytes[0], bytes[1]]).to_f32()
+}
+
+#[inline]
+fn get_scale_min_k4(group_index: usize, scales: &[u8]) -> (u8, u8) {
+    if group_index < 4 {
+        (scales[group_index] & 63, scales[group_index + 4] & 63)
+    } else {
+        let scale = (scales[group_index + 4] & 0x0F) | ((scales[group_index - 4] >> 6) << 4);
+        let min_value = (scales[group_index + 4] >> 4) | ((scales[group_index] >> 6) << 4);
+        (scale, min_value)
+    }
+}
+
+fn dequant_q4_0_block(block: &[u8], out: &mut [f32]) {
+    let scale = read_f16_le(&block[0..2]);
+    let quants = &block[2..18];
+    for j in 0..16 {
+        let byte = quants[j];
+        out[j] = ((byte & 0x0F) as i32 - 8) as f32 * scale;
+        out[j + 16] = ((byte >> 4) as i32 - 8) as f32 * scale;
+    }
+}
+
+fn dequant_q4_1_block(block: &[u8], out: &mut [f32]) {
+    let scale = read_f16_le(&block[0..2]);
+    let min_value = read_f16_le(&block[2..4]);
+    let quants = &block[4..20];
+    for j in 0..16 {
+        let byte = quants[j];
+        out[j] = (byte & 0x0F) as f32 * scale + min_value;
+        out[j + 16] = (byte >> 4) as f32 * scale + min_value;
+    }
+}
+
+fn dequant_q5_0_block(block: &[u8], out: &mut [f32]) {
+    let scale = read_f16_le(&block[0..2]);
+    let qh = u32::from_le_bytes([block[2], block[3], block[4], block[5]]);
+    let quants = &block[6..22];
+    for j in 0..16 {
+        let high_lo = ((qh >> j) & 1) << 4;
+        let high_hi = ((qh >> (j + 16)) & 1) << 4;
+        let byte = quants[j];
+        out[j] = ((((byte & 0x0F) as u32) | high_lo) as i32 - 16) as f32 * scale;
+        out[j + 16] = ((((byte >> 4) as u32) | high_hi) as i32 - 16) as f32 * scale;
+    }
+}
+
+fn dequant_q5_1_block(block: &[u8], out: &mut [f32]) {
+    let scale = read_f16_le(&block[0..2]);
+    let min_value = read_f16_le(&block[2..4]);
+    let qh = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+    let quants = &block[8..24];
+    for j in 0..16 {
+        let high_lo = ((qh >> j) & 1) << 4;
+        let high_hi = ((qh >> (j + 16)) & 1) << 4;
+        let byte = quants[j];
+        out[j] = (((byte & 0x0F) as u32) | high_lo) as f32 * scale + min_value;
+        out[j + 16] = (((byte >> 4) as u32) | high_hi) as f32 * scale + min_value;
+    }
+}
+
+fn dequant_q8_0_block(block: &[u8], out: &mut [f32]) {
+    let scale = read_f16_le(&block[0..2]);
+    let quants = &block[2..34];
+    for j in 0..32 {
+        out[j] = (quants[j] as i8) as f32 * scale;
+    }
+}
+
+fn dequant_q2_k_block(block: &[u8], out: &mut [f32]) {
+    let scales = &block[0..16];
+    let quants = &block[16..80];
+    let base_scale = read_f16_le(&block[80..82]);
+    let base_min = read_f16_le(&block[82..84]);
+    let mut out_offset = 0usize;
+    let mut scale_index = 0usize;
+    for chunk in 0..2 {
+        let q_slice = &quants[chunk * 32..(chunk + 1) * 32];
+        for shift in [0u8, 2, 4, 6] {
+            let packed_first = scales[scale_index];
+            scale_index += 1;
+            let scale_first = base_scale * (packed_first & 0x0F) as f32;
+            let min_first = base_min * (packed_first >> 4) as f32;
+            for lane in 0..16 {
+                out[out_offset + lane] =
+                    scale_first * ((q_slice[lane] >> shift) & 3) as f32 - min_first;
+            }
+            out_offset += 16;
+
+            let packed_second = scales[scale_index];
+            scale_index += 1;
+            let scale_second = base_scale * (packed_second & 0x0F) as f32;
+            let min_second = base_min * (packed_second >> 4) as f32;
+            for lane in 0..16 {
+                out[out_offset + lane] =
+                    scale_second * ((q_slice[16 + lane] >> shift) & 3) as f32 - min_second;
+            }
+            out_offset += 16;
+        }
+    }
+}
+
+fn dequant_q3_k_block(block: &[u8], out: &mut [f32]) {
+    let hmask = &block[0..32];
+    let quants = &block[32..96];
+    let raw_scales = &block[96..108];
+    let base_scale = read_f16_le(&block[108..110]);
+
+    let aux0 = u32::from_le_bytes([raw_scales[0], raw_scales[1], raw_scales[2], raw_scales[3]]);
+    let aux1 = u32::from_le_bytes([raw_scales[4], raw_scales[5], raw_scales[6], raw_scales[7]]);
+    let aux2 = u32::from_le_bytes([raw_scales[8], raw_scales[9], raw_scales[10], raw_scales[11]]);
+    let mask_low = 0x0f0f_0f0fu32;
+    let mask_high = 0x0303_0303u32;
+    let decoded = [
+        (aux0 & mask_low) | ((aux2 & mask_high) << 4),
+        (aux1 & mask_low) | (((aux2 >> 2) & mask_high) << 4),
+        ((aux0 >> 4) & mask_low) | (((aux2 >> 4) & mask_high) << 4),
+        ((aux1 >> 4) & mask_low) | (((aux2 >> 6) & mask_high) << 4),
+    ];
+    let mut unpacked_scales = [0i8; 16];
+    for word_idx in 0..4 {
+        let word_bytes = decoded[word_idx].to_le_bytes();
+        for byte_idx in 0..4 {
+            unpacked_scales[word_idx * 4 + byte_idx] = word_bytes[byte_idx] as i8;
+        }
+    }
+
+    let mut out_offset = 0usize;
+    let mut scale_index = 0usize;
+    let mut mask_bit = 1u8;
+    for chunk in 0..2 {
+        let q_slice = &quants[chunk * 32..(chunk + 1) * 32];
+        for shift in [0u8, 2, 4, 6] {
+            let scale_first = base_scale * (unpacked_scales[scale_index] as i32 - 32) as f32;
+            scale_index += 1;
+            for lane in 0..16 {
+                let low = ((q_slice[lane] >> shift) & 3) as i32;
+                let high_adjust = if (hmask[lane] & mask_bit) != 0 { 0 } else { 4 };
+                out[out_offset + lane] = scale_first * (low - high_adjust) as f32;
+            }
+            out_offset += 16;
+
+            let scale_second = base_scale * (unpacked_scales[scale_index] as i32 - 32) as f32;
+            scale_index += 1;
+            for lane in 0..16 {
+                let low = ((q_slice[16 + lane] >> shift) & 3) as i32;
+                let high_adjust = if (hmask[16 + lane] & mask_bit) != 0 { 0 } else { 4 };
+                out[out_offset + lane] = scale_second * (low - high_adjust) as f32;
+            }
+            out_offset += 16;
+            mask_bit <<= 1;
+        }
+    }
+}
+
+fn dequant_q4_k_block(block: &[u8], out: &mut [f32]) {
+    let base_scale = read_f16_le(&block[0..2]);
+    let base_min = read_f16_le(&block[2..4]);
+    let scales = &block[4..16];
+    let quants = &block[16..144];
+    let mut scale_index = 0usize;
+    for group in 0..4 {
+        let (sc1, min1) = get_scale_min_k4(scale_index, scales);
+        let (sc2, min2) = get_scale_min_k4(scale_index + 1, scales);
+        scale_index += 2;
+        let d1 = base_scale * sc1 as f32;
+        let m1 = base_min * min1 as f32;
+        let d2 = base_scale * sc2 as f32;
+        let m2 = base_min * min2 as f32;
+        let q_slice = &quants[group * 32..(group + 1) * 32];
+        let out_base = group * 64;
+        for lane in 0..32 {
+            out[out_base + lane] = d1 * (q_slice[lane] & 0x0F) as f32 - m1;
+            out[out_base + 32 + lane] = d2 * (q_slice[lane] >> 4) as f32 - m2;
+        }
+    }
+}
+
+fn dequant_q5_k_block(block: &[u8], out: &mut [f32]) {
+    let base_scale = read_f16_le(&block[0..2]);
+    let base_min = read_f16_le(&block[2..4]);
+    let scales = &block[4..16];
+    let qh = &block[16..48];
+    let quants = &block[48..176];
+    let mut scale_index = 0usize;
+    let mut bit_lo = 1u8;
+    let mut bit_hi = 2u8;
+    for group in 0..4 {
+        let (sc1, min1) = get_scale_min_k4(scale_index, scales);
+        let (sc2, min2) = get_scale_min_k4(scale_index + 1, scales);
+        scale_index += 2;
+        let d1 = base_scale * sc1 as f32;
+        let m1 = base_min * min1 as f32;
+        let d2 = base_scale * sc2 as f32;
+        let m2 = base_min * min2 as f32;
+        let q_slice = &quants[group * 32..(group + 1) * 32];
+        let out_base = group * 64;
+        for lane in 0..32 {
+            let high_lo = if (qh[lane] & bit_lo) != 0 { 16 } else { 0 };
+            let high_hi = if (qh[lane] & bit_hi) != 0 { 16 } else { 0 };
+            out[out_base + lane] = d1 * ((q_slice[lane] & 0x0F) + high_lo) as f32 - m1;
+            out[out_base + 32 + lane] = d2 * ((q_slice[lane] >> 4) + high_hi) as f32 - m2;
+        }
+        bit_lo <<= 2;
+        bit_hi <<= 2;
+    }
+}
+
+fn dequant_q6_k_block(block: &[u8], out: &mut [f32]) {
+    let ql = &block[0..128];
+    let qh = &block[128..192];
+    let scales = &block[192..208];
+    let base_scale = read_f16_le(&block[208..210]);
+    for half_idx in 0..2 {
+        let ql_base = half_idx * 64;
+        let qh_base = half_idx * 32;
+        let sc_base = half_idx * 8;
+        let out_base = half_idx * 128;
+        for lane in 0..32 {
+            let is = lane / 16;
+            let q1 = (((ql[ql_base + lane] & 0x0F)
+                | ((qh[qh_base + lane] & 3) << 4)) as i32)
+                - 32;
+            let q2 = (((ql[ql_base + lane + 32] & 0x0F)
+                | (((qh[qh_base + lane] >> 2) & 3) << 4)) as i32)
+                - 32;
+            let q3 = (((ql[ql_base + lane] >> 4)
+                | (((qh[qh_base + lane] >> 4) & 3) << 4)) as i32)
+                - 32;
+            let q4 = (((ql[ql_base + lane + 32] >> 4)
+                | (((qh[qh_base + lane] >> 6) & 3) << 4)) as i32)
+                - 32;
+            out[out_base + lane] =
+                base_scale * (scales[sc_base + is] as i8) as f32 * q1 as f32;
+            out[out_base + lane + 32] =
+                base_scale * (scales[sc_base + is + 2] as i8) as f32 * q2 as f32;
+            out[out_base + lane + 64] =
+                base_scale * (scales[sc_base + is + 4] as i8) as f32 * q3 as f32;
+            out[out_base + lane + 96] =
+                base_scale * (scales[sc_base + is + 6] as i8) as f32 * q4 as f32;
+        }
+    }
+}
+
+fn dequant_iq4_nl_block(block: &[u8], out: &mut [f32]) {
+    let scale = read_f16_le(&block[0..2]);
+    let quants = &block[2..18];
+    for j in 0..16 {
+        let byte = quants[j];
+        out[j] = scale * KVALUES_IQ4NL[(byte & 0x0F) as usize] as f32;
+        out[j + 16] = scale * KVALUES_IQ4NL[(byte >> 4) as usize] as f32;
+    }
+}
+
+fn dequant_iq4_xs_block(block: &[u8], out: &mut [f32]) {
+    let base_scale = read_f16_le(&block[0..2]);
+    let scales_h = u16::from_le_bytes([block[2], block[3]]);
+    let scales_l = &block[4..8];
+    let quants = &block[8..136];
+    for sub in 0..8 {
+        let low = ((scales_l[sub / 2] >> (4 * (sub % 2))) & 0x0F) as i32;
+        let high = ((scales_h >> (2 * sub)) & 3) as i32;
+        let sub_scale = base_scale * ((low | (high << 4)) - 32) as f32;
+        let q_slice = &quants[sub * 16..(sub + 1) * 16];
+        let out_base = sub * 32;
+        for j in 0..16 {
+            let byte = q_slice[j];
+            out[out_base + j] = sub_scale * KVALUES_IQ4NL[(byte & 0x0F) as usize] as f32;
+            out[out_base + j + 16] = sub_scale * KVALUES_IQ4NL[(byte >> 4) as usize] as f32;
+        }
+    }
+}
+
+pub fn dequantize_bytes_to_f32(raw: &[u8], count: usize, ggml_type: u32) -> Result<Vec<f32>> {
+    let (block_elems, block_bytes) = ggml_type_geometry(ggml_type)?;
+    if count % block_elems != 0 {
+        bail!("Element count {count} not divisible by block size {block_elems}");
+    }
+    let expected_bytes = (count / block_elems) * block_bytes;
+    if raw.len() != expected_bytes {
+        bail!(
+            "GGUF byte length mismatch for {}: expected {expected_bytes}, got {}",
+            ggml_type_name(ggml_type),
+            raw.len()
+        );
+    }
+    let mut output = vec![0.0f32; count];
+    match ggml_type {
+        GGML_TYPE_F32 => {
+            output
+                .par_iter_mut()
+                .zip(raw.par_chunks_exact(4))
+                .for_each(|(dst, src)| {
+                    *dst = f32::from_le_bytes([src[0], src[1], src[2], src[3]]);
+                });
+        }
+        GGML_TYPE_F16 => {
+            output
+                .par_iter_mut()
+                .zip(raw.par_chunks_exact(2))
+                .for_each(|(dst, src)| {
+                    *dst = read_f16_le(src);
+                });
+        }
+        GGML_TYPE_BF16 => {
+            output
+                .par_iter_mut()
+                .zip(raw.par_chunks_exact(2))
+                .for_each(|(dst, src)| {
+                    *dst = bf16::from_le_bytes([src[0], src[1]]).to_f32();
+                });
+        }
+        GGML_TYPE_Q4_0 => {
+            output
+                .par_chunks_exact_mut(QK_LEGACY)
+                .zip(raw.par_chunks_exact(block_bytes))
+                .for_each(|(dst, src)| dequant_q4_0_block(src, dst));
+        }
+        GGML_TYPE_Q4_1 => {
+            output
+                .par_chunks_exact_mut(QK_LEGACY)
+                .zip(raw.par_chunks_exact(block_bytes))
+                .for_each(|(dst, src)| dequant_q4_1_block(src, dst));
+        }
+        GGML_TYPE_Q5_0 => {
+            output
+                .par_chunks_exact_mut(QK_LEGACY)
+                .zip(raw.par_chunks_exact(block_bytes))
+                .for_each(|(dst, src)| dequant_q5_0_block(src, dst));
+        }
+        GGML_TYPE_Q5_1 => {
+            output
+                .par_chunks_exact_mut(QK_LEGACY)
+                .zip(raw.par_chunks_exact(block_bytes))
+                .for_each(|(dst, src)| dequant_q5_1_block(src, dst));
+        }
+        GGML_TYPE_Q8_0 => {
+            output
+                .par_chunks_exact_mut(QK_LEGACY)
+                .zip(raw.par_chunks_exact(block_bytes))
+                .for_each(|(dst, src)| dequant_q8_0_block(src, dst));
+        }
+        GGML_TYPE_Q2_K => {
+            output
+                .par_chunks_exact_mut(QK_K)
+                .zip(raw.par_chunks_exact(block_bytes))
+                .for_each(|(dst, src)| dequant_q2_k_block(src, dst));
+        }
+        GGML_TYPE_Q3_K => {
+            output
+                .par_chunks_exact_mut(QK_K)
+                .zip(raw.par_chunks_exact(block_bytes))
+                .for_each(|(dst, src)| dequant_q3_k_block(src, dst));
+        }
+        GGML_TYPE_Q4_K => {
+            output
+                .par_chunks_exact_mut(QK_K)
+                .zip(raw.par_chunks_exact(block_bytes))
+                .for_each(|(dst, src)| dequant_q4_k_block(src, dst));
+        }
+        GGML_TYPE_Q5_K => {
+            output
+                .par_chunks_exact_mut(QK_K)
+                .zip(raw.par_chunks_exact(block_bytes))
+                .for_each(|(dst, src)| dequant_q5_k_block(src, dst));
+        }
+        GGML_TYPE_Q6_K => {
+            output
+                .par_chunks_exact_mut(QK_K)
+                .zip(raw.par_chunks_exact(block_bytes))
+                .for_each(|(dst, src)| dequant_q6_k_block(src, dst));
+        }
+        GGML_TYPE_IQ4_NL => {
+            output
+                .par_chunks_exact_mut(QK_LEGACY)
+                .zip(raw.par_chunks_exact(block_bytes))
+                .for_each(|(dst, src)| dequant_iq4_nl_block(src, dst));
+        }
+        GGML_TYPE_IQ4_XS => {
+            output
+                .par_chunks_exact_mut(QK_K)
+                .zip(raw.par_chunks_exact(block_bytes))
+                .for_each(|(dst, src)| dequant_iq4_xs_block(src, dst));
+        }
+        other => bail!(
+            "Unsupported GGUF tensor quantization type id {other} ({})",
+            ggml_type_name(other)
+        ),
+    }
+    Ok(output)
+}
+
+pub fn dequantize_bytes_to_bf16(raw: &[u8], count: usize, ggml_type: u32) -> Result<Vec<u8>> {
+    if ggml_type == GGML_TYPE_BF16 {
+        let expected = count * 2;
+        if raw.len() != expected {
+            bail!("GGUF BF16 byte mismatch: expected {expected}, got {}", raw.len());
+        }
+        return Ok(raw.to_vec());
+    }
+    let floats = dequantize_bytes_to_f32(raw, count, ggml_type)?;
+    let mut output = vec![0u8; count * 2];
+    output
+        .par_chunks_exact_mut(2)
+        .zip(floats.par_iter())
+        .for_each(|(dst, &value)| {
+            dst.copy_from_slice(&bf16::from_f32(value).to_le_bytes());
+        });
+    Ok(output)
+}
+
+/// Convert llama.cpp interleaved RoPE `[head, pair, 2, cols]` Q/K rows into HuggingFace
+/// half-split `[head, 2, pair, cols]` order. Only used for `llama`/`mistral` architectures.
+pub fn unpermute_rope_rows_bf16(raw: &[u8], rows: usize, cols: usize, head_dim: usize) -> Result<Vec<u8>> {
+    if head_dim == 0 || head_dim % 2 != 0 || rows % head_dim != 0 {
+        bail!("Invalid RoPE un-permutation geometry: rows={rows}, head_dim={head_dim}");
+    }
+    let row_bytes = cols * 2;
+    if raw.len() != rows * row_bytes {
+        bail!("RoPE un-permutation BF16 byte size mismatch");
+    }
+    let heads = rows / head_dim;
+    let half = head_dim / 2;
+    let mut output = vec![0u8; raw.len()];
+    for head in 0..heads {
+        let base_row = head * head_dim;
+        for k in 0..half {
+            let src_even = (base_row + 2 * k) * row_bytes;
+            let src_odd = (base_row + 2 * k + 1) * row_bytes;
+            let dst_first = (base_row + k) * row_bytes;
+            let dst_second = (base_row + half + k) * row_bytes;
+            output[dst_first..dst_first + row_bytes]
+                .copy_from_slice(&raw[src_even..src_even + row_bytes]);
+            output[dst_second..dst_second + row_bytes]
+                .copy_from_slice(&raw[src_odd..src_odd + row_bytes]);
+        }
+    }
+    Ok(output)
+}
+
+pub fn unpermute_rope_rows_f32(values: &[f32], head_dim: usize) -> Result<Vec<f32>> {
+    let rows = values.len();
+    if head_dim == 0 || head_dim % 2 != 0 || rows % head_dim != 0 {
+        bail!("Invalid RoPE bias un-permutation geometry: len={rows}, head_dim={head_dim}");
+    }
+    let heads = rows / head_dim;
+    let half = head_dim / 2;
+    let mut output = vec![0.0f32; rows];
+    for head in 0..heads {
+        let base = head * head_dim;
+        for k in 0..half {
+            output[base + k] = values[base + 2 * k];
+            output[base + half + k] = values[base + 2 * k + 1];
+        }
+    }
+    Ok(output)
+}
+
+pub fn needs_rope_unpermute(arch: &str, hf_name: &str) -> bool {
+    matches!(arch, "llama" | "mistral")
+        && (hf_name.ends_with(".self_attn.q_proj.weight")
+            || hf_name.ends_with(".self_attn.k_proj.weight")
+            || hf_name.ends_with(".self_attn.q_proj.bias")
+            || hf_name.ends_with(".self_attn.k_proj.bias"))
+}
+
+pub fn gguf_to_hf_name(gguf_name: &str) -> Option<String> {
+    match gguf_name {
+        "token_embd.weight" => return Some("model.embed_tokens.weight".into()),
+        "output_norm.weight" => return Some("model.norm.weight".into()),
+        "output.weight" => return Some("lm_head.weight".into()),
+        _ => {}
+    }
+    let rest = gguf_name.strip_prefix("blk.")?;
+    let (layer_str, suffix) = rest.split_once('.')?;
+    let layer: usize = layer_str.parse().ok()?;
+    let mapped = match suffix {
+        "attn_norm.weight" => "input_layernorm.weight",
+        "ffn_norm.weight" => "post_attention_layernorm.weight",
+        "attn_q.weight" => "self_attn.q_proj.weight",
+        "attn_q.bias" => "self_attn.q_proj.bias",
+        "attn_k.weight" => "self_attn.k_proj.weight",
+        "attn_k.bias" => "self_attn.k_proj.bias",
+        "attn_v.weight" => "self_attn.v_proj.weight",
+        "attn_v.bias" => "self_attn.v_proj.bias",
+        "attn_output.weight" => "self_attn.o_proj.weight",
+        "attn_q_norm.weight" => "self_attn.q_norm.weight",
+        "attn_k_norm.weight" => "self_attn.k_norm.weight",
+        "ffn_gate.weight" => "mlp.gate_proj.weight",
+        "ffn_up.weight" => "mlp.up_proj.weight",
+        "ffn_down.weight" => "mlp.down_proj.weight",
+        _ => return None,
+    };
+    Some(format!("model.layers.{layer}.{mapped}"))
+}
+
+pub fn read_config_value_from_file(file: &GgufFile) -> Result<Value> {
+    let arch = file.architecture()?;
+    if !matches!(arch, "llama" | "qwen2" | "qwen3") {
+        bail!("Unsupported GGUF architecture `{arch}` (supported: llama, qwen2, qwen3)");
+    }
+    let hidden_size = file
+        .get_meta_usize(&format!("{arch}.embedding_length"))
+        .with_context(|| format!("GGUF missing `{arch}.embedding_length`"))?;
+    let intermediate_size = file
+        .get_meta_usize(&format!("{arch}.feed_forward_length"))
+        .with_context(|| format!("GGUF missing `{arch}.feed_forward_length`"))?;
+    let num_hidden_layers = file
+        .get_meta_usize(&format!("{arch}.block_count"))
+        .with_context(|| format!("GGUF missing `{arch}.block_count`"))?;
+    let num_attention_heads = file
+        .get_meta_usize(&format!("{arch}.attention.head_count"))
+        .with_context(|| format!("GGUF missing `{arch}.attention.head_count`"))?;
+    let num_key_value_heads = file
+        .get_meta_usize(&format!("{arch}.attention.head_count_kv"))
+        .unwrap_or(num_attention_heads);
+    let head_dim = file
+        .get_meta_usize(&format!("{arch}.attention.key_length"))
+        .unwrap_or(hidden_size / num_attention_heads);
+    let rms_norm_eps = file
+        .get_meta_f64(&format!("{arch}.attention.layer_norm_rms_epsilon"))
+        .unwrap_or(1e-5);
+    let rope_theta = file
+        .get_meta_f64(&format!("{arch}.rope.freq_base"))
+        .unwrap_or(10000.0);
+    let max_position_embeddings = file
+        .get_meta_usize(&format!("{arch}.context_length"))
+        .unwrap_or(4096);
+    let sliding_window = file
+        .get_meta_usize(&format!("{arch}.attention.sliding_window"))
+        .filter(|&window| window > 0 && window < max_position_embeddings);
+    let model_type = if arch == "llama" && sliding_window.is_some() {
+        "mistral"
+    } else {
+        arch
+    };
+    let vocab_size = file
+        .tensors
+        .get("token_embd.weight")
+        .and_then(|info| info.dims.get(1).copied())
+        .map(|dim| dim as usize)
+        .or_else(|| {
+            file.metadata
+                .get("tokenizer.ggml.tokens")
+                .and_then(GgufValue::as_string_slice)
+                .map(|tokens| tokens.len())
+        })
+        .context("GGUF missing `token_embd.weight` and `tokenizer.ggml.tokens`")?;
+    let tie_word_embeddings = !file.tensors.contains_key("output.weight");
+    let has_qkv_bias = file.tensors.contains_key("blk.0.attn_q.bias");
+    let mut eos_ids: Vec<usize> = Vec::new();
+    if let Some(eos) = file.get_meta_usize("tokenizer.ggml.eos_token_id") {
+        eos_ids.push(eos);
+    }
+    if let Some(eot) = file.get_meta_usize("tokenizer.ggml.eot_token_id") {
+        if !eos_ids.contains(&eot) {
+            eos_ids.push(eot);
+        }
+    }
+    let mut object = Map::new();
+    object.insert("model_type".into(), json!(model_type));
+    object.insert("hidden_act".into(), json!("silu"));
+    object.insert("hidden_size".into(), json!(hidden_size));
+    object.insert("intermediate_size".into(), json!(intermediate_size));
+    object.insert("num_hidden_layers".into(), json!(num_hidden_layers));
+    object.insert("num_attention_heads".into(), json!(num_attention_heads));
+    object.insert("num_key_value_heads".into(), json!(num_key_value_heads));
+    object.insert("head_dim".into(), json!(head_dim));
+    object.insert("rms_norm_eps".into(), json!(rms_norm_eps));
+    object.insert("rope_theta".into(), json!(rope_theta));
+    object.insert(
+        "max_position_embeddings".into(),
+        json!(max_position_embeddings),
+    );
+    object.insert("vocab_size".into(), json!(vocab_size));
+    object.insert("tie_word_embeddings".into(), json!(tie_word_embeddings));
+    object.insert("initializer_range".into(), json!(0.02));
+    if has_qkv_bias {
+        object.insert("attention_bias".into(), json!(false));
+    }
+    if let Some(window) = sliding_window {
+        object.insert("sliding_window".into(), json!(window));
+    }
+    if let Some(bos) = file.get_meta_usize("tokenizer.ggml.bos_token_id") {
+        object.insert("bos_token_id".into(), json!(bos));
+    }
+    if eos_ids.len() == 1 {
+        object.insert("eos_token_id".into(), json!(eos_ids[0]));
+    } else if eos_ids.len() > 1 {
+        object.insert("eos_token_id".into(), json!(eos_ids));
+    }
+    Ok(Value::Object(object))
+}
+
+pub fn read_config_value(path: &Path) -> Result<Value> {
+    let file = GgufFile::open(path)?;
+    read_config_value_from_file(&file)
+}
+
+pub fn read_chat_template(path: &Path) -> Option<String> {
+    let file = GgufFile::open(path).ok()?;
+    file.get_meta_str("tokenizer.chat_template")
+        .map(String::from)
+}
+
+fn byte_level_regex(pre_tokenizer: Option<&str>) -> &'static str {
+    match pre_tokenizer {
+        Some("llama-bpe") | Some("llama3") => {
+            "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+        }
+        _ => {
+            "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+        }
+    }
+}
+
+pub fn synthesize_tokenizer_json(file: &GgufFile) -> Result<Value> {
+    let model_kind = file
+        .get_meta_str("tokenizer.ggml.model")
+        .unwrap_or("gpt2");
+    let tokens = file
+        .metadata
+        .get("tokenizer.ggml.tokens")
+        .and_then(GgufValue::as_string_slice)
+        .context("GGUF missing `tokenizer.ggml.tokens`")?;
+    let merges = file
+        .metadata
+        .get("tokenizer.ggml.merges")
+        .and_then(GgufValue::as_string_slice)
+        .unwrap_or(&[]);
+    let token_types = file
+        .metadata
+        .get("tokenizer.ggml.token_type")
+        .and_then(GgufValue::as_i32_slice);
+    let token_types_u32 = file
+        .metadata
+        .get("tokenizer.ggml.token_type")
+        .and_then(GgufValue::as_u32_slice);
+    let pre_kind = file.get_meta_str("tokenizer.ggml.pre");
+
+    let mut vocab = Map::with_capacity(tokens.len());
+    let mut added_tokens = Vec::<Value>::new();
+    for (index, token) in tokens.iter().enumerate() {
+        vocab.insert(token.clone(), json!(index));
+        let token_type = token_types
+            .and_then(|slice| slice.get(index).copied())
+            .or_else(|| token_types_u32.and_then(|slice| slice.get(index).map(|&v| v as i32)))
+            .unwrap_or(1);
+        if matches!(token_type, 3 | 4) {
+            added_tokens.push(json!({
+                "id": index,
+                "content": token,
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": token_type == 3
+            }));
+        }
+    }
+
+    let unk_token = file
+        .get_meta_usize("tokenizer.ggml.unknown_token_id")
+        .and_then(|id| tokens.get(id))
+        .map(|text| json!(text))
+        .unwrap_or(Value::Null);
+
+    match model_kind {
+        "gpt2" => {
+            let pattern = byte_level_regex(pre_kind);
+            Ok(json!({
+                "version": "1.0",
+                "truncation": null,
+                "padding": null,
+                "added_tokens": added_tokens,
+                "normalizer": null,
+                "pre_tokenizer": {
+                    "type": "Sequence",
+                    "pretokenizers": [
+                        {
+                            "type": "Split",
+                            "pattern": { "Regex": pattern },
+                            "behavior": "Isolated",
+                            "invert": false
+                        },
+                        {
+                            "type": "ByteLevel",
+                            "add_prefix_space": false,
+                            "trim_offsets": true,
+                            "use_regex": false
+                        }
+                    ]
+                },
+                "post_processor": null,
+                "decoder": {
+                    "type": "ByteLevel",
+                    "add_prefix_space": false,
+                    "trim_offsets": true,
+                    "use_regex": false
+                },
+                "model": {
+                    "type": "BPE",
+                    "dropout": null,
+                    "unk_token": unk_token,
+                    "continuing_subword_prefix": null,
+                    "end_of_word_suffix": null,
+                    "fuse_unk": false,
+                    "byte_fallback": false,
+                    "vocab": vocab,
+                    "merges": merges
+                }
+            }))
+        }
+        "llama" => {
+            let add_space_prefix = file
+                .metadata
+                .get("tokenizer.ggml.add_space_prefix")
+                .and_then(|value| match value {
+                    GgufValue::Bool(flag) => Some(*flag),
+                    _ => None,
+                })
+                .unwrap_or(true);
+            let prepend_scheme = if add_space_prefix { "always" } else { "never" };
+            Ok(json!({
+                "version": "1.0",
+                "truncation": null,
+                "padding": null,
+                "added_tokens": added_tokens,
+                "normalizer": {
+                    "type": "Sequence",
+                    "normalizers": [
+                        { "type": "Prepend", "prepend": "▁" },
+                        { "type": "Replace", "pattern": { "String": " " }, "content": "▁" }
+                    ]
+                },
+                "pre_tokenizer": {
+                    "type": "Metaspace",
+                    "replacement": "▁",
+                    "prepend_scheme": prepend_scheme
+                },
+                "post_processor": null,
+                "decoder": {
+                    "type": "Sequence",
+                    "decoders": [
+                        { "type": "Replace", "pattern": { "String": "▁" }, "content": " " },
+                        { "type": "ByteFallback" },
+                        { "type": "Fuse" },
+                        { "type": "Strip", "content": " ", "start": 1, "stop": 0 }
+                    ]
+                },
+                "model": {
+                    "type": "BPE",
+                    "dropout": null,
+                    "unk_token": unk_token,
+                    "continuing_subword_prefix": null,
+                    "end_of_word_suffix": null,
+                    "fuse_unk": true,
+                    "byte_fallback": true,
+                    "vocab": vocab,
+                    "merges": merges
+                }
+            }))
+        }
+        other => bail!(
+            "Unsupported GGUF tokenizer model `{other}` (supported: gpt2, llama)"
+        ),
+    }
+}
+
+pub fn load_tokenizer_from_file(file: &GgufFile) -> Result<Tokenizer> {
+    let payload = synthesize_tokenizer_json(file)?;
+    let serialized = serde_json::to_vec(&payload)?;
+    Tokenizer::from_bytes(&serialized)
+        .map_err(|error| anyhow::anyhow!("Failed to build tokenizer from GGUF: {error}"))
+}
+
+pub fn load_tokenizer(path: &Path) -> Result<Tokenizer> {
+    let file = GgufFile::open(path)?;
+    load_tokenizer_from_file(&file)
+}
+
+/// Maps every HF tensor name present in the GGUF file back to its `GgufTensorInfo`.
+pub fn hf_tensor_map(file: &GgufFile) -> HashMap<String, &GgufTensorInfo> {
+    let mut map = HashMap::with_capacity(file.tensors.len());
+    for (gguf_name, info) in &file.tensors {
+        if let Some(hf_name) = gguf_to_hf_name(gguf_name) {
+            map.insert(hf_name, info);
+        }
+    }
+    map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{parse_config, resolve_lora_targets_slice};
+    use crate::decoder::{Decoder, DecoderOptions};
+    use crate::pack::{pack_model, read_quant_config, PackArgs};
+    use std::fs;
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    fn write_string(out: &mut Vec<u8>, text: &str) {
+        out.extend_from_slice(&(text.len() as u64).to_le_bytes());
+        out.extend_from_slice(text.as_bytes());
+    }
+
+    fn write_kv_str(out: &mut Vec<u8>, key: &str, value: &str) {
+        write_string(out, key);
+        out.extend_from_slice(&8u32.to_le_bytes());
+        write_string(out, value);
+    }
+
+    fn write_kv_u32(out: &mut Vec<u8>, key: &str, value: u32) {
+        write_string(out, key);
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn write_kv_f32(out: &mut Vec<u8>, key: &str, value: f32) {
+        write_string(out, key);
+        out.extend_from_slice(&6u32.to_le_bytes());
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn write_kv_str_array(out: &mut Vec<u8>, key: &str, items: &[String]) {
+        write_string(out, key);
+        out.extend_from_slice(&9u32.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&(items.len() as u64).to_le_bytes());
+        for item in items {
+            write_string(out, item);
+        }
+    }
+
+    fn write_kv_i32_array(out: &mut Vec<u8>, key: &str, items: &[i32]) {
+        write_string(out, key);
+        out.extend_from_slice(&9u32.to_le_bytes());
+        out.extend_from_slice(&5u32.to_le_bytes());
+        out.extend_from_slice(&(items.len() as u64).to_le_bytes());
+        for item in items {
+            out.extend_from_slice(&item.to_le_bytes());
+        }
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "swage-gguf-test-{label}-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn assert_close(actual: &[f32], expected: &[f32], tol: f32, label: &str) {
+        assert_eq!(actual.len(), expected.len(), "{label}: length mismatch");
+        let mut max_diff = 0.0f32;
+        for (index, (&lhs, &rhs)) in actual.iter().zip(expected.iter()).enumerate() {
+            let diff = (lhs - rhs).abs();
+            max_diff = max_diff.max(diff);
+            assert!(
+                diff <= tol,
+                "{label}[{index}]: got {lhs}, expected {rhs} (diff={diff} > {tol})"
+            );
+        }
+        assert!(max_diff <= tol);
+    }
+
+    #[test]
+    fn dequantizers_match_ggml_reference_formulas() {
+        // F32
+        let f32_src = [1.25f32, -2.5, 0.0, 3.75];
+        let mut f32_bytes = Vec::new();
+        for value in f32_src {
+            f32_bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        assert_close(
+            &dequantize_bytes_to_f32(&f32_bytes, 4, GGML_TYPE_F32).unwrap(),
+            &f32_src,
+            1e-6,
+            "F32",
+        );
+
+        // F16
+        let mut f16_bytes = Vec::new();
+        for value in f32_src {
+            f16_bytes.extend_from_slice(&f16::from_f32(value).to_le_bytes());
+        }
+        assert_close(
+            &dequantize_bytes_to_f32(&f16_bytes, 4, GGML_TYPE_F16).unwrap(),
+            &f32_src,
+            1e-3,
+            "F16",
+        );
+
+        // BF16
+        let mut bf16_bytes = Vec::new();
+        for value in f32_src {
+            bf16_bytes.extend_from_slice(&bf16::from_f32(value).to_le_bytes());
+        }
+        assert_close(
+            &dequantize_bytes_to_f32(&bf16_bytes, 4, GGML_TYPE_BF16).unwrap(),
+            &f32_src,
+            1e-2,
+            "BF16",
+        );
+
+        // Q4_0: d=0.5, byte[0] = (10 << 4) | 3 => lo=-5 (-2.5), hi=+2 (+1.0)
+        let mut q4_0 = vec![0u8; 18];
+        q4_0[0..2].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
+        q4_0[2] = (10 << 4) | 3;
+        let out = dequantize_bytes_to_f32(&q4_0, 32, GGML_TYPE_Q4_0).unwrap();
+        assert!((out[0] - (-2.5)).abs() < 1e-5);
+        assert!((out[16] - 1.0).abs() < 1e-5);
+
+        // Q4_1: d=0.5, m=-1.0, byte[0] = (6 << 4) | 4 => lo=1.0, hi=2.0
+        let mut q4_1 = vec![0u8; 20];
+        q4_1[0..2].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
+        q4_1[2..4].copy_from_slice(&f16::from_f32(-1.0).to_le_bytes());
+        q4_1[4] = (6 << 4) | 4;
+        let out = dequantize_bytes_to_f32(&q4_1, 32, GGML_TYPE_Q4_1).unwrap();
+        assert!((out[0] - 1.0).abs() < 1e-5);
+        assert!((out[16] - 2.0).abs() < 1e-5);
+
+        // Q5_0: d=1.0, qh bit 0 = 1 (lo +16), bit 16 = 0; byte[0] = (1 << 4) | 2 => lo=18-16=2, hi=1-16=-15
+        let mut q5_0 = vec![0u8; 22];
+        q5_0[0..2].copy_from_slice(&f16::from_f32(1.0).to_le_bytes());
+        q5_0[2..6].copy_from_slice(&1u32.to_le_bytes());
+        q5_0[6] = (1 << 4) | 2;
+        let out = dequantize_bytes_to_f32(&q5_0, 32, GGML_TYPE_Q5_0).unwrap();
+        assert!((out[0] - 2.0).abs() < 1e-5);
+        assert!((out[16] - (-15.0)).abs() < 1e-5);
+
+        // Q5_1: d=0.5, m=1.0, qh bit 16 = 1; byte[0] = (2 << 4) | 4 => lo=3.0, hi=10.0
+        let mut q5_1 = vec![0u8; 24];
+        q5_1[0..2].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
+        q5_1[2..4].copy_from_slice(&f16::from_f32(1.0).to_le_bytes());
+        q5_1[4..8].copy_from_slice(&(1u32 << 16).to_le_bytes());
+        q5_1[8] = (2 << 4) | 4;
+        let out = dequantize_bytes_to_f32(&q5_1, 32, GGML_TYPE_Q5_1).unwrap();
+        assert!((out[0] - 3.0).abs() < 1e-5);
+        assert!((out[16] - 10.0).abs() < 1e-5);
+
+        // Q8_0: d=0.25, q[0]=-4 (-1.0), q[31]=8 (2.0)
+        let mut q8_0 = vec![0u8; 34];
+        q8_0[0..2].copy_from_slice(&f16::from_f32(0.25).to_le_bytes());
+        q8_0[2] = (-4i8) as u8;
+        q8_0[33] = 8u8;
+        let out = dequantize_bytes_to_f32(&q8_0, 32, GGML_TYPE_Q8_0).unwrap();
+        assert!((out[0] - (-1.0)).abs() < 1e-5);
+        assert!((out[31] - 2.0).abs() < 1e-5);
+
+        // Q2_K: d=1.0, dmin=0.5, scales[0] = (1 << 4) | 3 (sc=3, m=1), q[0]=2 => 3*2 - 0.5 = 5.5
+        let mut q2_k = vec![0u8; 84];
+        q2_k[0] = (1 << 4) | 3;
+        q2_k[16] = 2;
+        q2_k[80..82].copy_from_slice(&f16::from_f32(1.0).to_le_bytes());
+        q2_k[82..84].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
+        let out = dequantize_bytes_to_f32(&q2_k, 256, GGML_TYPE_Q2_K).unwrap();
+        assert!((out[0] - 5.5).abs() < 1e-4);
+        assert!((out[1] - (-0.5)).abs() < 1e-4);
+
+        // Q3_K: d=0.5, scale[0]=34 (34-32=2), hmask[0]=1 (no -4), q[0]=3 => 0.5*2*3 = 3.0; hmask[1]=0 => 0.5*2*(-4) = -4.0
+        let mut q3_k = vec![0u8; 110];
+        q3_k[0] = 1;
+        q3_k[32] = 3;
+        q3_k[96] = 34 & 0x0F;
+        q3_k[104] = (34 >> 4) & 0x03;
+        q3_k[108..110].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
+        let out = dequantize_bytes_to_f32(&q3_k, 256, GGML_TYPE_Q3_K).unwrap();
+        assert!((out[0] - 3.0).abs() < 1e-4);
+        assert!((out[1] - (-4.0)).abs() < 1e-4);
+
+        // Q4_K: d=0.5, dmin=0.25, scales[0]=4, scales[4]=2, scales[1]=6, scales[5]=0, qs[0]=(5<<4)|3
+        // out[0] = 0.5*4*3 - 0.25*2 = 5.5, out[32] = 0.5*6*5 = 15.0
+        let mut q4_k = vec![0u8; 144];
+        q4_k[0..2].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
+        q4_k[2..4].copy_from_slice(&f16::from_f32(0.25).to_le_bytes());
+        q4_k[4] = 4;
+        q4_k[5] = 6;
+        q4_k[8] = 2;
+        q4_k[16] = (5 << 4) | 3;
+        let out = dequantize_bytes_to_f32(&q4_k, 256, GGML_TYPE_Q4_K).unwrap();
+        assert!((out[0] - 5.5).abs() < 1e-4);
+        assert!((out[32] - 15.0).abs() < 1e-4);
+
+        // Q5_K: d=0.5, dmin=0.0, scales[0]=2, scales[1]=1, qh[0]=0x03, qs[0]=(1<<4)|3
+        // out[0] = 0.5*2*(3+16) = 19.0, out[32] = 0.5*1*(1+16) = 8.5
+        let mut q5_k = vec![0u8; 176];
+        q5_k[0..2].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
+        q5_k[4] = 2;
+        q5_k[5] = 1;
+        q5_k[16] = 0x03;
+        q5_k[48] = (1 << 4) | 3;
+        let out = dequantize_bytes_to_f32(&q5_k, 256, GGML_TYPE_Q5_K).unwrap();
+        assert!((out[0] - 19.0).abs() < 1e-4);
+        assert!((out[32] - 8.5).abs() < 1e-4);
+
+        // Q6_K: d=0.5, scales[0]=2, ql[0]=5, qh[0]=1 => q1 = (5 | 16) - 32 = -11 => 0.5*2*(-11) = -11.0
+        let mut q6_k = vec![0u8; 210];
+        q6_k[0] = 5;
+        q6_k[128] = 1;
+        q6_k[192] = 2;
+        q6_k[208..210].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
+        let out = dequantize_bytes_to_f32(&q6_k, 256, GGML_TYPE_Q6_K).unwrap();
+        assert!((out[0] - (-11.0)).abs() < 1e-4);
+
+        // IQ4_NL: d=0.5, byte[0] = (15 << 4) | 0 => lo=-127*0.5=-63.5, hi=113*0.5=56.5
+        let mut iq4_nl = vec![0u8; 18];
+        iq4_nl[0..2].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
+        iq4_nl[2] = (15 << 4) | 0;
+        let out = dequantize_bytes_to_f32(&iq4_nl, 32, GGML_TYPE_IQ4_NL).unwrap();
+        assert!((out[0] - (-63.5)).abs() < 1e-4);
+        assert!((out[16] - 56.5).abs() < 1e-4);
+
+        // IQ4_XS: d=0.5, sub 0 scale = 34 (34-32=2) => dl=1.0, byte[0] = (8 << 4) | 7 => lo=-10, hi=1
+        let mut iq4_xs = vec![0u8; 136];
+        iq4_xs[0..2].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
+        iq4_xs[2..4].copy_from_slice(&2u16.to_le_bytes());
+        iq4_xs[4] = 2;
+        iq4_xs[8] = (8 << 4) | 7;
+        let out = dequantize_bytes_to_f32(&iq4_xs, 256, GGML_TYPE_IQ4_XS).unwrap();
+        assert!((out[0] - (-10.0)).abs() < 1e-4);
+        assert!((out[16] - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn rope_unpermute_reorders_interleaved_llama_rows() {
+        let head_dim = 4usize;
+        let cols = 2usize;
+        // Row 0 -> dst 0, row 1 -> dst 2, row 2 -> dst 1, row 3 -> dst 3
+        let mut raw = Vec::new();
+        for row in 0..4u16 {
+            for _ in 0..cols {
+                raw.extend_from_slice(&bf16::from_f32(row as f32).to_le_bytes());
+            }
+        }
+        let unpermuted = unpermute_rope_rows_bf16(&raw, 4, cols, head_dim).unwrap();
+        let row_values: Vec<f32> = (0..4)
+            .map(|row| bf16::from_le_bytes([unpermuted[row * 4], unpermuted[row * 4 + 1]]).to_f32())
+            .collect();
+        assert_eq!(row_values, vec![0.0, 2.0, 1.0, 3.0]);
+        assert_eq!(
+            unpermute_rope_rows_f32(&[0.0, 1.0, 2.0, 3.0], head_dim).unwrap(),
+            vec![0.0, 2.0, 1.0, 3.0]
+        );
+    }
+
+    #[test]
+    fn synthetic_gguf_loads_decoder_trains_and_packs() {
+        if crate::ffi::NativeLib::load(None).is_err() {
+            return;
+        }
+        let root = temp_dir("synth");
+        let gguf_path = root.join("tiny.gguf");
+        let packed_dir = root.join("packed");
+
+        let hidden = 128usize;
+        let intermediate = 256usize;
+        let vocab = 128usize;
+        let layers = 2usize;
+        let heads = 2usize;
+        let kv_heads = 1usize;
+        let head_dim = 64usize;
+
+        let mut header = Vec::new();
+        header.extend_from_slice(GGUF_MAGIC);
+        header.extend_from_slice(&3u32.to_le_bytes());
+
+        let mut tensor_entries: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
+        let make_q8_matrix = |rows: usize, cols: usize, seed_byte: u8| -> Vec<u8> {
+            let blocks = (rows * cols) / QK_LEGACY;
+            let mut data = vec![0u8; blocks * 34];
+            for block_idx in 0..blocks {
+                let off = block_idx * 34;
+                data[off..off + 2].copy_from_slice(&f16::from_f32(0.01).to_le_bytes());
+                for lane in 0..32 {
+                    let raw = ((block_idx + lane + seed_byte as usize) % 7) as i8 - 3;
+                    data[off + 2 + lane] = raw as u8;
+                }
+            }
+            data
+        };
+        let make_f32_vec = |len: usize, value: f32| -> Vec<u8> {
+            let mut data = Vec::with_capacity(len * 4);
+            for _ in 0..len {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+            data
+        };
+
+        tensor_entries.push((
+            "token_embd.weight".into(),
+            vec![hidden as u64, vocab as u64],
+            GGML_TYPE_Q8_0,
+            make_q8_matrix(vocab, hidden, 1),
+        ));
+        tensor_entries.push((
+            "output_norm.weight".into(),
+            vec![hidden as u64],
+            GGML_TYPE_F32,
+            make_f32_vec(hidden, 1.0),
+        ));
+        for layer_idx in 0..layers {
+            let prefix = format!("blk.{layer_idx}.");
+            tensor_entries.push((
+                format!("{prefix}attn_norm.weight"),
+                vec![hidden as u64],
+                GGML_TYPE_F32,
+                make_f32_vec(hidden, 1.0),
+            ));
+            tensor_entries.push((
+                format!("{prefix}ffn_norm.weight"),
+                vec![hidden as u64],
+                GGML_TYPE_F32,
+                make_f32_vec(hidden, 1.0),
+            ));
+            tensor_entries.push((
+                format!("{prefix}attn_q.weight"),
+                vec![hidden as u64, hidden as u64],
+                GGML_TYPE_Q8_0,
+                make_q8_matrix(hidden, hidden, (layer_idx * 7 + 2) as u8),
+            ));
+            tensor_entries.push((
+                format!("{prefix}attn_k.weight"),
+                vec![hidden as u64, head_dim as u64],
+                GGML_TYPE_Q8_0,
+                make_q8_matrix(head_dim, hidden, (layer_idx * 7 + 3) as u8),
+            ));
+            tensor_entries.push((
+                format!("{prefix}attn_v.weight"),
+                vec![hidden as u64, head_dim as u64],
+                GGML_TYPE_Q8_0,
+                make_q8_matrix(head_dim, hidden, (layer_idx * 7 + 4) as u8),
+            ));
+            tensor_entries.push((
+                format!("{prefix}attn_output.weight"),
+                vec![hidden as u64, hidden as u64],
+                GGML_TYPE_Q8_0,
+                make_q8_matrix(hidden, hidden, (layer_idx * 7 + 5) as u8),
+            ));
+            tensor_entries.push((
+                format!("{prefix}ffn_gate.weight"),
+                vec![hidden as u64, intermediate as u64],
+                GGML_TYPE_Q8_0,
+                make_q8_matrix(intermediate, hidden, (layer_idx * 7 + 6) as u8),
+            ));
+            tensor_entries.push((
+                format!("{prefix}ffn_up.weight"),
+                vec![hidden as u64, intermediate as u64],
+                GGML_TYPE_Q8_0,
+                make_q8_matrix(intermediate, hidden, (layer_idx * 7 + 8) as u8),
+            ));
+            tensor_entries.push((
+                format!("{prefix}ffn_down.weight"),
+                vec![intermediate as u64, hidden as u64],
+                GGML_TYPE_Q8_0,
+                make_q8_matrix(hidden, intermediate, (layer_idx * 7 + 9) as u8),
+            ));
+        }
+
+        let tokens: Vec<String> = (0..vocab)
+            .map(|token_index| match token_index {
+                0 => "<|endoftext|>".into(),
+                1 => "a".into(),
+                2 => "b".into(),
+                3 => "ab".into(),
+                _ => format!("t{token_index}"),
+            })
+            .collect();
+        let token_types: Vec<i32> = (0..vocab)
+            .map(|token_index| if token_index == 0 { 3 } else { 1 })
+            .collect();
+        let merges = vec!["a b".to_string()];
+
+        header.extend_from_slice(&(tensor_entries.len() as u64).to_le_bytes());
+        header.extend_from_slice(&14u64.to_le_bytes());
+        write_kv_str(&mut header, "general.architecture", "llama");
+        write_kv_u32(&mut header, "llama.embedding_length", hidden as u32);
+        write_kv_u32(&mut header, "llama.feed_forward_length", intermediate as u32);
+        write_kv_u32(&mut header, "llama.block_count", layers as u32);
+        write_kv_u32(&mut header, "llama.attention.head_count", heads as u32);
+        write_kv_u32(&mut header, "llama.attention.head_count_kv", kv_heads as u32);
+        write_kv_u32(&mut header, "llama.attention.key_length", head_dim as u32);
+        write_kv_f32(&mut header, "llama.attention.layer_norm_rms_epsilon", 1e-6);
+        write_kv_f32(&mut header, "llama.rope.freq_base", 10000.0);
+        write_kv_u32(&mut header, "llama.context_length", 128);
+        write_kv_str(&mut header, "tokenizer.ggml.model", "gpt2");
+        write_kv_str_array(&mut header, "tokenizer.ggml.tokens", &tokens);
+        write_kv_str_array(&mut header, "tokenizer.ggml.merges", &merges);
+        write_kv_i32_array(&mut header, "tokenizer.ggml.token_type", &token_types);
+
+        let mut data_section = Vec::new();
+        for (name, dims, ggml_type, payload) in &tensor_entries {
+            let offset = data_section.len() as u64;
+            write_string(&mut header, name);
+            header.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for dim in dims {
+                header.extend_from_slice(&dim.to_le_bytes());
+            }
+            header.extend_from_slice(&ggml_type.to_le_bytes());
+            header.extend_from_slice(&offset.to_le_bytes());
+            data_section.extend_from_slice(payload);
+            let pad = (32 - (data_section.len() % 32)) % 32;
+            data_section.resize(data_section.len() + pad, 0);
+        }
+        let pad_header = (32 - (header.len() % 32)) % 32;
+        header.resize(header.len() + pad_header, 0);
+
+        let mut out_file = File::create(&gguf_path).unwrap();
+        out_file.write_all(&header).unwrap();
+        out_file.write_all(&data_section).unwrap();
+        drop(out_file);
+
+        let config_value = read_config_value(&gguf_path).unwrap();
+        let config = parse_config(config_value).unwrap();
+        let tokenizer = load_tokenizer(&gguf_path).unwrap();
+        let encoded = tokenizer.encode("ab", false).unwrap();
+        assert_eq!(encoded.get_ids(), &[3]);
+
+        let targets =
+            resolve_lora_targets_slice(&["q_proj".to_string(), "v_proj".to_string()], 4).unwrap();
+        let options = DecoderOptions {
+            rank: 4,
+            targets: Some(&targets),
+            base: Some(&gguf_path),
+            lr: 1e-3,
+            wd: 0.0,
+            graph: false,
+            seed: 42,
+            backend: "native",
+            bf16: true,
+            flash: true,
+            nf4: true,
+            ..DecoderOptions::default()
+        };
+        let mut decoder = Decoder::new(&config, 1, 16, options, None).unwrap();
+        let logits = decoder.prefill(&[1, 2, 3, 4]).unwrap();
+        assert_eq!(logits.len(), vocab);
+        assert!(logits.iter().all(|value| value.is_finite()));
+        let input: Vec<i32> = (0..16).map(|offset| offset + 1).collect();
+        let target: Vec<i32> = (0..16).map(|offset| offset + 2).collect();
+        let loss = decoder.update(&[(input, target)], Some(1e-3), 1.0).unwrap();
+        assert!(loss.is_finite() && loss > 0.0);
+
+        let report = pack_model(PackArgs {
+            base: gguf_path.display().to_string(),
+            output: packed_dir.clone(),
+            revision: None,
+            cache_dir: None,
+            max_shard_gb: 4.0,
+        })
+        .unwrap();
+        assert_eq!(report.packed_count, layers * 7);
+        assert!(read_quant_config(&packed_dir).unwrap().is_some());
+        assert!(packed_dir.join("tokenizer.json").is_file());
+        assert!(packed_dir.join("config.json").is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

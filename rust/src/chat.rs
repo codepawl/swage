@@ -7,7 +7,6 @@ use anyhow::{bail, Result};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use serde_json::json;
-use tokenizers::Tokenizer;
 
 use crate::chat_template::{
     detect_chat_template, encode_chat_prompt_with_options, encode_chat_turn_delta,
@@ -73,8 +72,7 @@ fn run_chat_qwen35(args: ChatArgs, resolved_base: &std::path::Path, raw_cfg: ser
     };
     sampling.validate()?;
     let config = parse_qwen35_config(raw_cfg)?;
-    let mut tokenizer = Tokenizer::from_file(resolved_base.join("tokenizer.json"))
-        .map_err(|err| anyhow::anyhow!("Failed to load tokenizer.json: {err}"))?;
+    let mut tokenizer = crate::gguf::load_tokenizer_from_base(resolved_base)?;
     let _ = tokenizer.with_truncation(None);
     tokenizer.with_padding(None);
     let template_name =
@@ -360,8 +358,7 @@ pub fn run_chat(args: ChatArgs) -> Result<()> {
         bail!("--draft-tokens must be between 1 and 15");
     }
 
-    let mut tokenizer = Tokenizer::from_file(resolved_base.join("tokenizer.json"))
-        .map_err(|err| anyhow::anyhow!("Failed to load tokenizer.json: {err}"))?;
+    let mut tokenizer = crate::gguf::load_tokenizer_from_base(&resolved_base)?;
     let _ = tokenizer.with_truncation(None);
     tokenizer.with_padding(None);
     let template_name = detect_chat_template(
