@@ -7,8 +7,9 @@ use std::process::Command;
 use anyhow::{bail, Result};
 use serde::Serialize;
 
-use crate::config::{is_default_targets, resolve_lora_targets, shape, ModelConfig};
+use crate::config::{is_default_targets, resolve_lora_targets, shape, ModelConfig, Qwen35Config};
 use crate::ffi::{system_memory_bytes, NativeLib};
+use crate::qwen35::resolve_qwen35_lora_targets;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RecommendedFlags {
@@ -140,6 +141,536 @@ pub fn detect_gpu_memory(lib_override: Option<&Path>) -> Option<(u64, u64)> {
         .and_then(|lib| lib.gpu_memory_bytes());
     let smi_mem = nvidia_smi_gpu_memory();
     reconcile_gpu_memory(cuda_mem, smi_mem)
+}
+
+fn align_up_256(bytes: u64) -> u64 {
+    (bytes + 255) & !255
+}
+
+fn qwen35_can_nf4(rows: usize, cols: usize) -> bool {
+    rows % 8 == 0 && cols % 128 == 0
+}
+
+/// Returns `(aligned_code_bytes, scale_bytes)` for one Qwen 3.5 layer matching `qwen35.cuh`.
+pub fn qwen35_layer_nf4_bytes(config: &Qwen35Config, is_linear: bool) -> (u64, u64) {
+    let h = config.hidden_size;
+    let ff = config.intermediate_size;
+    let q_dim = config.num_attention_heads * config.head_dim;
+    let kv_dim = config.num_key_value_heads * config.head_dim;
+    let lin_key_dim = config.linear_num_key_heads * config.linear_key_head_dim;
+    let lin_val_dim = config.linear_num_value_heads * config.linear_value_head_dim;
+    let conv_dim = 2 * lin_key_dim + lin_val_dim;
+    let mut code_cursor = 0u64;
+    let mut scale_bytes = 0u64;
+    let mut add = |rows: usize, cols: usize| {
+        if qwen35_can_nf4(rows, cols) {
+            let numel = (rows as u64) * (cols as u64);
+            code_cursor = align_up_256(code_cursor) + numel / 2;
+            scale_bytes += (numel / 64) * 2;
+        }
+    };
+    if is_linear {
+        add(conv_dim, h);
+        add(lin_val_dim, h);
+        add(h, lin_val_dim);
+    } else {
+        add(2 * q_dim, h);
+        add(kv_dim, h);
+        add(kv_dim, h);
+        add(h, q_dim);
+    }
+    add(ff, h);
+    add(ff, h);
+    add(h, ff);
+    (align_up_256(code_cursor), scale_bytes)
+}
+
+fn qwen35_layer_dense_bytes(config: &Qwen35Config, is_linear: bool) -> u64 {
+    let h = config.hidden_size as u64;
+    let head_dim = config.head_dim as u64;
+    let lin_v_heads = config.linear_num_value_heads as u64;
+    let lin_kd = config.linear_key_head_dim as u64;
+    let lin_vd = config.linear_value_head_dim as u64;
+    let conv_dim = 2 * (config.linear_num_key_heads as u64) * lin_kd + lin_v_heads * lin_vd;
+    let mut bytes = 2 * h * 4;
+    if is_linear {
+        // in_proj_a and in_proj_b stay BF16; conv1d, a_log, dt_bias, and norm stay F32.
+        bytes += 2 * lin_v_heads * h * 2;
+        bytes += (conv_dim * 4 + 2 * lin_v_heads + lin_vd) * 4;
+    } else {
+        bytes += 2 * head_dim * 4;
+    }
+    bytes
+}
+
+fn qwen35_max_matrix_numel(config: &Qwen35Config, quantize_lm_head: bool) -> u64 {
+    let h = config.hidden_size as u64;
+    let ff = config.intermediate_size as u64;
+    let q_dim = (config.num_attention_heads * config.head_dim) as u64;
+    let kv_dim = (config.num_key_value_heads * config.head_dim) as u64;
+    let lin_key_dim = (config.linear_num_key_heads * config.linear_key_head_dim) as u64;
+    let lin_val_dim = (config.linear_num_value_heads * config.linear_value_head_dim) as u64;
+    let conv_dim = 2 * lin_key_dim + lin_val_dim;
+    let mut max_numel = h * ff;
+    max_numel = max_numel.max(h * 2 * q_dim);
+    max_numel = max_numel.max(h * kv_dim);
+    max_numel = max_numel.max(h * q_dim);
+    max_numel = max_numel.max(h * conv_dim);
+    max_numel = max_numel.max(h * lin_val_dim);
+    if quantize_lm_head {
+        max_numel = max_numel.max((config.vocab_size as u64) * h);
+    }
+    max_numel
+}
+
+fn qwen35_table_vram_bytes(
+    config: &Qwen35Config,
+    use_nf4: bool,
+    quantize_lm_head: bool,
+    host_embeddings: bool,
+) -> (u64, u64) {
+    let vh = (config.vocab_size as u64) * (config.hidden_size as u64);
+    let nf4_table = if use_nf4 && qwen35_can_nf4(config.vocab_size, config.hidden_size) {
+        vh / 2 + (vh / 64) * 2
+    } else if use_nf4 {
+        vh * 2
+    } else {
+        vh * 4
+    };
+    let dense_table = if use_nf4 { vh * 2 } else { vh * 4 };
+    let embed_vram = if host_embeddings {
+        0
+    } else if config.tie_word_embeddings && quantize_lm_head {
+        nf4_table
+    } else {
+        dense_table
+    };
+    let head_vram = if config.tie_word_embeddings {
+        0
+    } else if quantize_lm_head {
+        nf4_table
+    } else {
+        dense_table
+    };
+    let host_embed_bytes = if host_embeddings { dense_table } else { 0 };
+    (embed_vram + head_vram, host_embed_bytes)
+}
+
+/// Computes the minimum `host_layers` needed so Qwen 3.5 inference fits inside `vram_free_bytes`.
+pub fn qwen35_inference_host_layers(
+    config: &Qwen35Config,
+    max_time: usize,
+    use_nf4: bool,
+    quantize_lm_head: bool,
+    host_embeddings: bool,
+    load_mtp: bool,
+    vram_free_bytes: u64,
+    reserve_mib: u64,
+) -> usize {
+    if !use_nf4 {
+        return 0;
+    }
+    let depth = config.num_hidden_layers;
+    let mut layer_codes = Vec::with_capacity(depth);
+    let mut total_scales = 0u64;
+    let mut total_dense = (config.hidden_size as u64) * 4;
+    let mut num_linear = 0u64;
+    let mut num_full = 0u64;
+    for &is_linear in &config.layer_is_linear {
+        let (code_b, scale_b) = qwen35_layer_nf4_bytes(config, is_linear);
+        layer_codes.push(code_b);
+        total_scales += scale_b;
+        total_dense += qwen35_layer_dense_bytes(config, is_linear);
+        if is_linear {
+            num_linear += 1;
+        } else {
+            num_full += 1;
+        }
+    }
+    let total_codes: u64 = layer_codes.iter().sum();
+    let (tables_vram, _) =
+        qwen35_table_vram_bytes(config, use_nf4, quantize_lm_head, host_embeddings);
+    let kv_bytes =
+        num_full * 2 * (config.num_key_value_heads as u64) * (max_time as u64) * (config.head_dim as u64) * 2;
+    let lin_key_dim = (config.linear_num_key_heads * config.linear_key_head_dim) as u64;
+    let lin_val_dim = (config.linear_num_value_heads * config.linear_value_head_dim) as u64;
+    let conv_dim = 2 * lin_key_dim + lin_val_dim;
+    let ssm_bytes = num_linear
+        * (conv_dim * 3
+            + (config.linear_num_value_heads as u64)
+                * (config.linear_key_head_dim as u64)
+                * (config.linear_value_head_dim as u64))
+        * 4;
+    let mtp_bytes = if load_mtp {
+        let (mtp_c, mtp_s) = qwen35_layer_nf4_bytes(config, false);
+        let h = config.hidden_size as u64;
+        let fc_bytes = (2 * h * h) / 2 + (2 * h * h) / 64 * 2;
+        mtp_c
+            + mtp_s
+            + fc_bytes
+            + 2 * (config.num_key_value_heads as u64) * (max_time as u64) * (config.head_dim as u64) * 2
+            + 4 * (conv_dim * 3 * num_linear + ssm_bytes / 4)
+    } else {
+        0
+    };
+    let expand_bytes = qwen35_max_matrix_numel(config, quantize_lm_head) * 2;
+    let scratch_bytes = 256u64 << 20;
+    let reserve_bytes = reserve_mib << 20;
+    let resident =
+        tables_vram + total_scales + total_dense + kv_bytes + ssm_bytes + mtp_bytes + expand_bytes + scratch_bytes + reserve_bytes;
+    if resident.saturating_add(total_codes) <= vram_free_bytes {
+        return 0;
+    }
+    let mut prefix_max = 0u64;
+    let mut prefix_sum = 0u64;
+    for host_layers in 1..=depth {
+        prefix_max = prefix_max.max(layer_codes[host_layers - 1]);
+        prefix_sum += layer_codes[host_layers - 1];
+        let vram_codes = total_codes - prefix_sum + 2 * prefix_max;
+        if resident.saturating_add(vram_codes) <= vram_free_bytes {
+            return host_layers;
+        }
+    }
+    depth
+}
+
+pub fn plan_qwen35(
+    config: &Qwen35Config,
+    batch: usize,
+    length: usize,
+    rank: usize,
+    opts: &PlanOptions<'_>,
+) -> Result<PlanReport> {
+    if batch != 1 {
+        bail!("Qwen 3.5 planning currently supports --batch 1");
+    }
+    if opts.reserve_mib < 0 || opts.accumulate_steps < 1 {
+        bail!("Use nonnegative reserve and positive accumulation");
+    }
+    if length == 0 || length > config.max_position_embeddings {
+        bail!(
+            "Invalid length {length} for Qwen 3.5 max_position_embeddings {}",
+            config.max_position_embeddings
+        );
+    }
+    let depth = config.num_hidden_layers;
+    if opts.host_layers > depth {
+        bail!("--host-layers ({}) exceeds num_hidden_layers ({depth})", opts.host_layers);
+    }
+    if opts.host_embeddings && config.tie_word_embeddings {
+        bail!("Host embeddings require an untied lm_head for Qwen 3.5");
+    }
+    let (resolved_targets, _) = if rank > 0 {
+        resolve_qwen35_lora_targets(opts.targets)?
+    } else {
+        (Vec::new(), 0)
+    };
+    let h = config.hidden_size as u64;
+    let ff = config.intermediate_size as u64;
+    let q_dim = (config.num_attention_heads * config.head_dim) as u64;
+    let kv_dim = (config.num_key_value_heads * config.head_dim) as u64;
+    let lin_key_dim = (config.linear_num_key_heads * config.linear_key_head_dim) as u64;
+    let lin_val_dim = (config.linear_num_value_heads * config.linear_value_head_dim) as u64;
+    let conv_dim = 2 * lin_key_dim + lin_val_dim;
+    let mut layer_codes = Vec::with_capacity(depth);
+    let mut total_scales = 0u64;
+    let mut total_dense = h * 4;
+    let mut trainable = 0u64;
+    let mut num_linear = 0u64;
+    let mut num_full = 0u64;
+    let has_target = |name: &str| resolved_targets.iter().any(|item| item == name);
+    for &is_linear in &config.layer_is_linear {
+        let (code_b, scale_b) = qwen35_layer_nf4_bytes(config, is_linear);
+        layer_codes.push(code_b);
+        total_scales += scale_b;
+        total_dense += qwen35_layer_dense_bytes(config, is_linear);
+        if is_linear {
+            num_linear += 1;
+            if has_target("in_proj_qkv") {
+                trainable += (rank as u64) * (h + conv_dim);
+            }
+            if has_target("in_proj_z") {
+                trainable += (rank as u64) * (h + lin_val_dim);
+            }
+            if has_target("out_proj") {
+                trainable += (rank as u64) * (lin_val_dim + h);
+            }
+        } else {
+            num_full += 1;
+            if has_target("q_proj") {
+                trainable += (rank as u64) * (h + 2 * q_dim);
+            }
+            if has_target("k_proj") {
+                trainable += (rank as u64) * (h + kv_dim);
+            }
+            if has_target("v_proj") {
+                trainable += (rank as u64) * (h + kv_dim);
+            }
+            if has_target("o_proj") {
+                trainable += (rank as u64) * (q_dim + h);
+            }
+        }
+        if has_target("gate_proj") {
+            trainable += (rank as u64) * (h + ff);
+        }
+        if has_target("up_proj") {
+            trainable += (rank as u64) * (h + ff);
+        }
+        if has_target("down_proj") {
+            trainable += (rank as u64) * (ff + h);
+        }
+    }
+    let total_codes: u64 = layer_codes.iter().sum();
+    let pinned_code_bytes: u64 = layer_codes[..opts.host_layers].iter().sum();
+    let max_slot_bytes = layer_codes[..opts.host_layers].iter().copied().max().unwrap_or(0);
+    let nf4_codes_vram = if opts.host_layers > 0 {
+        total_codes - pinned_code_bytes + 2 * max_slot_bytes
+    } else {
+        total_codes
+    };
+    let nf4_vram = nf4_codes_vram + total_scales + total_dense;
+    let (tables_vram, resident_host_embed) =
+        qwen35_table_vram_bytes(config, true, false, opts.host_embeddings);
+    let rows = length as u64;
+    let checkpoints = if rank > 0 {
+        2 * (depth as u64) * rows * h
+    } else {
+        0
+    };
+    let kv_bytes = if num_full > 0 {
+        num_full * 2 * (config.num_key_value_heads as u64) * rows * (config.head_dim as u64) * 2
+    } else {
+        0
+    };
+    let ssm_bytes = num_linear
+        * (conv_dim * 3
+            + (config.linear_num_value_heads as u64)
+                * (config.linear_key_head_dim as u64)
+                * (config.linear_value_head_dim as u64))
+        * 4;
+    let expand_bytes = qwen35_max_matrix_numel(config, false) * 2;
+    let opt_bytes = trainable * 16;
+    let max_train_cols = h.max(ff).max(2 * q_dim).max(conv_dim).max(lin_val_dim);
+    let workspaces = if rank > 0 {
+        rows * (12 * h + 6 * ff + 4 * max_train_cols) + 64 * (config.vocab_size as u64) * 6
+    } else {
+        kv_bytes + ssm_bytes + (256u64 << 20)
+    };
+    let mut parts = BTreeMap::new();
+    parts.insert("nf4".to_string(), nf4_vram);
+    parts.insert("tables".to_string(), tables_vram);
+    parts.insert("expanded".to_string(), expand_bytes);
+    parts.insert("workspaces".to_string(), workspaces);
+    if rank > 0 {
+        parts.insert("checkpoints".to_string(), checkpoints);
+        parts.insert("optimizer_and_adapters".to_string(), opt_bytes);
+    }
+    let estimated: u64 = parts.values().sum();
+    let staging = if opts.host_embeddings {
+        2 * rows.min(64) * h
+    } else {
+        0
+    };
+    let pinned_host_bytes = pinned_code_bytes + staging;
+    let total_host_bytes = pinned_host_bytes + resident_host_embed;
+    let label = if resolved_targets.is_empty() {
+        "inference".to_string()
+    } else {
+        resolved_targets.join(", ")
+    };
+    Ok(PlanReport {
+        assumptions: format!(
+            "Qwen 3.5 Dense NF4-64 ({label}), Gated DeltaNet + head_dim={}, host_layers={}",
+            config.head_dim, opts.host_layers
+        ),
+        targets: resolved_targets,
+        components_bytes: parts,
+        estimated_bytes: estimated,
+        reserve_mib: opts.reserve_mib,
+        budget_bytes: estimated + (opts.reserve_mib as u64) * (1 << 20),
+        pinned_host_bytes,
+        pinned_embedding_bytes: staging,
+        pinned_checkpoint_bytes: 0,
+        pinned_code_bytes,
+        host_embedding_bytes: staging + resident_host_embed,
+        total_host_bytes,
+        embedding_file_bytes: 0,
+        cache_file_bytes: total_codes + total_scales,
+        trainable,
+        excludes: vec![
+            "allocator rounding".into(),
+            "CUDA context".into(),
+            "other applications".into(),
+        ],
+    })
+}
+
+pub fn auto_fit_qwen35(
+    config: &Qwen35Config,
+    batch: usize,
+    length: usize,
+    rank: usize,
+    targets: Option<&str>,
+    accumulate_steps: usize,
+    dpo: bool,
+    reserve_mib: i64,
+    vram_bytes: Option<u64>,
+    ram_bytes: Option<u64>,
+    lib_override: Option<&Path>,
+) -> Result<FitReport> {
+    let vram = match vram_bytes {
+        Some(value) => value,
+        None => detect_gpu_memory(lib_override)
+            .map(|(free, _)| free)
+            .ok_or_else(|| {
+                anyhow::anyhow!("Could not detect GPU memory. Pass --vram-gb explicitly.")
+            })?,
+    };
+    let ram = ram_bytes.or_else(|| detect_system_memory().map(|(avail, _)| avail));
+    if vram == 0 || ram == Some(0) {
+        bail!("Memory budgets must be positive");
+    }
+    let depth = config.num_hidden_layers;
+    let mut best: Option<(PlanReport, bool, usize)> = None;
+    let host_emb_choices_no_offload: &[bool] = if config.tie_word_embeddings {
+        &[false]
+    } else {
+        &[false, true]
+    };
+    for &host_emb in host_emb_choices_no_offload {
+        let candidate = plan_qwen35(
+            config,
+            batch,
+            length,
+            rank,
+            &PlanOptions {
+                targets,
+                host_embeddings: host_emb,
+                host_checkpoints: false,
+                host_layers: 0,
+                stream_embeddings: false,
+                async_checkpoints: false,
+                checkpoint_layers: None,
+                accumulate_steps,
+                dpo,
+                reserve_mib,
+            },
+        )?;
+        if within_budgets(&candidate, vram, ram) {
+            best = Some((candidate, host_emb, 0));
+            break;
+        }
+    }
+    if best.is_none() {
+        // Offload untied embeddings before streaming layers: row lookups move KB/token vs GB/token.
+        let host_emb_choices_offload: &[bool] = if config.tie_word_embeddings {
+            &[false]
+        } else {
+            &[true, false]
+        };
+        for &host_emb in host_emb_choices_offload {
+            for host_layers in 3..=depth {
+                let candidate = plan_qwen35(
+                    config,
+                    batch,
+                    length,
+                    rank,
+                    &PlanOptions {
+                        targets,
+                        host_embeddings: host_emb,
+                        host_checkpoints: false,
+                        host_layers,
+                        stream_embeddings: false,
+                        async_checkpoints: false,
+                        checkpoint_layers: None,
+                        accumulate_steps,
+                        dpo,
+                        reserve_mib,
+                    },
+                )?;
+                if within_budgets(&candidate, vram, ram) {
+                    best = Some((candidate, host_emb, host_layers));
+                    break;
+                }
+            }
+            if best.is_some() {
+                break;
+            }
+        }
+    }
+    if let Some((candidate, host_emb, host_layers)) = best {
+        let recommended = RecommendedFlags {
+            nf4: true,
+            bf16: true,
+            flash: true,
+            checkpoint_blocks: rank > 0,
+            checkpoint_layers: if rank > 0 { depth } else { 0 },
+            kept_layers: if rank > 0 { 0 } else { depth },
+            activation_storage: "bf16".into(),
+            host_checkpoints: false,
+            async_checkpoints: false,
+            host_embeddings: host_emb,
+            stream_embeddings: false,
+            host_layers,
+            targets: candidate.targets.clone(),
+            rank,
+            batch,
+            length,
+        };
+        return Ok(FitReport {
+            plan: candidate,
+            fits: true,
+            vram_budget_bytes: vram,
+            ram_budget_bytes: ram,
+            recommended,
+            advice: None,
+        });
+    }
+    let fallback_emb = !config.tie_word_embeddings;
+    let fallback = plan_qwen35(
+        config,
+        batch,
+        length,
+        rank,
+        &PlanOptions {
+            targets,
+            host_embeddings: fallback_emb,
+            host_checkpoints: false,
+            host_layers: depth,
+            stream_embeddings: false,
+            async_checkpoints: false,
+            checkpoint_layers: None,
+            accumulate_steps,
+            dpo,
+            reserve_mib,
+        },
+    )?;
+    let recommended = RecommendedFlags {
+        nf4: true,
+        bf16: true,
+        flash: true,
+        checkpoint_blocks: rank > 0,
+        checkpoint_layers: if rank > 0 { depth } else { 0 },
+        kept_layers: if rank > 0 { 0 } else { depth },
+        activation_storage: "bf16".into(),
+        host_checkpoints: false,
+        async_checkpoints: false,
+        host_embeddings: fallback_emb,
+        stream_embeddings: false,
+        host_layers: depth,
+        targets: fallback.targets.clone(),
+        rank,
+        batch,
+        length,
+    };
+    Ok(FitReport {
+        plan: fallback,
+        fits: false,
+        vram_budget_bytes: vram,
+        ram_budget_bytes: ram,
+        recommended,
+        advice: Some("Shorten --length or increase available VRAM/RAM for Qwen 3.5".into()),
+    })
 }
 
 pub fn plan(
@@ -983,5 +1514,111 @@ mod tests {
             assert!(fit_report.fits);
             assert!(fit_report.plan.budget_bytes <= 12_000_000_000);
         }
+    }
+
+    #[test]
+    fn qwen35_27b_and_4b_plan_and_inference_host_layers() {
+        let qwen35_27b = crate::config::parse_qwen35_config(serde_json::json!({
+            "model_type": "qwen3_5_text",
+            "hidden_size": 5120,
+            "intermediate_size": 17408,
+            "num_hidden_layers": 64,
+            "num_attention_heads": 24,
+            "num_key_value_heads": 4,
+            "head_dim": 256,
+            "vocab_size": 248320,
+            "max_position_embeddings": 262144,
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": { "rope_theta": 10000000.0, "partial_rotary_factor": 0.25 },
+            "linear_conv_kernel_dim": 4,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 48,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "full_attention_interval": 4,
+            "tie_word_embeddings": false
+        }))
+        .unwrap();
+        let qwen35_4b = crate::config::parse_qwen35_config(serde_json::json!({
+            "model_type": "qwen3_5_text",
+            "hidden_size": 2560,
+            "intermediate_size": 9216,
+            "num_hidden_layers": 32,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 4,
+            "head_dim": 256,
+            "vocab_size": 248320,
+            "max_position_embeddings": 262144,
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": { "rope_theta": 10000000.0, "partial_rotary_factor": 0.25 },
+            "linear_conv_kernel_dim": 4,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "full_attention_interval": 4,
+            "tie_word_embeddings": true
+        }))
+        .unwrap();
+
+        let fit_27b = auto_fit_qwen35(
+            &qwen35_27b,
+            1,
+            4096,
+            4,
+            Some("all"),
+            1,
+            false,
+            512,
+            Some(12_000_000_000),
+            Some(64_000_000_000),
+            None,
+        )
+        .unwrap();
+        assert!(fit_27b.fits);
+        assert!(fit_27b.recommended.host_embeddings);
+        assert!(fit_27b.recommended.host_layers > 0);
+        assert!(fit_27b.plan.total_host_bytes < 64_000_000_000);
+
+        let fit_4b = auto_fit_qwen35(
+            &qwen35_4b,
+            1,
+            2048,
+            4,
+            Some("all"),
+            1,
+            false,
+            512,
+            Some(12_000_000_000),
+            Some(32_000_000_000),
+            None,
+        )
+        .unwrap();
+        assert!(fit_4b.fits);
+        assert_eq!(fit_4b.recommended.host_layers, 0);
+
+        let inf_hl_27b = qwen35_inference_host_layers(
+            &qwen35_27b,
+            4096,
+            true,
+            true,
+            true,
+            false,
+            11_500_000_000,
+            512,
+        );
+        assert!(inf_hl_27b > 0 && inf_hl_27b <= 64, "got inf_hl_27b={inf_hl_27b}");
+
+        let inf_hl_4b = qwen35_inference_host_layers(
+            &qwen35_4b,
+            4096,
+            true,
+            true,
+            false,
+            false,
+            11_500_000_000,
+            512,
+        );
+        assert_eq!(inf_hl_4b, 0);
     }
 }

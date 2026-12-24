@@ -48,6 +48,7 @@ swage serve Qwen/Qwen3.5-4B --speculative mtp --no-think \
 - Pass a local `.gguf` file or `<org>/<repo>:<quant>` as `<base>` to `download`, `plan`, `generate`, `chat`, `serve`, `train`, `grpo`, or `pack`. No external `config.json` or `tokenizer.json` is needed.
 - Supported GGUF architectures are `llama`, `mistral`, `qwen2`, `qwen3`, and `qwen35` (Gated DeltaNet hybrid). Supported types are `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, and `IQ4_XS`.
 - Do not pass `--stream-embeddings` with a GGUF file. GGUF tensors dequantize to BF16/NF4-64 during load.
+- On large `Qwen 3.5` models (`27B`), `generate`, `chat`, and `serve` auto-compute `--host-layers` from free VRAM. Override with `--host-layers <N>` or `--host-embeddings`.
 
 ### Runtime details
 

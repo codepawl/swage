@@ -8,11 +8,15 @@ struct Q35Matrix {
     bool loaded = false;
     bool marlin = false;
     Buffer<unsigned char> codes;
+    unsigned char* codes_ptr = nullptr;
+    unsigned char* host_codes_ptr = nullptr;
+    size_t code_bytes = 0;
     Buffer<BF> absmax;
     Buffer<BF> low;
     Buffer<float> f32;
 
     size_t numel() const { return size_t(rows) * size_t(cols); }
+    unsigned char* dev_codes() const { return codes_ptr ? codes_ptr : codes.p; }
 };
 
 struct Q35Lora {
@@ -1557,6 +1561,10 @@ struct Qwen35Engine {
         Q35Lora lora_q, lora_k, lora_v, lora_o;
         Q35Lora lora_gate, lora_up, lora_down;
         Q35Lora lora_in_qkv, lora_in_z, lora_out;
+
+        // Pinned host-RAM NF4 code offload metadata
+        size_t host_code_offset = 0;
+        size_t code_bytes = 0;
     };
 
     static constexpr int kLossChunk = 64;
@@ -1684,8 +1692,16 @@ struct Qwen35Engine {
     bool ragged_graph_warmed = false;
     bool ragged_graph_lora = false;
 
+    CopyLane weights_copy;
+    int host_layers = 0;
+    size_t max_layer_code_bytes = 0;
+    size_t total_host_code_bytes = 0;
+    unsigned char* host_layer_codes = nullptr;
+    Buffer<unsigned char> host_layer_slots;
+
     ~Qwen35Engine() {
         invalidate_decode_graph();
+        if (host_layer_codes) cudaFreeHost(host_layer_codes);
         if (logits_host) cudaFreeHost(logits_host);
         if (batch_logits_host) cudaFreeHost(batch_logits_host);
         if (embed_stage_host_bf16) cudaFreeHost(embed_stage_host_bf16);
@@ -1718,17 +1734,79 @@ struct Qwen35Engine {
         invalidate_batch_decode_graph();
     }
 
+    static size_t align_up_256(size_t n) {
+        return (n + 255) & ~size_t(255);
+    }
+
     static bool can_nf4(int rows, int cols) {
         return (rows % 8) == 0 && (cols % 128) == 0;
     }
 
-    void alloc_matrix(Q35Matrix& mat, int rows, int cols, bool want_nf4) {
+    unsigned char* host_layer_slot(int layer_idx) {
+        return host_layer_slots.p + size_t(layer_idx % 2) * max_layer_code_bytes;
+    }
+
+    void prefetch_host_layer(int layer_idx) {
+        const auto& layer = *layers[layer_idx];
+        if (layer.code_bytes == 0) return;
+        weights_copy.enqueue(stream, host_layer_slot(layer_idx),
+                             host_layer_codes + layer.host_code_offset,
+                             layer.code_bytes, cudaMemcpyHostToDevice);
+    }
+
+    void enter_host_layer(int layer_idx, int direction) {
+        if (host_layers <= 0 || layer_idx >= host_layers) return;
+        if (layer_idx == (direction > 0 ? 0 : host_layers - 1)) {
+            prefetch_host_layer(layer_idx);
+        }
+        weights_copy.wait(stream);
+        int next = layer_idx + direction;
+        if (next >= 0 && next < host_layers) {
+            prefetch_host_layer(next);
+        }
+    }
+
+    size_t compute_layer_code_bytes(bool is_linear) const {
+        size_t cursor = 0;
+        auto add = [&](int rows, int cols) {
+            if (use_nf4 && can_nf4(rows, cols)) {
+                cursor = align_up_256(cursor) + (size_t(rows) * size_t(cols)) / 2;
+            }
+        };
+        if (is_linear) {
+            add(conv_dim, h);
+            add(lin_val_dim, h);
+            add(h, lin_val_dim);
+        } else {
+            add(2 * q_dim, h);
+            add(kv_dim, h);
+            add(kv_dim, h);
+            add(h, q_dim);
+        }
+        add(ff, h);
+        add(ff, h);
+        add(h, ff);
+        return align_up_256(cursor);
+    }
+
+    void alloc_matrix(Q35Matrix& mat, int rows, int cols, bool want_nf4,
+                      int offload_layer = -1, size_t host_layer_offset = 0,
+                      size_t* layer_cursor = nullptr) {
         mat.rows = rows;
         mat.cols = cols;
         size_t n = size_t(rows) * size_t(cols);
         if (want_nf4 && can_nf4(rows, cols)) {
-            mat.codes.reserve(n / 2);
             mat.absmax.reserve(n / 64);
+            mat.code_bytes = n / 2;
+            if (offload_layer >= 0 && offload_layer < host_layers && layer_cursor != nullptr) {
+                size_t off = align_up_256(*layer_cursor);
+                *layer_cursor = off + mat.code_bytes;
+                mat.codes_ptr = host_layer_slot(offload_layer) + off;
+                mat.host_codes_ptr = host_layer_codes + host_layer_offset + off;
+            } else {
+                mat.codes.reserve(n / 2);
+                mat.codes_ptr = mat.codes.p;
+            }
         } else if (use_nf4) {
             mat.low.reserve(n);
         } else {
@@ -1737,7 +1815,7 @@ struct Qwen35Engine {
     }
 
     void init(const int* shape, const int* layer_is_linear, const float* rotary, float eps_val,
-              int use_nf4_flag, int quant_head_flag, int host_emb_flag) {
+              int use_nf4_flag, int quant_head_flag, int host_emb_flag, int host_layers_flag = 0) {
         // shape: [max_time, h, ff, depth, vocab, heads, kv_heads, d, rotary_dim,
         //         lin_k_heads, lin_v_heads, lin_kd, lin_vd, conv_k, tied]
         require(shape && layer_is_linear && rotary, "Invalid Qwen 3.5 init pointers");
@@ -1774,13 +1852,35 @@ struct Qwen35Engine {
                 (lin_v_heads % lin_k_heads) == 0,
                 "Unsupported Qwen 3.5 Gated DeltaNet dimensions");
         require(!host_embeddings || !tied, "host_embeddings requires untied lm_head for Qwen 3.5");
+        require(host_layers_flag >= 0 && host_layers_flag <= depth,
+                "Invalid host_layers count for Qwen 3.5");
+        require(host_layers_flag == 0 || use_nf4,
+                "host_layers requires NF4 mode for Qwen 3.5");
+        host_layers = host_layers_flag;
 
         const char* no_graph = std::getenv("SWAGE_NO_DECODE_GRAPH");
-        decode_graph_enabled = !(no_graph && no_graph[0] == '1');
+        decode_graph_enabled = (host_layers == 0) && !(no_graph && no_graph[0] == '1');
 
         check(cudaStreamCreate(&stream));
         check_blas(cublasCreate(&blas), "qwen35_cublas_create", 0, 0, 0);
         check_blas(cublasSetStream(blas, stream), "qwen35_cublas_stream", 0, 0, 0);
+
+        if (host_layers > 0) {
+            max_layer_code_bytes = 0;
+            total_host_code_bytes = 0;
+            for (int l = 0; l < host_layers; ++l) {
+                size_t lb = compute_layer_code_bytes(layer_is_linear[l] != 0);
+                max_layer_code_bytes = std::max(max_layer_code_bytes, lb);
+                total_host_code_bytes += lb;
+            }
+            if (max_layer_code_bytes > 0 && total_host_code_bytes > 0) {
+                weights_copy.init();
+                host_layer_slots.reserve(2 * max_layer_code_bytes);
+                check(cudaMallocHost(&host_layer_codes, total_host_code_bytes));
+            } else {
+                host_layers = 0;
+            }
+        }
 
         if (host_embeddings) {
             if (use_nf4) {
@@ -1815,28 +1915,36 @@ struct Qwen35Engine {
         ssm_layer_elems = size_t(lin_v_heads) * size_t(lin_kd) * size_t(lin_vd);
         num_linear = 0;
         layers.reserve(depth);
+        size_t running_host_offset = 0;
         for (int l = 0; l < depth; ++l) {
             auto layer = std::make_unique<Layer>();
             layer->is_linear = layer_is_linear[l] != 0;
             layer->in_norm.reserve(h);
             layer->post_norm.reserve(h);
+            const int offload_layer = (l < host_layers) ? l : -1;
+            const size_t host_off = (l < host_layers) ? running_host_offset : 0;
+            size_t cursor = 0;
+            size_t* cursor_ptr = (l < host_layers) ? &cursor : nullptr;
+            if (l < host_layers) {
+                layer->host_code_offset = host_off;
+            }
             if (layer->is_linear) {
                 layer->linear_idx = num_linear++;
-                alloc_matrix(layer->in_proj_qkv, conv_dim, h, use_nf4);
-                alloc_matrix(layer->in_proj_z, lin_val_dim, h, use_nf4);
+                alloc_matrix(layer->in_proj_qkv, conv_dim, h, use_nf4, offload_layer, host_off, cursor_ptr);
+                alloc_matrix(layer->in_proj_z, lin_val_dim, h, use_nf4, offload_layer, host_off, cursor_ptr);
                 // Keep tiny gate projections dense for stability and alignment.
                 alloc_matrix(layer->in_proj_b, lin_v_heads, h, false);
                 alloc_matrix(layer->in_proj_a, lin_v_heads, h, false);
-                alloc_matrix(layer->out_proj, h, lin_val_dim, use_nf4);
+                alloc_matrix(layer->out_proj, h, lin_val_dim, use_nf4, offload_layer, host_off, cursor_ptr);
                 layer->conv_w.reserve(size_t(conv_dim) * 4);
                 layer->a_log.reserve(lin_v_heads);
                 layer->dt_bias.reserve(lin_v_heads);
                 layer->lin_norm.reserve(lin_vd);
             } else {
-                alloc_matrix(layer->q_proj, 2 * q_dim, h, use_nf4);
-                alloc_matrix(layer->k_proj, kv_dim, h, use_nf4);
-                alloc_matrix(layer->v_proj, kv_dim, h, use_nf4);
-                alloc_matrix(layer->o_proj, h, q_dim, use_nf4);
+                alloc_matrix(layer->q_proj, 2 * q_dim, h, use_nf4, offload_layer, host_off, cursor_ptr);
+                alloc_matrix(layer->k_proj, kv_dim, h, use_nf4, offload_layer, host_off, cursor_ptr);
+                alloc_matrix(layer->v_proj, kv_dim, h, use_nf4, offload_layer, host_off, cursor_ptr);
+                alloc_matrix(layer->o_proj, h, q_dim, use_nf4, offload_layer, host_off, cursor_ptr);
                 layer->q_norm.reserve(d);
                 layer->k_norm.reserve(d);
                 size_t kv_elems = size_t(kv_heads) * max_time * d;
@@ -1848,9 +1956,13 @@ struct Qwen35Engine {
                     layer->kv_v32.reserve(kv_elems);
                 }
             }
-            alloc_matrix(layer->gate_proj, ff, h, use_nf4);
-            alloc_matrix(layer->up_proj, ff, h, use_nf4);
-            alloc_matrix(layer->down_proj, h, ff, use_nf4);
+            alloc_matrix(layer->gate_proj, ff, h, use_nf4, offload_layer, host_off, cursor_ptr);
+            alloc_matrix(layer->up_proj, ff, h, use_nf4, offload_layer, host_off, cursor_ptr);
+            alloc_matrix(layer->down_proj, h, ff, use_nf4, offload_layer, host_off, cursor_ptr);
+            if (l < host_layers) {
+                layer->code_bytes = align_up_256(cursor);
+                running_host_offset += layer->code_bytes;
+            }
             layers.push_back(std::move(layer));
         }
         if (num_linear > 0) {
@@ -1975,6 +2087,7 @@ struct Qwen35Engine {
 
     void repack_matrix_to_marlin(Q35Matrix& mat, Buffer<BF>& stage, size_t cap) {
         if (!can_nf4(mat.rows, mat.cols)) return;
+        unsigned char* dst_codes = mat.dev_codes();
         const size_t strip_bytes = size_t(4) * mat.cols;
         const size_t num_row_tiles = size_t(mat.rows >> 3);
         const size_t max_strips = std::min(num_row_tiles, (cap * sizeof(BF)) / strip_bytes);
@@ -1982,9 +2095,9 @@ struct Qwen35Engine {
         for (size_t rt_start = 0; rt_start < num_row_tiles; rt_start += max_strips) {
             const size_t rt_count = std::min(max_strips, num_row_tiles - rt_start);
             nf4::repack_to_marlin<<<dim3(mat.cols >> 7, int(rt_count)), 32, 0, stream>>>(
-                mat.codes.p, reinterpret_cast<uint4*>(stage.p),
+                dst_codes, reinterpret_cast<uint4*>(stage.p),
                 int(rt_start), int(rt_count), mat.cols);
-            check(cudaMemcpyAsync(mat.codes.p + rt_start * strip_bytes, stage.p,
+            check(cudaMemcpyAsync(dst_codes + rt_start * strip_bytes, stage.p,
                                   rt_count * strip_bytes, cudaMemcpyDeviceToDevice, stream));
         }
         check(cudaGetLastError());
@@ -1997,7 +2110,8 @@ struct Qwen35Engine {
         require(data && count == mat.numel(), "Unexpected Qwen 3.5 matrix size");
         require(elem_bytes == int(sizeof(BF)) || elem_bytes == int(sizeof(float)),
                 "Unsupported Qwen 3.5 weight dtype");
-        if (mat.codes.p) {
+        unsigned char* dst_codes = mat.dev_codes();
+        if (dst_codes) {
             constexpr size_t kMaxStage = 8 * 1024 * 1024;
             size_t cap = (std::min(count, kMaxStage) / 64) * 64;
             require(cap >= 64, "Invalid NF4 stage size");
@@ -2019,7 +2133,7 @@ struct Qwen35Engine {
                 }
                 nf4::pack<<<blocks(int(step / 2)), threads, 0, stream>>>(
                     reinterpret_cast<__nv_bfloat162*>(stage.p),
-                    mat.codes.p + done / 2, mat.absmax.p + done / 64,
+                    dst_codes + done / 2, mat.absmax.p + done / 64,
                     int(step / 2), invalid_flag.p);
             }
             int invalid = 0;
@@ -2028,6 +2142,11 @@ struct Qwen35Engine {
             require(!invalid, "Nonfinite Qwen 3.5 weight");
             if (allow_marlin) {
                 repack_matrix_to_marlin(mat, stage, cap);
+            }
+            if (mat.host_codes_ptr) {
+                check(cudaMemcpyAsync(mat.host_codes_ptr, dst_codes, mat.code_bytes,
+                                      cudaMemcpyDeviceToHost, stream));
+                check(cudaStreamSynchronize(stream));
             }
         } else if (mat.low.p) {
             if (elem_bytes == int(sizeof(BF))) {
@@ -2219,16 +2338,16 @@ struct Qwen35Engine {
     void linear(const float* in, int m, const Q35Matrix& mat, float* out) {
         const float one = 1.f;
         const float zero = 0.f;
-        if (mat.codes.p) {
+        if (unsigned char* mat_codes = mat.dev_codes()) {
             if (mat.marlin && m == 1) {
                 nf4::gemv_marlin<<<((mat.rows >> 3) + 3) / 4, 128, 0, stream>>>(
-                    reinterpret_cast<const uint4*>(mat.codes.p), mat.absmax.p, in, out, mat.rows, mat.cols);
+                    reinterpret_cast<const uint4*>(mat_codes), mat.absmax.p, in, out, mat.rows, mat.cols);
             } else if (mat.marlin && m >= 2 && m <= Decoder::kMaxVerifyTokens) {
                 nf4::launch_gemm_marlin(
-                    reinterpret_cast<const unsigned*>(mat.codes.p), mat.absmax.p, in, out, m, mat.rows, mat.cols,
+                    reinterpret_cast<const unsigned*>(mat_codes), mat.absmax.p, in, out, m, mat.rows, mat.cols,
                     stream, split_buf.p, split_buf.capacity);
             } else if (!mat.marlin && m == 1 && (mat.cols % 64) == 0) {
-                const unsigned* packed = reinterpret_cast<const unsigned*>(mat.codes.p);
+                const unsigned* packed = reinterpret_cast<const unsigned*>(mat_codes);
                 if (mat.rows > 1024) {
                     nf4::gemv<8, true><<<(mat.rows + 31) / 32, 128, 0, stream>>>(
                         packed, mat.absmax.p, in, out, mat.rows, mat.cols);
@@ -2238,17 +2357,17 @@ struct Qwen35Engine {
                 }
             } else if (!mat.marlin && m >= 2 && m <= Decoder::kMaxVerifyTokens && (mat.cols % 64) == 0) {
                 nf4::launch_gemm_small_m(
-                    reinterpret_cast<const unsigned*>(mat.codes.p), mat.absmax.p,
+                    reinterpret_cast<const unsigned*>(mat_codes), mat.absmax.p,
                     in, out, m, mat.rows, mat.cols, stream);
             } else {
                 expand_w16.reserve(mat.numel());
                 if (mat.marlin) {
                     nf4::expand_marlin<<<dim3(mat.cols >> 7, mat.rows >> 3), 32, 0, stream>>>(
-                        reinterpret_cast<const uint4*>(mat.codes.p), mat.absmax.p,
+                        reinterpret_cast<const uint4*>(mat_codes), mat.absmax.p,
                         reinterpret_cast<__nv_bfloat162*>(expand_w16.p), mat.rows, mat.cols);
                 } else {
                     nf4::expand<<<blocks(int(mat.numel() / 8)), threads, 0, stream>>>(
-                        reinterpret_cast<const unsigned*>(mat.codes.p), mat.absmax.p,
+                        reinterpret_cast<const unsigned*>(mat_codes), mat.absmax.p,
                         reinterpret_cast<uint4*>(expand_w16.p), int(mat.numel() / 8));
                 }
                 tmp_in16.reserve(size_t(m) * mat.cols);
@@ -2314,15 +2433,15 @@ struct Qwen35Engine {
                     const Q35Lora& lora, float* dx_accum) {
         const float one = 1.f;
         const float zero = 0.f;
-        if (mat.codes.p) {
+        if (unsigned char* mat_codes = mat.dev_codes()) {
             expand_w16.reserve(mat.numel());
             if (mat.marlin) {
                 nf4::expand_marlin<<<dim3(mat.cols >> 7, mat.rows >> 3), 32, 0, stream>>>(
-                    reinterpret_cast<const uint4*>(mat.codes.p), mat.absmax.p,
+                    reinterpret_cast<const uint4*>(mat_codes), mat.absmax.p,
                     reinterpret_cast<__nv_bfloat162*>(expand_w16.p), mat.rows, mat.cols);
             } else {
                 nf4::expand<<<blocks(int(mat.numel() / 8)), threads, 0, stream>>>(
-                    reinterpret_cast<const unsigned*>(mat.codes.p), mat.absmax.p,
+                    reinterpret_cast<const unsigned*>(mat_codes), mat.absmax.p,
                     reinterpret_cast<uint4*>(expand_w16.p), int(mat.numel() / 8));
             }
             tmp_in16.reserve(size_t(m) * mat.rows);
@@ -2484,6 +2603,7 @@ struct Qwen35Engine {
         const size_t conv_snap_stride = all_conv_state.capacity;
         const size_t ssm_snap_stride = all_ssm_state.capacity;
         for (int l = 0; l < depth; ++l) {
+            enter_host_layer(l, +1);
             auto& layer = *layers[l];
             if (layer.is_linear) {
                 rms<false><<<m, threads, 0, stream>>>(
@@ -3000,6 +3120,7 @@ struct Qwen35Engine {
         const size_t conv_slot_stride = all_conv_state.capacity;
         const size_t ssm_slot_stride = all_ssm_state.capacity;
         for (int l = 0; l < depth; ++l) {
+            enter_host_layer(l, +1);
             auto& layer = *layers[l];
             if (layer.is_linear) {
                 rms<false><<<batch_size, threads, 0, stream>>>(
@@ -3816,6 +3937,7 @@ struct Qwen35Engine {
             train.x.p, final_norm.p, nullptr, train.dx.p, nullptr, train.d_final_h.p, h, eps);
         const size_t ckpt_stride = size_t(max_time) * h;
         for (int l = depth - 1; l >= 0; --l) {
+            enter_host_layer(l, -1);
             if (train.layer_ckpt_f32.p) {
                 check(cudaMemcpyAsync(train.layer_in.p, train.layer_ckpt_f32.p + size_t(l) * ckpt_stride,
                                       size_t(len) * h * sizeof(float), cudaMemcpyDeviceToDevice, stream));
@@ -3889,6 +4011,7 @@ struct Qwen35Engine {
         stage_train_inputs(ids_or_ptr(inputs), len);
         const size_t ckpt_stride = size_t(max_time) * h;
         for (int l = 0; l < depth; ++l) {
+            enter_host_layer(l, +1);
             if (do_backward) {
                 if (train.layer_ckpt_f32.p) {
                     check(cudaMemcpyAsync(train.layer_ckpt_f32.p + size_t(l) * ckpt_stride, train.x.p,
@@ -3956,6 +4079,7 @@ struct Qwen35Engine {
         }
         stage_train_inputs(inputs, len);
         for (int l = 0; l < depth; ++l) {
+            enter_host_layer(l, +1);
             train_layer_fwd(*layers[l], train.x.p, train.x.p, len, false);
         }
         rms<false><<<len, threads, 0, stream>>>(
@@ -3999,6 +4123,7 @@ struct Qwen35Engine {
         stage_train_inputs(inputs, len);
         const size_t ckpt_stride = size_t(max_time) * h;
         for (int l = 0; l < depth; ++l) {
+            enter_host_layer(l, +1);
             if (train.layer_ckpt_f32.p) {
                 check(cudaMemcpyAsync(train.layer_ckpt_f32.p + size_t(l) * ckpt_stride, train.x.p,
                                       size_t(len) * h * sizeof(float), cudaMemcpyDeviceToDevice, stream));

@@ -865,6 +865,29 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
         && config.vocab_size * config.hidden_size * 2 > 1_500_000_000;
     let use_host_embed = args.host_embeddings || auto_host_embed;
     let length = args.length.min(config.max_position_embeddings).max(16);
+    let effective_host_layers = if args.host_layers > 0 {
+        args.host_layers
+    } else if args.fit && use_nf4 {
+        let vram_bytes = args.vram_gb.map(|value| (value * 1e9) as u64);
+        let ram_bytes = args.ram_gb.map(|value| (value * 1e9) as u64);
+        crate::memory_plan::auto_fit_qwen35(
+            &config,
+            1,
+            length,
+            args.rank,
+            args.targets.as_deref(),
+            args.accumulate_steps.max(1),
+            args.dpo,
+            512,
+            vram_bytes,
+            ram_bytes,
+            args.lib_override.as_deref(),
+        )
+        .map(|report| report.recommended.host_layers)
+        .unwrap_or(0)
+    } else {
+        0
+    };
 
     let mut tokenizer = crate::gguf::load_tokenizer_from_base(base_path)?;
     let _ = tokenizer.with_truncation(None);
@@ -874,7 +897,7 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
         detect_chat_template(Some(base_path), "qwen3_5", &tokenizer, &args.chat_template)?;
 
     fs::create_dir_all(&args.output)?;
-    let model = Qwen35Model::load(
+    let model = Qwen35Model::load_with_offload(
         base_path,
         &config,
         length,
@@ -882,6 +905,7 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
         false,
         use_host_embed,
         false,
+        effective_host_layers,
         args.lib_override.as_deref(),
     )?;
     model.init_lora(args.rank, alpha, target_mask, args.seed)?;

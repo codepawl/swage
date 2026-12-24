@@ -210,6 +210,7 @@ impl Drop for Qwen35Model {
 }
 
 impl Qwen35Model {
+    #[cfg(test)]
     pub fn load(
         base_dir: &Path,
         config: &Qwen35Config,
@@ -220,15 +221,45 @@ impl Qwen35Model {
         load_mtp: bool,
         lib_override: Option<&Path>,
     ) -> Result<Self> {
+        Self::load_with_offload(
+            base_dir,
+            config,
+            max_time,
+            use_nf4,
+            quantize_lm_head,
+            host_embeddings,
+            load_mtp,
+            0,
+            lib_override,
+        )
+    }
+
+    pub fn load_with_offload(
+        base_dir: &Path,
+        config: &Qwen35Config,
+        max_time: usize,
+        use_nf4: bool,
+        quantize_lm_head: bool,
+        host_embeddings: bool,
+        load_mtp: bool,
+        host_layers: usize,
+        lib_override: Option<&Path>,
+    ) -> Result<Self> {
         let library = NativeLib::load(lib_override)?;
-        let create_fn = library
-            .qwen35_create
-            .context("Rebuild the native library for Qwen 3.5 support")?;
         let load_fn = library
             .qwen35_load_tensor
             .context("Rebuild the native library for Qwen 3.5 support")?;
         if host_embeddings && config.tie_word_embeddings {
             bail!("--host-embeddings for Qwen 3.5 requires untied lm_head");
+        }
+        if host_layers > config.num_hidden_layers {
+            bail!(
+                "--host-layers ({host_layers}) exceeds num_hidden_layers ({})",
+                config.num_hidden_layers
+            );
+        }
+        if host_layers > 0 && !use_nf4 {
+            bail!("--host-layers for Qwen 3.5 requires NF4 mode");
         }
         let effective_quant_head = use_nf4 && quantize_lm_head;
         let shape: [i32; 15] = [
@@ -256,17 +287,38 @@ impl Qwen35Model {
         let rope = compute_partial_rope(max_time, config.rotary_dim, config.rope_theta);
 
         let mut handle: *mut c_void = std::ptr::null_mut();
-        unsafe {
-            check_status(create_fn(
-                &mut handle,
-                shape.as_ptr(),
-                layer_flags.as_ptr(),
-                rope.as_ptr(),
-                config.rms_norm_eps,
-                i32::from(use_nf4),
-                i32::from(effective_quant_head),
-                i32::from(host_embeddings),
-            ))?;
+        if let Some(create_v2) = library.qwen35_create_v2 {
+            unsafe {
+                check_status(create_v2(
+                    &mut handle,
+                    shape.as_ptr(),
+                    layer_flags.as_ptr(),
+                    rope.as_ptr(),
+                    config.rms_norm_eps,
+                    i32::from(use_nf4),
+                    i32::from(effective_quant_head),
+                    i32::from(host_embeddings),
+                    host_layers as i32,
+                ))?;
+            }
+        } else if host_layers > 0 {
+            bail!("Rebuild the native library for Qwen 3.5 host_layers offload support");
+        } else {
+            let create_fn = library
+                .qwen35_create
+                .context("Rebuild the native library for Qwen 3.5 support")?;
+            unsafe {
+                check_status(create_fn(
+                    &mut handle,
+                    shape.as_ptr(),
+                    layer_flags.as_ptr(),
+                    rope.as_ptr(),
+                    config.rms_norm_eps,
+                    i32::from(use_nf4),
+                    i32::from(effective_quant_head),
+                    i32::from(host_embeddings),
+                ))?;
+            }
         }
         let model = Self {
             library,
@@ -3138,5 +3190,63 @@ pub(crate) mod tests {
 
     pub(crate) fn write_tiny_wordlevel_tokenizer_pub(dir: &Path, vocab_size: usize) {
         write_tiny_wordlevel_tokenizer(dir, vocab_size);
+    }
+
+    #[test]
+    fn qwen35_host_layers_matches_resident_gpu_parity() {
+        let root = std::env::temp_dir().join(format!(
+            "swage-qwen35-host-layers-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let config = write_tiny_qwen35_dir(&root, false);
+        let resident =
+            Qwen35Model::load_with_offload(&root, &config, 32, true, true, false, false, 0, None)
+                .unwrap();
+        let offloaded =
+            Qwen35Model::load_with_offload(&root, &config, 32, true, true, false, false, 3, None)
+                .unwrap();
+
+        let prompt = [1i32, 2, 3, 4, 5];
+        let r_prefill = resident.prefill(&prompt).unwrap();
+        let o_prefill = offloaded.prefill(&prompt).unwrap();
+        let prefill_diff = r_prefill
+            .iter()
+            .zip(o_prefill.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(prefill_diff < 1e-4, "prefill diff too high: {prefill_diff}");
+
+        let r_dec = resident.decode_step(6).unwrap();
+        let o_dec = offloaded.decode_step(6).unwrap();
+        let dec_diff = r_dec
+            .iter()
+            .zip(o_dec.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(dec_diff < 1e-4, "decode diff too high: {dec_diff}");
+
+        let (_, mask) = resolve_qwen35_lora_targets(Some("qv")).unwrap();
+        resident.init_lora(4, 8.0, mask, 99).unwrap();
+        offloaded.init_lora(4, 8.0, mask, 99).unwrap();
+        let inputs: Vec<i32> = (1..17).collect();
+        let labels: Vec<i32> = (2..18).collect();
+        let (r_loss, r_valid) = resident.train_sft_step(&inputs, &labels, 1.0, true).unwrap();
+        let (o_loss, o_valid) = offloaded.train_sft_step(&inputs, &labels, 1.0, true).unwrap();
+        assert_eq!(r_valid, o_valid);
+        assert!(
+            (r_loss - o_loss).abs() < 1e-4,
+            "train loss diff too high: resident={r_loss} offloaded={o_loss}"
+        );
+        let r_grads = resident.read_lora_grads().unwrap();
+        let o_grads = offloaded.read_lora_grads().unwrap();
+        let grad_diff = r_grads
+            .iter()
+            .zip(o_grads.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(grad_diff < 1e-4, "train grad diff too high: {grad_diff}");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
