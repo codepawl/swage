@@ -427,6 +427,25 @@ pub type FnQwen35MoeCacheStats =
     unsafe extern "C" fn(*mut c_void, *mut u64, *mut u64, *mut i32) -> *const c_char;
 pub type FnQwen35LoadTensor =
     unsafe extern "C" fn(*mut c_void, *const c_char, *const c_void, usize, i32) -> *const c_char;
+pub type FnLmSetCausal = unsafe extern "C" fn(*mut c_void, i32) -> *const c_char;
+pub type FnLmPrefillStage = unsafe extern "C" fn(
+    *mut c_void,
+    *const i32,
+    *const f32,
+    i32,
+    i32,
+    i32,
+    i32,
+    *mut f32,
+    *mut f32,
+) -> *const c_char;
+pub type FnSwageSgemmNt =
+    unsafe extern "C" fn(i32, i32, i32, *const f32, *const f32, *mut f32) -> *const c_char;
+pub type FnSwageDeviceCount = unsafe extern "C" fn() -> i32;
+pub type FnSwageSetDevice = unsafe extern "C" fn(i32) -> i32;
+pub type FnSwageDeviceInfo = unsafe extern "C" fn(i32, *mut c_char, usize) -> *const c_char;
+pub type FnSwagePeerCopy =
+    unsafe extern "C" fn(i32, *mut f32, i32, *const f32, usize) -> *const c_char;
 pub type FnQwen35Prefill =
     unsafe extern "C" fn(*mut c_void, *const i32, i32, *mut f32) -> *const c_char;
 pub type FnQwen35PrefillAppend =
@@ -1078,6 +1097,13 @@ pub struct NativeLib {
     pub lm_set_arch_options: Option<FnLmSetArchOptions>,
     pub lm_set_gemma_post_norms: Option<FnLmSetGemmaPostNorms>,
     pub lm_set_qat_mode: Option<FnLmSetQatMode>,
+    pub lm_set_causal: Option<FnLmSetCausal>,
+    pub lm_prefill_stage: Option<FnLmPrefillStage>,
+    pub swage_sgemm_nt: Option<FnSwageSgemmNt>,
+    pub swage_device_count: Option<FnSwageDeviceCount>,
+    pub swage_set_device: Option<FnSwageSetDevice>,
+    pub swage_device_info: Option<FnSwageDeviceInfo>,
+    pub swage_peer_copy: Option<FnSwagePeerCopy>,
     pub lm_hidden_state: Option<FnLmHiddenState>,
     pub lm_prefill_embeds: Option<FnLmPrefillEmbeds>,
     pub lm_write_ggml: Option<FnLmWriteGgml>,
@@ -1275,6 +1301,13 @@ impl NativeLib {
                     FnLmSetGemmaPostNorms
                 ),
                 lm_set_qat_mode: load_opt!(library, "lm_set_qat_mode", FnLmSetQatMode),
+                lm_set_causal: load_opt!(library, "lm_set_causal", FnLmSetCausal),
+                lm_prefill_stage: load_opt!(library, "lm_prefill_stage", FnLmPrefillStage),
+                swage_sgemm_nt: load_opt!(library, "swage_sgemm_nt", FnSwageSgemmNt),
+                swage_device_count: load_opt!(library, "swage_device_count", FnSwageDeviceCount),
+                swage_set_device: load_opt!(library, "swage_set_device", FnSwageSetDevice),
+                swage_device_info: load_opt!(library, "swage_device_info", FnSwageDeviceInfo),
+                swage_peer_copy: load_opt!(library, "swage_peer_copy", FnSwagePeerCopy),
                 lm_hidden_state: load_opt!(library, "lm_hidden_state", FnLmHiddenState),
                 lm_prefill_embeds: load_opt!(library, "lm_prefill_embeds", FnLmPrefillEmbeds),
                 lm_write_ggml: load_opt!(library, "lm_write_ggml", FnLmWriteGgml),

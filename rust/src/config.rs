@@ -95,6 +95,7 @@ pub struct ModelConfig {
     pub rotary_dim: Option<usize>,
     #[allow(dead_code)]
     pub ple_dim: Option<usize>,
+    pub is_bidirectional: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -653,7 +654,14 @@ pub fn parse_config(raw: Value) -> Result<ModelConfig> {
         .and_then(Value::as_str)
         .context("Missing config field `model_type`")?
         .to_string();
-    let is_gemma = matches!(model_type.as_str(), "gemma3" | "gemma3_text" | "gemma4");
+    let is_bidirectional = matches!(
+        model_type.as_str(),
+        "gemma_embedding" | "gemma-embedding" | "modern_bert" | "modern-bert" | "bert"
+    );
+    let is_gemma = matches!(
+        model_type.as_str(),
+        "gemma3" | "gemma3_text" | "gemma4" | "gemma_embedding" | "gemma-embedding"
+    );
     let is_mistral_family = matches!(
         model_type.as_str(),
         "mistral" | "mistral3" | "ministral3" | "ministral"
@@ -703,7 +711,7 @@ pub fn parse_config(raw: Value) -> Result<ModelConfig> {
         && use_sliding_window != Some(false);
     if !matches!(
         model_type.as_str(),
-        "llama" | "qwen2" | "qwen3" | "mistral" | "mistral3" | "ministral3" | "ministral" | "phi3" | "gemma3" | "gemma3_text" | "gemma4"
+        "llama" | "qwen2" | "qwen3" | "mistral" | "mistral3" | "ministral3" | "ministral" | "phi3" | "gemma3" | "gemma3_text" | "gemma4" | "gemma_embedding" | "gemma-embedding" | "modern_bert" | "modern-bert" | "bert"
     ) || is_truthy(text.get("attention_bias"))
         || is_truthy(text.get("mlp_bias"))
         || is_truthy(text.get("rope_interleaved"))
@@ -851,6 +859,7 @@ pub fn parse_config(raw: Value) -> Result<ModelConfig> {
         rope_local_theta,
         rotary_dim,
         ple_dim,
+        is_bidirectional,
     })
 }
 

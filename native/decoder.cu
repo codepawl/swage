@@ -1478,6 +1478,7 @@ struct Decoder {
     }
     Buffer<float> carry, logit_grad;
     bool bf16, flash, checkpoint, qkv_bias, qk_norm;
+    bool is_causal = true;
     int mlp_act = 0; // 0 = silu, 1 = gelu_tanh (Gemma 3/4)
     float rms_unit_off = 0.f; // 1.0f for Gemma 3/4
     float embed_scale = 1.f; // sqrt(h) for Gemma 3/4
@@ -2411,6 +2412,11 @@ struct Decoder {
         invalidate_decode_graph();
     }
 
+    void set_causal(int causal_flag) {
+        is_causal = (causal_flag != 0);
+        invalidate_decode_graph();
+    }
+
     void set_gemma_post_norms(int layer, const float* pre_ffn_ptr, const float* post_ffn_ptr, int count) {
         require(layer >= 0 && layer < depth, "Invalid Gemma norm layer index");
         require(count == h && pre_ffn_ptr && post_ffn_ptr, "Invalid Gemma norm pointers or size");
@@ -3293,23 +3299,39 @@ struct Decoder {
                 kv_write_kv_q8<<<(total_warps + 3) / 4, 128, 0, stream>>>(
                     kv_k_tmp.p, kv_v_tmp.p, k_layer, ks_layer, v_layer, vs_layer,
                     active_rope, m, kv_pos, time, kv, d, kv_pos_ptr, rotary_dim_override);
-                kv_attention_q8<<<dim3(m, heads), threads, smem_bytes, stream>>>(
-                    kv_q_rot.p, k_layer, ks_layer, v_layer, vs_layer,
-                    kv_q.p, m, kv_pos, time, heads, kv, d, kv_pos_ptr, active_window);
+                if (is_causal) {
+                    kv_attention_q8<true><<<dim3(m, heads), threads, smem_bytes, stream>>>(
+                        kv_q_rot.p, k_layer, ks_layer, v_layer, vs_layer,
+                        kv_q.p, m, kv_pos, time, heads, kv, d, kv_pos_ptr, active_window);
+                } else {
+                    kv_attention_q8<false><<<dim3(m, heads), threads, smem_bytes, stream>>>(
+                        kv_q_rot.p, k_layer, ks_layer, v_layer, vs_layer,
+                        kv_q.p, m, kv_pos, time, heads, kv, d, kv_pos_ptr, active_window);
+                }
             } else if (bf16) {
                 BF* k_layer = kv_k16.p + size_t(layer) * layer_stride;
                 BF* v_layer = kv_v16.p + size_t(layer) * layer_stride;
                 kv_write_kv<BF><<<blocks(m * kv * d), threads, 0, stream>>>(
                     kv_k_tmp.p, kv_v_tmp.p, k_layer, v_layer, active_rope, m, kv_pos, time, kv, d, kv_pos_ptr, rotary_dim_override);
-                kv_attention<BF><<<dim3(m, heads), threads, smem_bytes, stream>>>(
-                    kv_q_rot.p, k_layer, v_layer, kv_q.p, m, kv_pos, time, heads, kv, d, kv_pos_ptr, active_window);
+                if (is_causal) {
+                    kv_attention<BF, true><<<dim3(m, heads), threads, smem_bytes, stream>>>(
+                        kv_q_rot.p, k_layer, v_layer, kv_q.p, m, kv_pos, time, heads, kv, d, kv_pos_ptr, active_window);
+                } else {
+                    kv_attention<BF, false><<<dim3(m, heads), threads, smem_bytes, stream>>>(
+                        kv_q_rot.p, k_layer, v_layer, kv_q.p, m, kv_pos, time, heads, kv, d, kv_pos_ptr, active_window);
+                }
             } else {
                 float* k_layer = kv_k32.p + size_t(layer) * layer_stride;
                 float* v_layer = kv_v32.p + size_t(layer) * layer_stride;
                 kv_write_kv<float><<<blocks(m * kv * d), threads, 0, stream>>>(
                     kv_k_tmp.p, kv_v_tmp.p, k_layer, v_layer, active_rope, m, kv_pos, time, kv, d, kv_pos_ptr, rotary_dim_override);
-                kv_attention<float><<<dim3(m, heads), threads, smem_bytes, stream>>>(
-                    kv_q_rot.p, k_layer, v_layer, kv_q.p, m, kv_pos, time, heads, kv, d, kv_pos_ptr, active_window);
+                if (is_causal) {
+                    kv_attention<float, true><<<dim3(m, heads), threads, smem_bytes, stream>>>(
+                        kv_q_rot.p, k_layer, v_layer, kv_q.p, m, kv_pos, time, heads, kv, d, kv_pos_ptr, active_window);
+                } else {
+                    kv_attention<float, false><<<dim3(m, heads), threads, smem_bytes, stream>>>(
+                        kv_q_rot.p, k_layer, v_layer, kv_q.p, m, kv_pos, time, heads, kv, d, kv_pos_ptr, active_window);
+                }
             }
             infer_project(kv_q.p, m, q_dim, h, 3, false, kv_norm.p, p_cursor);
             const auto& post_norm = params.at(p_cursor++);
@@ -3414,6 +3436,143 @@ struct Decoder {
         check(cudaGetLastError());
         check(cudaStreamSynchronize(stream));
         std::memcpy(out_logits, kv_logits_host, size_t(vocab) * sizeof(float));
+    }
+
+    void prefill_stage(const int* input_ids, const float* host_in_x, int count, int kv_offset,
+                       int layer_start, int layer_end, float* host_out_x, float* host_out_logits) {
+        require(batch == 1 && count > 0 && count <= time, "Invalid prefill_stage count");
+        require(layer_start >= 0 && layer_end >= layer_start && layer_end <= depth,
+                "Invalid prefill_stage layer range");
+        for (auto& p : params) require(p.loaded, "Missing parameter");
+        ensure_kv_buffers(count);
+        const int n = count * h;
+        const size_t layer_stride = size_t(kv) * time * d;
+        const size_t smem_bytes = size_t(16 + 8 * d) * sizeof(float);
+        int p_cursor = 1;
+        if (layer_start == 0) {
+            if (host_in_x) {
+                check(cudaMemcpyAsync(kv_x.p, host_in_x, size_t(n) * sizeof(float),
+                                      cudaMemcpyHostToDevice, stream));
+            } else {
+                require(input_ids != nullptr, "stage 0 requires input_ids or host_in_x");
+                stage_kv_inputs(input_ids, count);
+                const auto& embed_param = params.at(0);
+                if (embed_param.tensor.host_table) {
+                    gather_bf16<<<blocks(n), threads, 0, stream>>>(nullptr, kv_in16.p, kv_x.p, n, h);
+                } else if (embed_param.tensor.codes) {
+                    gather_nf4<<<blocks(n), threads, 0, stream>>>(tokens.p, embed_param.tensor.codes, embed_param.tensor.absmax, kv_x.p, n, h);
+                } else if (embed_param.tensor.low) {
+                    gather_bf16<<<blocks(n), threads, 0, stream>>>(tokens.p, embed_param.tensor.low, kv_x.p, n, h);
+                } else {
+                    embed<false><<<blocks(n), threads, 0, stream>>>(tokens.p, embed_param.tensor.x, kv_x.p, n, h);
+                }
+                if (embed_scale != 1.f) {
+                    scale_inplace<<<blocks(n), threads, 0, stream>>>(kv_x.p, embed_scale, n);
+                }
+            }
+        } else {
+            require(host_in_x != nullptr, "stage > 0 requires host_in_x");
+            check(cudaMemcpyAsync(kv_x.p, host_in_x, size_t(n) * sizeof(float),
+                                  cudaMemcpyHostToDevice, stream));
+        }
+
+        // Advance cursor across layers [0..depth), executing only [layer_start..layer_end).
+        for (int layer = 0; layer < depth; ++layer) {
+            const int in_norm_idx = p_cursor++;
+            const bool active = (layer >= layer_start && layer < layer_end);
+            if (!active) {
+                // Skip q, q_norm?, k, k_norm?, v, o, post_norm, gate, up, down
+                p_cursor += (has_lora(0) ? 3 : 1) + (qkv_bias ? 1 : 0) + (qk_norm ? 1 : 0);
+                p_cursor += (has_lora(1) ? 3 : 1) + (qkv_bias ? 1 : 0) + (qk_norm ? 1 : 0);
+                p_cursor += (has_lora(2) ? 3 : 1) + (qkv_bias ? 1 : 0);
+                p_cursor += (has_lora(3) ? 3 : 1);
+                p_cursor += 1;
+                p_cursor += (has_lora(4) ? 3 : 1);
+                p_cursor += (has_lora(5) ? 3 : 1);
+                p_cursor += (has_lora(6) ? 3 : 1);
+                continue;
+            }
+            enter_layer(layer, +1);
+            rms<false><<<count, threads, 0, stream>>>(kv_x.p, params.at(in_norm_idx).tensor.x, kv_norm.p, nullptr, nullptr, nullptr, h, eps, rms_unit_off);
+            const bool is_sliding_layer = (layer < int(layer_is_sliding.size())) && (layer_is_sliding[layer] != 0);
+            const int active_window = is_sliding_layer ? sliding_window : 0;
+            const float* active_rope = (is_sliding_layer && local_rope.p) ? local_rope.p : rope.p;
+
+            infer_project(kv_norm.p, count, h, q_dim, 0, qkv_bias, kv_q.p, p_cursor);
+            if (qk_norm) {
+                const auto& q_norm_param = params.at(p_cursor++);
+                rms_head<false><<<blocks(count * heads * 32), threads, 0, stream>>>(kv_q.p, q_norm_param.tensor.x, kv_q.p, nullptr, nullptr, nullptr, count * heads, d, eps, rms_unit_off);
+            }
+            infer_project(kv_norm.p, count, h, kv * d, 1, qkv_bias, kv_k_tmp.p, p_cursor);
+            if (qk_norm) {
+                const auto& k_norm_param = params.at(p_cursor++);
+                rms_head<false><<<blocks(count * kv * 32), threads, 0, stream>>>(kv_k_tmp.p, k_norm_param.tensor.x, kv_k_tmp.p, nullptr, nullptr, nullptr, count * kv, d, eps, rms_unit_off);
+            }
+            infer_project(kv_norm.p, count, h, kv * d, 2, qkv_bias, kv_v_tmp.p, p_cursor);
+            kv_rotate_q<<<blocks(count * heads * d), threads, 0, stream>>>(kv_q.p, kv_q_rot.p, active_rope, count, kv_offset, heads, d, nullptr, rotary_dim_override);
+            if (bf16) {
+                BF* k_layer = kv_k16.p + size_t(layer) * layer_stride;
+                BF* v_layer = kv_v16.p + size_t(layer) * layer_stride;
+                kv_write_kv<BF><<<blocks(count * kv * d), threads, 0, stream>>>(
+                    kv_k_tmp.p, kv_v_tmp.p, k_layer, v_layer, active_rope, count, kv_offset, time, kv, d, nullptr, rotary_dim_override);
+                if (is_causal) {
+                    kv_attention<BF, true><<<dim3(count, heads), threads, smem_bytes, stream>>>(
+                        kv_q_rot.p, k_layer, v_layer, kv_q.p, count, kv_offset, time, heads, kv, d, nullptr, active_window);
+                } else {
+                    kv_attention<BF, false><<<dim3(count, heads), threads, smem_bytes, stream>>>(
+                        kv_q_rot.p, k_layer, v_layer, kv_q.p, count, kv_offset, time, heads, kv, d, nullptr, active_window);
+                }
+            } else {
+                float* k_layer = kv_k32.p + size_t(layer) * layer_stride;
+                float* v_layer = kv_v32.p + size_t(layer) * layer_stride;
+                kv_write_kv<float><<<blocks(count * kv * d), threads, 0, stream>>>(
+                    kv_k_tmp.p, kv_v_tmp.p, k_layer, v_layer, active_rope, count, kv_offset, time, kv, d, nullptr, rotary_dim_override);
+                if (is_causal) {
+                    kv_attention<float, true><<<dim3(count, heads), threads, smem_bytes, stream>>>(
+                        kv_q_rot.p, k_layer, v_layer, kv_q.p, count, kv_offset, time, heads, kv, d, nullptr, active_window);
+                } else {
+                    kv_attention<float, false><<<dim3(count, heads), threads, smem_bytes, stream>>>(
+                        kv_q_rot.p, k_layer, v_layer, kv_q.p, count, kv_offset, time, heads, kv, d, nullptr, active_window);
+                }
+            }
+            infer_project(kv_q.p, count, q_dim, h, 3, false, kv_norm.p, p_cursor);
+            const auto& post_norm = params.at(p_cursor++);
+            if (has_gemma_post_norms && gemma_pre_ffn_norm[layer] && gemma_pre_ffn_norm[layer]->p) {
+                add_rms_normed_inplace<<<count, threads, 0, stream>>>(kv_x.p, kv_norm.p, post_norm.tensor.x, h, eps, rms_unit_off);
+                rms<false><<<count, threads, 0, stream>>>(kv_x.p, gemma_pre_ffn_norm[layer]->p, kv_norm.p, nullptr, nullptr, nullptr, h, eps, rms_unit_off);
+            } else {
+                add_rms<<<count, threads, 0, stream>>>(kv_x.p, kv_norm.p, post_norm.tensor.x, kv_norm.p, h, eps, rms_unit_off);
+            }
+            infer_project(kv_norm.p, count, h, ff, 4, false, kv_gate.p, p_cursor);
+            infer_project(kv_norm.p, count, h, ff, 5, false, kv_up.p, p_cursor);
+            if (mlp_act == 1) {
+                geglu<false><<<blocks(count * ff), threads, 0, stream>>>(kv_gate.p, kv_up.p, kv_gate.p, nullptr, nullptr, nullptr, count * ff);
+            } else {
+                swiglu<false><<<blocks(count * ff), threads, 0, stream>>>(kv_gate.p, kv_up.p, kv_gate.p, nullptr, nullptr, nullptr, count * ff);
+            }
+            infer_project(kv_gate.p, count, ff, h, 6, false, kv_norm.p, p_cursor);
+            if (has_gemma_post_norms && gemma_post_ffn_norm[layer] && gemma_post_ffn_norm[layer]->p) {
+                add_rms_normed_inplace<<<count, threads, 0, stream>>>(kv_x.p, kv_norm.p, gemma_post_ffn_norm[layer]->p, h, eps, rms_unit_off);
+            } else {
+                add<<<blocks(n), threads, 0, stream>>>(kv_x.p, kv_norm.p, kv_x.p, n);
+            }
+        }
+        const auto& final_norm = params.at(p_cursor++);
+        const auto& head_param = tied_head ? params.at(0) : params.at(p_cursor++);
+        if (host_out_x) {
+            check(cudaMemcpyAsync(host_out_x, kv_x.p, size_t(n) * sizeof(float),
+                                  cudaMemcpyDeviceToHost, stream));
+        }
+        if (layer_end == depth && host_out_logits) {
+            const float* last_hidden = kv_x.p + size_t(count - 1) * h;
+            rms<false><<<1, threads, 0, stream>>>(last_hidden, final_norm.tensor.x, kv_norm.p, nullptr, nullptr, nullptr, h, eps, rms_unit_off);
+            infer_linear(kv_norm.p, 1, h, vocab, head_param, kv_logits.p);
+            check(cudaMemcpyAsync(host_out_logits, kv_logits.p, size_t(vocab) * sizeof(float),
+                                  cudaMemcpyDeviceToHost, stream));
+        }
+        kv_len = kv_offset + count;
+        check(cudaGetLastError());
+        check(cudaStreamSynchronize(stream));
     }
 
     void prefill(const int* input, int count, float* out_logits) {
@@ -4545,6 +4704,123 @@ API const char* lm_set_gemma_post_norms(void* handle,int layer,const float* pre_
 API const char* lm_set_qat_mode(void* handle,int mode) {
     return guarded([&] {
         static_cast<Decoder*>(handle)->set_qat_mode(mode);
+    });
+}
+API const char* lm_set_causal(void* handle,int is_causal) {
+    return guarded([&] {
+        static_cast<Decoder*>(handle)->set_causal(is_causal);
+    });
+}
+API const char* lm_prefill_stage(void* handle,const int* input_ids,const float* host_in_x,
+                                 int count,int kv_offset,int layer_start,int layer_end,
+                                 float* host_out_x,float* host_out_logits) {
+    return guarded([&] {
+        static_cast<Decoder*>(handle)->prefill_stage(
+            input_ids,host_in_x,count,kv_offset,layer_start,layer_end,host_out_x,host_out_logits);
+    });
+}
+// Runs C[m,n] = A[m,k] * B[n,k]^T in FP32 via cuBLAS on GPU (used by vision towers).
+API const char* swage_sgemm_nt(int m,int n,int k,const float* host_a,const float* host_b,float* host_c) {
+    return guarded([&] {
+        require(m > 0 && n > 0 && k > 0 && host_a && host_b && host_c, "Invalid swage_sgemm_nt args");
+        static cublasHandle_t handle = nullptr;
+        if (!handle) { check(cublasCreate(&handle)); }
+        float *dev_a = nullptr, *dev_b = nullptr, *dev_c = nullptr;
+        const size_t bytes_a = size_t(m) * k * sizeof(float);
+        const size_t bytes_b = size_t(n) * k * sizeof(float);
+        const size_t bytes_c = size_t(m) * n * sizeof(float);
+        check(cudaMalloc(&dev_a, bytes_a));
+        check(cudaMalloc(&dev_b, bytes_b));
+        check(cudaMalloc(&dev_c, bytes_c));
+        check(cudaMemcpy(dev_a, host_a, bytes_a, cudaMemcpyHostToDevice));
+        check(cudaMemcpy(dev_b, host_b, bytes_b, cudaMemcpyHostToDevice));
+        const float alpha = 1.f, beta = 0.f;
+        // Column-major C^T[n,m] = B^T[n,k] * A[k,m] yields row-major C[m,n].
+        check(cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k,
+                          &alpha, dev_b, k, dev_a, k, &beta, dev_c, n));
+        check(cudaMemcpy(host_c, dev_c, bytes_c, cudaMemcpyDeviceToHost));
+        cudaFree(dev_a);
+        cudaFree(dev_b);
+        cudaFree(dev_c);
+    });
+}
+API int swage_device_count() {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess) return 0;
+    return count;
+}
+API int swage_set_device(int device_id) {
+    return cudaSetDevice(device_id) == cudaSuccess ? 0 : -1;
+}
+API const char* swage_device_info(int device_id,char* out_json,size_t cap) {
+    return guarded([&] {
+        require(out_json && cap >= 64, "Invalid swage_device_info buffer");
+        int count = 0;
+        check(cudaGetDeviceCount(&count));
+        require(device_id >= 0 && device_id < count, "device_id out of range");
+        int prev_dev = 0;
+        cudaGetDevice(&prev_dev);
+        check(cudaSetDevice(device_id));
+        cudaDeviceProp prop{};
+        check(cudaGetDeviceProperties(&prop, device_id));
+        size_t free_bytes = 0, total_bytes = 0;
+        check(cudaMemGetInfo(&free_bytes, &total_bytes));
+        std::string peers = "[";
+        for (int other = 0; other < count; ++other) {
+            if (other == device_id) continue;
+            int can_access = 0;
+            cudaDeviceCanAccessPeer(&can_access, device_id, other);
+            if (can_access) {
+                if (peers.size() > 1) peers += ",";
+                peers += std::to_string(other);
+            }
+        }
+        peers += "]";
+        cudaSetDevice(prev_dev);
+        std::snprintf(
+            out_json, cap,
+            "{\"id\":%d,\"name\":\"%s\",\"sm_major\":%d,\"sm_minor\":%d,\"free_bytes\":%zu,\"total_bytes\":%zu,\"peer_access\":%s}",
+            device_id, prop.name, prop.major, prop.minor, free_bytes, total_bytes, peers.c_str());
+    });
+}
+API const char* swage_peer_copy(int dst_dev,float* dst_host_or_dev,int src_dev,const float* src_host_or_dev,size_t bytes) {
+    return guarded([&] {
+        require(dst_host_or_dev && src_host_or_dev, "Null buffer in swage_peer_copy");
+        if (bytes == 0) return;
+        if (dst_dev == src_dev) {
+            std::memcpy(dst_host_or_dev, src_host_or_dev, bytes);
+            return;
+        }
+        int can_peer = 0;
+        cudaDeviceCanAccessPeer(&can_peer, dst_dev, src_dev);
+        if (can_peer) {
+            int prev_dev = 0;
+            cudaGetDevice(&prev_dev);
+            cudaSetDevice(dst_dev);
+            cudaError_t enable_err = cudaDeviceEnablePeerAccess(src_dev, 0);
+            if (enable_err == cudaErrorPeerAccessAlreadyEnabled) {
+                cudaGetLastError();
+            }
+            float *d_src = nullptr, *d_dst = nullptr;
+            cudaSetDevice(src_dev);
+            check(cudaMalloc(&d_src, bytes));
+            check(cudaMemcpy(d_src, src_host_or_dev, bytes, cudaMemcpyHostToDevice));
+            cudaSetDevice(dst_dev);
+            check(cudaMalloc(&d_dst, bytes));
+            check(cudaMemcpyPeer(d_dst, dst_dev, d_src, src_dev, bytes));
+            check(cudaMemcpy(dst_host_or_dev, d_dst, bytes, cudaMemcpyDeviceToHost));
+            cudaFree(d_dst);
+            cudaSetDevice(src_dev);
+            cudaFree(d_src);
+            cudaSetDevice(prev_dev);
+        } else {
+            // Safe pinned host bounce fallback when consumer motherboard lacks P2P.
+            void* bounce = nullptr;
+            check(cudaMallocHost(&bounce, bytes));
+            std::memcpy(bounce, src_host_or_dev, bytes);
+            std::memcpy(dst_host_or_dev, bounce, bytes);
+            cudaFreeHost(bounce);
+        }
     });
 }
 API const char* lm_hidden_state(void* handle,const int* input,int count,float* out_hidden) {

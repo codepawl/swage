@@ -898,6 +898,9 @@ impl Decoder {
                 options.optim_mode
             );
         }
+        if config.is_bidirectional {
+            decoder.set_causal(false)?;
+        }
         decoder.nf4_count = unsafe { (decoder.library.lm_nf4_count)(decoder.handle) };
         let mut sizes = [0usize; BUFFER_FIELDS.len()];
         unsafe {
@@ -2908,6 +2911,68 @@ impl Decoder {
     }
 
     #[allow(dead_code)]
+    pub fn set_causal(&self, causal: bool) -> Result<()> {
+        let func = self
+            .library
+            .lm_set_causal
+            .context("Rebuild the native library for bidirectional attention (lm_set_causal)")?;
+        unsafe {
+            check_status(func(self.handle, i32::from(causal)))?;
+        }
+        Ok(())
+    }
+
+    pub fn prefill_stage(
+        &self,
+        input_ids: Option<&[i32]>,
+        host_in_x: Option<&[f32]>,
+        count: usize,
+        kv_offset: usize,
+        layer_start: usize,
+        layer_end: usize,
+        emit_hidden: bool,
+        emit_logits: bool,
+    ) -> Result<(Option<Vec<f32>>, Option<Vec<f32>>)> {
+        let func = self
+            .library
+            .lm_prefill_stage
+            .context("Rebuild the native library for stage-split inference (lm_prefill_stage)")?;
+        let mut out_x = if emit_hidden {
+            Some(vec![0.0f32; count * self.dims.hidden])
+        } else {
+            None
+        };
+        let mut out_logits = if emit_logits {
+            Some(vec![0.0f32; self.vocab])
+        } else {
+            None
+        };
+        let ids_ptr = input_ids.map(|slice| slice.as_ptr()).unwrap_or(std::ptr::null());
+        let in_ptr = host_in_x.map(|slice| slice.as_ptr()).unwrap_or(std::ptr::null());
+        let out_x_ptr = out_x
+            .as_mut()
+            .map(|buffer| buffer.as_mut_ptr())
+            .unwrap_or(std::ptr::null_mut());
+        let out_logits_ptr = out_logits
+            .as_mut()
+            .map(|buffer| buffer.as_mut_ptr())
+            .unwrap_or(std::ptr::null_mut());
+        unsafe {
+            check_status(func(
+                self.handle,
+                ids_ptr,
+                in_ptr,
+                count as i32,
+                kv_offset as i32,
+                layer_start as i32,
+                layer_end as i32,
+                out_x_ptr,
+                out_logits_ptr,
+            ))?;
+        }
+        Ok((out_x, out_logits))
+    }
+
     pub fn hidden_state(&self, tokens: &[i32]) -> Result<Vec<f32>> {
         let func = self
             .library
@@ -5471,5 +5536,114 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn phase9_bidirectional_attention_depends_on_future_tokens() {
+        let config = parse_config(serde_json::json!({
+            "model_type": "llama",
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "vocab_size": 32,
+            "max_position_embeddings": 16,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 10000.0,
+            "tie_word_embeddings": true
+        }))
+        .unwrap();
+        let decoder = Decoder::new(
+            &config,
+            1,
+            16,
+            DecoderOptions {
+                rank: 0,
+                bf16: false,
+                flash: false,
+                nf4: false,
+                backend: "native",
+                graph: false,
+                seed: 91,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        // Causal: changing tail token (index 3) must NOT alter token 0 hidden state.
+        decoder.set_causal(true).unwrap();
+        let causal_a = decoder.hidden_state(&[1, 2, 3, 4]).unwrap();
+        let causal_b = decoder.hidden_state(&[1, 2, 3, 19]).unwrap();
+        let causal_diff_t0 = causal_a[..64]
+            .iter()
+            .zip(&causal_b[..64])
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        assert!(causal_diff_t0 < 1e-5, "Causal token 0 drifted: {causal_diff_t0}");
+
+        // Bidirectional: changing tail token MUST alter token 0 hidden state.
+        decoder.set_causal(false).unwrap();
+        let bidir_a = decoder.hidden_state(&[1, 2, 3, 4]).unwrap();
+        let bidir_b = decoder.hidden_state(&[1, 2, 3, 19]).unwrap();
+        let bidir_diff_t0 = bidir_a[..64]
+            .iter()
+            .zip(&bidir_b[..64])
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        assert!(bidir_diff_t0 > 1e-4, "Bidirectional token 0 did not attend to tail: {bidir_diff_t0}");
+    }
+
+    #[test]
+    fn phase10_stage_split_loopback_matches_single_gpu_parity() {
+        let config = parse_config(serde_json::json!({
+            "model_type": "llama",
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "vocab_size": 32,
+            "max_position_embeddings": 16,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 10000.0,
+            "tie_word_embeddings": true
+        }))
+        .unwrap();
+        let decoder = Decoder::new(
+            &config,
+            1,
+            16,
+            DecoderOptions {
+                rank: 0,
+                bf16: false,
+                flash: false,
+                nf4: false,
+                backend: "native",
+                graph: false,
+                seed: 101,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let prompt = [1, 5, 9, 12];
+        let baseline = decoder.prefill(&prompt).unwrap();
+        let (mid_hidden, _) = decoder
+            .prefill_stage(Some(&prompt), None, prompt.len(), 0, 0, 1, true, false)
+            .unwrap();
+        let mid_vec = mid_hidden.unwrap();
+        let (_, stage_logits) = decoder
+            .prefill_stage(None, Some(&mid_vec), prompt.len(), 0, 1, 2, false, true)
+            .unwrap();
+        let split_out = stage_logits.unwrap();
+        let max_diff = baseline
+            .iter()
+            .zip(split_out.iter())
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "Stage-split parity drift: {max_diff}");
     }
 }

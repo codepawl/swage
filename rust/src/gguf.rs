@@ -1794,10 +1794,10 @@ pub fn read_config_value_from_file(file: &GgufFile) -> Result<Value> {
     let arch = file.architecture()?;
     if !matches!(
         arch,
-        "llama" | "mistral" | "qwen2" | "qwen3" | "qwen35" | "qwen35moe" | "qwen3moe" | "gptoss" | "gemma3" | "gemma4" | "phi3" | "mistral3"
+        "llama" | "mistral" | "qwen2" | "qwen3" | "qwen35" | "qwen35moe" | "qwen3moe" | "gptoss" | "gemma3" | "gemma4" | "gemma-embedding" | "modern-bert" | "bert" | "phi3" | "mistral3"
     ) {
         bail!(
-            "Unsupported GGUF architecture `{arch}` (supported: llama, mistral, qwen2, qwen3, qwen35, qwen35moe, qwen3moe, gptoss, gemma3, gemma4, phi3, mistral3)"
+            "Unsupported GGUF architecture `{arch}` (supported: llama, mistral, qwen2, qwen3, qwen35, qwen35moe, qwen3moe, gptoss, gemma3, gemma4, gemma-embedding, modern-bert, bert, phi3, mistral3)"
         );
     }
     let hidden_size = file

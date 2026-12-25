@@ -3238,7 +3238,6 @@ struct LiveServeBackend {
     active_model_name: String,
     lora_loaded_tag: Option<String>,
     serve_args: Option<ServeArgs>,
-    #[allow(dead_code)]
     vision_projector: Option<crate::vision::VisionProjector>,
 }
 
@@ -4790,6 +4789,48 @@ impl ServeBackend for LiveServeBackend {
         };
         let response_format = parse_response_format(request.response_format.as_ref())
             .map_err(|error| (400, "Bad Request", error.to_string()))?;
+        let image_urls: Vec<String> = request
+            .messages
+            .iter()
+            .flat_map(|message| crate::serve::openai::extract_image_urls(message.content.as_ref()))
+            .collect();
+        if !image_urls.is_empty() {
+            if let Some(ref projector) = self.vision_projector {
+                let mut combined_embeds = Vec::new();
+                let native_lib = crate::ffi::NativeLib::load(
+                    self.serve_args.as_ref().and_then(|args| args.lib_override.as_deref()),
+                )
+                .ok();
+                for url in &image_urls {
+                    let image_rgb = crate::vision::decode_image_source(url)
+                        .map_err(|error| (400, "Bad Request", format!("Image decode error: {error}")))?;
+                    let encoded = projector.encode_rgb_with_backend(
+                        &image_rgb,
+                        native_lib.as_deref(),
+                    );
+                    combined_embeds.extend_from_slice(&encoded);
+                }
+                let vision_tokens = combined_embeds.len() / self.hidden_size.max(1);
+                if vision_tokens > 0 && vision_tokens < self.total_length {
+                    match &mut self.model {
+                        ServeModel::Decoder { decoder, .. } => {
+                            let _ = decoder
+                                .prefill_embeds(&combined_embeds, vision_tokens)
+                                .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                            self.cached_token_ids.clear();
+                        }
+                        ServeModel::Qwen35 { model, .. } => {
+                            let _ = model
+                                .prefill_embeds(&combined_embeds, vision_tokens, self.hidden_size)
+                                .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                            self.cached_token_ids.clear();
+                        }
+                        ServeModel::Unloaded => {}
+                    }
+                    eprintln!("[serve] Encoded {} image(s) -> {vision_tokens} visual tokens", image_urls.len());
+                }
+            }
+        }
         let no_think = match request.resolved_enable_thinking() {
             Some(enabled) => !enabled,
             None if response_format.is_constrained() => true,
