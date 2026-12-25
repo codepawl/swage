@@ -6,7 +6,7 @@ license: MIT
 
 # Use swage
 
-`swage` is a standalone Rust binary next to `swage_native.dll` (Windows) or `libswage_native.so` (Linux). It trains and serves Llama, Mistral (`--length <= sliding_window`), Qwen2, Qwen3, `Qwen 3.5` Dense, and `Qwen 3.5` MoE (inference) models on NVIDIA GPUs without Python or PyTorch.
+`swage` is a standalone Rust binary next to `swage_native.dll` (Windows) or `libswage_native.so` (Linux). It trains and serves Llama, Mistral (`--length <= sliding_window`), Qwen2, Qwen3, and `Qwen 3.5` Dense models on NVIDIA GPUs without Python or PyTorch.
 
 ## Quick workflow
 
@@ -23,6 +23,7 @@ license: MIT
 | Check CUDA and runtime | `swage doctor` |
 | Pre-download safetensors weights | `swage download <repo-id>` |
 | Pre-pack a model into NF4-64 safetensors | `swage pack <base> <out>` |
+| Merge a PEFT/rsLoRA adapter into safetensors | `swage merge <base> --adapter <dir> --output <out> --dtype bf16` |
 | Estimate VRAM and RAM fit | `swage plan <base> --length <N> --rank <R> --targets all --fit` |
 | Run SFT, packed SFT, DPO, or DiLoCo | `swage train <base> <train.jsonl> <valid.jsonl> <out>` |
 | Co-adapt a DFlash draft adapter | `swage train-draft <base> <draft> <train.jsonl> <valid.jsonl> <out>` |
@@ -34,8 +35,9 @@ license: MIT
 
 ## Hard rules
 
-- Require Ampere or newer GPUs (`sm_80`, `sm_86`, `sm_89`). Support HuggingFace safetensors, `swage_nf4_v1` packed checkpoints, and GGUF (Llama, Qwen2, Qwen3, `Qwen 3.5`, `qwen35moe`, and Mistral with 15 GGML quant types). Reject external AWQ/GPTQ/FP8 safetensors.
-- `swage plan`, `generate`, `chat`, and `serve` support `Qwen 3.5` MoE (`qwen3_5_moe` / GGUF `qwen35moe`, e.g., `Qwen3.5-35B-A3B` and `Qwen3.6-35B-A3B`) using pinned-RAM expert storage plus an auto-sized VRAM hot-expert LRU cache. Phase 1 disables `--speculative mtp`, `--max-batch-size > 1`, `train`, `grpo`, and `pack` for MoE.
+- Require Ampere or newer GPUs (`sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_100`, `sm_120`). Support HuggingFace safetensors, `swage_nf4_v1` packed checkpoints, and GGUF (Llama, Qwen2, Qwen3, `Qwen 3.5` Dense/MoE inference, and Mistral with 15 GGML quant types, including split multi-part `*-00001-of-0000N.gguf` shards). Support `linear`, `llama3`, and `yarn` RoPE scaling. Reject MoE training and external AWQ/GPTQ/FP8 safetensors.
+- `swage serve` exposes `/v1/chat/completions`, `/v1/completions`, Anthropic `/v1/messages` (`x-api-key`), OpenAI `/v1/responses`, `/tokenize`, `/detokenize`, `/metrics` (Prometheus), `min_p`, `presence_penalty`, `frequency_penalty`, `logprobs`/`top_logprobs`, `n` (`1..=16`), and `llguidance` `json_object`/`json_schema`/`regex`/`grammar` (Lark).
+- `swage grpo` supports `--loss-type grpo|dr_grpo|dapo|cispo`, `--clip-eps-low`/`--clip-eps-high`, `--is-level token|sequence` (GSPO), concurrent external verifier calls, `--lr-schedule linear|cosine|wsd`, and `--rslora`.
 - `swage plan` supports `Qwen 3.5` Dense (including `27B`: `Qwen3.5-27B`, `Qwen3.6-27B`, `Qwen3.8-27B`). Use `--host-layers <N>` (or auto-computed offload) on `generate`, `chat`, `serve`, and `train` to stream NF4 layers from pinned RAM.
 - On `mistral`, keep `--length` less than or equal to `sliding_window`.
 - Keep `--batch 1` with `--dpo`. Do not combine `--dpo` with `--pack` or `--target-tokens-per-step`.
