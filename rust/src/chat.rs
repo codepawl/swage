@@ -188,7 +188,7 @@ fn run_chat_qwen35(args: ChatArgs, resolved_base: &std::path::Path, raw_cfg: ser
         );
     } else {
         eprintln!(
-            "[chat] Ready ({}, model=qwen3_5, template={template_name}, spec={}, ctx={total_length}). Commands: /reset, /stats, /quit",
+            "[chat] Ready ({}, model=qwen3_5, template={template_name}, spec={}, ctx={total_length}). Commands: /help, /reset, /stats, /quit, /exit",
             args.base,
             if use_mtp { "mtp" } else { "none" },
         );
@@ -218,6 +218,10 @@ fn run_chat_qwen35(args: ChatArgs, resolved_base: &std::path::Path, raw_cfg: ser
         }
         match user_text {
             "/quit" | "/exit" => break,
+            "/help" => {
+                eprintln!("[chat] Commands: /help, /reset, /stats, /quit, /exit");
+                continue;
+            }
             "/reset" => {
                 model.reset()?;
                 token_ids.clear();
@@ -247,6 +251,10 @@ fn run_chat_qwen35(args: ChatArgs, resolved_base: &std::path::Path, raw_cfg: ser
                         model.kv_len(),
                     );
                 }
+                continue;
+            }
+            cmd if cmd.starts_with('/') => {
+                eprintln!("[chat] Unknown command `{cmd}`. Type /help for commands.");
                 continue;
             }
             _ => {}
@@ -476,9 +484,9 @@ pub fn run_chat(args: ChatArgs) -> Result<()> {
         targets = Some(vec!["q_proj".into()]);
     }
     let dummy_lora = args.adapter.is_none() && rank > 0;
-    let mut host_embeddings = false;
+    let mut host_embeddings = args.host_embeddings;
     let mut stream_embeddings = false;
-    let mut host_layers = 0usize;
+    let mut host_layers = args.host_layers.unwrap_or(0);
     let mut async_checkpoints = false;
     let mut activation_storage = if nf4 { "bf16" } else { "gpu" };
     if nf4 {
@@ -501,9 +509,9 @@ pub fn run_chat(args: ChatArgs) -> Result<()> {
             if rec.host_checkpoints {
                 activation_storage = "bf16-host";
             }
-            host_embeddings = rec.host_embeddings;
+            host_embeddings = args.host_embeddings || rec.host_embeddings;
             stream_embeddings = rec.stream_embeddings;
-            host_layers = rec.host_layers;
+            host_layers = args.host_layers.unwrap_or(rec.host_layers);
             async_checkpoints = rec.async_checkpoints;
         }
     }
@@ -603,7 +611,7 @@ pub fn run_chat(args: ChatArgs) -> Result<()> {
         );
     } else {
         eprintln!(
-            "[chat] Ready ({}, template={}, spec={spec_label}, ctx={total_length}). Commands: /reset, /stats, /quit",
+            "[chat] Ready ({}, template={}, spec={spec_label}, ctx={total_length}). Commands: /help, /reset, /stats, /quit, /exit",
             args.base,
             template_name,
         );
@@ -637,7 +645,12 @@ pub fn run_chat(args: ChatArgs) -> Result<()> {
         }
         match user_text {
             "/quit" | "/exit" => break,
+            "/help" => {
+                eprintln!("[chat] Commands: /help, /reset, /stats, /quit, /exit");
+                continue;
+            }
             "/reset" => {
+                let _ = decoder.kv_truncate(0);
                 token_ids.clear();
                 turn_count = 0;
                 total_generated = 0;
@@ -654,16 +667,24 @@ pub fn run_chat(args: ChatArgs) -> Result<()> {
                 } else {
                     0.0
                 };
-                let avg_acc = if total_verify > 0 {
-                    total_accepted as f64 / total_verify as f64
+                if total_verify > 0 {
+                    let avg_acc = total_accepted as f64 / total_verify as f64;
+                    eprintln!(
+                        "[stats] turns={turn_count} gen={total_generated} tok avg={avg_tps:.1} tok/s accept={avg_acc:.2}/{effective_draft_tokens} fallback={total_fallback} kv={}/{}",
+                        decoder.kv_len(),
+                        total_length,
+                    );
                 } else {
-                    0.0
-                };
-                eprintln!(
-                    "[stats] turns={turn_count} gen={total_generated} tok avg={avg_tps:.1} tok/s accept={avg_acc:.2}/{effective_draft_tokens} fallback={total_fallback} kv={}/{}",
-                    decoder.kv_len(),
-                    total_length,
-                );
+                    eprintln!(
+                        "[stats] turns={turn_count} gen={total_generated} tok avg={avg_tps:.1} tok/s kv={}/{}",
+                        decoder.kv_len(),
+                        total_length,
+                    );
+                }
+                continue;
+            }
+            cmd if cmd.starts_with('/') => {
+                eprintln!("[chat] Unknown command `{cmd}`. Type /help for commands.");
                 continue;
             }
             _ => {}

@@ -3552,6 +3552,7 @@ pub(crate) mod tests {
             revision: None,
             cache_dir: None,
             lib_override: None,
+            jsonl: false,
         })
         .unwrap();
         assert!(report.ok);
@@ -3748,6 +3749,7 @@ pub(crate) mod tests {
             revision: None,
             cache_dir: None,
             resume: false,
+            overwrite: true,
             bf16: true,
             kernel_cache: None,
             tune: false,

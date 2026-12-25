@@ -208,45 +208,150 @@ impl LayerSplitPlan {
     }
 }
 
+/// Rewrites the positional output directory argument for non-primary shards so
+/// workers never collide on `Output directory already exists` or checkpoint files.
+/// Rewrites the 4th positional argument (`<OUTPUT>`) of `swage train` for non-primary
+/// shards so workers never collide on output directories while flags with matching values
+/// (such as `--adapter`, `--wandb-run`, `--base-id`) are never modified.
+pub fn rewrite_worker_output_args(
+    base_args: &[String],
+    output_arg: &str,
+    shard_index: usize,
+) -> Vec<String> {
+    if shard_index == 0 {
+        return base_args.to_vec();
+    }
+    const BOOL_FLAGS: &[&str] = &[
+        "--fit",
+        "--no-fit",
+        "--scratch",
+        "--host-checkpoints",
+        "--async-checkpoints",
+        "--stream-embeddings",
+        "--host-embeddings",
+        "--nf4",
+        "--no-nf4",
+        "--rslora",
+        "--resume",
+        "--overwrite",
+        "--bf16",
+        "--no-kernel-cache",
+        "--tune",
+        "--no-tune",
+        "--flash",
+        "--checkpoint-blocks",
+        "--pack",
+        "--dpo",
+        "--diloco-no-overlap",
+        "--no-graph",
+        "--no-think",
+        "--json",
+    ];
+    let mut rewritten = base_args.to_vec();
+    let mut positionals: Vec<usize> = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < rewritten.len() {
+        let token = &rewritten[cursor];
+        if token == "--" {
+            for rest in (cursor + 1)..rewritten.len() {
+                positionals.push(rest);
+            }
+            break;
+        }
+        if token.starts_with("--") {
+            if token.contains('=') || BOOL_FLAGS.contains(&token.as_str()) {
+                cursor += 1;
+            } else {
+                cursor += 2;
+            }
+            continue;
+        }
+        positionals.push(cursor);
+        cursor += 1;
+    }
+    // Positionals: [0]="train", [1]=base, [2]=train.jsonl, [3]=valid.jsonl, [4]=output
+    let target_index = positionals
+        .get(4)
+        .copied()
+        .filter(|&index| rewritten[index] == output_arg)
+        .or_else(|| {
+            positionals
+                .iter()
+                .rev()
+                .copied()
+                .find(|&index| rewritten[index] == output_arg)
+        });
+    if let Some(index) = target_index {
+        let isolated = Path::new(output_arg).join(format!("worker_{shard_index}"));
+        rewritten[index] = isolated.to_string_lossy().into_owned();
+    }
+    rewritten
+}
+
+pub struct MultiGpuTrainOptions {
+    pub sync_mode: String,
+    pub fragments: usize,
+    pub token: Option<String>,
+}
+
 /// Spawns an in-process localhost DiLoCo/DDP coordinator and `devices.len()` child workers
 /// running `swage train --device <id> --shard-index <i> --shard-count <N>`.
 pub fn run_multi_gpu_train_launcher(
     exe_path: &Path,
     base_args: &[String],
+    output_arg: &str,
     devices: &[i32],
-    sync_mode: &str,
+    options: &MultiGpuTrainOptions,
 ) -> Result<()> {
     if devices.len() < 2 {
         bail!("Multi-GPU launcher requires at least 2 device ids");
     }
+    let sync_mode = options.sync_mode.as_str();
     let is_exact_ddp = match sync_mode.trim().to_ascii_lowercase().as_str() {
         "exact-ddp" | "ddp" => true,
         "diloco" => false,
         other => bail!("Unsupported --sync-mode `{other}` (expected diloco or exact-ddp)"),
     };
     let worker_count = devices.len();
+    let effective_fragments = if is_exact_ddp {
+        1
+    } else {
+        options.fragments.max(1)
+    };
+    let (outer_lr, outer_momentum) = if is_exact_ddp {
+        (1.0, 0.0)
+    } else {
+        (0.7, 0.9)
+    };
+    let resolved_token = options.token.clone().or_else(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        Some(format!("swage-local-{}-{nanos:x}", std::process::id()))
+    });
     let coordinator = start_coordinator_background(
         "127.0.0.1:0",
         CoordinatorConfig {
             expected_workers: worker_count,
-            fragments: 1,
-            outer_lr: 1.0,
-            outer_momentum: 0.0,
+            fragments: effective_fragments,
+            outer_lr,
+            outer_momentum,
             quorum: worker_count,
             staleness_decay: 0.0,
-            token: None,
+            token: resolved_token.clone(),
             quiet: false,
         },
     )?;
     let coordinator_url = coordinator.url();
     eprintln!(
-        "[multi-gpu] Started local {sync_mode} coordinator at {coordinator_url} for {worker_count} worker(s): {devices:?}"
+        "[multi-gpu] Started local {sync_mode} coordinator at {coordinator_url} for {worker_count} worker(s): {devices:?} (fragments={effective_fragments}, outer_lr={outer_lr}, outer_momentum={outer_momentum})"
     );
 
     let mut children: Vec<Child> = Vec::with_capacity(worker_count);
     for (shard_index, &device_id) in devices.iter().enumerate() {
         let mut command = Command::new(exe_path);
-        command.args(base_args);
+        command.args(rewrite_worker_output_args(base_args, output_arg, shard_index));
         command.args([
             "--device",
             &device_id.to_string(),
@@ -257,8 +362,11 @@ pub fn run_multi_gpu_train_launcher(
             "--diloco",
             &coordinator_url,
             "--diloco-fragments",
-            "1",
+            &effective_fragments.to_string(),
         ]);
+        if let Some(ref token_value) = resolved_token {
+            command.args(["--diloco-token", token_value]);
+        }
         if is_exact_ddp {
             command.args([
                 "--diloco-sync-every",
@@ -339,5 +447,43 @@ mod tests {
         let mut destination = vec![0.0f32; 4];
         peer_copy_f32(&library, 0, &mut destination, 0, &source).unwrap();
         assert_eq!(destination, source);
+    }
+
+    #[test]
+    fn phase10_worker_output_rewrite_isolates_non_primary_shards() {
+        let args: Vec<String> = [
+            "train",
+            "base_model",
+            "train.jsonl",
+            "valid.jsonl",
+            "out_dir",
+            "--lib",
+            "out_dir",
+            "--cache-dir",
+            "out_dir",
+            "--adapter",
+            "out_dir",
+            "--wandb-run",
+            "out_dir",
+            "--epochs",
+            "1",
+        ]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+
+        let worker0 = rewrite_worker_output_args(&args, "out_dir", 0);
+        assert_eq!(worker0, args);
+
+        let worker1 = rewrite_worker_output_args(&args, "out_dir", 1);
+        let expected_worker1 = Path::new("out_dir")
+            .join("worker_1")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(worker1[4], expected_worker1);
+        assert_eq!(worker1[6], "out_dir");
+        assert_eq!(worker1[8], "out_dir");
+        assert_eq!(worker1[10], "out_dir");
+        assert_eq!(worker1[12], "out_dir");
     }
 }

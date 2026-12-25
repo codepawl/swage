@@ -48,7 +48,7 @@ impl ExportQuant {
         match raw.trim().to_ascii_lowercase().as_str() {
             "f16" | "fp16" => Ok(Self::F16),
             "q8_0" | "q8" => Ok(Self::Q8_0),
-            "q4_k_m" | "q4_k" | "q4km" => Ok(Self::Q4KM),
+            "q4_k_m" | "q4_k" | "q4km" | "q4_km" => Ok(Self::Q4KM),
             other => bail!("Unsupported --quant `{other}` (expected f16, q8_0, or q4_k_m)"),
         }
     }
@@ -78,6 +78,7 @@ pub struct ExportGgufArgs {
     pub adapter: Option<PathBuf>,
     pub revision: Option<String>,
     pub cache_dir: Option<PathBuf>,
+    pub overwrite: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -535,8 +536,16 @@ fn tensor_bytes_to_f32(raw: &[u8], dtype: Dtype) -> Result<Vec<f32>> {
 fn load_adapter_deltas(
     adapter_dir: &Path,
 ) -> Result<HashMap<String, (usize, usize, usize, f32, Vec<f32>, Vec<f32>)>> {
-    let config_raw = fs::read_to_string(adapter_dir.join("adapter_config.json"))
-        .context("Failed to read adapter_config.json")?;
+    let adapter_dir = if adapter_dir.join("adapter_config.json").is_file() {
+        adapter_dir.to_path_buf()
+    } else if adapter_dir.join("best").join("adapter_config.json").is_file() {
+        adapter_dir.join("best")
+    } else {
+        adapter_dir.to_path_buf()
+    };
+    let config_path = adapter_dir.join("adapter_config.json");
+    let config_raw = fs::read_to_string(&config_path)
+        .with_context(|| format!("Failed to read {}", config_path.display()))?;
     let config: Value = serde_json::from_str(&config_raw)?;
     let rank = config["r"].as_u64().context("Missing adapter rank `r`")? as usize;
     let alpha = config["lora_alpha"]
@@ -953,6 +962,12 @@ fn align_up(offset: u64, alignment: u64) -> u64 {
 pub fn run_export_gguf(args: &ExportGgufArgs) -> Result<ExportGgufReport> {
     let started = Instant::now();
     let quant = ExportQuant::parse(&args.quant)?;
+    if args.output.exists() && !args.overwrite {
+        bail!(
+            "Output file already exists: {} (pass --overwrite to replace)",
+            args.output.display()
+        );
+    }
     let (base_dir, _, _) = resolve_model(
         &args.model,
         args.revision.as_deref(),
@@ -1021,6 +1036,7 @@ pub fn run_export_gguf(args: &ExportGgufArgs) -> Result<ExportGgufReport> {
     }
 
     let mut encoded_tensors: Vec<EncodedTensor> = Vec::new();
+    let mut matched_adapter_keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut next_offset = 0u64;
 
     for (hf_name, (shard_idx, raw_key)) in tensor_index {
@@ -1053,23 +1069,127 @@ pub fn run_export_gguf(args: &ExportGgufArgs) -> Result<ExportGgufReport> {
         };
 
         if let Some((rank, out_dim, in_dim, scale, matrix_a, matrix_b)) = adapter_pairs.get(&hf_name) {
-            if hf_shape == [*out_dim, *in_dim] {
-                let scale_val = *scale;
-                let r_val = *rank;
-                let cols_val = *in_dim;
-                values
-                    .par_chunks_exact_mut(cols_val)
-                    .enumerate()
-                    .for_each(|(row_idx, row_slice)| {
-                        let b_row = &matrix_b[row_idx * r_val..(row_idx + 1) * r_val];
-                        for col_idx in 0..cols_val {
-                            let mut acc = 0.0f32;
-                            for r in 0..r_val {
-                                acc += b_row[r] * matrix_a[r * cols_val + col_idx];
-                            }
-                            row_slice[col_idx] += scale_val * acc;
+            if hf_shape != [*out_dim, *in_dim] {
+                bail!(
+                    "LoRA adapter shape mismatch for `{hf_name}`: base {:?} vs adapter [{out_dim}, {in_dim}]",
+                    hf_shape
+                );
+            }
+            let scale_val = *scale;
+            let r_val = *rank;
+            let cols_val = *in_dim;
+            values
+                .par_chunks_exact_mut(cols_val)
+                .enumerate()
+                .for_each(|(row_idx, row_slice)| {
+                    let b_row = &matrix_b[row_idx * r_val..(row_idx + 1) * r_val];
+                    for col_idx in 0..cols_val {
+                        let mut acc = 0.0f32;
+                        for r in 0..r_val {
+                            acc += b_row[r] * matrix_a[r * cols_val + col_idx];
                         }
-                    });
+                        row_slice[col_idx] += scale_val * acc;
+                    }
+                });
+            matched_adapter_keys.insert(hf_name.clone());
+        } else if let Some(prefix) = hf_name.strip_suffix(".self_attn.qkv_proj.weight") {
+            let q_key = format!("{prefix}.self_attn.q_proj.weight");
+            let k_key = format!("{prefix}.self_attn.k_proj.weight");
+            let v_key = format!("{prefix}.self_attn.v_proj.weight");
+            let parts: [Option<&(usize, usize, usize, f32, Vec<f32>, Vec<f32>)>; 3] = [
+                adapter_pairs.get(&q_key),
+                adapter_pairs.get(&k_key),
+                adapter_pairs.get(&v_key),
+            ];
+            if parts.iter().any(Option::is_some) {
+                let hidden = hf_shape.get(1).copied().unwrap_or(0);
+                let total_rows = hf_shape.first().copied().unwrap_or(0);
+                let num_heads = text_config["num_attention_heads"].as_u64().unwrap_or(0) as usize;
+                let num_kv_heads = text_config["num_key_value_heads"]
+                    .as_u64()
+                    .unwrap_or(num_heads as u64) as usize;
+                let q_dim = num_heads * head_dim;
+                let kv_dim = num_kv_heads * head_dim;
+                if q_dim + 2 * kv_dim != total_rows {
+                    bail!("Fused qkv_proj rows ({total_rows}) != q_dim ({q_dim}) + 2*kv_dim ({kv_dim})");
+                }
+                let mut row_cursor = 0usize;
+                for ((part_key, maybe_pair), sub_rows) in [
+                    (&q_key, parts[0]),
+                    (&k_key, parts[1]),
+                    (&v_key, parts[2]),
+                ]
+                .into_iter()
+                .zip([q_dim, kv_dim, kv_dim])
+                {
+                    if let Some((rank, out_dim, in_dim, scale, matrix_a, matrix_b)) = maybe_pair {
+                        if *in_dim != hidden || *out_dim != sub_rows {
+                            bail!("Fused QKV LoRA shape mismatch for `{part_key}` in `{hf_name}`");
+                        }
+                        let cols_val = *in_dim;
+                        let r_val = *rank;
+                        let scale_val = *scale;
+                        let dst_start = row_cursor * cols_val;
+                        let dst_end = dst_start + sub_rows * cols_val;
+                        values[dst_start..dst_end]
+                            .par_chunks_exact_mut(cols_val)
+                            .enumerate()
+                            .for_each(|(row_idx, row_slice)| {
+                                let b_row = &matrix_b[row_idx * r_val..(row_idx + 1) * r_val];
+                                for col_idx in 0..cols_val {
+                                    let mut acc = 0.0f32;
+                                    for r in 0..r_val {
+                                        acc += b_row[r] * matrix_a[r * cols_val + col_idx];
+                                    }
+                                    row_slice[col_idx] += scale_val * acc;
+                                }
+                            });
+                        matched_adapter_keys.insert(part_key.clone());
+                    }
+                    row_cursor += sub_rows;
+                }
+            }
+        } else if let Some(prefix) = hf_name.strip_suffix(".mlp.gate_up_proj.weight") {
+            let gate_key = format!("{prefix}.mlp.gate_proj.weight");
+            let up_key = format!("{prefix}.mlp.up_proj.weight");
+            let parts: [Option<&(usize, usize, usize, f32, Vec<f32>, Vec<f32>)>; 2] = [
+                adapter_pairs.get(&gate_key),
+                adapter_pairs.get(&up_key),
+            ];
+            if parts.iter().any(Option::is_some) {
+                let half = values.len() / 2;
+                let half_rows = hf_shape.first().copied().unwrap_or(0) / 2;
+                let hidden = hf_shape.get(1).copied().unwrap_or(0);
+                for ((part_key, maybe_pair), offset) in [
+                    (&gate_key, parts[0]),
+                    (&up_key, parts[1]),
+                ]
+                .into_iter()
+                .zip([0usize, half])
+                {
+                    if let Some((rank, out_dim, in_dim, scale, matrix_a, matrix_b)) = maybe_pair {
+                        if *in_dim != hidden || *out_dim != half_rows {
+                            bail!("Fused gate_up LoRA shape mismatch for `{part_key}` in `{hf_name}`");
+                        }
+                        let cols_val = *in_dim;
+                        let r_val = *rank;
+                        let scale_val = *scale;
+                        values[offset..offset + half]
+                            .par_chunks_exact_mut(cols_val)
+                            .enumerate()
+                            .for_each(|(row_idx, row_slice)| {
+                                let b_row = &matrix_b[row_idx * r_val..(row_idx + 1) * r_val];
+                                for col_idx in 0..cols_val {
+                                    let mut acc = 0.0f32;
+                                    for r in 0..r_val {
+                                        acc += b_row[r] * matrix_a[r * cols_val + col_idx];
+                                    }
+                                    row_slice[col_idx] += scale_val * acc;
+                                }
+                            });
+                        matched_adapter_keys.insert(part_key.clone());
+                    }
+                }
             }
         }
 
@@ -1119,6 +1239,19 @@ pub fn run_export_gguf(args: &ExportGgufArgs) -> Result<ExportGgufReport> {
         });
     }
 
+    if !adapter_pairs.is_empty() && matched_adapter_keys.len() < adapter_pairs.len() {
+        let unmatched: Vec<&str> = adapter_pairs
+            .keys()
+            .filter(|key| !matched_adapter_keys.contains(*key))
+            .take(5)
+            .map(String::as_str)
+            .collect();
+        bail!(
+            "LoRA adapter had {} unmatched tensor(s) during GGUF export (e.g. {})",
+            adapter_pairs.len() - matched_adapter_keys.len(),
+            unmatched.join(", ")
+        );
+    }
     if let Some(parent) = args.output.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -1428,6 +1561,7 @@ mod tests {
                 adapter: None,
                 revision: None,
                 cache_dir: None,
+                overwrite: true,
             })?;
             assert!(report.ok && report.tensors == 14 && report.bytes > 0);
             let reopened = GgufFile::open(&out_gguf)?;

@@ -22,6 +22,7 @@
     selectedRunData: null,
     selectedMetric: "loss",
     runsLoaded: false,
+    defaultsApplied: false,
   };
 
   const dom = {
@@ -445,6 +446,8 @@
         }, 1400);
       }
       showToast("Copied");
+    }).catch(function () {
+      showToast("Copy failed");
     });
   }
 
@@ -583,9 +586,10 @@
     updateScrollJumpButton();
   }
 
-  function appendUserBubble(text) {
+  function appendUserBubble(text, turnIndex) {
     const wrapper = document.createElement("article");
     wrapper.className = "message message-user";
+    wrapper.dataset.turnIndex = String(turnIndex);
     const body = document.createElement("div");
     body.className = "message-body";
     body.textContent = text;
@@ -595,9 +599,10 @@
     scrollMessagesToBottom(true);
   }
 
-  function createAssistantBubble(userPrompt) {
+  function createAssistantBubble(userPrompt, turnIndex) {
     const wrapper = document.createElement("article");
     wrapper.className = "message message-assistant";
+    wrapper.dataset.turnIndex = String(turnIndex);
 
     const reasoningDetails = document.createElement("details");
     reasoningDetails.className = "reasoning-details";
@@ -669,9 +674,15 @@
       if (state.activeAbort || !userPrompt) {
         return;
       }
-      if (state.conversation.length >= 2) {
-        state.conversation.pop();
-        state.conversation.pop();
+      const targetTurn = Number(wrapper.dataset.turnIndex);
+      if (Number.isFinite(targetTurn) && targetTurn >= 0) {
+        state.conversation = state.conversation.slice(0, targetTurn * 2);
+        const nodes = Array.from(dom.messagesList.querySelectorAll("[data-turn-index]"));
+        for (const node of nodes) {
+          if (Number(node.dataset.turnIndex) >= targetTurn) {
+            node.remove();
+          }
+        }
       }
       submitPrompt(userPrompt);
     });
@@ -687,6 +698,20 @@
     dom.messagesList.appendChild(wrapper);
     updateEmptyStage();
     scrollMessagesToBottom(false);
+
+    let pendingRenderFrame = null;
+    let pendingRenderText = "";
+    function scheduleMarkdownRender(text) {
+      pendingRenderText = text;
+      if (pendingRenderFrame !== null) {
+        return;
+      }
+      pendingRenderFrame = window.requestAnimationFrame(function () {
+        pendingRenderFrame = null;
+        renderMarkdownSafe(body, pendingRenderText);
+        scrollMessagesToBottom(false);
+      });
+    }
 
     return {
       updateReasoning: function (text) {
@@ -709,6 +734,14 @@
       },
       updateContent: function (text) {
         latestAnswer = text;
+        scheduleMarkdownRender(text);
+      },
+      flushContent: function (text) {
+        latestAnswer = text;
+        if (pendingRenderFrame !== null) {
+          window.cancelAnimationFrame(pendingRenderFrame);
+          pendingRenderFrame = null;
+        }
         renderMarkdownSafe(body, text);
         scrollMessagesToBottom(false);
       },
@@ -729,22 +762,20 @@
 
   function updateApiSnippets() {
     const origin = window.location.origin;
-    const model = state.modelId || "model";
-    dom.snippetCurl.textContent = [
-      "curl " + origin + "/v1/chat/completions \\",
-      '  -H "Content-Type: application/json" \\',
-      "  -d '{",
-      '    "model": "' + model + '",',
-      '    "stream": true,',
-      '    "messages": [{"role": "user", "content": "Hello"}]',
-      "  }'",
-    ].join("\n");
+    const rawModel = state.modelId || "model";
+    const escapedModel = rawModel.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    const enteredKey = dom.inputApiKey.value.trim();
+    const authFlag = enteredKey ? ' -H "Authorization: Bearer ' + enteredKey + '"' : "";
+    const jsonPayload = '{"model":"' + escapedModel + '","stream":true,"messages":[{"role":"user","content":"Hello"}]}';
+    const curlBody = jsonPayload.replace(/"/g, '\\"');
+    dom.snippetCurl.textContent =
+      'curl "' + origin + '/v1/chat/completions" -H "Content-Type: application/json"' + authFlag + ' -d "' + curlBody + '"';
     dom.snippetPython.textContent = [
       "from openai import OpenAI",
       "",
-      'client = OpenAI(base_url="' + origin + '/v1", api_key="local")',
+      'client = OpenAI(base_url="' + origin + '/v1", api_key="' + (enteredKey ? enteredKey.replace(/"/g, '\\"') : "SWAGE_API_KEY") + '")',
       "response = client.chat.completions.create(",
-      '    model="' + model + '",',
+      '    model="' + escapedModel + '",',
       '    messages=[{"role": "user", "content": "Hello"}],',
       ")",
       "print(response.choices[0].message.content)",
@@ -764,6 +795,34 @@
       const payload = await response.json();
       state.modelId = payload.model || state.modelId || "local";
       state.contextLength = Number(payload.context_length || 0);
+      if (state.contextLength > 0) {
+        dom.inputMaxTokens.max = String(state.contextLength);
+        if (Number(dom.inputMaxTokens.value) > state.contextLength) {
+          dom.inputMaxTokens.value = String(state.contextLength);
+        }
+      }
+      if (!state.defaultsApplied) {
+        if (typeof payload.thinking_default === "boolean") {
+          dom.inputThinking.checked = payload.thinking_default;
+          syncThinkControls();
+        }
+        if (typeof payload.default_temperature === "number") {
+          dom.inputTemperature.value = String(payload.default_temperature);
+        }
+        if (typeof payload.default_max_tokens === "number") {
+          const capped = state.contextLength > 0
+            ? Math.min(payload.default_max_tokens, state.contextLength)
+            : payload.default_max_tokens;
+          dom.inputMaxTokens.value = String(capped);
+        }
+        if (typeof payload.default_top_k === "number") {
+          dom.inputTopK.value = String(payload.default_top_k);
+        }
+        if (typeof payload.default_top_p === "number") {
+          dom.inputTopP.value = String(payload.default_top_p);
+        }
+        state.defaultsApplied = true;
+      }
       dom.topbarModel.textContent = state.modelId;
       dom.composerModel.textContent = state.modelId;
       dom.specBackend.textContent = payload.backend || "unknown";
@@ -854,8 +913,9 @@
     dom.chatInput.value = "";
     resizeComposerInput();
     state.autoScrollPinned = true;
-    appendUserBubble(text);
-    const bubble = createAssistantBubble(text);
+    const turnIndex = Math.floor(state.conversation.length / 2);
+    appendUserBubble(text, turnIndex);
+    const bubble = createAssistantBubble(text, turnIndex);
     const requestMessages = buildRequestMessages(text);
     const controller = new AbortController();
     state.activeAbort = controller;
@@ -877,11 +937,13 @@
     }
 
     const startedAt = performance.now();
+    let firstTokenAt = null;
     let answerText = "";
     let reasoningText = "";
     let finishReason = "";
     let usage = null;
     let firstAnswerSeen = false;
+    let streamErrored = false;
 
     try {
       const response = await fetch("/v1/chat/completions", {
@@ -923,6 +985,11 @@
           } catch (_parseError) {
             continue;
           }
+          if (chunk.error) {
+            streamErrored = true;
+            bubble.setError(chunk.error.message || "Streaming error");
+            return;
+          }
           if (chunk.usage) {
             usage = chunk.usage;
           }
@@ -935,10 +1002,16 @@
           }
           const delta = choice.delta || {};
           if (delta.reasoning_content) {
+            if (firstTokenAt === null) {
+              firstTokenAt = performance.now();
+            }
             reasoningText += delta.reasoning_content;
             bubble.updateReasoning(reasoningText);
           }
           if (delta.content) {
+            if (firstTokenAt === null) {
+              firstTokenAt = performance.now();
+            }
             if (!firstAnswerSeen) {
               firstAnswerSeen = true;
               bubble.autoCollapseReasoning();
@@ -948,15 +1021,24 @@
           }
         }
       }
+      if (streamErrored) {
+        return;
+      }
+      if (answerText) {
+        bubble.flushContent(answerText);
+      }
 
       const elapsedSeconds = Math.max((performance.now() - startedAt) / 1000, 0.001);
+      const decodeSeconds = firstTokenAt !== null
+        ? Math.max((performance.now() - firstTokenAt) / 1000, 0.001)
+        : elapsedSeconds;
       const completionTokens = usage ? Number(usage.completion_tokens || 0) : 0;
       const promptTokens = usage ? Number(usage.prompt_tokens || 0) : 0;
       const cachedTokens =
         usage && usage.prompt_tokens_details
           ? Number(usage.prompt_tokens_details.cached_tokens || 0)
           : 0;
-      const tokensPerSecond = completionTokens > 0 ? completionTokens / elapsedSeconds : 0;
+      const tokensPerSecond = completionTokens > 0 ? completionTokens / decodeSeconds : 0;
       const statsParts = [];
       if (completionTokens > 0) {
         statsParts.push(completionTokens + " tok");
@@ -1220,22 +1302,27 @@
     for (const button of dom.runsList.querySelectorAll(".run-row")) {
       button.setAttribute("aria-selected", button.dataset.runId === runId ? "true" : "false");
     }
-    const response = await fetch("/ui/runs/" + encodeURIComponent(runId), {
-      headers: buildAuthHeaders(),
-      cache: "no-store",
-    });
-    if (!response.ok) {
+    try {
+      const response = await fetch("/ui/runs/" + encodeURIComponent(runId), {
+        headers: buildAuthHeaders(),
+        cache: "no-store",
+      });
+      if (!response.ok) {
+        dom.runDetailName.textContent = runId;
+        dom.runDetailMeta.textContent = "Failed to load run (HTTP " + response.status + ")";
+        return;
+      }
+      const payload = await response.json();
+      state.selectedRunData = payload;
+      dom.runDetailName.textContent = payload.name || runId;
+      dom.runDetailMeta.textContent =
+        (payload.kind || "unknown") + "   " + (payload.points ? payload.points.length : 0) + " points";
+      selectDefaultMetric(payload.kind);
+      renderSummaryGrid(payload.summary);
+    } catch (error) {
       dom.runDetailName.textContent = runId;
-      dom.runDetailMeta.textContent = "Failed to load run (HTTP " + response.status + ")";
-      return;
+      dom.runDetailMeta.textContent = "Network error loading run: " + String(error);
     }
-    const payload = await response.json();
-    state.selectedRunData = payload;
-    dom.runDetailName.textContent = payload.name || runId;
-    dom.runDetailMeta.textContent =
-      (payload.kind || "unknown") + "   " + (payload.points ? payload.points.length : 0) + " points";
-    selectDefaultMetric(payload.kind);
-    renderSummaryGrid(payload.summary);
   }
 
   async function loadRunsList() {
@@ -1259,7 +1346,7 @@
         dom.runsEmpty.hidden = false;
         dom.runsGrid.hidden = true;
         dom.runsEmptyMessage.textContent = "No runs directory configured on this server.";
-        dom.runsEmptyCommand.textContent = "swage serve " + (state.modelId || "<model>") + " --runs-dir ./out";
+        dom.runsEmptyCommand.textContent = 'swage serve "' + (state.modelId || "<model>") + '" --runs-dir ./out';
         return;
       }
       dom.runsSubtitle.textContent = "Scanning " + (payload.runs_dir || "");
@@ -1348,6 +1435,8 @@
     }
     dom.inputApiKey.addEventListener("input", function () {
       safeStorageSet(window.sessionStorage, SESSION_KEY_STORAGE, dom.inputApiKey.value);
+      state.runsLoaded = false;
+      updateApiSnippets();
     });
 
     dom.inputThinking.addEventListener("change", syncThinkControls);

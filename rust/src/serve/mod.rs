@@ -15,7 +15,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use serde_json::{json, Value};
@@ -41,9 +41,10 @@ use crate::serve::compat::{
     OpenAiResponsesRequest, PrometheusSnapshot, TokenizeRequest,
 };
 use crate::serve::http::{
-    check_anthropic_or_bearer_auth, check_bearer_auth, read_http_request, write_cors_preflight,
-    write_json_response, write_openai_error, write_sse_data, write_sse_done, write_sse_event,
-    write_sse_headers, write_static_response, write_text_response, HttpRequest,
+    check_anthropic_or_bearer_auth, check_bearer_auth, percent_decode, read_http_request,
+    set_cors_origin, write_anthropic_error, write_cors_preflight, write_json_response,
+    write_openai_error, write_sse_data, write_sse_done, write_sse_event, write_sse_headers,
+    write_static_response, write_text_response, HttpRequest,
 };
 use crate::serve::openai::{
     canonicalize_parsed_tool_calls_key, detect_tool_format, encode_openai_prompt_with_override,
@@ -60,6 +61,8 @@ pub struct ServeArgs {
     pub port: u16,
     pub max_queue: usize,
     pub api_key: Option<String>,
+    pub allow_unauthenticated: bool,
+    pub cors_origin: Option<String>,
     pub model_name: Option<String>,
     pub adapter: Option<PathBuf>,
     pub revision: Option<String>,
@@ -550,6 +553,104 @@ fn resolve_effective_api_key(explicit_key: Option<String>) -> Option<String> {
         .filter(|value| !value.trim().is_empty())
 }
 
+fn find_listed_model(state: &SharedServeState, requested_id: &str) -> Option<Value> {
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    if state.job_tx.send(WorkerJob::ListModels { reply_tx }).is_ok() {
+        if let Ok(payload) = reply_rx.recv_timeout(Duration::from_secs(5)) {
+            if let Some(entries) = payload.get("data").and_then(Value::as_array) {
+                if let Some(found) = entries
+                    .iter()
+                    .find(|item| item.get("id").and_then(Value::as_str) == Some(requested_id))
+                {
+                    return Some(found.clone());
+                }
+                return None;
+            }
+        }
+    }
+    if requested_id == state.meta.model_id {
+        return Some(json!({
+            "id": state.meta.model_id,
+            "object": "model",
+            "created": state.created_at,
+            "owned_by": "swage",
+            "loaded": true,
+            "active_adapter": "base",
+        }));
+    }
+    None
+}
+
+fn validate_requested_model(
+    state: &SharedServeState,
+    requested_model: Option<&str>,
+) -> std::result::Result<(), String> {
+    let Some(raw_name) = requested_model else {
+        return Ok(());
+    };
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() || trimmed == state.meta.model_id {
+        return Ok(());
+    }
+    if find_listed_model(state, trimmed).is_some() {
+        return Ok(());
+    }
+    Err(format!("The model `{trimmed}` does not exist"))
+}
+
+fn validate_request_sampling(
+    temperature: Option<f64>,
+    top_k: Option<usize>,
+    top_p: Option<f64>,
+    min_p: Option<f64>,
+    repeat_penalty: Option<f64>,
+    presence_penalty: Option<f64>,
+    frequency_penalty: Option<f64>,
+) -> std::result::Result<(), String> {
+    let candidate = SamplingParams {
+        temperature: temperature.unwrap_or(0.0),
+        top_k: top_k.unwrap_or(1),
+        top_p: top_p.unwrap_or(1.0),
+        min_p: min_p.unwrap_or(0.0),
+        repeat_penalty: repeat_penalty.unwrap_or(1.0),
+        presence_penalty: presence_penalty.unwrap_or(0.0),
+        frequency_penalty: frequency_penalty.unwrap_or(0.0),
+    };
+    candidate.validate().map_err(|error| error.to_string())
+}
+
+fn derive_default_model_id(raw_base: &str, resolved_base: &Path) -> String {
+    let base_path = Path::new(raw_base);
+    if base_path.exists() {
+        if resolved_base.is_file() {
+            if let Some(stem) = resolved_base.file_stem().and_then(|name| name.to_str()) {
+                if !stem.trim().is_empty() {
+                    return stem.to_string();
+                }
+            }
+        }
+        let folder_name = resolved_base
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        let looks_like_hash = folder_name.len() == 40
+            && folder_name.bytes().all(|byte| byte.is_ascii_hexdigit());
+        if looks_like_hash {
+            if let Some(parent_name) = resolved_base
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str())
+            {
+                return parent_name.replace("--", "/");
+            }
+        }
+        if !folder_name.is_empty() {
+            return folder_name.replace("--", "/");
+        }
+    }
+    raw_base.to_string()
+}
+
 fn handle_request(
     stream: &mut TcpStream,
     request: &HttpRequest,
@@ -561,6 +662,10 @@ fn handle_request(
 
     if request.method == "OPTIONS" {
         return write_cors_preflight(stream);
+    }
+
+    if request.method == "GET" && request.path == "/favicon.ico" {
+        return write_static_response(stream, 204, "No Content", "image/x-icon", &[]);
     }
 
     if request.method == "GET" && request.path == "/health" {
@@ -610,10 +715,22 @@ fn handle_request(
         };
         let inputs: Vec<String> = match body_val.get("input") {
             Some(Value::String(text)) => vec![text.clone()],
-            Some(Value::Array(items)) => items
-                .iter()
-                .filter_map(|item| item.as_str().map(String::from))
-                .collect(),
+            Some(Value::Array(items)) => {
+                let mut parsed_inputs = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(text) = item.as_str() else {
+                        return write_openai_error(
+                            stream,
+                            400,
+                            "Bad Request",
+                            "Every element of `input` array must be a string",
+                            "invalid_request_error",
+                        );
+                    };
+                    parsed_inputs.push(text.to_string());
+                }
+                parsed_inputs
+            }
             _ => {
                 return write_openai_error(
                     stream,
@@ -635,6 +752,7 @@ fn handle_request(
         }
         let mut data = Vec::with_capacity(inputs.len());
         let mut total_tokens = 0usize;
+        let input_count = inputs.len();
         for (index, text) in inputs.into_iter().enumerate() {
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
             if state
@@ -682,6 +800,7 @@ fn handle_request(
                 "total_tokens": total_tokens,
             }
         });
+        eprintln!("[serve] POST /v1/embeddings inputs={input_count} tokens={total_tokens}");
         return write_json_response(stream, 200, "OK", &payload);
     }
 
@@ -788,8 +907,10 @@ fn handle_request(
         let payload = json!({
             "model": state.meta.model_id,
             "results": results,
+            "warning": "Reranking uses causal LM cosine similarity; use a dedicated reranker/bidirectional encoder for high-precision retrieval.",
             "usage": { "total_tokens": total_tokens },
         });
+        eprintln!("[serve] POST /v1/rerank docs={} tokens={total_tokens}", documents.len());
         return write_json_response(stream, 200, "OK", &payload);
     }
 
@@ -817,7 +938,15 @@ fn handle_request(
                 );
             }
         };
-        let text = parsed.content.or(parsed.text).unwrap_or_default();
+        let Some(text) = parsed.content.or(parsed.text) else {
+            return write_openai_error(
+                stream,
+                400,
+                "Bad Request",
+                "Expected `content` or `text` string",
+                "invalid_request_error",
+            );
+        };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         if state
             .job_tx
@@ -837,12 +966,15 @@ fn handle_request(
             );
         }
         return match reply_rx.recv() {
-            Ok(Ok(tokens)) => write_json_response(
-                stream,
-                200,
-                "OK",
-                &json!({"tokens": tokens, "count": tokens.len()}),
-            ),
+            Ok(Ok(tokens)) => {
+                eprintln!("[serve] POST /tokenize count={}", tokens.len());
+                write_json_response(
+                    stream,
+                    200,
+                    "OK",
+                    &json!({"tokens": tokens, "count": tokens.len()}),
+                )
+            }
             Ok(Err((code, status, message))) => {
                 write_openai_error(stream, code, status, &message, "invalid_request_error")
             }
@@ -899,12 +1031,15 @@ fn handle_request(
             );
         }
         return match reply_rx.recv() {
-            Ok(Ok(text)) => write_json_response(
-                stream,
-                200,
-                "OK",
-                &json!({"content": text, "text": text}),
-            ),
+            Ok(Ok(text)) => {
+                eprintln!("[serve] POST /detokenize chars={}", text.len());
+                write_json_response(
+                    stream,
+                    200,
+                    "OK",
+                    &json!({"content": text, "text": text}),
+                )
+            }
             Ok(Err((code, status, message))) => {
                 write_openai_error(stream, code, status, &message, "invalid_request_error")
             }
@@ -975,8 +1110,8 @@ fn handle_request(
                 "authentication_error",
             );
         }
-        let requested_id = &request.path["/ui/runs/".len()..];
-        match ui::load_run(state.runs_dir.as_deref(), requested_id) {
+        let requested_id = percent_decode(&request.path["/ui/runs/".len()..]);
+        match ui::load_run(state.runs_dir.as_deref(), &requested_id) {
             Ok(Some(payload)) => return write_json_response(stream, 200, "OK", &payload),
             Ok(None) => {
                 return write_openai_error(
@@ -1006,6 +1141,15 @@ fn handle_request(
             check_bearer_auth(&request.headers, api_key)
         };
         if !authorized {
+            if request.path == "/v1/messages" {
+                return write_anthropic_error(
+                    stream,
+                    401,
+                    "Unauthorized",
+                    "Missing or invalid API key",
+                    "authentication_error",
+                );
+            }
             return write_openai_error(
                 stream,
                 401,
@@ -1021,7 +1165,7 @@ fn handle_request(
             match serde_json::from_slice(&request.body) {
                 Ok(parsed) => parsed,
                 Err(error) => {
-                    return write_openai_error(
+                    return write_anthropic_error(
                         stream,
                         400,
                         "Bad Request",
@@ -1031,7 +1175,7 @@ fn handle_request(
                 }
             };
         if anthropic_request.messages.is_empty() {
-            return write_openai_error(
+            return write_anthropic_error(
                 stream,
                 400,
                 "Bad Request",
@@ -1040,6 +1184,26 @@ fn handle_request(
             );
         }
         let chat_request = anthropic_to_chat_request(&anthropic_request);
+        if let Err(message) = validate_requested_model(state, chat_request.model.as_deref()) {
+            return write_anthropic_error(stream, 404, "Not Found", &message, "not_found_error");
+        }
+        if let Err(message) = validate_request_sampling(
+            chat_request.temperature,
+            chat_request.top_k,
+            chat_request.top_p,
+            chat_request.min_p,
+            chat_request.repetition_penalty,
+            chat_request.presence_penalty,
+            chat_request.frequency_penalty,
+        ) {
+            return write_anthropic_error(
+                stream,
+                400,
+                "Bad Request",
+                &message,
+                "invalid_request_error",
+            );
+        }
         let is_streaming = chat_request.stream.unwrap_or(false);
         let model_label = chat_request
             .model
@@ -1049,13 +1213,14 @@ fn handle_request(
         let sequence = counter.fetch_add(1, Ordering::Relaxed);
         let msg_id = format!("msg_swage_{sequence}");
         let request_tag = format!("{sequence}");
+        eprintln!("[serve] POST /v1/messages model={model_label} stream={is_streaming}");
         if !try_acquire_queue_slot(&state.meta.queued_requests, state.max_queue) {
-            return write_openai_error(
+            return write_anthropic_error(
                 stream,
                 503,
                 "Service Unavailable",
                 "Server request queue is full; try again shortly",
-                "server_error",
+                "overloaded_error",
             );
         }
         let (event_tx, event_rx) = mpsc::sync_channel::<WorkerEvent>(64);
@@ -1069,12 +1234,12 @@ fn handle_request(
             .is_err()
         {
             state.meta.queued_requests.fetch_sub(1, Ordering::AcqRel);
-            return write_openai_error(
+            return write_anthropic_error(
                 stream,
                 500,
                 "Internal Server Error",
                 "Inference worker stopped",
-                "server_error",
+                "api_error",
             );
         }
         if is_streaming {
@@ -1347,6 +1512,26 @@ fn handle_request(
                 }
             };
         let chat_request = responses_to_chat_request(&responses_request);
+        if let Err(message) = validate_requested_model(state, chat_request.model.as_deref()) {
+            return write_openai_error(stream, 404, "Not Found", &message, "invalid_request_error");
+        }
+        if let Err(message) = validate_request_sampling(
+            chat_request.temperature,
+            chat_request.top_k,
+            chat_request.top_p,
+            chat_request.min_p,
+            chat_request.repetition_penalty,
+            chat_request.presence_penalty,
+            chat_request.frequency_penalty,
+        ) {
+            return write_openai_error(
+                stream,
+                400,
+                "Bad Request",
+                &message,
+                "invalid_request_error",
+            );
+        }
         if let Err(error) = parse_response_format(chat_request.response_format.as_ref()) {
             return write_openai_error(
                 stream,
@@ -1362,6 +1547,7 @@ fn handle_request(
             .clone()
             .filter(|name| !name.trim().is_empty())
             .unwrap_or_else(|| state.meta.model_id.clone());
+        eprintln!("[serve] POST /v1/responses model={model_label} stream={is_streaming}");
         let sequence = counter.fetch_add(1, Ordering::Relaxed);
         let resp_id = format!("resp_swage_{sequence}");
         let msg_id = format!("msg_swage_{sequence}");
@@ -1386,12 +1572,12 @@ fn handle_request(
             .is_err()
         {
             state.meta.queued_requests.fetch_sub(1, Ordering::AcqRel);
-            return write_openai_error(
+            return write_anthropic_error(
                 stream,
                 500,
                 "Internal Server Error",
                 "Inference worker stopped",
-                "server_error",
+                "api_error",
             );
         }
         if is_streaming {
@@ -1585,14 +1771,8 @@ fn handle_request(
     }
 
     if request.method == "GET" && request.path.starts_with("/v1/models/") {
-        let requested_id = &request.path["/v1/models/".len()..];
-        if requested_id == state.meta.model_id {
-            let payload = json!({
-                "id": state.meta.model_id,
-                "object": "model",
-                "created": created_at,
-                "owned_by": "swage",
-            });
+        let requested_id = percent_decode(&request.path["/v1/models/".len()..]);
+        if let Some(payload) = find_listed_model(state, &requested_id) {
             return write_json_response(stream, 200, "OK", &payload);
         }
         return write_openai_error(
@@ -1635,6 +1815,26 @@ fn handle_request(
                 "invalid_request_error",
             );
         }
+        if let Err(message) = validate_requested_model(state, completion_request.model.as_deref()) {
+            return write_openai_error(stream, 404, "Not Found", &message, "invalid_request_error");
+        }
+        if let Err(message) = validate_request_sampling(
+            completion_request.temperature,
+            completion_request.top_k,
+            completion_request.top_p,
+            completion_request.min_p,
+            completion_request.repetition_penalty,
+            completion_request.presence_penalty,
+            completion_request.frequency_penalty,
+        ) {
+            return write_openai_error(
+                stream,
+                400,
+                "Bad Request",
+                &message,
+                "invalid_request_error",
+            );
+        }
         let requested_n = completion_request.n.unwrap_or(1);
         if !(1..=16).contains(&requested_n) {
             return write_openai_error(
@@ -1642,6 +1842,15 @@ fn handle_request(
                 400,
                 "Bad Request",
                 "n must be between 1 and 16",
+                "invalid_request_error",
+            );
+        }
+        if completion_request.stream.unwrap_or(false) && requested_n > 1 {
+            return write_openai_error(
+                stream,
+                400,
+                "Bad Request",
+                "stream=true does not support n > 1 yet; set stream=false or n=1",
                 "invalid_request_error",
             );
         }
@@ -1980,6 +2189,26 @@ fn handle_request(
                 "invalid_request_error",
             );
         }
+        if let Err(message) = validate_requested_model(state, completion_request.model.as_deref()) {
+            return write_openai_error(stream, 404, "Not Found", &message, "invalid_request_error");
+        }
+        if let Err(message) = validate_request_sampling(
+            completion_request.temperature,
+            completion_request.top_k,
+            completion_request.top_p,
+            completion_request.min_p,
+            completion_request.repetition_penalty,
+            completion_request.presence_penalty,
+            completion_request.frequency_penalty,
+        ) {
+            return write_openai_error(
+                stream,
+                400,
+                "Bad Request",
+                &message,
+                "invalid_request_error",
+            );
+        }
         let requested_n = completion_request.n.unwrap_or(1);
         if !(1..=16).contains(&requested_n) {
             return write_openai_error(
@@ -1987,6 +2216,15 @@ fn handle_request(
                 400,
                 "Bad Request",
                 "n must be between 1 and 16",
+                "invalid_request_error",
+            );
+        }
+        if completion_request.stream.unwrap_or(false) && requested_n > 1 {
+            return write_openai_error(
+                stream,
+                400,
+                "Bad Request",
+                "stream=true does not support n > 1 yet; set stream=false or n=1",
                 "invalid_request_error",
             );
         }
@@ -4037,6 +4275,11 @@ impl ServeBackend for LiveServeBackend {
             "structured_outputs": true,
             "context_length": self.total_length,
             "kv_len": self.kv_len(),
+            "thinking_default": !self.default_no_think,
+            "default_temperature": self.default_sampling.temperature,
+            "default_max_tokens": self.default_max_new_tokens,
+            "default_top_k": self.default_sampling.top_k,
+            "default_top_p": self.default_sampling.top_p,
             "prefix_cache_slots_max": self.prefix_cache.max_slots,
             "prefix_cache_ram_budget_bytes": self.prefix_cache.max_bytes,
         })
@@ -5245,9 +5488,9 @@ fn load_decoder_backend(
         None => (None, 1, Some(1.0), Some(vec!["q_proj".to_string()]), true),
     };
 
-    let mut host_embeddings = false;
+    let mut host_embeddings = args.host_embeddings;
     let mut stream_embeddings = false;
-    let mut host_layers = 0usize;
+    let mut host_layers = args.host_layers.unwrap_or(0);
     let mut async_checkpoints = false;
     let mut activation_storage = if args.nf4 { "bf16" } else { "gpu" };
     if args.nf4 {
@@ -5271,9 +5514,9 @@ fn load_decoder_backend(
                 if recommended.host_checkpoints {
                     activation_storage = "bf16-host";
                 }
-                host_embeddings = recommended.host_embeddings;
+                host_embeddings = args.host_embeddings || recommended.host_embeddings;
                 stream_embeddings = recommended.stream_embeddings;
-                host_layers = recommended.host_layers;
+                host_layers = args.host_layers.unwrap_or(recommended.host_layers);
                 async_checkpoints = recommended.async_checkpoints;
             }
         }
@@ -5473,20 +5716,29 @@ pub fn run_serve(args: ServeArgs) -> Result<()> {
     };
     default_sampling.validate()?;
     let effective_api_key = resolve_effective_api_key(args.api_key.clone());
-    let model_id = args
-        .model_name
-        .clone()
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| args.base.clone());
+    set_cors_origin(args.cors_origin.clone());
     let (resolved_base, _, _) = resolve_model(
         &args.base,
         args.revision.as_deref(),
         args.cache_dir.as_deref(),
         None,
     )?;
+    let model_id = args
+        .model_name
+        .clone()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| derive_default_model_id(&args.base, &resolved_base));
     let raw_config = read_config_value(&resolved_base)?;
     let bind_address = format!("{}:{}", args.host, args.port);
-    let listener = TcpListener::bind(&bind_address)?;
+    let listener = TcpListener::bind(&bind_address)
+        .with_context(|| format!("Failed to bind server at `{bind_address}`"))?;
+    let local_ip = listener.local_addr()?.ip();
+    if !local_ip.is_loopback() && effective_api_key.is_none() && !args.allow_unauthenticated {
+        bail!(
+            "Refusing to bind non-loopback host `{}` without --api-key (or SWAGE_API_KEY). Pass --allow-unauthenticated to override.",
+            args.host
+        );
+    }
     let max_queue = args.max_queue.max(1);
     let auth_label = if effective_api_key.is_some() {
         "bearer"
@@ -5684,7 +5936,7 @@ mod tests {
             "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n",
         );
         assert!(cors.starts_with("HTTP/1.1 204 No Content"));
-        assert!(cors.contains("Access-Control-Allow-Origin: *"));
+        assert!(!cors.contains("Access-Control-Allow-Origin"));
 
         let health = send_raw_http(port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(health.starts_with("HTTP/1.1 200 OK"));
@@ -6231,6 +6483,8 @@ mod tests {
             port: 0,
             max_queue: 8,
             api_key: None,
+            allow_unauthenticated: false,
+            cors_origin: None,
             model_name: Some("tiny-q35".into()),
             adapter: None,
             revision: None,

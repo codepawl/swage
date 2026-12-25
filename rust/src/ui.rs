@@ -60,7 +60,9 @@ impl StatusTone {
 }
 
 fn env_is_one(name: &str) -> bool {
-    matches!(std::env::var(name).as_deref(), Ok("1") | Ok("true"))
+    std::env::var(name)
+        .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
 }
 
 pub fn force_ui() -> bool {
@@ -71,10 +73,13 @@ pub fn ui_enabled() -> bool {
     if env_is_one("SWAGE_NO_UI") {
         return false;
     }
+    if force_ui() {
+        return true;
+    }
     if std::env::var("TERM").as_deref() == Ok("dumb") {
         return false;
     }
-    force_ui() || io::stderr().is_terminal()
+    io::stderr().is_terminal()
 }
 
 pub fn color_enabled() -> bool {
@@ -432,7 +437,6 @@ impl DownloadProgress {
         } else {
             eprintln!("[download] {}: {message}", self.label);
         }
-        self.osc.clear();
     }
 }
 
@@ -609,7 +613,6 @@ impl StageSpinner {
             eprintln!("{mark} {}", styled_prefix(message, StatusTone::Error));
             self.osc.set(2, 100);
         }
-        self.osc.clear();
     }
 }
 
@@ -641,8 +644,13 @@ pub fn print_doctor_pretty(report: &Value) {
         padded_dim("Attention build", 18),
         if vendor { "vendor (cuDNN/CUTLASS)" } else { "native FlashAttention" }
     );
+    let python_runtime = report["python_runtime"].as_bool().unwrap_or(false);
+    let torch_imported = report["torch_imported"].as_bool().unwrap_or(false);
     println!("  {} loss {loss:.4}  ({nf4_count} NF4 projections)", padded_dim("Smoke NF4 step", 18));
-    println!("  {} python=false  torch=false", padded_dim("Zero-Python", 18));
+    println!(
+        "  {} python={python_runtime}  torch={torch_imported}",
+        padded_dim("Zero-Python", 18)
+    );
 }
 
 fn print_plan_components(report: &PlanReport) {
@@ -657,24 +665,13 @@ fn print_plan_components(report: &PlanReport) {
 pub fn print_plan_pretty(base: &str, report: &PlanReport) {
     apply_force_colors_if_requested();
     let divider = styled_dim("──────────────────────────────────────────────────────");
-    let fraction = if report.budget_bytes > 0 {
-        report.estimated_bytes as f64 / report.budget_bytes as f64
-    } else {
-        0.0
-    };
-    let tone = if report.estimated_bytes <= report.budget_bytes {
-        StatusTone::Improved
-    } else {
-        StatusTone::Error
-    };
     println!("{}  {}", styled_bold("swage plan"), styled_dim(base));
     println!("{divider}");
     println!(
-        "  {} {}  {} / {}",
+        "  {} {}  {}",
         padded_dim("Estimated VRAM", 24),
-        render_static_bar(fraction, 22, tone),
         styled_bold(&format_bytes(report.estimated_bytes)),
-        styled_dim(&format_bytes(report.budget_bytes)),
+        styled_dim(&format!("(+ {} MiB reserve; pass --fit to check GPU)", report.reserve_mib)),
     );
     if report.total_host_bytes > 0 {
         println!(

@@ -333,9 +333,6 @@ pub fn load_run(
     runs_dir: Option<&Path>,
     run_id: &str,
 ) -> std::result::Result<Option<Value>, (u16, &'static str, String)> {
-    let Some(root) = runs_dir else {
-        return Ok(None);
-    };
     if !is_safe_run_id(run_id) {
         return Err((
             400,
@@ -343,6 +340,9 @@ pub fn load_run(
             "Invalid run identifier".to_string(),
         ));
     }
+    let Some(root) = runs_dir else {
+        return Ok(None);
+    };
     let Ok(canonical_root) = fs::canonicalize(root) else {
         return Ok(None);
     };

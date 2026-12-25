@@ -926,7 +926,7 @@ def parser():
                    help="DPO KL penalty coefficient (default 0.1)")
     p.add_argument("--chat-template", choices=CHAT_TEMPLATES, default="auto",
                    help="Chat template for messages JSONL (auto, chatml, llama3, llama2, plain)")
-    p.add_argument("--diloco", help="Streaming DiLoCo coordinator URL (e.g. http://100.76.186.78:7842)")
+    p.add_argument("--diloco", help="Streaming DiLoCo coordinator URL (e.g. http://<coordinator-host>:7842)")
     p.add_argument("--diloco-sync-every", type=int, default=50,
                    help="Full LoRA synchronization cycle length in local optimizer steps")
     p.add_argument("--diloco-fragments", type=int, default=4,

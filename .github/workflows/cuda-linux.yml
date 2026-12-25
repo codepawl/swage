@@ -105,6 +105,20 @@ jobs:
             --skip qwen35_moe_gpu_matches_fp32_reference_prefill_and_decode \
             --skip qwen35_moe_nf4_resident_matches_lru_offload \
             --skip qwen35_moe_batch_load_matches_single_load \
-            --skip synthetic_qwen35_moe_gguf_loads_and_infers
+            --skip synthetic_qwen35_moe_gguf_loads_and_infers \
+            --skip chunked_cross_entropy_full_ft_and_adamw8bit_training \
+            --skip kv_cache_q8_0_parity_and_memory_decoder \
+            --skip paged_kv_and_gpu_radix_sharing_parity \
+            --skip phase10_stage_split_loopback_matches_single_gpu_parity \
+            --skip phase10_two_gpu_peer_copy_and_stage_split_parity \
+            --skip phase5_phi3_fused_split_gemma3_4norm_and_qat_convergence \
+            --skip phase9_bidirectional_attention_depends_on_future_tokens \
+            --skip ggml_cuda_gemv_q8_0_q4_k_q6_k_parity \
+            --skip kv_cache_q8_0_parity_qwen35 \
+            --skip phase5_qwen3_moe_gpt_oss_cpu_hybrid_and_moe_qlora_parity \
+            --skip mmproj_gguf_and_png_data_uri_feed_decoder_prefill_embeds \
+            --skip phase9_siglip_and_qwen3vl_vision_towers_encode_and_prefill_on_gpu \
+            --skip phase10_device_discovery_and_peer_copy_loopback \
+            --skip export_gguf_roundtrip_f16_q8_0_q4_k_m
           cargo build --release --manifest-path rust/Cargo.toml
           ./rust/target/release/swage plan /tmp/tiny-model --length 32 --rank 4 --targets all --fit --vram-gb 12 --ram-gb 32

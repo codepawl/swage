@@ -6,8 +6,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::io::{BufRead, BufReader, Read, Write};
-#[cfg(test)]
-use std::net::SocketAddr;
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -609,6 +607,20 @@ fn handle_connection(
                 Ok(())
             }
             ("POST", "/shutdown") => {
+                if state.config.token.is_none() {
+                    let is_loopback = stream
+                        .peer_addr()
+                        .map(|addr| addr.ip().is_loopback())
+                        .unwrap_or(false);
+                    if !is_loopback {
+                        let _ = write_json_response(
+                            &mut stream,
+                            403,
+                            json!({"ok": false, "error": "Unauthenticated /shutdown is restricted to loopback"}),
+                        );
+                        return Ok(());
+                    }
+                }
                 stop_flag.store(true, Ordering::SeqCst);
                 let _ = write_json_response(&mut stream, 200, json!({"ok": true, "stopping": true}));
                 Ok(())
@@ -787,24 +799,33 @@ pub fn start_coordinator_background(
     })
 }
 
-pub fn serve_coordinator(bind: &str, config: CoordinatorConfig) -> Result<()> {
+pub fn serve_coordinator(
+    bind: &str,
+    config: CoordinatorConfig,
+    allow_unauthenticated: bool,
+) -> Result<()> {
+    let state = Arc::new(DilocoState::new(config)?);
     let listener = TcpListener::bind(bind)
         .with_context(|| format!("Failed to bind DiLoCo coordinator at {bind}"))?;
     let address = listener.local_addr()?;
+    if !address.ip().is_loopback() && state.config.token.is_none() && !allow_unauthenticated {
+        bail!(
+            "Refusing to bind DiLoCo coordinator on non-loopback address `{bind}` without --token (or SWAGE_DILOCO_TOKEN). Pass --allow-unauthenticated to override."
+        );
+    }
     listener.set_nonblocking(true)?;
-    let auth_state = if config.token.is_some() { "on" } else { "off" };
+    let auth_state = if state.config.token.is_some() { "on" } else { "off" };
     eprintln!(
         "[diloco] Coordinator listening on http://{address} (workers={}, fragments={}, quorum={}, outer_lr={}, outer_momentum={}, auth={auth_state}).",
-        config.expected_workers,
-        config.fragments,
-        config.quorum,
-        config.outer_lr,
-        config.outer_momentum,
+        state.config.expected_workers,
+        state.config.fragments,
+        state.config.quorum,
+        state.config.outer_lr,
+        state.config.outer_momentum,
     );
     eprintln!(
         "[diloco] Start workers with: swage train <base> <train> <valid> <out> --fit --rank 16 --diloco http://{address}"
     );
-    let state = Arc::new(DilocoState::new(config)?);
     let stop_flag = Arc::new(AtomicBool::new(false));
     while !stop_flag.load(Ordering::SeqCst) {
         match listener.accept() {

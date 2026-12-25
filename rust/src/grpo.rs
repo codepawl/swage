@@ -128,6 +128,7 @@ pub struct GrpoArgs {
     pub revision: Option<String>,
     pub cache_dir: Option<PathBuf>,
     pub lib_override: Option<PathBuf>,
+    pub jsonl: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -205,7 +206,7 @@ pub fn read_grpo_records(
         let Some(object) = parsed.as_object() else {
             bail!(
                 "Expected a JSON object at {}:{line_number}",
-                path.file_name().unwrap_or_default().to_string_lossy()
+                path.display()
             );
         };
 
@@ -2211,8 +2212,14 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
         };
         model.init_lora(rank, effective_alpha, target_mask, args.seed)?;
     }
-    if args.optim.eq_ignore_ascii_case("adamw8bit") {
-        model.set_optimizer_mode(1)?;
+    match args.optim.to_ascii_lowercase().as_str() {
+        "adamw" => {}
+        "adamw8bit" => {
+            model.set_optimizer_mode(1)?;
+        }
+        other => {
+            bail!("Unsupported --optim `{other}` (expected adamw or adamw8bit)");
+        }
     }
     if !args.qat.eq_ignore_ascii_case("none") {
         let qat_code = match args.qat.to_ascii_lowercase().as_str() {
@@ -2221,11 +2228,6 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
             other => bail!("Unsupported --qat mode `{other}` (expected none, int4, or fp8)"),
         };
         model.set_qat_mode(qat_code)?;
-    } else if !args.optim.eq_ignore_ascii_case("adamw") {
-        bail!(
-            "Unsupported --optim `{}` (expected adamw or adamw8bit)",
-            args.optim
-        );
     }
     let rollout_mode = if env_enabled && use_batch_multi_turn {
         format!("multi_turn({max_turns})+ragged_batch(B={})", args.group_size)
@@ -3008,6 +3010,24 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
     if args.output.exists() {
         bail!("Output directory already exists: {}", args.output.display());
     }
+    match args.optim.to_ascii_lowercase().as_str() {
+        "adamw" | "adamw8bit" => {}
+        other => bail!("Unsupported --optim `{other}` (expected adamw or adamw8bit)"),
+    }
+    match args.qat.to_ascii_lowercase().as_str() {
+        "none" | "int4" | "fp8" => {}
+        other => bail!("Unsupported --qat mode `{other}` (expected none, int4, or fp8)"),
+    }
+    let validated_loss_type = GrpoLossType::parse(&args.loss_type)?;
+    let _ = IsLevel::parse(&args.is_level)?;
+    let _ = resolve_clip_bounds(&args, validated_loss_type)?;
+    let _ = crate::train::LrSchedule::parse(&args.lr_schedule)?;
+    if !args.min_lr_ratio.is_finite() || !(0.0..=1.0).contains(&args.min_lr_ratio) {
+        bail!("--min-lr-ratio must be finite in [0, 1]");
+    }
+    if !args.stable_ratio.is_finite() || !(0.0..1.0).contains(&args.stable_ratio) {
+        bail!("--stable-ratio must be finite in [0, 1)");
+    }
 
     let (env_cfg, max_turns, max_turn_tokens) = resolve_multi_turn_config(&args)?;
     let env_enabled = env_cfg.is_enabled();
@@ -3322,17 +3342,25 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
         best_valid_reward = Some(val_rew);
         best_valid_pass_rate = Some(val_pass);
         best_score = val_rew;
-        println!(
-            "{}",
-            json!({
-                "event": "eval",
-                "step": 0,
-                "valid_reward": val_rew,
-                "valid_pass_rate": val_pass,
-                "valid_count": val_recs.len(),
-                "best": true,
-            })
-        );
+        if args.jsonl {
+            println!(
+                "{}",
+                json!({
+                    "event": "eval",
+                    "step": 0,
+                    "valid_reward": val_rew,
+                    "valid_pass_rate": val_pass,
+                    "valid_count": val_recs.len(),
+                    "best": true,
+                })
+            );
+        } else {
+            eprintln!(
+                "[grpo] eval step=0 valid_reward={val_rew:.4} pass_rate={:.1}% ({}) [best]",
+                val_pass * 100.0,
+                val_recs.len()
+            );
+        }
         decoder.export(&args.output.join("best"), &config, &base_label)?;
     }
 
@@ -3660,27 +3688,29 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
             ),
             step_tone,
         );
-        println!(
-            "{}",
-            json!({
-                "event": "step",
-                "step": step_idx,
-                "mean_reward": mean_reward,
-                "pass_rate": pass_rate,
-                "zero_var_groups": zero_var_groups,
-                "resampled_groups": step_resampled,
-                "active_sequences": step_seqs.len(),
-                "loss": last_loss,
-                "mean_kl": last_kl,
-                "clip_fraction": last_clip,
-                "mean_abs_advantage": last_abs_adv,
-                "grad_norm": last_grad_norm,
-                "lr": step_lr,
-                "rollout_tok_s": rollout_tok_s,
-                "dflash_tokens_per_verify": step_tpv,
-                "step_seconds": step_started.elapsed().as_secs_f64(),
-            })
-        );
+        if args.jsonl {
+            println!(
+                "{}",
+                json!({
+                    "event": "step",
+                    "step": step_idx,
+                    "mean_reward": mean_reward,
+                    "pass_rate": pass_rate,
+                    "zero_var_groups": zero_var_groups,
+                    "resampled_groups": step_resampled,
+                    "active_sequences": step_seqs.len(),
+                    "loss": last_loss,
+                    "mean_kl": last_kl,
+                    "clip_fraction": last_clip,
+                    "mean_abs_advantage": last_abs_adv,
+                    "grad_norm": last_grad_norm,
+                    "lr": step_lr,
+                    "rollout_tok_s": rollout_tok_s,
+                    "dflash_tokens_per_verify": step_tpv,
+                    "step_seconds": step_started.elapsed().as_secs_f64(),
+                })
+            );
+        }
 
         let should_eval = args.eval_every > 0 && (step_idx % args.eval_every == 0 || step_idx == args.steps);
         let mut step_valid_reward: Option<f64> = None;
@@ -3720,17 +3750,26 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
                     decoder.export(&args.output.join("best"), &config, &base_label)?;
                     progress.set_status(crate::ui::StatusTone::Improved);
                 }
-                println!(
-                    "{}",
-                    json!({
-                        "event": "eval",
-                        "step": step_idx,
-                        "valid_reward": val_rew,
-                        "valid_pass_rate": val_pass,
-                        "valid_count": val_recs.len(),
-                        "best": is_best,
-                    })
-                );
+                if args.jsonl {
+                    println!(
+                        "{}",
+                        json!({
+                            "event": "eval",
+                            "step": step_idx,
+                            "valid_reward": val_rew,
+                            "valid_pass_rate": val_pass,
+                            "valid_count": val_recs.len(),
+                            "best": is_best,
+                        })
+                    );
+                } else {
+                    eprintln!(
+                        "[grpo] eval step={step_idx} valid_reward={val_rew:.4} pass_rate={:.1}% ({}){}",
+                        val_pass * 100.0,
+                        val_recs.len(),
+                        if is_best { " [best]" } else { "" }
+                    );
+                }
             }
         } else if mean_reward > best_score {
             best_score = mean_reward;
@@ -4149,6 +4188,7 @@ mod tests {
             revision: None,
             cache_dir: None,
             lib_override: None,
+            jsonl: false,
         })
         .unwrap();
 
@@ -4557,6 +4597,7 @@ mod tests {
             revision: None,
             cache_dir: None,
             lib_override: None,
+            jsonl: false,
         })
         .unwrap();
 
@@ -4892,6 +4933,7 @@ mod tests {
             revision: None,
             cache_dir: None,
             lib_override: None,
+            jsonl: false,
         })
         .unwrap();
 

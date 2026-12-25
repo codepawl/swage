@@ -63,7 +63,7 @@ Point each worker at the coordinator URL (add `--diloco-token <secret>` or set `
 ```sh
 swage train Qwen/Qwen2.5-7B data/train.jsonl data/valid.jsonl runs/node-0 \
   --rank 16 --targets all --length 4096 --lr 0.0001 --fit \
-  --diloco http://100.76.186.78:7842 --diloco-sync-every 50 --diloco-fragments 4
+  --diloco http://<coordinator-host>:7842 --diloco-sync-every 50 --diloco-fragments 4
 ```
 
 Key flags: `--diloco-alpha` (default `0.5`), `--diloco-quant bf16|fp32`, `--diloco-no-overlap`, `--shard-index`, `--shard-count`, `--quorum`, `--staleness-decay`.

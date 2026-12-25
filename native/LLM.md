@@ -9,11 +9,11 @@ Use the standalone Rust `swage` binary (or the Python `swage-cuda` CLI) to fine-
 The current preview targets consumer NVIDIA GPUs (`sm_80..sm_120`), scaling from one GPU per worker to multi-GPU rigs (`--devices 0,1 --sync-mode diloco|exact-ddp`) and LAN/Tailscale Streaming DiLoCo without NCCL.
 
 - Windows x64: verified on an RTX 3060 12 GB with CUDA 13.5 and Python 3.13.
-- Linux x64: verified on Ubuntu 24.04.1 with CUDA 12.8 and an NVIDIA L4 (`sm_89`). All `58/58` Rust GPU tests passed.
+- Linux x64: verified on Ubuntu 22.04/24.04 with CUDA 12.4/12.8 on `2x NVIDIA L4 24 GB` (`sm_89`). All `150/150` Rust GPU/unit tests passed with zero skips.
 - Supported models: Llama, Mistral (`mistral3`/`ministral3` and sliding-window models when `--length <= sliding_window`), Phi (`phi3` fused QKV/LongRoPE), Gemma (`gemma3`/`gemma3_text`/`gemma4` GeGLU, 4-norm blocks, `1+w` RMSNorm, `embed_scale`, local/global RoPE, partial p-RoPE), Qwen2 (Q/K/V biases), Qwen3 (per-head RMSNorm, decoupled `head_dim`), `Qwen 3.5` Dense (`0.8B` to `27B`, Gated DeltaNet, `head_dim=256`, built-in `mtp.*`), MoE (`qwen3_5_moe`, `qwen3_moe`, `gpt_oss` with clamped SwiGLU, attention sinks, and `MXFP4` GGUF type 39), and `DFlash` drafts. RoPE scaling supports `linear`, `llama3`, and `yarn`.
 - Weight formats: local `model.safetensors`, sharded `model.safetensors.index.json`, HF repo IDs, `swage_nf4_v1` dirs (`swage pack`), local `.gguf` (including split multi-part `*-00001-of-0000N.gguf` shards), or `org/repo:quant`. Native GGML CUDA GEMV runs `Q4_K`/`Q6_K`/`Q8_0` directly for inference (training keeps full FP32/NF4 backward).
 - Native CLI exports & agent APIs: `swage merge` folds PEFT/rsLoRA adapters (including Phi-3 fused `qkv_proj`/`gate_up_proj`) into standalone BF16/FP16/FP32 safetensors, and `swage export-gguf` writes `f16`/`q8_0`/`q4_k_m` GGUF with full Phase 5 arch/MoE/post-norm metadata. `swage serve` supports `/v1/chat/completions`, `/v1/completions`, Anthropic `/v1/messages`, OpenAI `/v1/responses`, `/v1/embeddings`, `/v1/rerank`, `/tokenize`, `/detokenize`, Prometheus `/metrics`, `logprobs`/`top_logprobs`, `n` (`1..=16`), `min_p`, `presence_penalty`, `frequency_penalty`, `minijinja` Jinja2 chat templates (`--chat-template jinja`), built-in `gemma`/`phi3`/`mistral` templates, `llguidance` `json_object`/`json_schema`/`regex`/`grammar` (Lark), `--kv-cache-quant q8_0`, PagedAttention GPU Radix page pool, disk-persisted prefix cache (`SWAGEKV1`), live per-request Multi-LoRA swapping (`--adapter-spec`/`--adapters-dir`), JIT multi-model router (`--models-dir`/`--keep-alive`), and GPU-backed `SigLIP`/`Qwen3.5-VL` `mmproj` vision towers (`--mmproj` + HTTP image prefill).
-- Zero-NCCL multi-GPU & bidirectional encoders: `--device <id>` selects a CUDA device globally, `swage doctor --json` lists `devices`, `swage plan --devices 0,1 --tensor-split ...` computes `LayerSplitPlan`, `swage train --devices 0,1 --sync-mode diloco|exact-ddp` launches an in-process coordinator + workers, and `lm_prefill_stage`/`swage_peer_copy` enable layer-split inference (loopback verified; 2-physical-GPU P2P throughput unmeasured on this 1-GPU host). `lm_set_causal` enables bidirectional encoders (`gemma_embedding`, `modern_bert`, `bert`).
+- Zero-NCCL multi-GPU & bidirectional encoders: `--device <id>` selects a CUDA device globally, `swage doctor --json` lists `devices`, `swage plan --devices 0,1 --tensor-split ...` computes `LayerSplitPlan`, `swage train --devices 0,1 --sync-mode diloco|exact-ddp` launches an in-process coordinator + workers, and `lm_prefill_stage`/`swage_peer_copy` enable layer-split inference (verified on 2 physical `NVIDIA L4` GPUs with hardware `peer_access`, `max_diff=0.0`, and `1.62x`/`1.84x` train speedup on `exact-ddp`/`diloco`). `lm_set_causal` enables bidirectional encoders (`gemma_embedding`, `modern_bert`, `bert`).
 - Native training & GRPO v2 C ABI: `lm_grpo_group_v2` and `qwen35_train_grpo_seq_v2` add DAPO asymmetric Clip-Higher (`--clip-eps-low`/`--clip-eps-high`), Dr. GRPO (`--loss-type dr_grpo`), CISPO (`--loss-type cispo`), GSPO sequence-level importance sampling (`--is-level sequence`), concurrent external verifier scoring, Cosine/WSD LR schedules, and `--rslora`. Phase 4-6 add universal chunked linear CE, 8-bit blockwise AdamW (`--optim adamw8bit`), CPU+GPU hybrid MoE (`--n-cpu-moe <N>`), MoE QLoRA/GRPO backward, QAT (`--qat none|int4|fp8` symmetric INT4 and software E4M3FN FP8 STE), and zero-Python TensorBoard/W&B telemetry (`--tensorboard-dir`, `--wandb-project`, `--wandb-run`).
 - CUDA runtime: `swage` fetches missing `cublas` and `cublasLt` wheels from PyPI automatically on first run. Set `SWAGE_NO_AUTO_CUDA=1` or `HF_HUB_OFFLINE=1` to disable it. Release workflows target `sm_80,sm_86,sm_89,sm_90,sm_100,sm_120,compute_120` when CUDA >= 12.8.
 
@@ -229,7 +229,7 @@ Pass `--adapter runs/qwen35-sft/best` to `swage generate` or `swage chat` for PE
 - Native ABI symbols: `qwen35_create_v3`, `qwen35_load_expert_tensor`, `qwen35_load_expert_batch`, and `qwen35_moe_cache_stats`.
 - Upload pipeline: the loader dequantizes up to `32` GGUF expert slices in parallel into one reusable buffer. It packs and repacks each batch with one GPU sync, then frees staging buffers before inference.
 - Runtime pipeline: `run_moe_mlp_block` uses CUDA event overlap between router top-k readback, shared expert compute, and early PCIe prefetch. Prefill uses dynamic `prefill_chunk = 512` and zero-allocation pinned CSR grouping.
-- Phase 1 limits: `--speculative mtp`, `--max-batch-size > 1`, `train`, `grpo`, and `pack` are disabled for MoE.
+- MoE support: `qwen3_5_moe`, `qwen3_moe`, and `gpt_oss` support inference (`--n-cpu-moe`), `train`, `grpo`, and `pack` (including QLoRA/GRPO backward).
 
 ## OpenAI-compatible HTTP server (`swage serve`)
 
@@ -282,7 +282,7 @@ Start each worker pointing at the coordinator LAN or Tailscale address (each wor
 ```sh
 swage train Qwen/Qwen2.5-7B data/train.jsonl data/valid.jsonl runs/node-0 \
   --rank 16 --targets all --length 4096 --lr 0.0001 --fit \
-  --diloco http://100.76.186.78:7842 --diloco-sync-every 50 --diloco-fragments 4
+  --diloco http://<coordinator-host>:7842 --diloco-sync-every 50 --diloco-fragments 4
 ```
 
 Key flags:
@@ -302,7 +302,7 @@ Key flags:
 
 ## Chat templates (`messages` JSONL)
 
-`swage` and `swage-cuda` format multi-turn conversations directly with `--chat-template auto|chatml|llama3|llama2|plain` (default `auto`). Auto-detection checks `tokenizer_config.json` (downloaded automatically when available), special tokens in `tokenizer.json`, and `model_type` (`qwen2` / `qwen3` -> `chatml`, Llama 3.x -> `llama3`, `[INST]` -> `llama2`, fallback `plain`).
+`swage` and `swage-cuda` format multi-turn conversations directly with `--chat-template auto|chatml|llama3|llama2|gemma|phi3|mistral|jinja|plain` (default `auto`). Auto-detection checks `tokenizer_config.json` (downloaded automatically when available), special tokens in `tokenizer.json`, and `model_type` (`qwen2` / `qwen3` -> `chatml`, Llama 3.x -> `llama3`, Gemma -> `gemma`, Phi-3 -> `phi3`, Mistral -> `mistral`, `[INST]` -> `llama2`, fallback `plain`).
 
 For SFT, pass JSONL rows containing `messages` (only `assistant` turns and their turn-end tokens receive loss):
 
@@ -325,7 +325,7 @@ swage generate Qwen/Qwen2.5-7B "Summarize this note." \
 
 ### LoRA targets and scaling
 
-Use `--targets` to choose which linear layers receive adapters. The default is `qv` (`q_proj,v_proj`) with `--alpha` equal to `--rank`.
+Use `--targets` to choose which linear layers receive adapters. The default is `qv` (`q_proj,v_proj`) on standard Decoder models and `all` on `Qwen 3.5` (with `--alpha` equal to `--rank`).
 
 | Preset or flag | Modules |
 | --- | --- |
@@ -383,7 +383,7 @@ Each optimizer update weights microbatches by supervised token count, clips the 
 
 ## Automatic attention selection
 
-On Windows x64, build with `native/build.ps1 -Vendor -Arch sm_86` to enable cuDNN SDPA and CUTLASS fused attention alongside the built-in kernel. Use `--backend auto` (default) to profile and cache winners in `%LOCALAPPDATA%/swage/kernels` or `$XDG_CACHE_HOME/swage/kernels`. Pass `--backend native`, `cudnn`, or `cutlass` to pin one backend.
+On Windows x64, build with `native/build.ps1 -Vendor -Arch sm_86` to enable cuDNN SDPA and CUTLASS fused attention alongside the built-in kernel. Use `--backend auto` (default) to profile and cache winners in `%LOCALAPPDATA%` (`swage/kernels`) or `$XDG_CACHE_HOME/swage/kernels`. Pass `--backend native`, `cudnn`, or `cutlass` to pin one backend.
 
 The default workspace limit for checkpointed NF4 training is the larger of 256 MiB and the gate/up buffer. Pass `--workspace-mib` to enforce a fixed limit.
 

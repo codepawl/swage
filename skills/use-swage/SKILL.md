@@ -29,18 +29,19 @@ license: MIT
 | Run SFT, packed SFT, DPO, or multi-GPU | `swage train <base> <train.jsonl> <valid.jsonl> <out>` |
 | Co-adapt a DFlash draft adapter | `swage train-draft <base> <draft> <train.jsonl> <valid.jsonl> <out>` |
 | Run on-policy GRPO RL | `swage grpo <base> <train.jsonl> <out>` |
-| Start a Streaming DiLoCo coordinator | `swage coordinator --bind 0.0.0.0:7842 --workers <N>` |
+| Start a Streaming DiLoCo coordinator | `swage coordinator --bind 0.0.0.0:7842 --workers <N> --token <secret>` |
 | Run one-shot KV-cached decode | `swage generate <base> "<prompt>"` |
 | Start a multi-turn chat REPL | `swage chat <base>` |
 | Start an OpenAI-compatible HTTP server | `swage serve <base> --host 127.0.0.1 --port 8080` |
 
 ## Hard rules
 
-- Require Ampere or newer NVIDIA GPUs (`sm_80..sm_120`). Turing `sm_75`, Apple Metal, and AMD ROCm are unsupported. Pass `--device <id>` globally to pick a GPU, or `--devices 0,1 --sync-mode diloco|exact-ddp` on `swage train` for zero-NCCL multi-GPU training. (Real 2-physical-GPU P2P throughput awaits multi-card hardware verification.)
+- Require Ampere or newer NVIDIA GPUs (`sm_80..sm_120`). Turing `sm_75`, Apple Metal, and AMD ROCm are unsupported. Pass `--device <id>` globally to pick a GPU, or `--devices 0,1 --sync-mode diloco|exact-ddp` on `swage train` for zero-NCCL multi-GPU training (verified on `2x NVIDIA L4 24 GB` `sm_89` with real P2P `peer_access`, `150/150` tests green, and `1.62x`/`1.84x` train speedup). Non-loopback `serve`/`coordinator` binds require `--api-key`/`--token` unless `--allow-unauthenticated` is passed, and CORS is opt-in via `--cors-origin`.
 - Support HF safetensors, `swage_nf4_v1`, and GGUF (16 quant types including `MXFP4` type 39, split `*-00001-of-0000N.gguf`, native CUDA GEMV for `Q4_K`/`Q6_K`/`Q8_0`, and Phase 7 mappings for `phi3`/`gemma3`/`gemma4`/`mistral3`/`qwen3moe`/`gptoss`). Reject external AWQ/GPTQ/FP8 safetensors.
 - `swage serve` exposes `/v1/chat/completions`, `/v1/completions`, Anthropic `/v1/messages`, OpenAI `/v1/responses`, `/v1/embeddings`, `/v1/rerank`, `/tokenize`, `/detokenize`, `/metrics`, `min_p`, penalties, `logprobs`, `n` (`1..=16`), `llguidance` JSON/regex/Lark, `--kv-cache-quant q8_0`, `--paged-kv-pages`, `--prefill-chunk-tokens`, `--prefix-cache-dir` (`SWAGEKV1`), `--n-cpu-moe <N>`, live Multi-LoRA (`--adapter-spec`/`--adapters-dir`), JIT router (`--models-dir`/`--keep-alive`), and GPU `SigLIP`/`Qwen3.5-VL` vision (`--mmproj`).
 - `swage train` and `swage grpo` support MoE QLoRA/GRPO backward, `--optim adamw8bit`, `--qat none|int4|fp8`, `--loss-type grpo|dr_grpo|dapo|cispo`, `--clip-eps-low`/`--clip-eps-high`, `--is-level token|sequence`, concurrent verifiers, `--lr-schedule linear|cosine|wsd`, `--rslora`, `--tensorboard-dir`, and `--wandb-project`/`--wandb-run`.
-- `swage plan` supports `Qwen 3.5` Dense (including `27B`). Use `--host-layers <N>` on `generate`, `chat`, `serve`, and `train` to stream NF4 layers from pinned RAM.
+- `swage plan` supports `Qwen 3.5` Dense (including `27B`), auto-resolves cached HF repo dirs, uses binary GiB (`1024^3`) for `--vram-gb`/`--ram-gb`, and auto-enables `--fit` when budgets are supplied (`--no-fit` opts out). Use `--host-layers <N>` on `generate`, `chat`, `serve`, and `train` to stream NF4 layers from pinned RAM.
+- Pass `--jsonl` on `swage grpo` for per-step NDJSON events; pass `--json` for single-object JSON output and JSON errors on stderr.
 - On `mistral`, keep `--length <= sliding_window`. Keep `--batch 1` with `--dpo`; do not combine `--dpo` with `--pack` or `--target-tokens-per-step`.
 - Do not combine `--target-tokens-per-step` with `--accumulate-steps > 1`, or `--diloco` with `--resume`. Use `--pack` only with `--backend native` or `--backend auto`.
 - Stop detached `swage serve` processes after automated checks. Confirm zero stray `swage` processes remain.

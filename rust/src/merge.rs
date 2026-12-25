@@ -75,6 +75,7 @@ pub struct MergeArgs {
     pub max_shard_gb: f64,
     pub revision: Option<String>,
     pub cache_dir: Option<PathBuf>,
+    pub overwrite: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -357,6 +358,18 @@ fn flush_shard(
 pub fn run_merge(args: MergeArgs) -> Result<MergeReport> {
     let started = Instant::now();
     let target_dtype = MergeDtype::parse(&args.dtype)?;
+    if args.output.exists() && !args.overwrite {
+        let is_non_empty = args.output.is_file()
+            || fs::read_dir(&args.output)
+                .map(|mut entries| entries.next().is_some())
+                .unwrap_or(false);
+        if is_non_empty {
+            bail!(
+                "Output directory already exists and is not empty: {} (pass --overwrite to replace)",
+                args.output.display()
+            );
+        }
+    }
     if !(args.max_shard_gb > 0.0 && args.max_shard_gb.is_finite()) {
         bail!("--max-shard-gb must be positive and finite");
     }
@@ -721,7 +734,7 @@ mod tests {
         )
         .unwrap();
 
-        let report_std = run_merge(MergeArgs {
+            let report_std = run_merge(MergeArgs {
             model: base_dir.display().to_string(),
             adapter: adapter_dir.clone(),
             output: out_std.clone(),
@@ -729,6 +742,7 @@ mod tests {
             max_shard_gb: 4.5,
             revision: None,
             cache_dir: None,
+            overwrite: true,
         })
         .unwrap();
         assert_eq!(report_std.merged_layers, 1);
@@ -797,6 +811,7 @@ mod tests {
             max_shard_gb: 4.5,
             revision: None,
             cache_dir: None,
+            overwrite: true,
         })
         .unwrap();
         assert!(report_rs.rslora);
@@ -909,6 +924,7 @@ mod tests {
             max_shard_gb: 4.5,
             revision: None,
             cache_dir: None,
+            overwrite: true,
         })
         .unwrap();
 

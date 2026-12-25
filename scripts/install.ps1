@@ -35,7 +35,18 @@ function Get-RemoteFile {
         }
         return
     }
-    Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $Destination
+    $attempts = 3
+    for ($attempt = 1; $attempt -le $attempts; $attempt++) {
+        try {
+            Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 -Uri $Url -OutFile $Destination
+            return
+        } catch {
+            if ($attempt -eq $attempts) {
+                throw "Failed to download $Url after $attempts attempts: $($_.Exception.Message)"
+            }
+            Start-Sleep -Seconds ([Math]::Pow(2, $attempt - 1))
+        }
+    }
 }
 
 function Set-OscProgress {
@@ -113,6 +124,15 @@ try {
     }
 
     New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
+    $targetExe = Join-Path $targetDir "swage.exe"
+    if (Test-Path -LiteralPath $targetExe) {
+        $running = Get-Process swage -ErrorAction SilentlyContinue | Where-Object {
+            try { $_.Path -ieq $targetExe } catch { $false }
+        }
+        if ($running) {
+            throw "swage.exe is currently running from $targetDir (PID: $(($running | ForEach-Object Id) -join ', ')). Stop running swage / swage serve processes and retry."
+        }
+    }
     foreach ($fileName in @("swage.exe", "swage_native.dll", "README.md", "README.vi.md", "LICENSE")) {
         $sourceFile = Join-Path $bundleDir $fileName
         if (Test-Path -LiteralPath $sourceFile) {

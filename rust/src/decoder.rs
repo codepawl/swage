@@ -5646,4 +5646,86 @@ mod tests {
             .fold(0.0f32, f32::max);
         assert!(max_diff < 1e-4, "Stage-split parity drift: {max_diff}");
     }
+
+    #[test]
+    fn phase10_two_gpu_peer_copy_and_stage_split_parity() {
+        let Ok(library) = NativeLib::load(None) else {
+            return;
+        };
+        let devices = crate::multi_gpu::query_devices(&library).unwrap();
+        if devices.len() < 2 {
+            eprintln!(
+                "[skip] phase10_two_gpu_peer_copy_and_stage_split_parity requires >=2 GPUs, found {}",
+                devices.len()
+            );
+            return;
+        }
+
+        let src: Vec<f32> = (0..4096)
+            .map(|index| ((index as f32) * 0.137).sin() * 3.5)
+            .collect();
+        let mut dst = vec![0.0f32; src.len()];
+        let mut roundtrip = vec![0.0f32; src.len()];
+        crate::multi_gpu::peer_copy_f32(&library, 1, &mut dst, 0, &src).unwrap();
+        crate::multi_gpu::peer_copy_f32(&library, 0, &mut roundtrip, 1, &dst).unwrap();
+        assert_eq!(roundtrip, src, "2-GPU peer_copy_f32 roundtrip mismatch");
+
+        let config = parse_config(serde_json::json!({
+            "model_type": "llama",
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "vocab_size": 64,
+            "max_position_embeddings": 16,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 10000.0,
+            "tie_word_embeddings": true
+        }))
+        .unwrap();
+        let opts = DecoderOptions {
+            rank: 0,
+            bf16: false,
+            flash: false,
+            nf4: false,
+            backend: "native",
+            graph: false,
+            seed: 101,
+            ..Default::default()
+        };
+
+        crate::multi_gpu::set_active_device(&library, 0).unwrap();
+        let decoder0 = Decoder::new(&config, 1, 16, opts.clone(), None).unwrap();
+
+        crate::multi_gpu::set_active_device(&library, 1).unwrap();
+        let decoder1 = Decoder::new(&config, 1, 16, opts, None).unwrap();
+
+        let prompt = [1, 5, 9, 12];
+        crate::multi_gpu::set_active_device(&library, 0).unwrap();
+        let baseline = decoder0.prefill(&prompt).unwrap();
+        let (mid_hidden, _) = decoder0
+            .prefill_stage(Some(&prompt), None, prompt.len(), 0, 0, 1, true, false)
+            .unwrap();
+        let mid_vec = mid_hidden.unwrap();
+
+        let mut gpu1_input = vec![0.0f32; mid_vec.len()];
+        crate::multi_gpu::peer_copy_f32(&library, 1, &mut gpu1_input, 0, &mid_vec).unwrap();
+
+        crate::multi_gpu::set_active_device(&library, 1).unwrap();
+        let (_, stage_logits) = decoder1
+            .prefill_stage(None, Some(&gpu1_input), prompt.len(), 0, 1, 2, false, true)
+            .unwrap();
+
+        crate::multi_gpu::set_active_device(&library, 0).unwrap();
+        let split_out = stage_logits.unwrap();
+        let max_diff = baseline
+            .iter()
+            .zip(split_out.iter())
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "2-GPU stage-split parity drift: {max_diff}");
+        eprintln!("[pass] 2-GPU peer_copy + stage-split parity max_diff={max_diff:.6e}");
+    }
 }

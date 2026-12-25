@@ -214,7 +214,7 @@ fn fetch_metadata(
         Ok(resp) => resp,
         Err(ureq::Error::Status(code, _)) => {
             if matches!(code, 401 | 403) {
-                bail!("Access denied for {repo_id} (HTTP {code}). Set HF_TOKEN for gated or private models.");
+                bail!("Access denied for {repo_id} (HTTP {code}). The repository may be gated or private (set HF_TOKEN), or the repo ID may not exist.");
             }
             if code == 404 {
                 bail!(
@@ -834,6 +834,67 @@ fn download_gguf_model(
     })
 }
 
+pub fn resolve_local_model_dir(path: &Path) -> Option<PathBuf> {
+    if !path.is_dir() || path.join("config.json").is_file() {
+        return None;
+    }
+    let ref_main = path.join("refs").join("main.txt");
+    if ref_main.is_file() {
+        if let Ok(raw_commit) = fs::read_to_string(&ref_main) {
+            let commit = raw_commit.trim();
+            if !commit.is_empty() {
+                let snapshot = path.join(commit);
+                if snapshot.join("config.json").is_file() {
+                    return Some(snapshot);
+                }
+                if let Some(single_gguf) = find_single_gguf_in_dir(&snapshot) {
+                    return Some(single_gguf);
+                }
+            }
+        }
+    }
+    if let Some(single_gguf) = find_single_gguf_in_dir(path) {
+        return Some(single_gguf);
+    }
+    if let Ok(entries) = fs::read_dir(path) {
+        let mut gguf_hits = Vec::new();
+        let mut config_hits = Vec::new();
+        for entry in entries.flatten() {
+            let child = entry.path();
+            if child.is_dir() {
+                if child.join("config.json").is_file() {
+                    config_hits.push(child);
+                } else if let Some(found_gguf) = find_single_gguf_in_dir(&child) {
+                    gguf_hits.push(found_gguf);
+                }
+            }
+        }
+        if config_hits.len() == 1 && gguf_hits.is_empty() {
+            return Some(config_hits.remove(0));
+        }
+        if gguf_hits.len() == 1 && config_hits.is_empty() {
+            return Some(gguf_hits.remove(0));
+        }
+    }
+    None
+}
+
+fn find_single_gguf_in_dir(dir: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut ggufs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() && crate::gguf::is_gguf_path(&path) {
+            ggufs.push(path);
+        }
+    }
+    if ggufs.len() == 1 {
+        Some(ggufs.remove(0))
+    } else {
+        None
+    }
+}
+
 pub fn fetch_config_value(
     reference: &str,
     revision: Option<&str>,
@@ -845,9 +906,22 @@ pub fn fetch_config_value(
         return crate::gguf::read_config_value(local);
     }
     if local.is_dir() {
-        let path = local.join("config.json");
-        let text = fs::read_to_string(&path)
-            .with_context(|| format!("Failed to read {}", path.display()))?;
+        let effective_dir = if let Some(resolved) = resolve_local_model_dir(local) {
+            eprintln!("[resolve] Using cached snapshot {}", resolved.display());
+            resolved
+        } else {
+            local.to_path_buf()
+        };
+        if crate::gguf::is_gguf_path(&effective_dir) {
+            return crate::gguf::read_config_value(&effective_dir);
+        }
+        let path = effective_dir.join("config.json");
+        let text = fs::read_to_string(&path).with_context(|| {
+            format!(
+                "Failed to read {} (pass a model directory containing config.json or a .gguf file)",
+                path.display()
+            )
+        })?;
         return Ok(serde_json::from_str(&text)?);
     }
     if let Some((repo_id, selector)) = parse_gguf_repo_spec(reference) {
@@ -1097,6 +1171,10 @@ pub fn resolve_model(
 ) -> Result<(PathBuf, Option<String>, Option<String>)> {
     let local = Path::new(base);
     if local.exists() {
+        if let Some(resolved) = resolve_local_model_dir(local) {
+            eprintln!("[resolve] Using cached snapshot {}", resolved.display());
+            return Ok((resolved, None, None));
+        }
         return Ok((local.to_path_buf(), None, None));
     }
     if is_repo_id(base) || parse_gguf_repo_spec(base).is_some() {

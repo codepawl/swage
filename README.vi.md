@@ -6,7 +6,7 @@
   </picture>
 </h1>
 
-<h3 align="center">Huấn luyện, chạy GRPO RL và serve mô hình ngôn ngữ trên một GPU phổ thông.</h3>
+<h3 align="center">Huấn luyện, chạy GRPO RL và serve mô hình ngôn ngữ trên GPU NVIDIA phổ thông.</h3>
 
 <p align="center">
   <a href="#cài-đặt">Cài đặt</a> |
@@ -25,11 +25,11 @@
   </picture>
 </p>
 
-`swage` là CLI huấn luyện và inference mã nguồn mở viết bằng Rust và CUDA gốc (`swage_native.dll` hoặc `libswage_native.so`). Công cụ hỗ trợ Llama, Mistral, Qwen2, Qwen3 và `Qwen 3.5` Dense mà không cần runtime Python hay PyTorch.
+`swage` là CLI huấn luyện và inference mã nguồn mở viết bằng Rust và CUDA gốc (`swage_native.dll` hoặc `libswage_native.so`). Công cụ hỗ trợ Llama, Mistral (`mistral3`/`ministral3`), Phi (`phi3`), Gemma (`gemma3`/`gemma4`), `gemma-embedding`, `modern-bert`/`bert`, Qwen2, Qwen3, `Qwen 3.5` Dense/MoE, `qwen3_moe` và `gpt_oss` trên GPU NVIDIA phổ thông mà không cần runtime Python, PyTorch hay NCCL.
 
 ## Cài đặt
 
-Cần GPU NVIDIA Ampere trở lên (`sm_80`, `sm_86` hoặc `sm_89`) và CUDA runtime (`cublas`, `cublasLt`).
+Cần GPU NVIDIA Ampere trở lên (`sm_80..sm_120`). Các wheel runtime `cublas` và `cublasLt` còn thiếu sẽ được tự tải từ PyPI ở lần chạy đầu tiên (đặt `SWAGE_NO_AUTO_CUDA=1` hoặc `HF_HUB_OFFLINE=1` để tắt).
 
 ### Windows (PowerShell)
 
@@ -144,40 +144,49 @@ Các lượt 8K này chạy bản Windows `-Vendor` có cuDNN và stream embeddi
 
 ### Inference và serving
 
-- Server HTTP tương thích OpenAI (`swage serve`) với SSE streaming, Bearer auth, CORS, `--max-queue` và tool call.
+- Server HTTP tương thích OpenAI (`swage serve`) với SSE streaming, Bearer auth (bắt buộc `--allow-unauthenticated` khi bind ngoài loopback mà không có `--api-key`), CORS tùy chọn (`--cors-origin`), `--max-queue`, tool call, Anthropic `/v1/messages`, OpenAI `/v1/responses`, `/v1/embeddings`, `/v1/rerank`, `/tokenize`, `/detokenize` và Prometheus `/metrics`.
 - Giao diện web nhúng sẵn tại `GET /` gồm chat SSE, `<think>` và chart chỉ đọc cho `--runs-dir` (tắt bằng `--no-ui`).
 - Speculative decoding qua `--speculative mtp` (`Qwen 3.5`), `DFlash` NF4+Marlin, `--draft-model` hoặc `--speculative suffix`.
-- Đầu ra JSON có ràng buộc qua `llguidance` (`--json-object`, `--json-schema`, `response_format`).
-- Prefix cache trên host RAM (`--prefix-cache-slots`), micro-batch cho `Qwen 3.5` (`--max-batch-size`) và mặc định BF16 `lm_head` khi kèm `--adapter`.
+- Đầu ra có ràng buộc qua `llguidance` (`json_object`, `json_schema`, `regex` và Lark `grammar`), kèm `min_p`, presence/frequency penalty, `logprobs` và `n > 1`.
+- `--kv-cache-quant q8_0`, PagedAttention GPU Radix (`--paged-kv-pages`), prefix cache RAM + đĩa (`SWAGEKV1`, `--prefix-cache-dir`), hoán đổi Multi-LoRA trực tiếp (`--adapter-spec`, `--adapters-dir`), JIT multi-model router (`--models-dir`, `--keep-alive`), template `minijinja` (`--chat-template jinja`) và vision tower `SigLIP`/`Qwen3.5-VL` (`--mmproj`).
 
 ### Huấn luyện và RL
 
-- QLoRA 4-bit gốc (NF4-64) tính bằng BF16, chọn lớp LoRA linh hoạt, `--pack` sequence packing và `--dpo`.
-- GRPO on-policy trên 1 GPU (`swage grpo`) kèm verifier `math`, `json`, `exact`, `contains`, `cmd` và `http`.
-- Môi trường GRPO nhiều lượt (`--env-url`, `--env-cmd`), `--resample-max-tries` kiểu DAPO và `swage train-draft`.
-- Streaming DiLoCo (`swage coordinator` và `--diloco`) huấn luyện bất đồng bộ giữa nhiều máy qua LAN hoặc Tailscale.
+- QLoRA 4-bit gốc (NF4-64) tính bằng BF16, chọn lớp LoRA linh hoạt, `--rslora`, `--optim adamw8bit`, `--qat int4|fp8`, `--lr-schedule linear|cosine|wsd`, `--pack` sequence packing, `--dpo` và MoE QLoRA/GRPO backward (`--n-cpu-moe` cho hybrid CPU+GPU).
+- GRPO on-policy (`swage grpo`) với `grpo`/`dr_grpo`/`dapo`/`cispo`, GSPO (`--is-level sequence`), verifier `math`, `json`, `exact`, `contains`, `cmd` và `http` chạy song song, môi trường nhiều lượt (`--env-url`, `--env-cmd`), `--jsonl` và `swage train-draft`.
+- Hỗ trợ đa GPU không cần NCCL qua `--device <id>`, `swage train --devices 0,1 --sync-mode diloco|exact-ddp`, `swage plan --devices 0,1 --tensor-split ...` và Streaming DiLoCo qua LAN/Tailscale (`swage coordinator --token <secret>`).
+- Gộp và xuất model gốc: `swage merge` (hỗ trợ Phi-3 fused `qkv_proj`/`gate_up_proj`) và `swage export-gguf` (`f16`, `q8_0`, `q4_k_m`).
+- Telemetry TensorBoard TFRecord và W&B không cần Python (`--tensorboard-dir`, `--wandb-project`, `--wandb-run`).
 
 ### Định dạng và bộ nhớ
 
 - Tải thẳng từ HuggingFace Hub với resume HTTP `Range` và kiểm tra SHA-256 LFS.
-- Bộ nạp GGUF gốc (15 kiểu quant) cho `llama`, `mistral`, `qwen2`, `qwen3` và `qwen35`, hỗ trợ cú pháp `org/repo:quant`.
+- Bộ nạp GGUF gốc (16 kiểu quant gồm `MXFP4` type 39, split multi-part shard, native CUDA GEMV cho `Q4_K`/`Q6_K`/`Q8_0`) cho `llama`, `mistral`, `mistral3`, `phi3`, `gemma3`, `gemma4`, `qwen2`, `qwen3`, `qwen35`, `qwen35moe`, `qwen3moe` và `gptoss`, hỗ trợ cú pháp `org/repo:quant`.
 - Checkpoint đóng gói sẵn `swage pack` (`swage_nf4_v1` trong `safetensors`) cho cả training và inference.
-- Tự căn `--fit`, offload checkpoint bất đồng bộ, stream embedding, nạp trước lớp từ RAM và tự tinh chỉnh cuBLASLt.
+- Tự căn `--fit` (dùng GiB nhị phân `1024^3`), offload checkpoint bất đồng bộ, stream embedding, nạp trước lớp từ RAM và tự tinh chỉnh cuBLASLt.
 
 ## Thiết bị hỗ trợ
 
 | Nền tảng | Phạm vi đã kiểm chứng |
 | --- | --- |
-| Windows x64 | RTX 3060 12 GB, CUDA 13.5, Qwen2.5-7B 4K/8K, Qwen2.5-14B, Qwen3-8B, `Qwen 3.5` (`0.8B` đến `27B`) |
-| Linux x64 | Ubuntu 24.04.1, CUDA 12.8, NVIDIA L4 (`sm_89`), `Qwen3.5-0.8B` NF4/MTP/SFT đã kiểm chứng |
-| macOS Apple Silicon (`swage-train`) | Bản PyTorch cũ huấn luyện bảng trên CPU và MPS |
-| Ubuntu x64 và ARM64 (`swage-train`) | Bản PyTorch cũ huấn luyện trên CPU |
+| Windows x64 | RTX 3060 12 GB, CUDA 13.5, Qwen2.5-7B 4K/8K, Qwen2.5-14B, Qwen3-8B, `Qwen 3.5` (`0.8B` đến `27B`, `35B-A3B`) |
+| Linux x64 | Ubuntu 22.04/24.04, CUDA 12.4/12.8, `2x NVIDIA L4 24 GB` (`sm_89`), `150/150` test Rust GPU xanh, P2P `peer_access`, `exact-ddp`/`diloco`, `Qwen3.5-27B` resident |
 
-Mỗi tiến trình worker dùng một GPU. Dùng `swage coordinator` và `--diloco` để nối nhiều máy.
+Hỗ trợ từ một GPU NVIDIA phổ thông tới máy nhiều GPU (`--devices 0,1 --sync-mode diloco|exact-ddp`, `swage plan --devices 0,1`) và DiLoCo qua LAN/Tailscale (`swage coordinator --token <secret>`). Turing `sm_75`, Apple Metal và AMD ROCm nằm ngoài phạm vi CUDA Ampere+.
+
+## Thuật ngữ nhanh
+
+- `NF4-64`: lượng tử hóa trọng số 4-bit NormalFloat, mỗi nhóm 64 phần tử có 1 scale.
+- `MTP`: đầu Multi-Token Prediction tích hợp sẵn trong `Qwen 3.5` để tăng tốc speculative decoding.
+- `DFlash`: mô hình draft rời kèm xác thực block song song.
+- `rsLoRA`: hệ số tỷ lệ Rank-Stabilized LoRA (`alpha / sqrt(rank)`) cho rank lớn.
+- `DiLoCo`: huấn luyện phân tán ít giao tiếp, đồng bộ fragment giữa nhiều GPU hoặc máy mà không cần NCCL.
+- `sm_86` / `sm_89`: kiến trúc CUDA NVIDIA (Ampere RTX 30xx / Ada RTX 40xx và L4).
+- `-Vendor`: cờ build Windows tùy chọn bật kernel cuDNN và CUTLASS bên cạnh FlashAttention tự viết.
 
 ## Build từ mã nguồn
 
-Build thư viện CUDA và binary Rust trên Windows:
+Build thư viện CUDA và binary Rust trên Windows. Nên dùng PowerShell 7 (`pwsh`), hoặc Windows PowerShell 5.1. Chọn `-Arch sm_86` cho RTX 30xx hoặc `-Arch sm_89` cho RTX 40xx:
 
 ```powershell
 pwsh -NoProfile -File native/build.ps1 -Arch sm_86 -Vendor
@@ -210,7 +219,7 @@ python -m unittest discover -s python/tests -v
 uv pip install "git+https://github.com/codepawl/swage.git#subdirectory=native"
 ```
 
-`swage-train` (`v0.3.0`, huấn luyện mô hình PyTorch tùy chỉnh và CSV) tải từ [release v0.3.0](https://github.com/codepawl/swage/releases/tag/v0.3.0):
+`swage-train` (`v0.3.0`, đã gỡ khỏi `main` để repo gọn zero-Python) vẫn tải được từ [release v0.3.0](https://github.com/codepawl/swage/releases/tag/v0.3.0):
 
 ```sh
 uvx --from https://github.com/codepawl/swage/releases/download/v0.3.0/swage_train-0.3.0-py3-none-any.whl swage demo swage-demo --device cpu

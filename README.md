@@ -29,7 +29,7 @@
 
 ## Install
 
-Requires an NVIDIA Ampere or newer GPU (`sm_80`, `sm_86`, or `sm_89`) and the CUDA runtime (`cublas` and `cublasLt`).
+Requires an NVIDIA Ampere or newer GPU (`sm_80..sm_120`). Missing `cublas` and `cublasLt` runtime wheels are fetched automatically from PyPI on first run (set `SWAGE_NO_AUTO_CUDA=1` or `HF_HUB_OFFLINE=1` to disable).
 
 ### Windows (PowerShell)
 
@@ -144,7 +144,7 @@ These 8K runs used the Windows `-Vendor` build with cuDNN attention and streamed
 
 ### Inference and serving
 
-- OpenAI-compatible HTTP server (`swage serve`) with streaming SSE, Bearer auth, CORS, `--max-queue`, tool calls, Anthropic `/v1/messages`, OpenAI `/v1/responses`, `/v1/embeddings`, `/v1/rerank`, `/tokenize`, `/detokenize`, and Prometheus `/metrics`.
+- OpenAI-compatible HTTP server (`swage serve`) with streaming SSE, Bearer auth (`--allow-unauthenticated` required to bind non-loopback hosts without `--api-key`), opt-in CORS (`--cors-origin`), `--max-queue`, tool calls, Anthropic `/v1/messages`, OpenAI `/v1/responses`, `/v1/embeddings`, `/v1/rerank`, `/tokenize`, `/detokenize`, and Prometheus `/metrics`.
 - Embedded web console at `GET /` with chat streaming, `<think>` blocks, and read-only `--runs-dir` charts (`--no-ui` disables it).
 - Speculative decoding via `--speculative mtp` (`Qwen 3.5`), `DFlash` NF4+Marlin, `--draft-model`, or `--speculative suffix`.
 - Structured outputs through `llguidance` (`json_object`, `json_schema`, `regex`, and Lark `grammar`), plus `min_p`, presence/frequency penalties, `logprobs`, and `n > 1`.
@@ -169,16 +169,24 @@ These 8K runs used the Windows `-Vendor` build with cuDNN attention and streamed
 
 | Platform | Verified scope |
 | --- | --- |
-| Windows x64 | RTX 3060 12 GB, CUDA 13.5, Qwen2.5-7B 4K/8K, Qwen2.5-14B, Qwen3-8B, `Qwen 3.5` (`0.8B` to `27B`) |
-| Linux x64 | Ubuntu 24.04.1, CUDA 12.8, NVIDIA L4 (`sm_89`), `Qwen3.5-0.8B` NF4/MTP/SFT verified |
-| macOS Apple Silicon (`swage-train`) | Legacy PyTorch tabular training on CPU and MPS |
-| Ubuntu x64 and ARM64 (`swage-train`) | Legacy PyTorch CPU training |
+| Windows x64 | RTX 3060 12 GB, CUDA 13.5, Qwen2.5-7B 4K/8K, Qwen2.5-14B, Qwen3-8B, `Qwen 3.5` (`0.8B` to `27B`, `35B-A3B`) |
+| Linux x64 | Ubuntu 22.04/24.04, CUDA 12.4/12.8, `2x NVIDIA L4 24 GB` (`sm_89`), `150/150` Rust GPU tests, P2P `peer_access`, `exact-ddp`/`diloco`, `Qwen3.5-27B` resident |
 
-Scales from one consumer NVIDIA GPU to multi-GPU rigs (`--devices 0,1 --sync-mode diloco|exact-ddp`, `swage plan --devices 0,1`) and LAN/Tailscale DiLoCo (`swage coordinator`). Real 2-physical-GPU P2P throughput has not yet been measured on multi-card hardware. Turing `sm_75`, Apple Metal, and AMD ROCm are outside this CUDA Ampere+ scope.
+Scales from one consumer NVIDIA GPU to multi-GPU rigs (`--devices 0,1 --sync-mode diloco|exact-ddp`, `swage plan --devices 0,1`) and LAN/Tailscale DiLoCo (`swage coordinator --token <secret>`). Turing `sm_75`, Apple Metal, and AMD ROCm are outside this CUDA Ampere+ scope.
+
+## Glossary
+
+- `NF4-64`: 4-bit NormalFloat weight quantization with a scale every 64 elements.
+- `MTP`: Multi-Token Prediction heads built into `Qwen 3.5` checkpoints for speculative decoding.
+- `DFlash`: External draft model decoding with parallel block verification.
+- `rsLoRA`: Rank-Stabilized LoRA scaling (`alpha / sqrt(rank)`) for higher ranks.
+- `DiLoCo`: Distributed Low-Communication training syncing fragments across GPUs or machines without NCCL.
+- `sm_86` / `sm_89`: NVIDIA CUDA compute architectures (Ampere RTX 30xx / Ada RTX 40xx and L4).
+- `-Vendor`: Optional Windows build flag enabling cuDNN and CUTLASS attention kernels alongside native FlashAttention.
 
 ## Build from source
 
-Build the CUDA library and Rust binary on Windows:
+Build the CUDA library and Rust binary on Windows. PowerShell 7 (`pwsh`) is recommended, or use Windows PowerShell 5.1. Pick `-Arch sm_86` for RTX 30xx or `-Arch sm_89` for RTX 40xx:
 
 ```powershell
 pwsh -NoProfile -File native/build.ps1 -Arch sm_86 -Vendor
@@ -211,7 +219,7 @@ python -m unittest discover -s python/tests -v
 uv pip install "git+https://github.com/codepawl/swage.git#subdirectory=native"
 ```
 
-`swage-train` (`v0.3.0`, PyTorch custom model trainer and CSV recipes) is available from the [v0.3.0 release](https://github.com/codepawl/swage/releases/tag/v0.3.0):
+`swage-train` (`v0.3.0`, removed from `main` so this repo stays zero-Python) remains available from the [v0.3.0 release](https://github.com/codepawl/swage/releases/tag/v0.3.0):
 
 ```sh
 uvx --from https://github.com/codepawl/swage/releases/download/v0.3.0/swage_train-0.3.0-py3-none-any.whl swage demo swage-demo --device cpu

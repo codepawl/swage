@@ -795,7 +795,7 @@ fn load_platform_library(path: &Path) -> Result<Library> {
                     })
             }
             Err(fetch_error) => bail!(
-                "Failed to load {}: {initial_error}. Auto-fetch failed: {fetch_error}. Place {LIB_FILENAME} beside swage.exe, set CUDA_PATH, or unset SWAGE_NO_AUTO_CUDA.",
+                "Failed to load {}: {initial_error}. Auto-fetch failed: {fetch_error}. Place {LIB_FILENAME} beside swage.exe, pass --lib <path>, set SWAGE_NATIVE_LIB or CUDA_PATH, or unset SWAGE_NO_AUTO_CUDA.",
                 path.display()
             ),
         },
@@ -936,8 +936,13 @@ pub fn discover_library(explicit: Option<&Path>) -> Result<PathBuf> {
             cursor = current.parent();
         }
     }
+    let checked_list = searched
+        .iter()
+        .map(|entry| entry.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
     bail!(
-        "Could not locate {LIB_FILENAME}. Place {LIB_FILENAME} next to the swage executable, pass --lib <path>, set SWAGE_NATIVE_LIB, or build with native/build.ps1 (Windows) / native/build.sh (Linux). Checked {} locations.",
+        "Could not locate {LIB_FILENAME}. Place {LIB_FILENAME} next to the swage executable, pass --lib <path>, set SWAGE_NATIVE_LIB, or build with native/build.ps1 (Windows) / native/build.sh (Linux). Checked {} locations: [{checked_list}].",
         searched.len()
     );
 }

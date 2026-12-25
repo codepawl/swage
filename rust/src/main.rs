@@ -111,16 +111,22 @@ struct ExportGgufCmd {
     model: String,
     /// Destination .gguf output path
     output: PathBuf,
-    /// Output quantization format: f16, q8_0, or q4_k_m
+    /// Quantization format: f16, q8_0, or q4_k_m (aliases: q4_k, q4km, q4_km)
     #[arg(long, default_value = "q8_0")]
     quant: String,
     /// Optional LoRA/rsLoRA adapter directory to fold before quantizing
     #[arg(long)]
     adapter: Option<PathBuf>,
+    /// HuggingFace revision or commit SHA
     #[arg(long)]
     revision: Option<String>,
+    /// Custom cache directory for downloaded models
     #[arg(long)]
     cache_dir: Option<PathBuf>,
+    /// Overwrite destination .gguf if it already exists
+    #[arg(long)]
+    overwrite: bool,
+    /// Force raw JSON output on stdout and JSON error format on stderr
     #[arg(long)]
     json: bool,
 }
@@ -129,34 +135,48 @@ struct ExportGgufCmd {
 struct MergeCmd {
     /// Base model local folder, packed NF4 folder, or HuggingFace repo ID
     model: String,
+    /// Output directory (optional positional alternative to --output)
+    #[arg(conflicts_with = "output_flag")]
+    output_pos: Option<PathBuf>,
     /// Path to LoRA adapter directory containing adapter_config.json and adapter_model.safetensors
     #[arg(long)]
     adapter: PathBuf,
     /// Output directory for merged safetensors checkpoint
-    #[arg(long)]
-    output: PathBuf,
+    #[arg(long = "output", conflicts_with = "output_pos")]
+    output_flag: Option<PathBuf>,
     /// Output tensor dtype: bf16, f16, or f32
     #[arg(long, default_value = "bf16")]
     dtype: String,
     /// Maximum shard size in GiB before splitting into model-00001-of-0000N.safetensors
     #[arg(long, default_value_t = 4.5)]
     max_shard_gb: f64,
+    /// HuggingFace revision or commit SHA
     #[arg(long)]
     revision: Option<String>,
+    /// Custom cache directory for downloaded models
     #[arg(long)]
     cache_dir: Option<PathBuf>,
+    /// Overwrite existing non-empty output directory
+    #[arg(long)]
+    overwrite: bool,
+    /// Force raw JSON output on stdout and JSON error format on stderr
     #[arg(long)]
     json: bool,
 }
 
 #[derive(Args)]
 struct PackCmd {
+    /// Source model directory or HuggingFace repo ID
     base: String,
+    /// Destination directory for packed NF4-64 checkpoint
     output: PathBuf,
+    /// HuggingFace revision or commit SHA
     #[arg(long)]
     revision: Option<String>,
+    /// Custom cache directory for downloaded models
     #[arg(long)]
     cache_dir: Option<PathBuf>,
+    /// Maximum shard size in GiB
     #[arg(long, default_value_t = 4.0)]
     max_shard_gb: f64,
     /// Accepted for parity with other commands (pack always prints JSON)
@@ -166,48 +186,70 @@ struct PackCmd {
 
 #[derive(Args)]
 struct PlanCmd {
+    /// Local model path, cached repo dir, .gguf file, or HuggingFace repo ID
     base: String,
+    /// HuggingFace revision or commit SHA
     #[arg(long)]
     revision: Option<String>,
+    /// Custom cache directory for downloaded models
     #[arg(long)]
     cache_dir: Option<PathBuf>,
+    /// Micro-batch size
     #[arg(long, default_value_t = 1)]
     batch: usize,
+    /// Sequence length in tokens
     #[arg(long, default_value_t = 2048)]
     length: usize,
+    /// LoRA rank (0 estimates inference)
     #[arg(long, default_value_t = 4)]
     rank: usize,
+    /// LoRA targets: qv, attn, mlp, all, or comma-separated module names (defaults: qv on Decoder, all on Qwen 3.5)
     #[arg(long)]
     targets: Option<String>,
-    #[arg(long)]
+    /// Auto-fit memory plan against GPU VRAM and host RAM (auto-enabled when --vram-gb or --ram-gb is set)
+    #[arg(long, conflicts_with = "no_fit")]
     fit: bool,
-    #[arg(long)]
+    /// Disable automatic --fit when --vram-gb or --ram-gb is provided
+    #[arg(long, conflicts_with = "fit")]
+    no_fit: bool,
+    /// GPU VRAM budget in binary GiB (1024^3 bytes)
+    #[arg(long, allow_hyphen_values = true)]
     vram_gb: Option<f64>,
-    #[arg(long)]
+    /// Host RAM budget in binary GiB (1024^3 bytes)
+    #[arg(long, allow_hyphen_values = true)]
     ram_gb: Option<f64>,
+    /// Number of transformer layers streamed from pinned host RAM
     #[arg(long, default_value_t = 0)]
     host_layers: usize,
+    /// Overlap checkpoint transfers with host RAM
     #[arg(long)]
     async_checkpoints: bool,
+    /// Keep embedding table in host RAM
     #[arg(long)]
     host_embeddings: bool,
+    /// Stream frozen embedding rows on demand
     #[arg(long)]
     stream_embeddings: bool,
+    /// Offload activation checkpoints to pinned host RAM
     #[arg(long)]
     host_checkpoints: bool,
+    /// Number of layers to checkpoint activations for
     #[arg(long)]
     checkpoint_layers: Option<usize>,
+    /// Gradient accumulation steps
     #[arg(long, default_value_t = 1)]
     accumulate_steps: usize,
+    /// Estimate Direct Preference Optimization (DPO) memory
     #[arg(long)]
     dpo: bool,
-    #[arg(long, default_value_t = 512)]
+    /// VRAM headroom reserved in MiB
+    #[arg(long, default_value_t = 512, allow_hyphen_values = true)]
     reserve_mib: i64,
     /// Comma-separated CUDA GPU IDs for layer-split planning (e.g. 0,1)
     #[arg(long)]
     devices: Option<String>,
     /// Comma-separated layer-split ratios matching --devices (e.g. 0.5,0.5)
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     tensor_split: Option<String>,
     /// Force raw JSON output even on an interactive terminal
     #[arg(long)]
@@ -257,14 +299,22 @@ struct TrainDraftCmd {
     no_think: bool,
     #[arg(long, default_value = "auto")]
     chat_template: String,
-    #[arg(long)]
+    /// Enable NF4-64 quantization (default ON for train-draft)
+    #[arg(long, conflicts_with = "no_nf4")]
+    nf4: bool,
+    /// Disable NF4-64 quantization (keep BF16 weights)
+    #[arg(long, conflicts_with = "nf4")]
     no_nf4: bool,
+    /// Keep lm_head in BF16 instead of NF4
     #[arg(long)]
     no_quantize_lm_head: bool,
+    /// Custom cache directory for downloaded models
     #[arg(long)]
     cache_dir: Option<PathBuf>,
+    /// HuggingFace revision or commit SHA
     #[arg(long)]
     revision: Option<String>,
+    /// Attention backend: auto, native, cudnn, or cutlass
     #[arg(long, default_value = "auto")]
     backend: String,
 }
@@ -327,38 +377,53 @@ struct GrpoCmd {
     max_new_tokens: usize,
     #[arg(long, default_value_t = 512)]
     length: usize,
-    #[arg(long, default_value_t = 0.7)]
+    /// Sampling temperature (>= 0; 0 enables greedy decoding)
+    #[arg(long, default_value_t = 0.7, allow_hyphen_values = true)]
     temperature: f64,
+    /// Top-K sampling cutoff
     #[arg(long, default_value_t = 40)]
     top_k: usize,
-    #[arg(long, default_value_t = 0.95)]
+    /// Nucleus sampling cumulative probability (0..=1]
+    #[arg(long, default_value_t = 0.95, allow_hyphen_values = true)]
     top_p: f64,
-    #[arg(long, default_value_t = 1.0)]
+    /// Repetition penalty (> 1.0 penalizes repetition; 1.0 disables)
+    #[arg(long, default_value_t = 1.0, allow_hyphen_values = true)]
     repeat_penalty: f64,
-    #[arg(long, default_value_t = 0.04)]
+    /// KL penalty coefficient against reference model
+    #[arg(long, default_value_t = 0.04, allow_hyphen_values = true)]
     beta: f64,
-    #[arg(long, default_value_t = 0.2)]
+    /// Symmetric PPO/GRPO clip epsilon
+    #[arg(long, default_value_t = 0.2, allow_hyphen_values = true)]
     clip_eps: f64,
-    #[arg(long)]
+    /// Asymmetric lower clip epsilon (DAPO)
+    #[arg(long, allow_hyphen_values = true)]
     clip_eps_low: Option<f64>,
-    #[arg(long)]
+    /// Asymmetric upper clip epsilon (DAPO)
+    #[arg(long, allow_hyphen_values = true)]
     clip_eps_high: Option<f64>,
+    /// Policy loss type: grpo, dr_grpo, or cispo
     #[arg(long, default_value = "grpo")]
     loss_type: String,
+    /// Importance sampling level: token or sequence (GSPO)
     #[arg(long, default_value = "token")]
     is_level: String,
+    /// LoRA rank
     #[arg(long, default_value_t = 8)]
     rank: usize,
-    #[arg(long)]
+    /// LoRA alpha (defaults to --rank)
+    #[arg(long, allow_hyphen_values = true)]
     alpha: Option<f64>,
     /// Use Rank-Stabilized LoRA scaling (alpha / sqrt(rank))
     #[arg(long)]
     rslora: bool,
+    /// LoRA targets: qv, attn, mlp, all, or comma-separated module names
     #[arg(long)]
     targets: Option<String>,
-    #[arg(long, default_value_t = 1e-5)]
+    /// Learning rate
+    #[arg(long, default_value_t = 1e-5, allow_hyphen_values = true)]
     lr: f64,
-    #[arg(long, default_value_t = 0.0)]
+    /// Weight decay
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
     wd: f64,
     /// Optimizer state format: adamw or adamw8bit
     #[arg(long, default_value = "adamw")]
@@ -375,82 +440,130 @@ struct GrpoCmd {
     /// Optional W&B run name
     #[arg(long)]
     wandb_run: Option<String>,
-    #[arg(long, default_value_t = 1.0)]
+    /// Maximum gradient norm for clipping (0 disables)
+    #[arg(long, default_value_t = 1.0, allow_hyphen_values = true)]
     max_grad_norm: f64,
+    /// Linear warmup steps
     #[arg(long, default_value_t = 0)]
     warmup_steps: usize,
+    /// LR decay duration in steps (0 keeps LR constant after warmup)
     #[arg(long, default_value_t = 0)]
     decay_steps: usize,
+    /// Learning rate schedule: linear, cosine, or wsd
     #[arg(long, default_value = "linear")]
     lr_schedule: String,
-    #[arg(long, default_value_t = 0.1)]
+    /// Minimum LR ratio at end of decay (0..=1)
+    #[arg(long, default_value_t = 0.1, allow_hyphen_values = true)]
     min_lr_ratio: f64,
-    #[arg(long, default_value_t = 0.7)]
+    /// Stable plateau fraction for WSD schedule (0..1)
+    #[arg(long, default_value_t = 0.7, allow_hyphen_values = true)]
     stable_ratio: f64,
+    /// Run validation every N steps
     #[arg(long, default_value_t = 5)]
     eval_every: usize,
+    /// Random seed
     #[arg(long, default_value_t = 42)]
     seed: u64,
-    #[arg(long)]
+    /// Enable NF4-64 quantization (default ON for grpo)
+    #[arg(long, conflicts_with = "no_nf4")]
+    nf4: bool,
+    /// Disable NF4-64 quantization (keep BF16 weights)
+    #[arg(long, conflicts_with = "nf4")]
     no_nf4: bool,
+    /// Auto-fit memory plan to available GPU VRAM and host RAM
     #[arg(long)]
     fit: bool,
-    #[arg(long)]
+    /// GPU VRAM budget in binary GiB (1024^3 bytes)
+    #[arg(long, allow_hyphen_values = true)]
     vram_gb: Option<f64>,
-    #[arg(long)]
+    /// Host RAM budget in binary GiB (1024^3 bytes)
+    #[arg(long, allow_hyphen_values = true)]
     ram_gb: Option<f64>,
+    /// Keep embedding table in host RAM
     #[arg(long)]
     host_embeddings: bool,
+    /// Stream frozen embedding rows on demand
     #[arg(long)]
     stream_embeddings: bool,
+    /// Number of transformer layers streamed from pinned host RAM
     #[arg(long, default_value_t = 0)]
     host_layers: usize,
+    /// Offload activation checkpoints to pinned host RAM
     #[arg(long)]
     host_checkpoints: bool,
+    /// Enable activation checkpointing per block
     #[arg(long)]
     checkpoint_blocks: bool,
+    /// Number of layers to checkpoint activations for
     #[arg(long)]
     checkpoint_layers: Option<usize>,
+    /// Overlap checkpoint transfers with host RAM
     #[arg(long)]
     async_checkpoints: bool,
+    /// Activation storage mode: gpu, bf16, or bf16-host
     #[arg(long, default_value = "bf16")]
     activation_storage: String,
+    /// Attention backend: auto, native, cudnn, or cutlass
     #[arg(long, default_value = "auto")]
     backend: String,
+    /// Apply chat template to prompts
     #[arg(long)]
     chat: bool,
+    /// Disable thinking mode by inserting an empty <think></think> block
     #[arg(long)]
     no_think: bool,
+    /// Optional default system prompt
     #[arg(long)]
     system: Option<String>,
+    /// Chat template: auto, chatml, llama3, llama2, gemma, phi3, mistral, jinja, or plain
     #[arg(long, default_value = "auto")]
     chat_template: String,
+    /// Override base_model_name_or_path saved in adapter_config.json
     #[arg(long)]
     base_id: Option<String>,
+    /// HuggingFace revision or commit SHA
     #[arg(long)]
     revision: Option<String>,
+    /// Custom cache directory for downloaded models
     #[arg(long)]
     cache_dir: Option<PathBuf>,
+    /// Stream per-step and eval NDJSON events to stdout
+    #[arg(long)]
+    jsonl: bool,
+    /// Force single summary JSON object on stdout and JSON errors on stderr
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
 struct CoordinatorCmd {
+    /// Host:port to bind the DiLoCo coordinator
     #[arg(long, default_value = "127.0.0.1:7842")]
     bind: String,
+    /// Expected number of participating workers
     #[arg(long, default_value_t = 1)]
     workers: usize,
+    /// Number of parameter fragments for Streaming DiLoCo
     #[arg(long, default_value_t = 4)]
     fragments: usize,
-    #[arg(long, default_value_t = 0.7)]
+    /// Outer optimizer learning rate
+    #[arg(long, default_value_t = 0.7, allow_hyphen_values = true)]
     outer_lr: f64,
-    #[arg(long, default_value_t = 0.9)]
+    /// Outer Nesterov momentum
+    #[arg(long, default_value_t = 0.9, allow_hyphen_values = true)]
     outer_momentum: f64,
+    /// Minimum workers required per sync round
     #[arg(long, default_value_t = 1)]
     quorum: usize,
-    #[arg(long, default_value_t = 0.0)]
+    /// Staleness weighting decay factor
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
     staleness_decay: f64,
+    /// Shared secret token (falls back to SWAGE_DILOCO_TOKEN)
     #[arg(long)]
     token: Option<String>,
+    /// Allow binding a non-loopback address without --token
+    #[arg(long)]
+    allow_unauthenticated: bool,
 }
 
 #[derive(Args)]
@@ -479,25 +592,39 @@ struct TrainCmd {
     host_embeddings: bool,
     #[arg(long)]
     nf4_cache: Option<PathBuf>,
-    #[arg(long)]
+    /// Enable NF4-64 quantization (default OFF for train unless --fit is set)
+    #[arg(long, conflicts_with = "no_nf4")]
     nf4: bool,
+    /// Disable NF4-64 quantization (keep BF16/FP32 weights)
+    #[arg(long, conflicts_with = "nf4")]
+    no_nf4: bool,
+    /// LoRA rank (0 runs full fine-tuning on Decoder models)
     #[arg(long, default_value_t = 0)]
     rank: usize,
-    #[arg(long)]
+    /// LoRA alpha (defaults to --rank)
+    #[arg(long, allow_hyphen_values = true)]
     alpha: Option<f64>,
     /// Use Rank-Stabilized LoRA scaling (alpha / sqrt(rank))
     #[arg(long)]
     rslora: bool,
+    /// LoRA targets: qv, attn, mlp, all, or comma-separated module names (defaults: qv on Decoder, all on Qwen 3.5)
     #[arg(long)]
     targets: Option<String>,
+    /// Override base_model_name_or_path saved in adapter_config.json
     #[arg(long)]
     base_id: Option<String>,
+    /// HuggingFace revision or commit SHA
     #[arg(long)]
     revision: Option<String>,
+    /// Custom cache directory for downloaded models
     #[arg(long)]
     cache_dir: Option<PathBuf>,
+    /// Resume training from an existing checkpoint in <OUTPUT>
     #[arg(long)]
     resume: bool,
+    /// Overwrite an existing training run directory without resuming
+    #[arg(long, conflicts_with = "resume")]
+    overwrite: bool,
     #[arg(long)]
     bf16: bool,
     #[arg(long, conflicts_with = "no_kernel_cache")]
@@ -623,28 +750,36 @@ struct GenerateCmd {
     max_new_tokens: usize,
     #[arg(long)]
     length: Option<usize>,
-    #[arg(long, default_value_t = 0.0)]
+    /// Sampling temperature (>= 0; 0 enables greedy decoding)
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
     temperature: f64,
+    /// Top-K sampling cutoff
     #[arg(long, default_value_t = 40)]
     top_k: usize,
-    #[arg(long, default_value_t = 0.95)]
+    /// Nucleus sampling cumulative probability (0..=1]
+    #[arg(long, default_value_t = 0.95, allow_hyphen_values = true)]
     top_p: f64,
-    /// Repetition penalty (>= 1.0 disables penalty)
-    #[arg(long, default_value_t = 1.0)]
+    /// Repetition penalty (> 1.0 penalizes repetition; 1.0 disables)
+    #[arg(long, default_value_t = 1.0, allow_hyphen_values = true)]
     repeat_penalty: f64,
     /// Min-P sampling threshold relative to the top token probability (0 disables)
-    #[arg(long, default_value_t = 0.0)]
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
     min_p: f64,
     /// OpenAI-style presence penalty (-2.0..=2.0)
-    #[arg(long, default_value_t = 0.0)]
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
     presence_penalty: f64,
     /// OpenAI-style frequency penalty (-2.0..=2.0)
-    #[arg(long, default_value_t = 0.0)]
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
     frequency_penalty: f64,
+    /// Random seed
     #[arg(long, default_value_t = 42)]
     seed: u64,
-    #[arg(long)]
+    /// Enable NF4-64 quantization (default OFF for generate unless --fit is set)
+    #[arg(long, conflicts_with = "no_nf4")]
     nf4: bool,
+    /// Disable NF4-64 quantization (keep BF16/FP32 weights)
+    #[arg(long, conflicts_with = "nf4")]
+    no_nf4: bool,
     /// Quantize lm_head to NF4 during inference to speed up decode and save VRAM
     #[arg(long)]
     quantize_lm_head: bool,
@@ -682,10 +817,10 @@ struct GenerateCmd {
     stream_embeddings: bool,
     #[arg(long, default_value_t = 0)]
     host_layers: usize,
+    /// Host-RAM offload flag (auto-computed with --fit)
     #[arg(long)]
     host_checkpoints: bool,
-    #[arg(long)]
-    checkpoint_layers: Option<usize>,
+    /// Overlap checkpoint transfers with host RAM
     #[arg(long)]
     async_checkpoints: bool,
     #[arg(long, default_value = "auto")]
@@ -724,23 +859,35 @@ struct ChatCmd {
     length: usize,
     #[arg(long, default_value_t = 512)]
     max_new_tokens: usize,
-    #[arg(long, default_value_t = 0.0)]
+    /// Sampling temperature (>= 0; 0 enables greedy decoding)
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
     temperature: f64,
+    /// Top-K sampling cutoff
     #[arg(long, default_value_t = 40)]
     top_k: usize,
-    #[arg(long, default_value_t = 0.95)]
+    /// Nucleus sampling cumulative probability (0..=1]
+    #[arg(long, default_value_t = 0.95, allow_hyphen_values = true)]
     top_p: f64,
-    #[arg(long, default_value_t = 1.0)]
+    /// Repetition penalty (> 1.0 penalizes repetition; 1.0 disables)
+    #[arg(long, default_value_t = 1.0, allow_hyphen_values = true)]
     repeat_penalty: f64,
-    #[arg(long, default_value_t = 0.0)]
+    /// Min-P sampling threshold relative to top token probability (0 disables)
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
     min_p: f64,
-    #[arg(long, default_value_t = 0.0)]
+    /// OpenAI-style presence penalty (-2.0..=2.0)
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
     presence_penalty: f64,
-    #[arg(long, default_value_t = 0.0)]
+    /// OpenAI-style frequency penalty (-2.0..=2.0)
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
     frequency_penalty: f64,
+    /// Random seed
     #[arg(long, default_value_t = 42)]
     seed: u64,
-    #[arg(long)]
+    /// Enable NF4-64 quantization (default ON for chat)
+    #[arg(long, conflicts_with = "no_nf4")]
+    nf4: bool,
+    /// Disable NF4-64 quantization (keep BF16 weights)
+    #[arg(long, conflicts_with = "nf4")]
     no_nf4: bool,
     #[arg(long)]
     no_quantize_lm_head: bool,
@@ -785,6 +932,12 @@ struct ServeCmd {
     /// Require Bearer auth for /v1/* endpoints (falls back to SWAGE_API_KEY env var)
     #[arg(long)]
     api_key: Option<String>,
+    /// Allow binding a non-loopback --host without --api-key
+    #[arg(long)]
+    allow_unauthenticated: bool,
+    /// Optional Access-Control-Allow-Origin value (disabled by default for security)
+    #[arg(long)]
+    cors_origin: Option<String>,
     /// Override the model ID returned by /v1/models and chat completions
     #[arg(long)]
     model_name: Option<String>,
@@ -798,23 +951,35 @@ struct ServeCmd {
     length: usize,
     #[arg(long, default_value_t = 512)]
     max_new_tokens: usize,
-    #[arg(long, default_value_t = 0.7)]
+    /// Sampling temperature (>= 0; 0 enables greedy decoding)
+    #[arg(long, default_value_t = 0.7, allow_hyphen_values = true)]
     temperature: f64,
+    /// Top-K sampling cutoff
     #[arg(long, default_value_t = 40)]
     top_k: usize,
-    #[arg(long, default_value_t = 0.95)]
+    /// Nucleus sampling cumulative probability (0..=1]
+    #[arg(long, default_value_t = 0.95, allow_hyphen_values = true)]
     top_p: f64,
-    #[arg(long, default_value_t = 1.0)]
+    /// Repetition penalty (> 1.0 penalizes repetition; 1.0 disables)
+    #[arg(long, default_value_t = 1.0, allow_hyphen_values = true)]
     repeat_penalty: f64,
-    #[arg(long, default_value_t = 0.0)]
+    /// Min-P sampling threshold relative to top token probability (0 disables)
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
     min_p: f64,
-    #[arg(long, default_value_t = 0.0)]
+    /// OpenAI-style presence penalty (-2.0..=2.0)
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
     presence_penalty: f64,
-    #[arg(long, default_value_t = 0.0)]
+    /// OpenAI-style frequency penalty (-2.0..=2.0)
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
     frequency_penalty: f64,
+    /// Random seed
     #[arg(long, default_value_t = 42)]
     seed: u64,
-    #[arg(long)]
+    /// Enable NF4-64 quantization (default ON for serve)
+    #[arg(long, conflicts_with = "no_nf4")]
+    nf4: bool,
+    /// Disable NF4-64 quantization (keep BF16 weights)
+    #[arg(long, conflicts_with = "nf4")]
     no_nf4: bool,
     /// Keep lm_head in BF16/FP32 during inference (default when --adapter is set)
     #[arg(long, conflicts_with = "quantize_lm_head")]
@@ -947,6 +1112,11 @@ fn run_doctor(lib_override: Option<&std::path::Path>) -> Result<serde_json::Valu
 
 fn dispatch(cli: Cli) -> Result<()> {
     let lib_override = cli.lib;
+    if let Some(ref explicit_lib) = lib_override {
+        if !explicit_lib.is_file() {
+            anyhow::bail!("--lib path not found: {}", explicit_lib.display());
+        }
+    }
     if let Some(device_id) = cli.device {
         let library = NativeLib::load(lib_override.as_deref())?;
         crate::multi_gpu::set_active_device(&library, device_id)?;
@@ -1014,6 +1184,29 @@ fn dispatch(cli: Cli) -> Result<()> {
             println!("{}", serde_json::to_string(&report)?);
         }
         Commands::Plan(cmd) => {
+            const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+            if let Some(vram_gb) = cmd.vram_gb {
+                if !vram_gb.is_finite() || vram_gb <= 0.0 {
+                    anyhow::bail!("--vram-gb must be a positive finite number");
+                }
+            }
+            if let Some(ram_gb) = cmd.ram_gb {
+                if !ram_gb.is_finite() || ram_gb <= 0.0 {
+                    anyhow::bail!("--ram-gb must be a positive finite number");
+                }
+            }
+            if cmd.dpo && cmd.rank == 0 {
+                anyhow::bail!("--dpo requires a positive --rank");
+            }
+            if cmd.tensor_split.is_some() && cmd.devices.is_none() {
+                anyhow::bail!("--tensor-split requires --devices");
+            }
+            let effective_fit = if !cmd.fit && !cmd.no_fit && (cmd.vram_gb.is_some() || cmd.ram_gb.is_some()) {
+                eprintln!("[plan] Warning: --vram-gb/--ram-gb implies --fit; enabling auto-fit automatically (pass --no-fit to disable).");
+                true
+            } else {
+                cmd.fit
+            };
             let raw_config = fetch_config_value(
                 &cmd.base,
                 cmd.revision.as_deref(),
@@ -1022,6 +1215,12 @@ fn dispatch(cli: Cli) -> Result<()> {
             )?;
             let multi_gpu_plan = if let Some(ref devices_raw) = cmd.devices {
                 let device_ids = crate::multi_gpu::parse_device_list(devices_raw)?;
+                let mut seen = std::collections::BTreeSet::new();
+                for &device_id in &device_ids {
+                    if !seen.insert(device_id) {
+                        anyhow::bail!("Duplicate GPU id `{device_id}` in --devices");
+                    }
+                }
                 let split_ratios = cmd
                     .tensor_split
                     .as_deref()
@@ -1065,10 +1264,16 @@ fn dispatch(cli: Cli) -> Result<()> {
                 );
             }
             if crate::config::is_qwen35_raw_config(&raw_config) {
+                if cmd.host_checkpoints {
+                    eprintln!("[plan] Warning: --host-checkpoints is not used in Qwen 3.5 planning.");
+                }
                 let qcfg = crate::config::parse_qwen35_config(raw_config)?;
-                if cmd.fit {
-                    let vram_bytes = cmd.vram_gb.map(|value| (value * 1e9) as u64);
-                    let ram_bytes = cmd.ram_gb.map(|value| (value * 1e9) as u64);
+                if qcfg.is_moe() && cmd.rank > 0 {
+                    eprintln!("[plan] Warning: Qwen 3.5 MoE plan currently estimates inference (rank ignored).");
+                }
+                if effective_fit {
+                    let vram_bytes = cmd.vram_gb.map(|value| (value * GIB) as u64);
+                    let ram_bytes = cmd.ram_gb.map(|value| (value * GIB) as u64);
                     let report = crate::memory_plan::auto_fit_qwen35(
                         &qcfg,
                         cmd.batch,
@@ -1085,7 +1290,11 @@ fn dispatch(cli: Cli) -> Result<()> {
                     if ui::pretty_stdout_enabled(cmd.json) {
                         ui::print_autofit_pretty(&cmd.base, &report);
                     } else {
-                        println!("{}", serde_json::to_string(&report)?);
+                        let mut value = serde_json::to_value(&report)?;
+                        if let Some(ref split_plan) = multi_gpu_plan {
+                            value["multi_gpu_plan"] = serde_json::to_value(split_plan)?;
+                        }
+                        println!("{}", serde_json::to_string(&value)?);
                     }
                 } else {
                     let report = crate::memory_plan::plan_qwen35(
@@ -1109,15 +1318,19 @@ fn dispatch(cli: Cli) -> Result<()> {
                     if ui::pretty_stdout_enabled(cmd.json) {
                         ui::print_plan_pretty(&cmd.base, &report);
                     } else {
-                        println!("{}", serde_json::to_string(&report)?);
+                        let mut value = serde_json::to_value(&report)?;
+                        if let Some(ref split_plan) = multi_gpu_plan {
+                            value["multi_gpu_plan"] = serde_json::to_value(split_plan)?;
+                        }
+                        println!("{}", serde_json::to_string(&value)?);
                     }
                 }
                 return Ok(());
             }
             let config = parse_config(raw_config)?;
-            if cmd.fit {
-                let vram_bytes = cmd.vram_gb.map(|value| (value * 1e9) as u64);
-                let ram_bytes = cmd.ram_gb.map(|value| (value * 1e9) as u64);
+            if effective_fit {
+                let vram_bytes = cmd.vram_gb.map(|value| (value * GIB) as u64);
+                let ram_bytes = cmd.ram_gb.map(|value| (value * GIB) as u64);
                 let report = auto_fit(
                     &config,
                     cmd.batch,
@@ -1134,7 +1347,11 @@ fn dispatch(cli: Cli) -> Result<()> {
                 if ui::pretty_stdout_enabled(cmd.json) {
                     ui::print_autofit_pretty(&cmd.base, &report);
                 } else {
-                    println!("{}", serde_json::to_string(&report)?);
+                    let mut value = serde_json::to_value(&report)?;
+                    if let Some(ref split_plan) = multi_gpu_plan {
+                        value["multi_gpu_plan"] = serde_json::to_value(split_plan)?;
+                    }
+                    println!("{}", serde_json::to_string(&value)?);
                 }
             } else {
                 let report = plan(
@@ -1158,7 +1375,11 @@ fn dispatch(cli: Cli) -> Result<()> {
                 if ui::pretty_stdout_enabled(cmd.json) {
                     ui::print_plan_pretty(&cmd.base, &report);
                 } else {
-                    println!("{}", serde_json::to_string(&report)?);
+                    let mut value = serde_json::to_value(&report)?;
+                    if let Some(ref split_plan) = multi_gpu_plan {
+                        value["multi_gpu_plan"] = serde_json::to_value(split_plan)?;
+                    }
+                    println!("{}", serde_json::to_string(&value)?);
                 }
             }
         }
@@ -1170,29 +1391,33 @@ fn dispatch(cli: Cli) -> Result<()> {
                 adapter: cmd.adapter,
                 revision: cmd.revision,
                 cache_dir: cmd.cache_dir,
+                overwrite: cmd.overwrite,
             })?;
-            if cmd.json || !ui::ui_enabled() {
-                println!("{}", serde_json::to_string(&report)?);
-            } else {
+            if ui::pretty_stdout_enabled(cmd.json) {
                 eprintln!(
                     "Exported {} tensors ({}, {} bytes) to {} in {:.2}s",
                     report.tensors, report.quant, report.bytes, report.output, report.seconds
                 );
+            } else {
+                println!("{}", serde_json::to_string(&report)?);
             }
         }
         Commands::Merge(cmd) => {
+            let output_dir = cmd
+                .output_flag
+                .or(cmd.output_pos)
+                .ok_or_else(|| anyhow::anyhow!("swage merge requires an output directory (positional <OUTPUT> or --output <DIR>)"))?;
             let report = run_merge(MergeArgs {
                 model: cmd.model,
                 adapter: cmd.adapter,
-                output: cmd.output,
+                output: output_dir,
                 dtype: cmd.dtype,
                 max_shard_gb: cmd.max_shard_gb,
                 revision: cmd.revision,
                 cache_dir: cmd.cache_dir,
+                overwrite: cmd.overwrite,
             })?;
-            if cmd.json || !ui::ui_enabled() {
-                println!("{}", serde_json::to_string(&report)?);
-            } else {
+            if ui::pretty_stdout_enabled(cmd.json) {
                 eprintln!(
                     "Merged {} layers ({}, r={}, rslora={}) into {} ({} shard(s)) in {:.2}s",
                     report.merged_layers,
@@ -1203,14 +1428,26 @@ fn dispatch(cli: Cli) -> Result<()> {
                     report.shards,
                     report.seconds
                 );
+            } else {
+                println!("{}", serde_json::to_string(&report)?);
             }
         }
         Commands::Train(cmd) => {
             if let Some(ref devices_raw) = cmd.devices {
                 let device_ids = crate::multi_gpu::parse_device_list(devices_raw)?;
-                if device_ids.len() >= 2 && cmd.diloco.is_none() {
+                if cmd.diloco.is_some() {
+                    anyhow::bail!("--devices cannot be combined with external --diloco coordinator URL; use --device <id> per worker");
+                }
+                if device_ids.len() == 1 {
+                    let library = NativeLib::load(lib_override.as_deref())?;
+                    crate::multi_gpu::set_active_device(&library, device_ids[0])?;
+                } else if device_ids.len() >= 2 {
                     let exe_path = std::env::current_exe()?;
                     let raw_args: Vec<String> = std::env::args().skip(1).collect();
+                    let is_exact_ddp = matches!(
+                        cmd.sync_mode.trim().to_ascii_lowercase().as_str(),
+                        "exact-ddp" | "ddp"
+                    );
                     let mut forwarded = Vec::with_capacity(raw_args.len());
                     let mut skip_next = false;
                     for arg in raw_args {
@@ -1218,23 +1455,46 @@ fn dispatch(cli: Cli) -> Result<()> {
                             skip_next = false;
                             continue;
                         }
-                        if arg == "--devices" || arg == "--sync-mode" || arg == "--device" {
+                        if arg == "--devices"
+                            || arg == "--sync-mode"
+                            || arg == "--device"
+                            || arg == "--shard-index"
+                            || arg == "--shard-count"
+                            || (is_exact_ddp
+                                && (arg == "--diloco-fragments"
+                                    || arg == "--diloco-sync-every"
+                                    || arg == "--diloco-alpha"))
+                        {
                             skip_next = true;
                             continue;
                         }
                         if arg.starts_with("--devices=")
                             || arg.starts_with("--sync-mode=")
                             || arg.starts_with("--device=")
+                            || arg.starts_with("--shard-index=")
+                            || arg.starts_with("--shard-count=")
+                            || (is_exact_ddp
+                                && (arg.starts_with("--diloco-fragments=")
+                                    || arg.starts_with("--diloco-sync-every=")
+                                    || arg.starts_with("--diloco-alpha=")
+                                    || arg == "--diloco-no-overlap"))
                         {
                             continue;
                         }
                         forwarded.push(arg);
                     }
+                    let output_arg = cmd.output.to_string_lossy().into_owned();
+                    let options = crate::multi_gpu::MultiGpuTrainOptions {
+                        sync_mode: cmd.sync_mode.clone(),
+                        fragments: cmd.diloco_fragments,
+                        token: resolve_token(cmd.diloco_token.as_deref()),
+                    };
                     return crate::multi_gpu::run_multi_gpu_train_launcher(
                         &exe_path,
                         &forwarded,
+                        &output_arg,
                         &device_ids,
-                        &cmd.sync_mode,
+                        &options,
                     );
                 }
             }
@@ -1267,6 +1527,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 revision: cmd.revision,
                 cache_dir: cmd.cache_dir,
                 resume: cmd.resume,
+                overwrite: cmd.overwrite,
                 bf16: cmd.bf16,
                 kernel_cache,
                 tune: cmd.tune,
@@ -1426,6 +1687,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 revision: cmd.revision,
                 cache_dir: cmd.cache_dir,
                 lib_override,
+                jsonl: cmd.jsonl,
             })?;
             println!("{}", serde_json::to_string(&report)?);
         }
@@ -1442,6 +1704,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                     token: resolve_token(cmd.token.as_deref()),
                     quiet: false,
                 },
+                cmd.allow_unauthenticated,
             )?;
         }
         Commands::Generate(cmd) => {
@@ -1535,6 +1798,8 @@ fn dispatch(cli: Cli) -> Result<()> {
                 port: cmd.port,
                 max_queue: cmd.max_queue,
                 api_key: cmd.api_key,
+                allow_unauthenticated: cmd.allow_unauthenticated,
+                cors_origin: cmd.cors_origin,
                 model_name: cmd.model_name,
                 adapter: cmd.adapter,
                 revision: cmd.revision,
@@ -1591,11 +1856,16 @@ fn dispatch(cli: Cli) -> Result<()> {
 }
 
 fn main() -> ExitCode {
+    let want_json_error = std::env::args().any(|arg| arg == "--json");
     let cli = Cli::parse();
     match dispatch(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{}", json!({ "ok": false, "error": error.to_string() }));
+            if want_json_error {
+                eprintln!("{}", json!({ "ok": false, "error": error.to_string() }));
+            } else {
+                eprintln!("Error: {error}");
+            }
             ExitCode::FAILURE
         }
     }

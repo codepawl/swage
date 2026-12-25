@@ -503,17 +503,33 @@ pub fn build_openai_response_object(
     result: &CompletionResult,
 ) -> Value {
     let output_text = parsed.content.clone().unwrap_or_default();
-    let mut output_items: Vec<Value> = vec![json!({
+    let is_incomplete = result.stop_reason == "length";
+    let status = if is_incomplete { "incomplete" } else { "completed" };
+    let mut output_items: Vec<Value> = Vec::new();
+    if let Some(ref reasoning) = parsed.reasoning_content {
+        if !reasoning.is_empty() {
+            output_items.push(json!({
+                "id": format!("rs_{msg_id}"),
+                "type": "reasoning",
+                "status": status,
+                "summary": [{
+                    "type": "summary_text",
+                    "text": reasoning,
+                }]
+            }));
+        }
+    }
+    output_items.push(json!({
         "id": msg_id,
         "type": "message",
-        "status": "completed",
+        "status": status,
         "role": "assistant",
         "content": [{
             "type": "output_text",
             "text": output_text,
             "annotations": [],
         }]
-    })];
+    }));
     for call in &parsed.tool_calls {
         output_items.push(json!({
             "id": format!("fc_{}", call.id),
@@ -524,11 +540,11 @@ pub fn build_openai_response_object(
             "status": "completed",
         }));
     }
-    json!({
+    let mut payload = json!({
         "id": resp_id,
         "object": "response",
         "created_at": created_at,
-        "status": "completed",
+        "status": status,
         "model": model_label,
         "output": output_items,
         "output_text": output_text,
@@ -540,7 +556,11 @@ pub fn build_openai_response_object(
                 "cached_tokens": result.cached_tokens,
             }
         }
-    })
+    });
+    if is_incomplete {
+        payload["incomplete_details"] = json!({"reason": "max_output_tokens"});
+    }
+    payload
 }
 
 pub struct PrometheusSnapshot<'a> {
@@ -698,7 +718,8 @@ mod tests {
         let oai = build_openai_response_object("resp_1", "msg_1", 100, "m", &parsed, &result);
         assert_eq!(oai["object"], "response");
         assert_eq!(oai["output_text"], "done");
-        assert_eq!(oai["output"].as_array().unwrap().len(), 2);
+        assert_eq!(oai["output"].as_array().unwrap().len(), 3);
+        assert_eq!(oai["output"][0]["type"], "reasoning");
         assert_eq!(oai["usage"]["input_tokens_details"]["cached_tokens"], 4);
     }
 

@@ -1472,10 +1472,16 @@ fn generate_qwen35(args: GenerateArgs, resolved_base: &Path, raw_cfg: Value) -> 
     };
     sampling.validate()?;
 
+    if args.no_think && !use_chat {
+        eprintln!("[generate] Warning: --no-think has no effect without --chat; pass --chat to apply chat template");
+    }
     let response_format = load_cli_response_format(args.json_object, args.json_schema.as_deref())?;
     let mut active_constraint = if response_format.is_constrained() {
         let engine = StructuredEngine::from_tokenizer(&tokenizer, config.vocab_size)?;
         let wait_for_close_think = use_chat && !args.no_think;
+        if args.no_think && !use_chat {
+            eprintln!("[generate] Warning: --no-think has no effect without --chat");
+        }
         engine.create_constraint(&response_format, wait_for_close_think)?
     } else {
         None
@@ -1893,10 +1899,16 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
         _ => None,
     };
 
+    if args.no_think && !use_chat {
+        eprintln!("[generate] Warning: --no-think has no effect without --chat; pass --chat to apply chat template");
+    }
     let response_format = load_cli_response_format(args.json_object, args.json_schema.as_deref())?;
     let mut active_constraint = if response_format.is_constrained() {
         let engine = StructuredEngine::from_tokenizer(&tokenizer, decoder.vocab)?;
         let wait_for_close_think = use_chat && !args.no_think;
+        if args.no_think && !use_chat {
+            eprintln!("[generate] Warning: --no-think has no effect without --chat");
+        }
         engine.create_constraint(&response_format, wait_for_close_think)?
     } else {
         None

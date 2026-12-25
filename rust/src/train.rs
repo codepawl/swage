@@ -49,6 +49,7 @@ pub struct TrainArgs {
     pub revision: Option<String>,
     pub cache_dir: Option<PathBuf>,
     pub resume: bool,
+    pub overwrite: bool,
     pub bf16: bool,
     pub kernel_cache: Option<PathBuf>,
     pub tune: bool,
@@ -144,11 +145,10 @@ pub fn read_dpo_records(
         let Some(object) = parsed.as_object() else {
             bail!(
                 "Expected an object at {}:{line_number}",
-                path.file_name().unwrap_or_default().to_string_lossy()
+                path.display()
             );
         };
-        if object.len() == 3
-            && object.contains_key("messages")
+        if object.contains_key("messages")
             && object.contains_key("chosen")
             && object.contains_key("rejected")
         {
@@ -164,8 +164,7 @@ pub fn read_dpo_records(
             )?);
             continue;
         }
-        if object.len() == 3
-            && object.get("prompt").is_some_and(Value::is_array)
+        if object.get("prompt").is_some_and(Value::is_array)
             && object.contains_key("chosen")
             && object.contains_key("rejected")
         {
@@ -181,14 +180,13 @@ pub fn read_dpo_records(
             )?);
             continue;
         }
-        if object.len() != 3
-            || !object.contains_key("prompt")
+        if !object.contains_key("prompt")
             || !object.contains_key("chosen")
             || !object.contains_key("rejected")
         {
             bail!(
                 "Expected prompt/chosen/rejected or messages/chosen/rejected at {}:{line_number}",
-                path.file_name().unwrap_or_default().to_string_lossy()
+                path.display()
             );
         }
         let prompt = object["prompt"]
@@ -328,10 +326,10 @@ pub fn read_records_with_options(
         let Some(object) = parsed.as_object() else {
             bail!(
                 "Expected an object at {}:{line_number}",
-                path.file_name().unwrap_or_default().to_string_lossy()
+                path.display()
             );
         };
-        if object.len() == 1 && object.contains_key("messages") {
+        if object.contains_key("messages") {
             rows.push(encode_chat_sft_with_options(
                 &object["messages"],
                 tokenizer,
@@ -343,22 +341,19 @@ pub fn read_records_with_options(
             )?);
             continue;
         }
-        let (mut token_ids, mask_prefix) = if object.len() == 1 && object.contains_key("text") {
+        let (mut token_ids, mask_prefix) = if object.contains_key("text") {
             let text = object["text"]
                 .as_str()
-                .with_context(|| format!("Expected string text at line {line_number}"))?;
+                .with_context(|| format!("Expected string text at {}:{line_number}", path.display()))?;
             let encoded = tokenizer
                 .encode(text, false)
                 .map_err(|err| anyhow::anyhow!("Tokenize error: {err}"))?;
             let ids: Vec<i32> = encoded.get_ids().iter().map(|id| *id as i32).collect();
             if ids.is_empty() {
-                bail!("Empty text at line {line_number}");
+                bail!("Empty text at {}:{line_number}", path.display());
             }
             (ids, 0usize)
-        } else if object.len() == 2
-            && object.contains_key("prompt")
-            && object.contains_key("completion")
-        {
+        } else if object.contains_key("prompt") && object.contains_key("completion") {
             let prompt = object["prompt"]
                 .as_str()
                 .with_context(|| format!("Expected string prompt at line {line_number}"))?;
@@ -394,8 +389,8 @@ pub fn read_records_with_options(
             (combined, prefix)
         } else {
             bail!(
-                "Expected text or prompt and completion at {}:{line_number}",
-                path.file_name().unwrap_or_default().to_string_lossy()
+                "Expected messages, text, or prompt and completion at {}:{line_number}",
+                path.display()
             );
         };
         token_ids.push(eos as i32);
@@ -414,10 +409,7 @@ pub fn read_records_with_options(
         }
     }
     if rows.is_empty() {
-        bail!(
-            "Empty dataset {}",
-            path.file_name().unwrap_or_default().to_string_lossy()
-        );
+        bail!("Empty dataset {}", path.display());
     }
     Ok(rows)
 }
@@ -784,6 +776,20 @@ fn build_signature(
         signature.insert("dpo".into(), json!(true));
         signature.insert("beta".into(), json!(args.beta));
     }
+    if !args.optim.eq_ignore_ascii_case("adamw") {
+        signature.insert("optim".into(), json!(args.optim.to_ascii_lowercase()));
+    }
+    if !args.qat.eq_ignore_ascii_case("none") {
+        signature.insert("qat".into(), json!(args.qat.to_ascii_lowercase()));
+    }
+    if args.rslora {
+        signature.insert("rslora".into(), json!(true));
+    }
+    if !args.lr_schedule.eq_ignore_ascii_case("linear") {
+        signature.insert("lr_schedule".into(), json!(args.lr_schedule.to_ascii_lowercase()));
+        signature.insert("min_lr_ratio".into(), json!(args.min_lr_ratio));
+        signature.insert("stable_ratio".into(), json!(args.stable_ratio));
+    }
     signature
 }
 
@@ -917,6 +923,32 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
     if args.rank == 0 || args.scratch {
         bail!("Qwen 3.5 Dense training requires QLoRA/LoRA with a positive --rank");
     }
+    match args.optim.to_ascii_lowercase().as_str() {
+        "adamw" | "adamw8bit" => {}
+        other => bail!("Unsupported --optim `{other}` (expected adamw or adamw8bit)"),
+    }
+    match args.qat.to_ascii_lowercase().as_str() {
+        "none" | "int4" | "fp8" => {}
+        other => bail!("Unsupported --qat mode `{other}` (expected none, int4, or fp8)"),
+    }
+    let _ = LrSchedule::parse(&args.lr_schedule)?;
+    if !args.min_lr_ratio.is_finite() || !(0.0..=1.0).contains(&args.min_lr_ratio) {
+        bail!("--min-lr-ratio must be finite in [0, 1]");
+    }
+    if !args.stable_ratio.is_finite() || !(0.0..1.0).contains(&args.stable_ratio) {
+        bail!("--stable-ratio must be finite in [0, 1)");
+    }
+    if !args.resume && !args.overwrite {
+        let has_existing_run = args.output.join("qwen35_checkpoint.json").is_file()
+            || args.output.join("metrics.jsonl").is_file()
+            || args.output.join("best").join("adapter_model.safetensors").is_file();
+        if has_existing_run {
+            bail!(
+                "Output directory already contains a training run: {} (pass --resume or --overwrite)",
+                args.output.display()
+            );
+        }
+    }
     let config = parse_qwen35_config(raw_cfg)?;
     let (target_names, target_mask) = resolve_qwen35_lora_targets(args.targets.as_deref())?;
     let alpha = resolve_lora_alpha(args.alpha, args.rank)?;
@@ -926,11 +958,12 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
         && config.vocab_size * config.hidden_size * 2 > 1_500_000_000;
     let use_host_embed = args.host_embeddings || auto_host_embed;
     let length = args.length.min(config.max_position_embeddings).max(16);
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
     let effective_host_layers = if args.host_layers > 0 {
         args.host_layers
     } else if args.fit && use_nf4 {
-        let vram_bytes = args.vram_gb.map(|value| (value * 1e9) as u64);
-        let ram_bytes = args.ram_gb.map(|value| (value * 1e9) as u64);
+        let vram_bytes = args.vram_gb.map(|value| (value * GIB) as u64);
+        let ram_bytes = args.ram_gb.map(|value| (value * GIB) as u64);
         crate::memory_plan::auto_fit_qwen35(
             &config,
             1,
@@ -956,6 +989,41 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
     let primary_eos = config.eos_token_id.unwrap_or(0);
     let template_name =
         detect_chat_template(Some(base_path), "qwen3_5", &tokenizer, &args.chat_template)?;
+
+    let preloaded_dpo = if args.dpo {
+        let train_pairs = read_dpo_records(&args.train, &tokenizer, primary_eos, length, &template_name)?;
+        let valid_pairs = read_dpo_records(&args.valid, &tokenizer, primary_eos, length, &template_name)?;
+        if train_pairs.is_empty() || valid_pairs.is_empty() {
+            bail!("DPO training and validation datasets must be non-empty");
+        }
+        Some((train_pairs, valid_pairs))
+    } else {
+        None
+    };
+    let preloaded_sft = if !args.dpo {
+        let train_rows = read_records_with_options(
+            &args.train,
+            &tokenizer,
+            primary_eos,
+            length,
+            &template_name,
+            args.no_think,
+        )?;
+        let valid_rows = read_records_with_options(
+            &args.valid,
+            &tokenizer,
+            primary_eos,
+            length,
+            &template_name,
+            args.no_think,
+        )?;
+        if train_rows.is_empty() || valid_rows.is_empty() {
+            bail!("Training and validation datasets must be non-empty");
+        }
+        Some((train_rows, valid_rows))
+    } else {
+        None
+    };
 
     fs::create_dir_all(&args.output)?;
     let model = Qwen35Model::load_with_offload(
@@ -1039,9 +1107,20 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
         "length": length,
         "rank": args.rank,
         "alpha": alpha,
+        "rslora": args.rslora,
         "targets": target_names,
         "lr": args.lr,
         "wd": args.wd,
+        "optim": args.optim.to_ascii_lowercase(),
+        "qat": args.qat.to_ascii_lowercase(),
+        "lr_schedule": args.lr_schedule.to_ascii_lowercase(),
+        "min_lr_ratio": args.min_lr_ratio,
+        "stable_ratio": args.stable_ratio,
+        "warmup_steps": args.warmup_steps,
+        "decay_steps": args.decay_steps,
+        "max_grad_norm": args.max_grad_norm,
+        "no_think": args.no_think,
+        "chat_template": template_name,
         "nf4": use_nf4,
         "pack": args.pack,
         "dpo": args.dpo,
@@ -1070,8 +1149,19 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
         }
         let (weights, first_moment, second_moment) = read_f32_arrays(&bin_path, lora_count)?;
         let optim_step = saved["optim_step"].as_i64().unwrap_or(0) as i32;
+        let fp32_moments_saved = saved
+            .get("fp32_moments_saved")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         model.write_lora_weights(&weights)?;
-        model.write_optim_state(&first_moment, &second_moment, optim_step)?;
+        if fp32_moments_saved && !args.optim.eq_ignore_ascii_case("adamw8bit") {
+            model.write_optim_state(&first_moment, &second_moment, optim_step)?;
+        } else {
+            eprintln!(
+                "[qwen35-train] Resumed LoRA weights (reinitializing {} optimizer state)",
+                args.optim
+            );
+        }
         start_epoch = saved["completed_epoch"].as_u64().unwrap_or(0) as usize;
         global_step = saved["global_step"].as_u64().unwrap_or(0) as usize;
         best_valid = saved["best_valid"].as_f64().unwrap_or(f64::INFINITY);
@@ -1084,6 +1174,7 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
     let accumulate = args.accumulate_steps.max(1);
     let started = Instant::now();
     let mut final_train_loss = 0.0f64;
+    let mut last_step_loss = 0.0f64;
     let init_valid: f64;
     let mut telemetry = if args.tensorboard_dir.is_some() || args.wandb_project.is_some() {
         crate::telemetry::TelemetryLogger::open(
@@ -1098,8 +1189,7 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
     };
 
     if args.dpo {
-        let mut dpo_train = read_dpo_records(&args.train, &tokenizer, primary_eos, length, &template_name)?;
-        let dpo_valid = read_dpo_records(&args.valid, &tokenizer, primary_eos, length, &template_name)?;
+        let (mut dpo_train, dpo_valid) = preloaded_dpo.expect("preloaded DPO datasets");
         if shard_count > 1 {
             let sharded: Vec<DpoPair> = dpo_train
                 .iter()
@@ -1215,17 +1305,36 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
                     epoch_loss += batch_loss;
                     epoch_pairs += chunk.len();
                     final_train_loss = batch_loss / denom;
+                    last_step_loss = final_train_loss;
                     progress.update(
                         global_step,
-                        &format!("ep {}/{}  loss {final_train_loss:.4}", epoch + 1, args.epochs),
+                        &format!("ep {}/{}  loss {last_step_loss:.4}", epoch + 1, args.epochs),
                         crate::ui::StatusTone::Active,
                     );
                     if let Some(ref mut worker) = diloco_worker {
                         worker.after_step(&model, global_step)?;
                     }
+                    if args.diloco.is_none()
+                        && args.checkpoint_every > 0
+                        && global_step % args.checkpoint_every == 0
+                    {
+                        qwen35_save_checkpoint(
+                            &args.output,
+                            &model,
+                            &signature,
+                            epoch,
+                            global_step,
+                            best_valid,
+                            total_tokens,
+                        )?;
+                    }
+                    if args.stop_after > 0 && global_step >= args.stop_after {
+                        break;
+                    }
                 }
             }
             let train_loss = if epoch_pairs > 0 { epoch_loss / epoch_pairs as f64 } else { 0.0 };
+            final_train_loss = train_loss;
             let (valid_loss, valid_acc) = eval_dpo(&model)?;
             let improved = valid_loss < best_valid;
             if improved {
@@ -1292,28 +1401,16 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
                     total_tokens,
                 )?;
             }
+            if args.stop_after > 0 && global_step >= args.stop_after {
+                break;
+            }
         }
         progress.finish_summary(
             &format!("best valid_loss {best_valid:.4}  steps {global_step}"),
             crate::ui::StatusTone::Improved,
         );
     } else {
-        let mut train_rows = read_records_with_options(
-            &args.train,
-            &tokenizer,
-            primary_eos,
-            length,
-            &template_name,
-            args.no_think,
-        )?;
-        let valid_rows = read_records_with_options(
-            &args.valid,
-            &tokenizer,
-            primary_eos,
-            length,
-            &template_name,
-            args.no_think,
-        )?;
+        let (mut train_rows, valid_rows) = preloaded_sft.expect("preloaded SFT datasets");
         if shard_count > 1 {
             let sharded: Vec<(Vec<i32>, Vec<i32>)> = train_rows
                 .iter()
@@ -1443,6 +1540,7 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
                     epoch_tokens += step_tokens;
                     total_tokens += step_tokens;
                     final_train_loss = step_loss / step_tokens as f64;
+                    last_step_loss = final_train_loss;
                     global_step += 1;
                     let elapsed = started.elapsed().as_secs_f64();
                     let tok_s = if elapsed > 0.0 {
@@ -1453,7 +1551,7 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
                     progress.update(
                         global_step,
                         &format!(
-                            "ep {}/{}  loss {final_train_loss:.4}  {tok_s:.1} tok/s",
+                            "ep {}/{}  loss {last_step_loss:.4}  {tok_s:.1} tok/s",
                             epoch + 1,
                             args.epochs,
                         ),
@@ -1462,6 +1560,23 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
                     if let Some(ref mut worker) = diloco_worker {
                         worker.after_step(&model, global_step)?;
                     }
+                    if args.diloco.is_none()
+                        && args.checkpoint_every > 0
+                        && global_step % args.checkpoint_every == 0
+                    {
+                        qwen35_save_checkpoint(
+                            &args.output,
+                            &model,
+                            &signature,
+                            epoch,
+                            global_step,
+                            best_valid,
+                            total_tokens,
+                        )?;
+                    }
+                    if args.stop_after > 0 && global_step >= args.stop_after {
+                        break;
+                    }
                 }
             }
             let train_loss = if epoch_tokens > 0 {
@@ -1469,6 +1584,7 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
             } else {
                 0.0
             };
+            final_train_loss = train_loss;
             let valid_loss = eval_valid(&model)?;
             let elapsed = started.elapsed().as_secs_f64();
             let tok_s = if elapsed > 0.0 {
@@ -1574,6 +1690,7 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
         "tokens_per_second": if elapsed > 0.0 { total_tokens as f64 / elapsed } else { 0.0 },
         "init_valid_loss": init_valid,
         "train_loss": final_train_loss,
+        "last_step_loss": last_step_loss,
         "best_loss": best_valid,
         "torch_imported": false,
     });
@@ -2103,8 +2220,11 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
             bail!("Increase total epochs to resume");
         }
     } else {
-        if args.output.exists() {
-            bail!("Output directory already exists: {}", args.output.display());
+        if args.output.exists() && !args.overwrite {
+            bail!(
+                "Output directory already exists: {} (pass --resume or --overwrite)",
+                args.output.display()
+            );
         }
         fs::create_dir_all(&args.output)?;
     }
@@ -2407,9 +2527,18 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
             });
             if let Some(object) = row.as_object_mut() {
                 if signature_map.contains_key("accumulate_steps") {
+                    let row_schedule = LrSchedule::parse(&args.lr_schedule)?;
                     object.insert(
                         "lr".into(),
-                        json!(rate_at(args.lr, args.warmup_steps, args.decay_steps, decoder.step)),
+                        json!(rate_at_scheduled(
+                            args.lr,
+                            args.warmup_steps,
+                            args.decay_steps,
+                            decoder.step,
+                            row_schedule,
+                            args.min_lr_ratio,
+                            args.stable_ratio,
+                        )),
                     );
                     object.insert("grad_norm".into(), json!(decoder.last_grad_norm));
                     object.insert("accumulate_steps".into(), json!(args.accumulate_steps));
@@ -2458,7 +2587,7 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
             fs::rename(&metrics_tmp, args.output.join("metrics.json"))?;
             if let Some(ref mut logger) = telemetry {
                 let mut scalars = Vec::new();
-                if let Some(loss_val) = row.get("loss").and_then(Value::as_f64) {
+                if let Some(loss_val) = row.get("train_loss").and_then(Value::as_f64) {
                     scalars.push(("train/loss", loss_val));
                 }
                 if let Some(valid_val) = row.get("valid_loss").and_then(Value::as_f64) {
@@ -2705,9 +2834,18 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         });
         if let Some(object) = row.as_object_mut() {
             if signature_map.contains_key("accumulate_steps") {
+                let row_schedule = LrSchedule::parse(&args.lr_schedule)?;
                 object.insert(
                     "lr".into(),
-                    json!(rate_at(args.lr, args.warmup_steps, args.decay_steps, decoder.step)),
+                    json!(rate_at_scheduled(
+                        args.lr,
+                        args.warmup_steps,
+                        args.decay_steps,
+                        decoder.step,
+                        row_schedule,
+                        args.min_lr_ratio,
+                        args.stable_ratio,
+                    )),
                 );
                 object.insert("grad_norm".into(), json!(decoder.last_grad_norm));
                 object.insert("accumulate_steps".into(), json!(args.accumulate_steps));
@@ -2744,9 +2882,18 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
             }
             if args.target_tokens_per_step > 0 {
                 object.insert("target_tokens_per_step".into(), json!(args.target_tokens_per_step));
+                let row_schedule = LrSchedule::parse(&args.lr_schedule)?;
                 object.insert(
                     "lr".into(),
-                    json!(rate_at(args.lr, args.warmup_steps, args.decay_steps, decoder.step)),
+                    json!(rate_at_scheduled(
+                        args.lr,
+                        args.warmup_steps,
+                        args.decay_steps,
+                        decoder.step,
+                        row_schedule,
+                        args.min_lr_ratio,
+                        args.stable_ratio,
+                    )),
                 );
                 object.insert("grad_norm".into(), json!(decoder.last_grad_norm));
             }
@@ -2789,6 +2936,27 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         &format!("best valid_loss {best_loss:.4}  steps {}", decoder.step),
         crate::ui::StatusTone::Improved,
     );
+    let last_row_loss = history
+        .last()
+        .and_then(|entry| entry.get("train_loss"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let summary = json!({
+        "ok": true,
+        "model_type": config.model_type,
+        "base": base_label,
+        "rank": args.rank,
+        "alpha": alpha,
+        "nf4": args.nf4,
+        "pack": args.pack,
+        "dpo": false,
+        "epochs": args.epochs,
+        "steps": decoder.step,
+        "train_loss": last_row_loss,
+        "best_loss": best_loss,
+        "torch_imported": false,
+    });
+    let _ = fs::write(args.output.join("summary.json"), serde_json::to_string(&summary)?);
     Ok(())
 }
 

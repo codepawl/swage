@@ -884,7 +884,10 @@ pub fn auto_fit_qwen35(
         vram_budget_bytes: vram,
         ram_budget_bytes: ram,
         recommended,
-        advice: Some("Shorten --length or increase available VRAM/RAM for Qwen 3.5".into()),
+        advice: Some(format!(
+            "host_layers is maxed out ({depth}/{depth}) for Qwen 3.5. Try --length {} or increase available VRAM/RAM.",
+            (length / 2).max(16)
+        )),
     })
 }
 
@@ -1394,19 +1397,20 @@ pub fn auto_fit(
         }
         probe /= 2;
     }
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
     let advice = if let Some(suggested) = suggested_length {
         format!(
-            "Configuration does not fit {:.2} GB VRAM. Try --length {suggested} or reduce --batch.",
-            vram as f64 / 1e9
+            "Configuration does not fit {:.2} GiB VRAM. Try --length {suggested} or reduce --batch.",
+            vram as f64 / GIB
         )
     } else {
         let ram_text = match ram {
-            Some(bytes) => format!(" and {:.2} GB RAM", bytes as f64 / 1e9),
+            Some(bytes) => format!(" and {:.2} GiB RAM", bytes as f64 / GIB),
             None => String::new(),
         };
         format!(
-            "Configuration does not fit {:.2} GB VRAM{ram_text}. Reduce --batch, --length, or --rank.",
-            vram as f64 / 1e9
+            "Configuration does not fit {:.2} GiB VRAM{ram_text}. Reduce --batch, --length, or --rank.",
+            vram as f64 / GIB
         )
     };
     let recommended = build_recommended(&fallback, batch, length, rank, layers, fallback_flags, layers);
