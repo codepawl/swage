@@ -41,11 +41,14 @@ jobs:
           EOF
           env PATH=/usr/bin:/bin "./${stage_dir}/swage" plan /tmp/tiny-model --length 32 --rank 4 --targets all --fit --vram-gb 12 --ram-gb 32
           tar -C dist-stage -czf dist-release/swage-linux-x64.tar.gz swage-linux-x64
+          python3 python/build_wheel.py --platform manylinux_2_28_x86_64 --bin "${stage_dir}/swage" --lib "${stage_dir}/libswage_native.so" --out dist-release
       - name: Upload Linux bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: swage-linux-x64
-          path: dist-release/swage-linux-x64.tar.gz
+          path: |
+            dist-release/swage-linux-x64.tar.gz
+            dist-release/swage_ai-*-py3-none-manylinux_2_28_x86_64.whl
           retention-days: 1
 
   build-windows-x64:
@@ -90,11 +93,14 @@ jobs:
             $env:PATH = $oldPath
           }
           Compress-Archive -Path $stage -DestinationPath "dist-release/swage-windows-x64.zip" -Force
+          python python/build_wheel.py --platform win_amd64 --bin "$stage/swage.exe" --lib "$stage/swage_native.dll" --out dist-release
       - name: Upload Windows bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: swage-windows-x64
-          path: dist-release/swage-windows-x64.zip
+          path: |
+            dist-release/swage-windows-x64.zip
+            dist-release/swage_ai-*-py3-none-win_amd64.whl
           retention-days: 1
 
   publish-release:
@@ -104,20 +110,25 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           path: release-assets
           merge-multiple: true
-      - name: Generate checksums and create GitHub Release
+      - name: Build pure wheel, generate checksums, and create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          python3 python/build_wheel.py --platform any --out release-assets
           cd release-assets
-          sha256sum swage-linux-x64.tar.gz swage-windows-x64.zip > SHA256SUMS.txt
+          sha256sum swage-linux-x64.tar.gz swage-windows-x64.zip swage_ai-*.whl > SHA256SUMS.txt
           gh release create "${GITHUB_REF_NAME}" \
             --repo "${GITHUB_REPOSITORY}" \
             --title "Swage ${GITHUB_REF_NAME#v}" \
             swage-linux-x64.tar.gz \
             swage-windows-x64.zip \
+            swage_ai-*.whl \
             SHA256SUMS.txt \
             --generate-notes

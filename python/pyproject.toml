@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "swage-ai"
+version = "0.8.0"
+description = "Zero-PyTorch, zero-nvcc Python wrapper and CLI for swage native CUDA training, GRPO, and serving."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+license = "MIT"
+authors = [{name = "CodePawl"}]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Repository = "https://github.com/codepawl/swage"
+Releases = "https://github.com/codepawl/swage/releases"
+Issues = "https://github.com/codepawl/swage/issues"
+
+[project.scripts]
+swage = "swage_ai.cli:main"
+swage-ai = "swage_ai.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["swage_ai*"]
+
+[tool.setuptools.package-data]
+swage_ai = ["_bin/*"]

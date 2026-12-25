@@ -92,6 +92,20 @@ With fixed prompts (`--resample-max-tries 0`), batched `Qwen 3.5` rollouts finis
 
 With default `--resample-max-tries 3`, `swage` rescued all `4/4` optimizer steps by resampling 12 zero-variance groups across 20 total groups (80 rollouts). It still finished `23.98s` ahead of Unsloth's 8-group run (`306.67s` vs `330.65s`) with `3.1x` less WDDM shared memory (`308.9` vs `943.2 MiB`).
 
+### Multi-turn RLM GRPO and ragged batched rollouts (2026-12-24)
+
+We ran a controlled 3-way eval on `Qwen3.5-4B` NF4 (`RTX 3060 12 GB`, 20 held-out noisy log aggregation tasks, greedy `temperature=0.0`). Training used 16 multi-turn masked GRPO updates (`8,126 MiB` peak VRAM, zero Python runtime inside `swage`).
+
+| Setup | Pass / N | Accuracy | Wilson 95% CI | Completion tokens | Wall time (s) | Cache ratio |
+| --- | ---: | ---: | --- | ---: | ---: | ---: |
+| Direct 4B (`length=4608`, `max_tokens=1024`) | 0/20 | 0.0% | `[0.000, 0.161]` | 20,480 | 453.3 | 0.0% |
+| Pre-GRPO RLM 4B (`max_turns=3`, `max_turn_tokens=512`) | 1/20 | 5.0% | `[0.009, 0.236]` | 21,386 | 276.5 | 45.1% |
+| Post-GRPO RLM 4B (`best/` via `swage serve`) | 14/20 | 70.0% | `[0.481, 0.855]` | 7,265 | 106.2 | 42.4% |
+
+All 20 Direct 4B runs hit the 1,024-token output limit. Post-GRPO RLM beats Pre-GRPO RLM with exact paired McNemar `p = 0.000244` (`13` wins, `0` losses). It cuts completion tokens by 66% and runs `2.60x` faster than Pre-GRPO RLM (`4.27x` faster than Direct 4B).
+
+Ragged batched multi-turn GRPO rollouts (`B=4`) run at `135.56 tok/s` vs `72.75 tok/s` for sequential MTP (`K=2`) rollouts (`1.863x`). Peak VRAM increases by `61 MiB` (`8,241` vs `8,180 MiB`), and all 20 greedy validation turns match sequential output verbatim. `swage serve` defaults to BF16 `lm_head` when `--adapter` is set. Pass `--quantize-lm-head` to force NF4 quantization for `lm_head`.
+
 ## Paired 8K QLoRA across 2.10M tokens
 
 swage beat Unsloth on update speed, wall speed and final test loss on both seeds. Dedicated VRAM stayed at 5.921 GB and worker RAM stayed at 3.857 GB.
