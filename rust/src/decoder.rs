@@ -124,6 +124,8 @@ pub struct DecoderOptions<'a> {
     pub async_checkpoints: bool,
     pub packed: bool,
     pub quantize_lm_head: bool,
+    pub kv_cache_quant: &'a str,
+    pub optim_mode: &'a str,
     pub lib_override: Option<&'a Path>,
 }
 
@@ -157,6 +159,8 @@ impl Default for DecoderOptions<'_> {
             async_checkpoints: false,
             packed: false,
             quantize_lm_head: false,
+            kv_cache_quant: "bf16",
+            optim_mode: "adamw",
             lib_override: None,
         }
     }
@@ -807,6 +811,22 @@ impl Decoder {
         if options.bf16 && options.flash {
             decoder.attention = Some(decoder.query_attention(workspace_mib)?);
         }
+        if options.kv_cache_quant.eq_ignore_ascii_case("q8_0") {
+            decoder.set_kv_quant(1)?;
+        } else if !options.kv_cache_quant.eq_ignore_ascii_case("bf16") {
+            bail!(
+                "Unsupported kv_cache_quant `{}` (expected bf16 or q8_0)",
+                options.kv_cache_quant
+            );
+        }
+        if options.optim_mode.eq_ignore_ascii_case("adamw8bit") {
+            decoder.set_optimizer_mode(1)?;
+        } else if !options.optim_mode.eq_ignore_ascii_case("adamw") {
+            bail!(
+                "Unsupported optim_mode `{}` (expected adamw or adamw8bit)",
+                options.optim_mode
+            );
+        }
         decoder.nf4_count = unsafe { (decoder.library.lm_nf4_count)(decoder.handle) };
         let mut sizes = [0usize; BUFFER_FIELDS.len()];
         unsafe {
@@ -1033,7 +1053,37 @@ impl Decoder {
                 && expected_shape.len() == 2
                 && !self.trainable_names.iter().any(|name| name == &key);
             let unpermute = crate::gguf::needs_rope_unpermute(&arch, &key);
+            let can_use_native_ggml = self.trainable_names.is_empty()
+                && expected_shape.len() == 2
+                && !unpermute
+                && key != embed_name
+                && !(config.tie_word_embeddings && key == head_name)
+                && self.library.lm_write_ggml.is_some()
+                && matches!(
+                    info.ggml_type,
+                    crate::gguf::GGML_TYPE_Q8_0
+                        | crate::gguf::GGML_TYPE_Q4_K
+                        | crate::gguf::GGML_TYPE_Q6_K
+                );
             let started = Instant::now();
+            if can_use_native_ggml {
+                let (block_elems, _) = crate::gguf::ggml_type_geometry(info.ggml_type)?;
+                if expected_shape[1] % block_elems == 0 {
+                    let raw_bytes = gguf_file.tensor_bytes(info)?;
+                    let write_ggml = self.library.lm_write_ggml.unwrap();
+                    unsafe {
+                        check_status(write_ggml(
+                            self.handle,
+                            index as i32,
+                            info.ggml_type as i32,
+                            raw_bytes.as_ptr() as *const c_void,
+                            raw_bytes.len(),
+                        ))?;
+                    }
+                    self.base_transfer_s += started.elapsed().as_secs_f64();
+                    continue;
+                }
+            }
             if is_compact_2d {
                 let mut raw_bf16 = gguf_file.dequantize_to_bf16(info)?;
                 if unpermute {
@@ -2491,6 +2541,73 @@ impl Decoder {
         self.library.lm_kv_snapshot_bytes.is_some()
             && self.library.lm_kv_snapshot_save.is_some()
             && self.library.lm_kv_snapshot_restore.is_some()
+    }
+
+    pub fn set_kv_quant(&self, mode: i32) -> Result<()> {
+        let func = self
+            .library
+            .lm_set_kv_quant
+            .context("Rebuild the native library for q8_0 KV cache")?;
+        unsafe {
+            check_status(func(self.handle, mode))?;
+        }
+        Ok(())
+    }
+
+    pub fn set_optimizer_mode(&self, mode: i32) -> Result<()> {
+        let func = self
+            .library
+            .lm_set_optimizer_mode
+            .context("Rebuild the native library for 8-bit AdamW")?;
+        unsafe {
+            check_status(func(self.handle, mode))?;
+        }
+        Ok(())
+    }
+
+    pub fn has_paged_kv(&self) -> bool {
+        self.library.lm_paged_kv_init.is_some()
+            && self.library.lm_paged_kv_set_table.is_some()
+            && self.library.lm_paged_kv_copy_page.is_some()
+    }
+
+    pub fn paged_kv_init(&self, max_pages: usize, page_size: usize) -> Result<()> {
+        let func = self
+            .library
+            .lm_paged_kv_init
+            .context("Rebuild the native library for paged KV cache")?;
+        unsafe {
+            check_status(func(self.handle, max_pages as i32, page_size as i32))?;
+        }
+        Ok(())
+    }
+
+    pub fn paged_kv_set_table(&self, page_ids: &[i32], logical_kv_len: usize) -> Result<()> {
+        let func = self
+            .library
+            .lm_paged_kv_set_table
+            .context("Rebuild the native library for paged KV cache")?;
+        unsafe {
+            check_status(func(
+                self.handle,
+                page_ids.as_ptr(),
+                page_ids.len() as i32,
+                logical_kv_len as i32,
+            ))?;
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn paged_kv_copy_page(&self, source_page: usize, target_page: usize) -> Result<()> {
+        let func = self
+            .library
+            .lm_paged_kv_copy_page
+            .context("Rebuild the native library for paged KV cache")?;
+        unsafe {
+            check_status(func(self.handle, source_page as i32, target_page as i32))?;
+        }
+        Ok(())
     }
 
     pub fn kv_snapshot_save(&self) -> Result<(Vec<u8>, usize)> {
@@ -4475,5 +4592,286 @@ mod tests {
             .map(|(left, right)| (left - right).abs())
             .fold(0.0f32, f32::max);
         assert!(max_diff < 1e-4, "decoder snapshot max_diff={max_diff}");
+    }
+
+    #[test]
+    fn kv_cache_q8_0_parity_and_memory_decoder() {
+        let config = parse_config(serde_json::json!({
+            "model_type": "llama",
+            "tie_word_embeddings": true,
+            "hidden_act": "silu",
+            "hidden_size": 128,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "intermediate_size": 192,
+            "num_hidden_layers": 2,
+            "vocab_size": 64,
+            "rms_norm_eps": 1e-5,
+            "max_position_embeddings": 64,
+        }))
+        .unwrap();
+        let prompt = [1i32, 5, 9, 13, 17, 21, 25, 29];
+        let bf16_engine = Decoder::new(
+            &config,
+            1,
+            48,
+            DecoderOptions {
+                bf16: true,
+                flash: false,
+                nf4: false,
+                checkpoint_blocks: false,
+                activation_storage: "gpu",
+                backend: "native",
+                graph: false,
+                seed: 77,
+                kv_cache_quant: "bf16",
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let q8_engine = Decoder::new(
+            &config,
+            1,
+            48,
+            DecoderOptions {
+                bf16: true,
+                flash: false,
+                nf4: false,
+                checkpoint_blocks: false,
+                activation_storage: "gpu",
+                backend: "native",
+                graph: false,
+                seed: 77,
+                kv_cache_quant: "q8_0",
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+
+        let ref_pre = bf16_engine.prefill(&prompt).unwrap();
+        let q8_pre = q8_engine.prefill(&prompt).unwrap();
+        let (bf16_snap, _) = bf16_engine.kv_snapshot_save().unwrap();
+        let (q8_snap, saved_len) = q8_engine.kv_snapshot_save().unwrap();
+        assert_eq!(saved_len, prompt.len());
+        assert!(
+            (q8_snap.len() as f64) < (bf16_snap.len() as f64) * 0.6,
+            "expected q8_0 snapshot < 0.6x bf16 ({} vs {})",
+            q8_snap.len(),
+            bf16_snap.len()
+        );
+        let pre_diff = ref_pre
+            .iter()
+            .zip(&q8_pre)
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        assert!(pre_diff < 0.15, "q8_0 prefill max_diff={pre_diff}");
+
+        let mut current_token = 3i32;
+        for step_index in 0..4 {
+            let ref_logits = bf16_engine.decode_step(current_token).unwrap();
+            let q8_logits = q8_engine.decode_step(current_token).unwrap();
+            let step_diff = ref_logits
+                .iter()
+                .zip(&q8_logits)
+                .map(|(left, right)| (left - right).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                step_diff < 0.25,
+                "q8_0 decode step {step_index} max_diff={step_diff}"
+            );
+            current_token = (current_token + 7) % 64;
+        }
+
+        // Snapshot restore round-trip on q8_0 must produce exact logits parity.
+        let suffix = [11i32, 19];
+        q8_engine.kv_snapshot_restore(&q8_snap, saved_len).unwrap();
+        let first_restore = q8_engine.prefill_append(&suffix).unwrap();
+        let _ = q8_engine.prefill(&[2i32, 4, 6, 8, 10]).unwrap();
+        q8_engine.kv_snapshot_restore(&q8_snap, saved_len).unwrap();
+        let second_restore = q8_engine.prefill_append(&suffix).unwrap();
+        let restore_diff = first_restore
+            .iter()
+            .zip(&second_restore)
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        assert!(restore_diff < 1e-5, "q8_0 restore diff={restore_diff}");
+    }
+
+    #[test]
+    fn paged_kv_and_gpu_radix_sharing_parity() {
+        let config = parse_config(serde_json::json!({
+            "model_type": "llama",
+            "tie_word_embeddings": true,
+            "hidden_act": "silu",
+            "hidden_size": 128,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "intermediate_size": 192,
+            "num_hidden_layers": 2,
+            "vocab_size": 64,
+            "rms_norm_eps": 1e-5,
+            "max_position_embeddings": 64,
+        }))
+        .unwrap();
+        let contiguous = Decoder::new(
+            &config,
+            1,
+            64,
+            DecoderOptions {
+                bf16: true,
+                flash: false,
+                nf4: false,
+                checkpoint_blocks: false,
+                activation_storage: "gpu",
+                backend: "native",
+                graph: false,
+                seed: 91,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let paged = Decoder::new(
+            &config,
+            1,
+            64,
+            DecoderOptions {
+                bf16: true,
+                flash: false,
+                nf4: false,
+                checkpoint_blocks: false,
+                activation_storage: "gpu",
+                backend: "native",
+                graph: false,
+                seed: 91,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        paged.paged_kv_init(16, 16).unwrap();
+
+        let prompt: Vec<i32> = (0..24).map(|index| (index * 3 + 1) % 64).collect();
+        // Deliberately non-sequential physical pages to verify indirection.
+        let page_table_a = [7i32, 3i32, 11i32, 1i32];
+        paged.paged_kv_set_table(&page_table_a, 0).unwrap();
+        let ref_pre = contiguous.prefill(&prompt).unwrap();
+        let paged_pre = paged.prefill(&prompt).unwrap();
+        let pre_diff = ref_pre
+            .iter()
+            .zip(&paged_pre)
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        assert!(pre_diff < 1e-4, "paged vs contiguous prefill diff={pre_diff}");
+
+        for token in [5i32, 12, 19, 27] {
+            let ref_dec = contiguous.decode_step(token).unwrap();
+            let paged_dec = paged.decode_step(token).unwrap();
+            let dec_diff = ref_dec
+                .iter()
+                .zip(&paged_dec)
+                .map(|(left, right)| (left - right).abs())
+                .fold(0.0f32, f32::max);
+            assert!(dec_diff < 1e-4, "paged vs contiguous decode diff={dec_diff}");
+        }
+
+        // Zero-copy prefix reuse: share physical page 7 (first 16 tokens), swap page 1 -> page 9.
+        let suffix_b = [2i32, 8, 14, 20, 26, 32];
+        let mut full_b = prompt[..16].to_vec();
+        full_b.extend_from_slice(&suffix_b);
+        let expected_b = contiguous.prefill(&full_b).unwrap();
+
+        paged.paged_kv_set_table(&[7i32, 9i32, 12i32, 13i32], 16).unwrap();
+        let reused_b = paged.prefill_append(&suffix_b).unwrap();
+        let reuse_diff = expected_b
+            .iter()
+            .zip(&reused_b)
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        assert!(reuse_diff < 1e-4, "paged zero-copy radix reuse diff={reuse_diff}");
+    }
+
+    #[test]
+    fn chunked_cross_entropy_full_ft_and_adamw8bit_training() {
+        let config = parse_config(serde_json::json!({
+            "model_type": "llama",
+            "tie_word_embeddings": true,
+            "hidden_act": "silu",
+            "hidden_size": 64,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "intermediate_size": 128,
+            "num_hidden_layers": 1,
+            "vocab_size": 64,
+            "rms_norm_eps": 1e-5,
+            "max_position_embeddings": 32,
+        }))
+        .unwrap();
+        let tokens: Vec<i32> = (0..16).map(|index| index % 32).collect();
+        let targets: Vec<i32> = (1..17).map(|index| index % 32).collect();
+
+        // Full fine-tune (rank == 0, FP32) exercises universal chunked linear cross-entropy.
+        let mut full_ft = Decoder::new(
+            &config,
+            1,
+            16,
+            DecoderOptions {
+                rank: 0,
+                bf16: false,
+                flash: false,
+                nf4: false,
+                lr: 5e-3,
+                backend: "native",
+                graph: false,
+                seed: 101,
+                optim_mode: "adamw",
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let first_full = full_ft.update(&[(tokens.clone(), targets.clone())], None, 1.0).unwrap();
+        let mut last_full = first_full;
+        for _ in 0..8 {
+            last_full = full_ft.update(&[(tokens.clone(), targets.clone())], None, 1.0).unwrap();
+        }
+        assert!(first_full.is_finite() && last_full.is_finite());
+        assert!(
+            last_full < first_full,
+            "full FT chunked CE loss did not drop: {first_full} -> {last_full}"
+        );
+
+        // 8-bit blockwise AdamW LoRA training must converge cleanly with finite loss.
+        let mut lora_8bit = Decoder::new(
+            &config,
+            1,
+            16,
+            DecoderOptions {
+                rank: 4,
+                bf16: true,
+                flash: false,
+                nf4: false,
+                lr: 5e-3,
+                backend: "native",
+                graph: false,
+                seed: 101,
+                optim_mode: "adamw8bit",
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let first_8bit = lora_8bit.update(&[(tokens.clone(), targets.clone())], None, 1.0).unwrap();
+        let mut last_8bit = first_8bit;
+        for _ in 0..8 {
+            last_8bit = lora_8bit.update(&[(tokens.clone(), targets.clone())], None, 1.0).unwrap();
+        }
+        assert!(first_8bit.is_finite() && last_8bit.is_finite());
+        assert!(
+            last_8bit < first_8bit,
+            "adamw8bit LoRA loss did not drop: {first_8bit} -> {last_8bit}"
+        );
     }
 }

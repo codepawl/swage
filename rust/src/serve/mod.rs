@@ -75,6 +75,9 @@ pub struct ServeArgs {
     pub seed: u64,
     pub nf4: bool,
     pub quantize_lm_head: bool,
+    pub kv_cache_quant: String,
+    pub paged_kv_pages: usize,
+    pub prefill_chunk_tokens: usize,
     pub speculative: String,
     pub draft_model: Option<String>,
     pub draft_adapter: Option<PathBuf>,
@@ -126,6 +129,8 @@ pub struct ServeLiveStats {
     pub prefix_cache_hits: u64,
     pub prefix_cache_saves: u64,
     pub batched_requests: u64,
+    pub paged_kv_pages_used: usize,
+    pub gpu_radix_hits: u64,
 }
 
 pub enum BatchRequest {
@@ -158,6 +163,8 @@ pub trait ServeBackend {
             prefix_cache_hits: 0,
             prefix_cache_saves: 0,
             batched_requests: 0,
+            paged_kv_pages_used: 0,
+            gpu_radix_hits: 0,
         }
     }
     fn expects_open_think(&self, _request: &ChatCompletionRequest) -> bool {
@@ -254,6 +261,8 @@ struct ServerMeta {
     prefix_cache_saves: AtomicU64,
     max_batch_size: usize,
     batched_requests: AtomicU64,
+    paged_kv_pages_used: AtomicUsize,
+    gpu_radix_hits: AtomicU64,
     started_at: std::time::Instant,
 }
 
@@ -276,6 +285,8 @@ impl ServerMeta {
             prefix_cache_saves: AtomicU64::new(stats.prefix_cache_saves),
             max_batch_size: backend.max_batch_size(),
             batched_requests: AtomicU64::new(stats.batched_requests),
+            paged_kv_pages_used: AtomicUsize::new(stats.paged_kv_pages_used),
+            gpu_radix_hits: AtomicU64::new(stats.gpu_radix_hits),
             started_at: std::time::Instant::now(),
         }
     }
@@ -304,6 +315,8 @@ impl ServerMeta {
             prefix_cache_hits: self.prefix_cache_hits.load(Ordering::Relaxed),
             prefix_cache_saves: self.prefix_cache_saves.load(Ordering::Relaxed),
             batched_requests: self.batched_requests.load(Ordering::Relaxed),
+            paged_kv_pages_used: self.paged_kv_pages_used.load(Ordering::Relaxed),
+            gpu_radix_hits: self.gpu_radix_hits.load(Ordering::Relaxed),
             kv_len: self.kv_len.load(Ordering::Relaxed),
             uptime_seconds: self.started_at.elapsed().as_secs_f64(),
         })
@@ -322,6 +335,10 @@ impl ServerMeta {
             .store(stats.prefix_cache_saves, Ordering::Relaxed);
         self.batched_requests
             .store(stats.batched_requests, Ordering::Relaxed);
+        self.paged_kv_pages_used
+            .store(stats.paged_kv_pages_used, Ordering::Relaxed);
+        self.gpu_radix_hits
+            .store(stats.gpu_radix_hits, Ordering::Relaxed);
     }
 
     fn health_json(&self) -> Value {
@@ -362,6 +379,14 @@ impl ServerMeta {
         object.insert(
             "batched_requests".to_string(),
             json!(self.batched_requests.load(Ordering::Relaxed)),
+        );
+        object.insert(
+            "paged_kv_pages_used".to_string(),
+            json!(self.paged_kv_pages_used.load(Ordering::Relaxed)),
+        );
+        object.insert(
+            "gpu_radix_hits".to_string(),
+            json!(self.gpu_radix_hits.load(Ordering::Relaxed)),
         );
         Value::Object(object)
     }
@@ -2665,6 +2690,146 @@ impl PrefixCachePool {
     }
 }
 
+/// Block-level GPU Radix prefix page allocator for zero-copy VRAM prefix reuse on `Decoder`.
+pub(crate) struct GpuRadixPageAllocator {
+    max_pages: usize,
+    page_size: usize,
+    clock: u64,
+    pub hits: u64,
+    /// Maps `(parent_page_or_usize_max, block_tokens)` -> physical page id.
+    block_map: std::collections::HashMap<(usize, Vec<i32>), usize>,
+    page_key: Vec<Option<(usize, Vec<i32>)>>,
+    page_children: Vec<usize>,
+    page_last_used: Vec<u64>,
+    page_allocated: Vec<bool>,
+}
+
+impl GpuRadixPageAllocator {
+    pub fn new(max_pages: usize, page_size: usize) -> Self {
+        Self {
+            max_pages,
+            page_size,
+            clock: 0,
+            hits: 0,
+            block_map: std::collections::HashMap::new(),
+            page_key: vec![None; max_pages],
+            page_children: vec![0; max_pages],
+            page_last_used: vec![0; max_pages],
+            page_allocated: vec![false; max_pages],
+        }
+    }
+
+    pub fn used_pages(&self) -> usize {
+        self.page_allocated.iter().filter(|flag| **flag).count()
+    }
+
+    fn tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    /// Walks full `page_size`-token blocks from the root and returns reused physical pages + cached tokens.
+    pub fn match_prefix(&mut self, tokens: &[i32]) -> (Vec<i32>, usize) {
+        let mut matched = Vec::new();
+        let mut parent = usize::MAX;
+        let max_full_blocks = tokens.len().saturating_sub(1) / self.page_size;
+        let now = self.tick();
+        for block_index in 0..max_full_blocks {
+            let start = block_index * self.page_size;
+            let key = (parent, tokens[start..start + self.page_size].to_vec());
+            let Some(&phys_page) = self.block_map.get(&key) else {
+                break;
+            };
+            self.page_last_used[phys_page] = now;
+            matched.push(phys_page as i32);
+            parent = phys_page;
+        }
+        let cached_tokens = matched.len() * self.page_size;
+        if cached_tokens > 0 {
+            self.hits = self.hits.saturating_add(1);
+        }
+        (matched, cached_tokens)
+    }
+
+    fn alloc_one(&mut self, pinned: &[i32]) -> Result<usize> {
+        let now = self.tick();
+        if let Some(free_page) = self.page_allocated.iter().position(|flag| !*flag) {
+            self.page_allocated[free_page] = true;
+            self.page_last_used[free_page] = now;
+            return Ok(free_page);
+        }
+        let mut victim: Option<(u64, usize)> = None;
+        for page_index in 0..self.max_pages {
+            if self.page_children[page_index] > 0 || pinned.contains(&(page_index as i32)) {
+                continue;
+            }
+            let stamp = self.page_last_used[page_index];
+            if victim.is_none_or(|(best_stamp, _)| stamp < best_stamp) {
+                victim = Some((stamp, page_index));
+            }
+        }
+        let (_, victim_page) = victim.ok_or_else(|| {
+            anyhow::anyhow!("GPU paged KV block pool exhausted ({} pages)", self.max_pages)
+        })?;
+        if let Some(old_key) = self.page_key[victim_page].take() {
+            self.block_map.remove(&old_key);
+            if old_key.0 != usize::MAX {
+                self.page_children[old_key.0] = self.page_children[old_key.0].saturating_sub(1);
+            }
+        }
+        self.page_last_used[victim_page] = now;
+        Ok(victim_page)
+    }
+
+    /// Extends `existing_pages` with freshly allocated/evicted pages covering `total_tokens`.
+    pub fn allocate_suffix(&mut self, existing_pages: &[i32], total_tokens: usize) -> Result<Vec<i32>> {
+        let needed_pages = (total_tokens + self.page_size - 1) / self.page_size;
+        if needed_pages > self.max_pages {
+            bail!(
+                "Sequence needs {needed_pages} KV pages, pool only has {}",
+                self.max_pages
+            );
+        }
+        let mut table = existing_pages.to_vec();
+        while table.len() < needed_pages {
+            let page = self.alloc_one(&table)?;
+            table.push(page as i32);
+        }
+        Ok(table)
+    }
+
+    /// Registers every complete `page_size`-token block in `tokens` into the GPU radix index.
+    pub fn commit_blocks(&mut self, page_ids: &[i32], tokens: &[i32]) {
+        let full_blocks = (tokens.len() / self.page_size).min(page_ids.len());
+        let mut parent = usize::MAX;
+        let now = self.tick();
+        for block_index in 0..full_blocks {
+            let phys_page = page_ids[block_index] as usize;
+            let start = block_index * self.page_size;
+            let key = (parent, tokens[start..start + self.page_size].to_vec());
+            if let Some(existing_key) = self.page_key[phys_page].clone() {
+                if existing_key != key {
+                    self.block_map.remove(&existing_key);
+                    if existing_key.0 != usize::MAX {
+                        self.page_children[existing_key.0] =
+                            self.page_children[existing_key.0].saturating_sub(1);
+                    }
+                    self.page_key[phys_page] = None;
+                }
+            }
+            if self.page_key[phys_page].is_none() {
+                if parent != usize::MAX {
+                    self.page_children[parent] = self.page_children[parent].saturating_add(1);
+                }
+                self.block_map.insert(key.clone(), phys_page);
+                self.page_key[phys_page] = Some(key);
+            }
+            self.page_last_used[phys_page] = now;
+            parent = phys_page;
+        }
+    }
+}
+
 struct LiveServeBackend {
     model: ServeModel,
     tokenizer: Tokenizer,
@@ -2672,6 +2837,7 @@ struct LiveServeBackend {
     template_name: String,
     tool_format: ToolFormat,
     backend_name: String,
+    kv_cache_quant: String,
     speculative_name: String,
     total_length: usize,
     primary_eos: usize,
@@ -2684,6 +2850,8 @@ struct LiveServeBackend {
     cached_token_ids: Vec<i32>,
     live_has_mtp: bool,
     prefix_cache: PrefixCachePool,
+    gpu_radix_pages: Option<GpuRadixPageAllocator>,
+    prefill_chunk_tokens: usize,
     max_batch_size: usize,
     batch_wait_ms: u64,
     batched_requests: u64,
@@ -3053,7 +3221,35 @@ impl LiveServeBackend {
                     .as_ref()
                     .map(|active| !active.uses_target_taps() && active.mode_name() == "suffix")
                     .unwrap_or(true);
-                let (initial_logits, cached) = if common == usable_kv
+                let remaining_cap = self.total_length;
+                let (initial_logits, cached, active_paged_table) = if let Some(ref mut allocator) =
+                    self.gpu_radix_pages
+                {
+                    let (matched_pages, matched_tokens) = allocator.match_prefix(prompt_ids);
+                    let table = allocator
+                        .allocate_suffix(&matched_pages, remaining_cap)
+                        .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                    decoder
+                        .paged_kv_set_table(&table, matched_tokens)
+                        .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                    let suffix = &prompt_ids[matched_tokens..];
+                    let chunk_step = self.prefill_chunk_tokens.max(64);
+                    let mut last_logits = Vec::new();
+                    let mut offset = 0usize;
+                    while offset < suffix.len() {
+                        let end = (offset + chunk_step).min(suffix.len());
+                        let slice = &suffix[offset..end];
+                        let logits = if matched_tokens == 0 && offset == 0 {
+                            decoder.prefill(slice)
+                        } else {
+                            decoder.prefill_append(slice)
+                        }
+                        .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                        last_logits = logits;
+                        offset = end;
+                    }
+                    (last_logits, matched_tokens, Some(table))
+                } else if common == usable_kv
                     && common > 0
                     && common < prompt_ids.len()
                 {
@@ -3070,7 +3266,7 @@ impl LiveServeBackend {
                             .on_target_appended(&prompt_ids[common..])
                             .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
                     }
-                    (logits, common)
+                    (logits, common, None)
                 } else if common > 0
                     && common < usable_kv
                     && common < prompt_ids.len()
@@ -3082,7 +3278,7 @@ impl LiveServeBackend {
                     let logits = decoder
                         .prefill_append(&prompt_ids[common..])
                         .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
-                    (logits, common)
+                    (logits, common, None)
                 } else {
                     if usable_kv > 0
                         && snapshot_safe
@@ -3118,7 +3314,7 @@ impl LiveServeBackend {
                             let logits = decoder
                                 .prefill_append(&prompt_ids[entry_common..])
                                 .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
-                            (logits, entry_common)
+                            (logits, entry_common, None)
                         } else {
                             let logits = decoder
                                 .prefill(prompt_ids)
@@ -3128,7 +3324,7 @@ impl LiveServeBackend {
                                     .prefill(prompt_ids)
                                     .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
                             }
-                            (logits, 0)
+                            (logits, 0, None)
                         }
                     } else {
                         let logits = decoder
@@ -3139,7 +3335,7 @@ impl LiveServeBackend {
                                 .prefill(prompt_ids)
                                 .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
                         }
-                        (logits, 0)
+                        (logits, 0, None)
                     }
                 };
                 let remaining = self.total_length.saturating_sub(decoder.kv_len());
@@ -3167,6 +3363,11 @@ impl LiveServeBackend {
                     &mut rng,
                 )
                 .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                if let (Some(ref mut allocator), Some(ref table)) =
+                    (&mut self.gpu_radix_pages, &active_paged_table)
+                {
+                    allocator.commit_blocks(table, &active_tokens);
+                }
                 (outcome, cached)
             }
         };
@@ -3216,12 +3417,18 @@ impl ServeBackend for LiveServeBackend {
     }
 
     fn live_stats(&self) -> ServeLiveStats {
+        let (paged_kv_pages_used, gpu_radix_hits) = match &self.gpu_radix_pages {
+            Some(allocator) => (allocator.used_pages(), allocator.hits),
+            None => (0, 0),
+        };
         ServeLiveStats {
             prefix_cache_slots_used: self.prefix_cache.entries.len(),
             prefix_cache_ram_bytes: self.prefix_cache.used_bytes,
             prefix_cache_hits: self.prefix_cache.hits,
             prefix_cache_saves: self.prefix_cache.saves,
             batched_requests: self.batched_requests,
+            paged_kv_pages_used,
+            gpu_radix_hits,
         }
     }
 
@@ -3230,6 +3437,10 @@ impl ServeBackend for LiveServeBackend {
             "status": "ok",
             "model": self.model_id,
             "backend": self.backend_name,
+            "kv_cache_quant": self.kv_cache_quant,
+            "paged_kv_enabled": self.gpu_radix_pages.is_some(),
+            "paged_kv_pages_total": self.gpu_radix_pages.as_ref().map(|alloc| alloc.max_pages).unwrap_or(0),
+            "prefill_chunk_tokens": self.prefill_chunk_tokens,
             "template": self.template_name,
             "tool_format": self.tool_format.name(),
             "speculative": self.speculative_name,
@@ -4184,6 +4395,14 @@ fn load_qwen35_backend(
         expert_cache_slots,
         args.lib_override.as_deref(),
     )?;
+    if args.kv_cache_quant.eq_ignore_ascii_case("q8_0") {
+        model.set_kv_quant(1)?;
+    } else if !args.kv_cache_quant.eq_ignore_ascii_case("bf16") {
+        bail!(
+            "Unsupported --kv-cache-quant `{}` (expected bf16 or q8_0)",
+            args.kv_cache_quant
+        );
+    }
     if use_mtp && !model.has_mtp() {
         bail!("This Qwen 3.5 checkpoint does not contain complete built-in mtp.* tensors");
     }
@@ -4201,6 +4420,7 @@ fn load_qwen35_backend(
         template_name,
         tool_format,
         backend_name: "qwen3_5".to_string(),
+        kv_cache_quant: args.kv_cache_quant.to_ascii_lowercase(),
         speculative_name: if use_mtp { "mtp".to_string() } else { "none".to_string() },
         total_length,
         primary_eos,
@@ -4216,6 +4436,8 @@ fn load_qwen35_backend(
             args.prefix_cache_slots,
             resolve_prefix_cache_budget_bytes(args.prefix_cache_ram_mb),
         ),
+        gpu_radix_pages: None,
+        prefill_chunk_tokens: args.prefill_chunk_tokens.max(64),
         max_batch_size: if config.is_moe() {
             1
         } else {
@@ -4367,6 +4589,7 @@ fn load_decoder_backend(
             backend: &args.backend,
             graph: false,
             quantize_lm_head: args.nf4 && args.quantize_lm_head,
+            kv_cache_quant: &args.kv_cache_quant,
             lib_override: args.lib_override.as_deref(),
             ..Default::default()
         },
@@ -4427,6 +4650,13 @@ fn load_decoder_backend(
         .as_ref()
         .map(|active| active.mode_name().to_string())
         .unwrap_or_else(|| "none".to_string());
+    let gpu_radix_pages = if args.paged_kv_pages > 0 && decoder.has_paged_kv() && drafter.is_none() {
+        let page_size = 16usize;
+        decoder.paged_kv_init(args.paged_kv_pages, page_size)?;
+        Some(GpuRadixPageAllocator::new(args.paged_kv_pages, page_size))
+    } else {
+        None
+    };
     Ok(LiveServeBackend {
         model: ServeModel::Decoder {
             decoder,
@@ -4438,6 +4668,7 @@ fn load_decoder_backend(
         template_name,
         tool_format,
         backend_name: "decoder".to_string(),
+        kv_cache_quant: args.kv_cache_quant.to_ascii_lowercase(),
         speculative_name,
         total_length,
         primary_eos,
@@ -4453,6 +4684,8 @@ fn load_decoder_backend(
             args.prefix_cache_slots,
             resolve_prefix_cache_budget_bytes(args.prefix_cache_ram_mb),
         ),
+        gpu_radix_pages,
+        prefill_chunk_tokens: args.prefill_chunk_tokens.max(64),
         max_batch_size: 1,
         batch_wait_ms: 0,
         batched_requests: 0,
@@ -5230,6 +5463,9 @@ mod tests {
             seed: 7,
             nf4: false,
             quantize_lm_head: false,
+            kv_cache_quant: "bf16".into(),
+            paged_kv_pages: 0,
+            prefill_chunk_tokens: 512,
             speculative: "none".into(),
             draft_model: None,
             draft_adapter: None,
@@ -5324,6 +5560,8 @@ mod tests {
                     prefix_cache_hits: 0,
                     prefix_cache_saves: 0,
                     batched_requests: self.batched as u64,
+                    paged_kv_pages_used: 0,
+                    gpu_radix_hits: 0,
                 }
             }
             fn health_details(&self) -> Value {

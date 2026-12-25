@@ -14,6 +14,7 @@
 #include "flash_bf16.cuh"
 #include "projection.cuh"
 #include "nf4.cuh"
+#include "ggml_quant.cuh"
 #ifdef SWAGE_EXPERIMENTAL_NF4
 #include "nf4_gemm.cuh"
 #endif
@@ -470,6 +471,445 @@ __global__ void kv_attention(const float* q, const T* k_cache, const T* v_cache,
     }
 }
 
+// Symmetric per-32-element q8_0 KV-cache writer (1 warp per (token, kv_head, group_of_32)).
+__global__ void kv_write_kv_q8(const float* k_in, const float* v_in,
+                               int8_t* k_cache, BF* k_scales,
+                               int8_t* v_cache, BF* v_scales,
+                               const float* rope, int m, int kv_pos, int max_time,
+                               int kv, int d, const int* kv_pos_dev = nullptr) {
+    const int groups_per_head = d >> 5;
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int total_warps = m * kv * groups_per_head;
+    if (warp >= total_warps) return;
+    const int lane = threadIdx.x & 31;
+    const int group_idx = warp % groups_per_head;
+    const int head = (warp / groups_per_head) % kv;
+    const int t = warp / (kv * groups_per_head);
+    const int j = group_idx * 32 + lane;
+    const int pos = (kv_pos_dev ? *kv_pos_dev : kv_pos) + t;
+    const int shift = j < d / 2 ? d / 2 : -d / 2;
+    const float c = rope[pos * d + j % (d / 2)];
+    const float s = rope[pos * d + j % (d / 2) + d / 2] * (shift > 0 ? -1.f : 1.f);
+    const size_t src = (size_t(t) * kv + head) * d + j;
+    const float k_rot = c * k_in[src] + s * k_in[src + shift];
+    const float v_val = v_in[src];
+    float k_max = fabsf(k_rot);
+    float v_max = fabsf(v_val);
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        k_max = fmaxf(k_max, __shfl_xor_sync(0xffffffff, k_max, offset));
+        v_max = fmaxf(v_max, __shfl_xor_sync(0xffffffff, v_max, offset));
+    }
+    const float k_scale = k_max > 0.f ? k_max / 127.f : 0.f;
+    const float v_scale = v_max > 0.f ? v_max / 127.f : 0.f;
+    const float k_inv = k_scale > 0.f ? 1.f / k_scale : 0.f;
+    const float v_inv = v_scale > 0.f ? 1.f / v_scale : 0.f;
+    const size_t dst = (size_t(head) * max_time + pos) * d + j;
+    int qk = __float2int_rn(k_rot * k_inv);
+    int qv = __float2int_rn(v_val * v_inv);
+    qk = qk < -127 ? -127 : (qk > 127 ? 127 : qk);
+    qv = qv < -127 ? -127 : (qv > 127 ? 127 : qv);
+    k_cache[dst] = static_cast<int8_t>(qk);
+    v_cache[dst] = static_cast<int8_t>(qv);
+    if (lane == 0) {
+        const size_t s_dst = (size_t(head) * max_time + pos) * groups_per_head + group_idx;
+        k_scales[s_dst] = __float2bfloat16_rn(k_scale);
+        v_scales[s_dst] = __float2bfloat16_rn(v_scale);
+    }
+}
+
+template<bool Causal = true>
+__global__ void kv_attention_q8(const float* q, const int8_t* k_cache, const BF* k_scales,
+                                const int8_t* v_cache, const BF* v_scales, float* out,
+                                int m, int kv_pos, int max_time, int heads, int kv, int d,
+                                const int* kv_pos_dev = nullptr) {
+    extern __shared__ float smem[];
+    float* s_max = smem;
+    float* s_sum = smem + 8;
+    float* s_acc = smem + 16;
+
+    const int q_row = blockIdx.x;
+    const int head = blockIdx.y;
+    const int group = heads / kv;
+    const int kv_head = head / group;
+    const int base_pos = kv_pos_dev ? *kv_pos_dev : kv_pos;
+    const int end = Causal ? (base_pos + q_row + 1) : (base_pos + m);
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int groups_per_head = d >> 5;
+    const float scale = rsqrtf(float(d));
+
+    const float* q_ptr = q + (size_t(q_row) * heads + head) * d;
+    const int8_t* k_base = k_cache + size_t(kv_head) * max_time * d;
+    const BF* ks_base = k_scales + size_t(kv_head) * max_time * groups_per_head;
+    const int8_t* v_base = v_cache + size_t(kv_head) * max_time * d;
+    const BF* vs_base = v_scales + size_t(kv_head) * max_time * groups_per_head;
+
+    const int elems = (d + 31) >> 5;
+    float q_reg[8];
+    float acc[8];
+    for (int e = 0; e < elems; ++e) {
+        int col = lane + e * 32;
+        q_reg[e] = col < d ? q_ptr[col] : 0.f;
+        acc[e] = 0.f;
+    }
+
+    float local_max = -FLT_MAX;
+    float local_sum = 0.f;
+    for (int key = warp; key < end; key += 8) {
+        const int8_t* k_row = k_base + size_t(key) * d;
+        const BF* ks_row = ks_base + size_t(key) * groups_per_head;
+        float dot = 0.f;
+        for (int e = 0; e < elems; ++e) {
+            int col = lane + e * 32;
+            if (col < d) {
+                float ks = __bfloat162float(ks_row[e]);
+                dot = fmaf(q_reg[e], float(k_row[col]) * ks, dot);
+            }
+        }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+            dot += __shfl_xor_sync(0xffffffff, dot, offset);
+        dot *= scale;
+        float next_max = fmaxf(local_max, dot);
+        float rescale = expf(local_max - next_max);
+        float weight = expf(dot - next_max);
+        local_sum = local_sum * rescale + weight;
+        local_max = next_max;
+        const int8_t* v_row = v_base + size_t(key) * d;
+        const BF* vs_row = vs_base + size_t(key) * groups_per_head;
+        for (int e = 0; e < elems; ++e) {
+            int col = lane + e * 32;
+            if (col < d) {
+                float vs = __bfloat162float(vs_row[e]);
+                acc[e] = acc[e] * rescale + weight * (float(v_row[col]) * vs);
+            }
+        }
+    }
+
+    if (!lane) {
+        s_max[warp] = local_max;
+        s_sum[warp] = local_sum;
+    }
+    for (int e = 0; e < elems; ++e) {
+        int col = lane + e * 32;
+        if (col < d) s_acc[warp * d + col] = acc[e];
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float global_max = -FLT_MAX;
+        for (int w = 0; w < 8; ++w)
+            if (s_sum[w] > 0.f) global_max = fmaxf(global_max, s_max[w]);
+        float global_sum = 0.f;
+        float warp_scale[8];
+        for (int w = 0; w < 8; ++w) {
+            if (s_sum[w] > 0.f) {
+                float factor = expf(s_max[w] - global_max);
+                warp_scale[w] = factor;
+                global_sum += s_sum[w] * factor;
+            } else {
+                warp_scale[w] = 0.f;
+            }
+        }
+        float inv_sum = 1.f / global_sum;
+        float* out_ptr = out + (size_t(q_row) * heads + head) * d;
+        for (int e = 0; e < elems; ++e) {
+            int col = lane + e * 32;
+            if (col < d) {
+                float merged = 0.f;
+                for (int w = 0; w < 8; ++w)
+                    if (warp_scale[w] != 0.f) merged += s_acc[w * d + col] * warp_scale[w];
+                out_ptr[col] = merged * inv_sum;
+            }
+        }
+    }
+}
+
+// Paged KV cache kernels: pool shape [max_pages, depth, kv, page_size, d].
+template<class T>
+__global__ void kv_write_kv_paged(const float* k_in, const float* v_in,
+                                  T* paged_k, T* paged_v, const int* page_table,
+                                  const float* rope, int m, int kv_pos, int layer,
+                                  int depth, int kv, int page_size, int d,
+                                  const int* kv_pos_dev = nullptr) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = m * kv * d;
+    if (i >= total) return;
+    int j = i % d;
+    int head = (i / d) % kv;
+    int t = i / (kv * d);
+    int pos = (kv_pos_dev ? *kv_pos_dev : kv_pos) + t;
+    int phys = page_table[pos / page_size];
+    int off = pos % page_size;
+    int shift = j < d / 2 ? d / 2 : -d / 2;
+    float c = rope[pos * d + j % (d / 2)];
+    float s = rope[pos * d + j % (d / 2) + d / 2] * (shift > 0 ? -1.f : 1.f);
+    float k_rot = c * k_in[i] + s * k_in[i + shift];
+    size_t dst = (((size_t(phys) * depth + layer) * kv + head) * page_size + off) * d + j;
+    if constexpr (std::is_same_v<T, BF>) {
+        paged_k[dst] = __float2bfloat16(k_rot);
+        paged_v[dst] = __float2bfloat16(v_in[i]);
+    } else {
+        paged_k[dst] = k_rot;
+        paged_v[dst] = v_in[i];
+    }
+}
+
+template<class T>
+__global__ void kv_attention_paged(const float* q, const T* paged_k, const T* paged_v,
+                                   const int* page_table, float* out,
+                                   int m, int kv_pos, int layer, int depth,
+                                   int heads, int kv, int page_size, int d,
+                                   const int* kv_pos_dev = nullptr) {
+    extern __shared__ float smem[];
+    float* s_max = smem;
+    float* s_sum = smem + 8;
+    float* s_acc = smem + 16;
+
+    const int q_row = blockIdx.x;
+    const int head = blockIdx.y;
+    const int kv_head = head / (heads / kv);
+    const int base_pos = kv_pos_dev ? *kv_pos_dev : kv_pos;
+    const int end = base_pos + q_row + 1;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const float scale = rsqrtf(float(d));
+    const float* q_ptr = q + (size_t(q_row) * heads + head) * d;
+    const size_t page_stride = size_t(depth) * kv * page_size * d;
+    const size_t layer_head_off = (size_t(layer) * kv + kv_head) * page_size * d;
+
+    const int elems = (d + 31) >> 5;
+    float q_reg[8];
+    float acc[8];
+    for (int e = 0; e < elems; ++e) {
+        int col = lane + e * 32;
+        q_reg[e] = col < d ? q_ptr[col] : 0.f;
+        acc[e] = 0.f;
+    }
+
+    float local_max = -FLT_MAX;
+    float local_sum = 0.f;
+    for (int key = warp; key < end; key += 8) {
+        const int phys = page_table[key / page_size];
+        const int off = key % page_size;
+        const size_t row_off = size_t(phys) * page_stride + layer_head_off + size_t(off) * d;
+        const T* k_row = paged_k + row_off;
+        float dot = 0.f;
+        for (int e = 0; e < elems; ++e) {
+            int col = lane + e * 32;
+            if (col < d) dot += q_reg[e] * float(k_row[col]);
+        }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+            dot += __shfl_xor_sync(0xffffffff, dot, offset);
+        dot *= scale;
+        float next_max = fmaxf(local_max, dot);
+        float rescale = expf(local_max - next_max);
+        float weight = expf(dot - next_max);
+        local_sum = local_sum * rescale + weight;
+        local_max = next_max;
+        const T* v_row = paged_v + row_off;
+        for (int e = 0; e < elems; ++e) {
+            int col = lane + e * 32;
+            if (col < d) acc[e] = acc[e] * rescale + weight * float(v_row[col]);
+        }
+    }
+
+    if (!lane) {
+        s_max[warp] = local_max;
+        s_sum[warp] = local_sum;
+    }
+    for (int e = 0; e < elems; ++e) {
+        int col = lane + e * 32;
+        if (col < d) s_acc[warp * d + col] = acc[e];
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float global_max = -FLT_MAX;
+        for (int w = 0; w < 8; ++w)
+            if (s_sum[w] > 0.f) global_max = fmaxf(global_max, s_max[w]);
+        float global_sum = 0.f;
+        float warp_scale[8];
+        for (int w = 0; w < 8; ++w) {
+            if (s_sum[w] > 0.f) {
+                float factor = expf(s_max[w] - global_max);
+                warp_scale[w] = factor;
+                global_sum += s_sum[w] * factor;
+            } else {
+                warp_scale[w] = 0.f;
+            }
+        }
+        float inv_sum = 1.f / global_sum;
+        float* out_ptr = out + (size_t(q_row) * heads + head) * d;
+        for (int e = 0; e < elems; ++e) {
+            int col = lane + e * 32;
+            if (col < d) {
+                float merged = 0.f;
+                for (int w = 0; w < 8; ++w)
+                    if (warp_scale[w] != 0.f) merged += s_acc[w * d + col] * warp_scale[w];
+                out_ptr[col] = merged * inv_sum;
+            }
+        }
+    }
+}
+
+__global__ void kv_write_kv_paged_q8(const float* k_in, const float* v_in,
+                                     int8_t* paged_k, BF* paged_ks,
+                                     int8_t* paged_v, BF* paged_vs,
+                                     const int* page_table, const float* rope,
+                                     int m, int kv_pos, int layer, int depth,
+                                     int kv, int page_size, int d,
+                                     const int* kv_pos_dev = nullptr) {
+    const int groups_per_head = d >> 5;
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int total_warps = m * kv * groups_per_head;
+    if (warp >= total_warps) return;
+    const int lane = threadIdx.x & 31;
+    const int group_idx = warp % groups_per_head;
+    const int head = (warp / groups_per_head) % kv;
+    const int t = warp / (kv * groups_per_head);
+    const int j = group_idx * 32 + lane;
+    const int pos = (kv_pos_dev ? *kv_pos_dev : kv_pos) + t;
+    const int phys = page_table[pos / page_size];
+    const int off = pos % page_size;
+    const int shift = j < d / 2 ? d / 2 : -d / 2;
+    const float c = rope[pos * d + j % (d / 2)];
+    const float s = rope[pos * d + j % (d / 2) + d / 2] * (shift > 0 ? -1.f : 1.f);
+    const size_t src = (size_t(t) * kv + head) * d + j;
+    const float k_rot = c * k_in[src] + s * k_in[src + shift];
+    const float v_val = v_in[src];
+    float k_max = fabsf(k_rot);
+    float v_max = fabsf(v_val);
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        k_max = fmaxf(k_max, __shfl_xor_sync(0xffffffff, k_max, offset));
+        v_max = fmaxf(v_max, __shfl_xor_sync(0xffffffff, v_max, offset));
+    }
+    const float k_scale = k_max > 0.f ? k_max / 127.f : 0.f;
+    const float v_scale = v_max > 0.f ? v_max / 127.f : 0.f;
+    const float k_inv = k_scale > 0.f ? 1.f / k_scale : 0.f;
+    const float v_inv = v_scale > 0.f ? 1.f / v_scale : 0.f;
+    const size_t dst = (((size_t(phys) * depth + layer) * kv + head) * page_size + off) * d + j;
+    int qk = __float2int_rn(k_rot * k_inv);
+    int qv = __float2int_rn(v_val * v_inv);
+    qk = qk < -127 ? -127 : (qk > 127 ? 127 : qk);
+    qv = qv < -127 ? -127 : (qv > 127 ? 127 : qv);
+    paged_k[dst] = static_cast<int8_t>(qk);
+    paged_v[dst] = static_cast<int8_t>(qv);
+    if (lane == 0) {
+        const size_t s_dst = (((size_t(phys) * depth + layer) * kv + head) * page_size + off) * groups_per_head + group_idx;
+        paged_ks[s_dst] = __float2bfloat16_rn(k_scale);
+        paged_vs[s_dst] = __float2bfloat16_rn(v_scale);
+    }
+}
+
+__global__ void kv_attention_paged_q8(const float* q, const int8_t* paged_k, const BF* paged_ks,
+                                      const int8_t* paged_v, const BF* paged_vs,
+                                      const int* page_table, float* out,
+                                      int m, int kv_pos, int layer, int depth,
+                                      int heads, int kv, int page_size, int d,
+                                      const int* kv_pos_dev = nullptr) {
+    extern __shared__ float smem[];
+    float* s_max = smem;
+    float* s_sum = smem + 8;
+    float* s_acc = smem + 16;
+
+    const int q_row = blockIdx.x;
+    const int head = blockIdx.y;
+    const int kv_head = head / (heads / kv);
+    const int base_pos = kv_pos_dev ? *kv_pos_dev : kv_pos;
+    const int end = base_pos + q_row + 1;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int groups_per_head = d >> 5;
+    const float scale = rsqrtf(float(d));
+    const float* q_ptr = q + (size_t(q_row) * heads + head) * d;
+    const size_t page_stride = size_t(depth) * kv * page_size * d;
+    const size_t layer_head_off = (size_t(layer) * kv + kv_head) * page_size * d;
+    const size_t spage_stride = size_t(depth) * kv * page_size * groups_per_head;
+    const size_t slayer_head_off = (size_t(layer) * kv + kv_head) * page_size * groups_per_head;
+
+    const int elems = (d + 31) >> 5;
+    float q_reg[8];
+    float acc[8];
+    for (int e = 0; e < elems; ++e) {
+        int col = lane + e * 32;
+        q_reg[e] = col < d ? q_ptr[col] : 0.f;
+        acc[e] = 0.f;
+    }
+
+    float local_max = -FLT_MAX;
+    float local_sum = 0.f;
+    for (int key = warp; key < end; key += 8) {
+        const int phys = page_table[key / page_size];
+        const int off = key % page_size;
+        const size_t row_off = size_t(phys) * page_stride + layer_head_off + size_t(off) * d;
+        const size_t srow_off = size_t(phys) * spage_stride + slayer_head_off + size_t(off) * groups_per_head;
+        const int8_t* k_row = paged_k + row_off;
+        const BF* ks_row = paged_ks + srow_off;
+        float dot = 0.f;
+        for (int e = 0; e < elems; ++e) {
+            int col = lane + e * 32;
+            if (col < d) dot = fmaf(q_reg[e], float(k_row[col]) * __bfloat162float(ks_row[e]), dot);
+        }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+            dot += __shfl_xor_sync(0xffffffff, dot, offset);
+        dot *= scale;
+        float next_max = fmaxf(local_max, dot);
+        float rescale = expf(local_max - next_max);
+        float weight = expf(dot - next_max);
+        local_sum = local_sum * rescale + weight;
+        local_max = next_max;
+        const int8_t* v_row = paged_v + row_off;
+        const BF* vs_row = paged_vs + srow_off;
+        for (int e = 0; e < elems; ++e) {
+            int col = lane + e * 32;
+            if (col < d) acc[e] = acc[e] * rescale + weight * (float(v_row[col]) * __bfloat162float(vs_row[e]));
+        }
+    }
+
+    if (!lane) {
+        s_max[warp] = local_max;
+        s_sum[warp] = local_sum;
+    }
+    for (int e = 0; e < elems; ++e) {
+        int col = lane + e * 32;
+        if (col < d) s_acc[warp * d + col] = acc[e];
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float global_max = -FLT_MAX;
+        for (int w = 0; w < 8; ++w)
+            if (s_sum[w] > 0.f) global_max = fmaxf(global_max, s_max[w]);
+        float global_sum = 0.f;
+        float warp_scale[8];
+        for (int w = 0; w < 8; ++w) {
+            if (s_sum[w] > 0.f) {
+                float factor = expf(s_max[w] - global_max);
+                warp_scale[w] = factor;
+                global_sum += s_sum[w] * factor;
+            } else {
+                warp_scale[w] = 0.f;
+            }
+        }
+        float inv_sum = 1.f / global_sum;
+        float* out_ptr = out + (size_t(q_row) * heads + head) * d;
+        for (int e = 0; e < elems; ++e) {
+            int col = lane + e * 32;
+            if (col < d) {
+                float merged = 0.f;
+                for (int w = 0; w < 8; ++w)
+                    if (warp_scale[w] != 0.f) merged += s_acc[w * d + col] * warp_scale[w];
+                out_ptr[col] = merged * inv_sum;
+            }
+        }
+    }
+}
+
 __global__ void tap_copy_bf16(const float* src, BF* dst, int m, int h,
                               int row_offset, int slot, int num_tap,
                               const int* row_offset_dev = nullptr) {
@@ -695,6 +1135,8 @@ struct Tensor {
     int projection = -1;
     unsigned char* host_codes = nullptr;
     bool marlin = false;
+    int ggml_type = 0;
+    unsigned char* ggml_raw = nullptr;
 };
 struct Param { Tensor tensor; int count; bool loaded; bool paired = false; int received = 0; };
 
@@ -971,8 +1413,24 @@ struct Decoder {
     bool lora_enabled = true;
     bool packed_seq = false;
     // Lazily allocated KV-cache buffers for fast single-batch inference.
+    int kv_quant = 0;
+    bool paged_kv = false;
+    int page_size = 16;
+    int max_pages = 0;
+    int optim_mode = 0;
+    Buffer<int8_t> m8;
+    Buffer<uint8_t> v8;
+    Buffer<float> m8_scale, v8_scale;
+    std::vector<std::unique_ptr<Buffer<unsigned char>>> ggml_buffers;
     Buffer<BF> kv_k16, kv_v16, kv_in16;
     Buffer<float> kv_k32, kv_v32, kv_x, kv_norm, kv_q, kv_q_rot, kv_k_tmp, kv_v_tmp;
+    Buffer<int8_t> kv_k8, kv_v8;
+    Buffer<BF> kv_k8_scale, kv_v8_scale;
+    Buffer<BF> paged_k16, paged_v16;
+    Buffer<float> paged_k32, paged_v32;
+    Buffer<int8_t> paged_k8, paged_v8;
+    Buffer<BF> paged_k8_scale, paged_v8_scale;
+    Buffer<int> page_table_dev;
     Buffer<float> kv_gate, kv_up, kv_lora, kv_logits;
     int kv_len = 0;
     std::vector<int> tap_layers;
@@ -1801,8 +2259,55 @@ struct Decoder {
                 logits={values.take(tile),nullptr,vocab};
                 head_dy=dy16.p;
             }
-        } else logits=linear(final_hidden,head_weight,false,{values.take(rows*vocab),logit_grad.p,vocab});
+        } else {
+            const size_t tile = size_t(chunk) * vocab;
+            logits = {values.take(tile), logit_grad.p, vocab};
+            if (rows > chunk) saved_tail = values.take(vocab);
+        }
         require(train_count==train && frozen_count==frozen, "Unused weights");
+    }
+
+    void launch_adamw(float* gradient, float rate) {
+        if (optim_mode == 1) {
+            const int num_blocks = (train_count + 255) / 256;
+            adamw_8bit<<<num_blocks, 256, 0, stream>>>(
+                trainable.p, gradient, m8.p, v8.p, m8_scale.p, v8_scale.p,
+                0, train_count, scale.p, rate, wd);
+        } else {
+            adamw<<<blocks(train_count), threads, 0, stream>>>(
+                trainable.p, gradient, m.p, v.p, 0, train_count, scale.p, rate, wd);
+        }
+    }
+
+    void set_optimizer_mode(int mode) {
+        require(mode == 0 || mode == 1, "Invalid optimizer mode (expected 0=fp32 or 1=8bit)");
+        require(updates == 0, "Set optimizer mode before the first optimizer update");
+        if (mode == optim_mode) return;
+        optim_mode = mode;
+        if (mode == 1) {
+            m = Buffer<float>();
+            v = Buffer<float>();
+            const size_t num_groups = (size_t(train_count) + 255) / 256;
+            m8.reserve(size_t(train_count));
+            v8.reserve(size_t(train_count));
+            m8_scale.reserve(num_groups);
+            v8_scale.reserve(num_groups);
+            check(cudaMemsetAsync(m8.p, 0, size_t(train_count) * sizeof(int8_t), stream));
+            check(cudaMemsetAsync(v8.p, 0, size_t(train_count) * sizeof(uint8_t), stream));
+            check(cudaMemsetAsync(m8_scale.p, 0, num_groups * sizeof(float), stream));
+            check(cudaMemsetAsync(v8_scale.p, 0, num_groups * sizeof(float), stream));
+            check(cudaStreamSynchronize(stream));
+        } else {
+            m8 = Buffer<int8_t>();
+            v8 = Buffer<uint8_t>();
+            m8_scale = Buffer<float>();
+            v8_scale = Buffer<float>();
+            m.reserve(size_t(train_count));
+            v.reserve(size_t(train_count));
+            check(cudaMemsetAsync(m.p, 0, size_t(train_count) * sizeof(float), stream));
+            check(cudaMemsetAsync(v.p, 0, size_t(train_count) * sizeof(float), stream));
+            check(cudaStreamSynchronize(stream));
+        }
     }
 
     void run(bool training, bool micro=false) {
@@ -1817,14 +2322,26 @@ struct Decoder {
         // logits and dY buffers. Normalize once across all supervised tokens.
         for (int start=0; start<rows; start+=chunk) {
             int n=std::min(chunk,rows-start);
-            if (compact_head())
+            if (compact_head()) {
                 mixed(true,false,vocab,n,h,head_weight.low,
                       cast(final_hidden.x+start*h,inputs().p,n*h),logits.x);
+            } else {
+                gemm(true,false,vocab,n,h,head_weight.x,final_hidden.x+size_t(start)*h,logits.x);
+            }
             cross_entropy<<<n,threads,0,stream>>>(logits.x,tokens.p+rows+start,tokens.p+2*rows,vocab,
                 training ? logits.g : nullptr, training ? head_dy : nullptr,
                 loss.p+start,training && !micro && !start ? step.p : nullptr,scale.p,lr);
-            if (training && compact_head())
-                mixed(false,false,h,n,vocab,head_weight.low,head_dy,final_hidden.g+start*h);
+            if (training) {
+                if (compact_head()) {
+                    mixed(false,false,h,n,vocab,head_weight.low,head_dy,final_hidden.g+start*h);
+                } else {
+                    gemm(false,false,h,n,vocab,head_weight.x,logits.g,final_hidden.g+size_t(start)*h);
+                    if (head_weight.g) {
+                        gemm(false,true,h,vocab,n,final_hidden.x+size_t(start)*h,logits.g,
+                             head_weight.g,true,start==0 ? 0.f : 1.f);
+                    }
+                }
+            }
         }
         if (training) {
             // Graph replay must also serve a later last_logits request.
@@ -1833,8 +2350,7 @@ struct Decoder {
                                       vocab*sizeof(float),cudaMemcpyDeviceToDevice,stream));
             if (trace) trace->backward=true;
             for (auto it=backward.rbegin();it!=backward.rend();++it) (*it)();
-            if (!micro) adamw<<<blocks(train_count),threads,0,stream>>>(trainable.p,derivative.p,m.p,v.p,
-                0,train_count,scale.p,lr,wd);
+            if (!micro) launch_adamw(derivative.p, lr);
         }
         check(cudaGetLastError());
     }
@@ -1923,7 +2439,8 @@ struct Decoder {
 
     void ensure_kv_buffers(int chunk_size, int logits_rows = 1) {
         require(d <= 256, "KV-cache attention supports head_dim <= 256");
-        size_t cache_elems = size_t(depth) * kv * time * d;
+        size_t cache_elems = paged_kv ? 0 : (size_t(depth) * kv * time * d);
+        size_t scale_elems = paged_kv ? 0 : (size_t(depth) * kv * time * (d >> 5));
         size_t in16_need = size_t(chunk_size) * std::max(h, std::max(q_dim, ff));
         size_t x_need = size_t(chunk_size) * h;
         size_t q_need = size_t(chunk_size) * q_dim;
@@ -1931,8 +2448,18 @@ struct Decoder {
         size_t ff_need = size_t(chunk_size) * ff;
         size_t lora_need = rank > 0 ? size_t(chunk_size) * rank : 0;
         size_t logits_need = size_t(logits_rows) * vocab;
-        bool will_grow = (bf16 ? (kv_k16.capacity < cache_elems || kv_v16.capacity < cache_elems)
-                               : (kv_k32.capacity < cache_elems || kv_v32.capacity < cache_elems))
+        bool cache_grow = false;
+        if (!paged_kv) {
+            if (kv_quant == 1) {
+                cache_grow = kv_k8.capacity < cache_elems || kv_v8.capacity < cache_elems
+                    || kv_k8_scale.capacity < scale_elems || kv_v8_scale.capacity < scale_elems;
+            } else if (bf16) {
+                cache_grow = kv_k16.capacity < cache_elems || kv_v16.capacity < cache_elems;
+            } else {
+                cache_grow = kv_k32.capacity < cache_elems || kv_v32.capacity < cache_elems;
+            }
+        }
+        bool will_grow = cache_grow
             || kv_in16.capacity < in16_need || kv_x.capacity < x_need || kv_norm.capacity < x_need
             || kv_q.capacity < q_need || kv_q_rot.capacity < q_need
             || kv_k_tmp.capacity < kv_need || kv_v_tmp.capacity < kv_need
@@ -1944,12 +2471,20 @@ struct Decoder {
             invalidate_decode_graph();
             decode_warmed = false;
         }
-        if (bf16) {
-            kv_k16.reserve(cache_elems);
-            kv_v16.reserve(cache_elems);
-        } else {
-            kv_k32.reserve(cache_elems);
-            kv_v32.reserve(cache_elems);
+        if (!paged_kv) {
+            if (kv_quant == 1) {
+                require((d % 32) == 0, "q8_0 KV cache requires head_dim divisible by 32");
+                kv_k8.reserve(cache_elems);
+                kv_v8.reserve(cache_elems);
+                kv_k8_scale.reserve(scale_elems);
+                kv_v8_scale.reserve(scale_elems);
+            } else if (bf16) {
+                kv_k16.reserve(cache_elems);
+                kv_v16.reserve(cache_elems);
+            } else {
+                kv_k32.reserve(cache_elems);
+                kv_v32.reserve(cache_elems);
+            }
         }
         kv_in16.reserve(in16_need);
         kv_x.reserve(x_need);
@@ -2028,8 +2563,188 @@ struct Decoder {
         marlin_ready = true;
     }
 
+    void set_kv_quant(int mode) {
+        require(mode == 0 || mode == 1, "Invalid KV cache quant mode (expected 0=bf16 or 1=q8_0)");
+        require(kv_len == 0, "Cannot change KV cache quantization while kv_len > 0");
+        require(!paged_kv, "Set KV cache quantization before enabling paged KV");
+        if (mode == 1) {
+            require((d % 32) == 0, "q8_0 KV cache requires head_dim divisible by 32");
+        }
+        if (mode == kv_quant) return;
+        kv_quant = mode;
+        kv_k16 = Buffer<BF>();
+        kv_v16 = Buffer<BF>();
+        kv_k32 = Buffer<float>();
+        kv_v32 = Buffer<float>();
+        kv_k8 = Buffer<int8_t>();
+        kv_v8 = Buffer<int8_t>();
+        kv_k8_scale = Buffer<BF>();
+        kv_v8_scale = Buffer<BF>();
+        invalidate_decode_graph();
+        decode_warmed = false;
+    }
+
+    void paged_kv_init(int num_pages, int blk_size) {
+        require(num_pages > 0 && (blk_size == 16 || blk_size == 32),
+                "paged_kv_init requires max_pages > 0 and page_size in {16, 32}");
+        require(kv_len == 0, "Cannot initialize paged KV while kv_len > 0");
+        if (kv_quant == 1) {
+            require((d % 32) == 0, "q8_0 paged KV cache requires head_dim divisible by 32");
+        }
+        kv_k16 = Buffer<BF>();
+        kv_v16 = Buffer<BF>();
+        kv_k32 = Buffer<float>();
+        kv_v32 = Buffer<float>();
+        kv_k8 = Buffer<int8_t>();
+        kv_v8 = Buffer<int8_t>();
+        kv_k8_scale = Buffer<BF>();
+        kv_v8_scale = Buffer<BF>();
+        paged_kv = true;
+        max_pages = num_pages;
+        page_size = blk_size;
+        const size_t pool_elems = size_t(num_pages) * size_t(depth) * size_t(kv) * size_t(blk_size) * size_t(d);
+        if (kv_quant == 1) {
+            const size_t scale_elems = size_t(num_pages) * size_t(depth) * size_t(kv) * size_t(blk_size) * size_t(d >> 5);
+            paged_k8.reserve(pool_elems);
+            paged_v8.reserve(pool_elems);
+            paged_k8_scale.reserve(scale_elems);
+            paged_v8_scale.reserve(scale_elems);
+        } else if (bf16) {
+            paged_k16.reserve(pool_elems);
+            paged_v16.reserve(pool_elems);
+        } else {
+            paged_k32.reserve(pool_elems);
+            paged_v32.reserve(pool_elems);
+        }
+        const int max_logical_pages = (time + blk_size - 1) / blk_size;
+        page_table_dev.reserve(size_t(max_logical_pages));
+        invalidate_decode_graph();
+        decode_warmed = false;
+        check(cudaStreamSynchronize(stream));
+    }
+
+    void paged_kv_set_table(const int* page_ids, int num_pages, int logical_kv_len) {
+        require(paged_kv, "paged_kv_set_table called without paged_kv_init");
+        require(logical_kv_len >= 0 && logical_kv_len <= time, "Invalid logical_kv_len");
+        const int max_logical_pages = (time + page_size - 1) / page_size;
+        require(num_pages >= 0 && num_pages <= max_logical_pages, "Invalid page table length");
+        if (num_pages > 0) {
+            require(page_ids != nullptr, "Null page_ids pointer");
+            for (int i = 0; i < num_pages; ++i) {
+                require(page_ids[i] >= 0 && page_ids[i] < max_pages, "Physical page id out of range");
+            }
+            check(cudaMemcpyAsync(page_table_dev.p, page_ids, size_t(num_pages) * sizeof(int),
+                                  cudaMemcpyHostToDevice, stream));
+            check(cudaStreamSynchronize(stream));
+        }
+        kv_len = logical_kv_len;
+    }
+
+    void paged_kv_copy_page(int src_page, int dst_page) {
+        require(paged_kv, "paged_kv_copy_page called without paged_kv_init");
+        require(src_page >= 0 && src_page < max_pages && dst_page >= 0 && dst_page < max_pages,
+                "Physical page id out of range");
+        if (src_page == dst_page) return;
+        const size_t page_elems = size_t(depth) * size_t(kv) * size_t(page_size) * size_t(d);
+        if (kv_quant == 1) {
+            const size_t spage_elems = size_t(depth) * size_t(kv) * size_t(page_size) * size_t(d >> 5);
+            check(cudaMemcpyAsync(paged_k8.p + size_t(dst_page) * page_elems,
+                                  paged_k8.p + size_t(src_page) * page_elems,
+                                  page_elems * sizeof(int8_t), cudaMemcpyDeviceToDevice, stream));
+            check(cudaMemcpyAsync(paged_v8.p + size_t(dst_page) * page_elems,
+                                  paged_v8.p + size_t(src_page) * page_elems,
+                                  page_elems * sizeof(int8_t), cudaMemcpyDeviceToDevice, stream));
+            check(cudaMemcpyAsync(paged_k8_scale.p + size_t(dst_page) * spage_elems,
+                                  paged_k8_scale.p + size_t(src_page) * spage_elems,
+                                  spage_elems * sizeof(BF), cudaMemcpyDeviceToDevice, stream));
+            check(cudaMemcpyAsync(paged_v8_scale.p + size_t(dst_page) * spage_elems,
+                                  paged_v8_scale.p + size_t(src_page) * spage_elems,
+                                  spage_elems * sizeof(BF), cudaMemcpyDeviceToDevice, stream));
+        } else if (bf16) {
+            check(cudaMemcpyAsync(paged_k16.p + size_t(dst_page) * page_elems,
+                                  paged_k16.p + size_t(src_page) * page_elems,
+                                  page_elems * sizeof(BF), cudaMemcpyDeviceToDevice, stream));
+            check(cudaMemcpyAsync(paged_v16.p + size_t(dst_page) * page_elems,
+                                  paged_v16.p + size_t(src_page) * page_elems,
+                                  page_elems * sizeof(BF), cudaMemcpyDeviceToDevice, stream));
+        } else {
+            check(cudaMemcpyAsync(paged_k32.p + size_t(dst_page) * page_elems,
+                                  paged_k32.p + size_t(src_page) * page_elems,
+                                  page_elems * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            check(cudaMemcpyAsync(paged_v32.p + size_t(dst_page) * page_elems,
+                                  paged_v32.p + size_t(src_page) * page_elems,
+                                  page_elems * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        }
+        check(cudaStreamSynchronize(stream));
+    }
+
+    void write_ggml(int index, int ggml_type, const void* bytes, size_t byte_len) {
+        require(index >= 0 && index < int(params.size()), "Invalid parameter index for lm_write_ggml");
+        require(bytes != nullptr && byte_len > 0, "Invalid GGML buffer");
+        auto& param = params.at(index);
+        const int rows_out = param.tensor.width;
+        require(rows_out > 0 && (param.count % rows_out) == 0, "Invalid GGML matrix shape");
+        const int cols_in = param.count / rows_out;
+        const int blk_elems = ggml_cuda::block_elements(ggml_type);
+        const size_t blk_bytes = ggml_cuda::block_bytes(ggml_type);
+        require(blk_elems > 0 && (cols_in % blk_elems) == 0, "Unsupported GGML type or unaligned cols");
+        const size_t expected = size_t(rows_out) * size_t(cols_in / blk_elems) * blk_bytes;
+        require(byte_len == expected, "GGML byte length mismatch");
+        auto buf = std::make_unique<Buffer<unsigned char>>();
+        buf->reserve(byte_len);
+        check(cudaMemcpyAsync(buf->p, bytes, byte_len, cudaMemcpyHostToDevice, stream));
+        check(cudaStreamSynchronize(stream));
+        param.tensor.ggml_type = ggml_type;
+        param.tensor.ggml_raw = buf->p;
+        param.tensor.codes = nullptr;
+        param.tensor.absmax = nullptr;
+        param.tensor.low = nullptr;
+        param.tensor.marlin = false;
+        param.loaded = true;
+        if (index == int(params.size()) - 1 && !tied_head) {
+            head_weight.ggml_type = ggml_type;
+            head_weight.ggml_raw = buf->p;
+            head_weight.codes = nullptr;
+            head_weight.low = nullptr;
+        }
+        ggml_buffers.push_back(std::move(buf));
+    }
+
     void infer_linear(const float* in, int m, int in_dim, int out_dim, const Param& param, float* out) {
         auto w = param.tensor;
+        if (w.ggml_raw) {
+            if (m <= 4) {
+                for (int r = 0; r < m; ++r) {
+                    ggml_cuda::launch_gemv(
+                        w.ggml_type, w.ggml_raw, in + size_t(r) * in_dim, out + size_t(r) * out_dim,
+                        out_dim, in_dim, stream);
+                }
+                return;
+            }
+            const size_t blk_bytes = ggml_cuda::block_bytes(w.ggml_type);
+            const int blk_elems = ggml_cuda::block_elements(w.ggml_type);
+            const size_t row_bytes = size_t(in_dim / blk_elems) * blk_bytes;
+            const int row_chunk = std::max(1, std::min(out_dim, int((size_t(8) * 1024 * 1024) / size_t(in_dim))));
+            if (weight16.capacity < size_t(row_chunk) * size_t(in_dim)) {
+                weight16.reserve(size_t(row_chunk) * size_t(in_dim));
+            }
+            BF* x16 = cast(in, kv_in16.p, m * in_dim);
+            const float one = 1.f;
+            const float zero = 0.f;
+            for (int r0 = 0; r0 < out_dim; r0 += row_chunk) {
+                const int rc = std::min(row_chunk, out_dim - r0);
+                ggml_cuda::launch_expand_bf16(
+                    w.ggml_type, w.ggml_raw + size_t(r0) * row_bytes, weight16.p, rc, in_dim, stream);
+                check_blas(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                        rc, m, in_dim, &one,
+                                        weight16.p, CUDA_R_16BF, in_dim,
+                                        x16, CUDA_R_16BF, in_dim,
+                                        &zero, out + r0, CUDA_R_32F, out_dim,
+                                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                           "ggml_cublas_gemm", rc, m, in_dim);
+            }
+            return;
+        }
         if (w.codes) {
             if (w.marlin) {
                 if (m == 1) {
@@ -2373,7 +3088,44 @@ struct Decoder {
             infer_project(kv_norm.p, m, h, kv * d, 2, qkv_bias, kv_v_tmp.p, p_cursor);
 
             kv_rotate_q<<<blocks(m * heads * d), threads, 0, stream>>>(q_src, kv_q_rot.p, rope.p, m, kv_pos, heads, d, kv_pos_ptr);
-            if (bf16) {
+            if (paged_kv) {
+                if (kv_quant == 1) {
+                    const int total_warps = m * kv * (d >> 5);
+                    kv_write_kv_paged_q8<<<(total_warps + 3) / 4, 128, 0, stream>>>(
+                        kv_k_tmp.p, kv_v_tmp.p, paged_k8.p, paged_k8_scale.p, paged_v8.p, paged_v8_scale.p,
+                        page_table_dev.p, rope.p, m, kv_pos, layer, depth, kv, page_size, d, kv_pos_ptr);
+                    kv_attention_paged_q8<<<dim3(m, heads), threads, smem_bytes, stream>>>(
+                        kv_q_rot.p, paged_k8.p, paged_k8_scale.p, paged_v8.p, paged_v8_scale.p,
+                        page_table_dev.p, kv_q.p, m, kv_pos, layer, depth, heads, kv, page_size, d, kv_pos_ptr);
+                } else if (bf16) {
+                    kv_write_kv_paged<BF><<<blocks(m * kv * d), threads, 0, stream>>>(
+                        kv_k_tmp.p, kv_v_tmp.p, paged_k16.p, paged_v16.p,
+                        page_table_dev.p, rope.p, m, kv_pos, layer, depth, kv, page_size, d, kv_pos_ptr);
+                    kv_attention_paged<BF><<<dim3(m, heads), threads, smem_bytes, stream>>>(
+                        kv_q_rot.p, paged_k16.p, paged_v16.p,
+                        page_table_dev.p, kv_q.p, m, kv_pos, layer, depth, heads, kv, page_size, d, kv_pos_ptr);
+                } else {
+                    kv_write_kv_paged<float><<<blocks(m * kv * d), threads, 0, stream>>>(
+                        kv_k_tmp.p, kv_v_tmp.p, paged_k32.p, paged_v32.p,
+                        page_table_dev.p, rope.p, m, kv_pos, layer, depth, kv, page_size, d, kv_pos_ptr);
+                    kv_attention_paged<float><<<dim3(m, heads), threads, smem_bytes, stream>>>(
+                        kv_q_rot.p, paged_k32.p, paged_v32.p,
+                        page_table_dev.p, kv_q.p, m, kv_pos, layer, depth, heads, kv, page_size, d, kv_pos_ptr);
+                }
+            } else if (kv_quant == 1) {
+                const size_t scale_layer_stride = size_t(kv) * time * (d >> 5);
+                int8_t* k_layer = kv_k8.p + size_t(layer) * layer_stride;
+                int8_t* v_layer = kv_v8.p + size_t(layer) * layer_stride;
+                BF* ks_layer = kv_k8_scale.p + size_t(layer) * scale_layer_stride;
+                BF* vs_layer = kv_v8_scale.p + size_t(layer) * scale_layer_stride;
+                const int total_warps = m * kv * (d >> 5);
+                kv_write_kv_q8<<<(total_warps + 3) / 4, 128, 0, stream>>>(
+                    kv_k_tmp.p, kv_v_tmp.p, k_layer, ks_layer, v_layer, vs_layer,
+                    rope.p, m, kv_pos, time, kv, d, kv_pos_ptr);
+                kv_attention_q8<<<dim3(m, heads), threads, smem_bytes, stream>>>(
+                    kv_q_rot.p, k_layer, ks_layer, v_layer, vs_layer,
+                    kv_q.p, m, kv_pos, time, heads, kv, d, kv_pos_ptr);
+            } else if (bf16) {
                 BF* k_layer = kv_k16.p + size_t(layer) * layer_stride;
                 BF* v_layer = kv_v16.p + size_t(layer) * layer_stride;
                 kv_write_kv<BF><<<blocks(m * kv * d), threads, 0, stream>>>(
@@ -2682,64 +3434,122 @@ struct Decoder {
 
     size_t kv_snapshot_bytes(int len) const {
         require(len >= 0 && len <= time, "Invalid kv_snapshot length");
+        if (kv_quant == 1) {
+            return size_t(2) * size_t(depth) * size_t(kv) * size_t(len) *
+                   (size_t(d) * sizeof(int8_t) + size_t(d >> 5) * sizeof(BF));
+        }
         const size_t elem_bytes = bf16 ? sizeof(BF) : sizeof(float);
         return size_t(2) * size_t(depth) * size_t(kv) * size_t(len) * size_t(d) * elem_bytes;
     }
 
     void kv_snapshot_save(void* host_dst, size_t dst_bytes) {
+        require(!paged_kv, "Use paged KV page table instead of contiguous kv_snapshot_save");
         require(host_dst != nullptr, "Invalid kv_snapshot_save pointer");
         require(kv_len > 0 && kv_len <= time, "Call prefill before kv_snapshot_save");
         const size_t needed = kv_snapshot_bytes(kv_len);
         require(dst_bytes >= needed, "kv_snapshot_save buffer too small");
-        const size_t elem_bytes = bf16 ? sizeof(BF) : sizeof(float);
-        const size_t layer_stride = size_t(kv) * size_t(time) * size_t(d);
-        const size_t src_pitch = size_t(time) * size_t(d) * elem_bytes;
-        const size_t width_bytes = size_t(kv_len) * size_t(d) * elem_bytes;
-        const size_t layer_bytes = width_bytes * size_t(kv);
         uint8_t* cursor = static_cast<uint8_t*>(host_dst);
-        for (int layer = 0; layer < depth; ++layer) {
-            const void* k_src = bf16
-                ? static_cast<const void*>(kv_k16.p + size_t(layer) * layer_stride)
-                : static_cast<const void*>(kv_k32.p + size_t(layer) * layer_stride);
-            const void* v_src = bf16
-                ? static_cast<const void*>(kv_v16.p + size_t(layer) * layer_stride)
-                : static_cast<const void*>(kv_v32.p + size_t(layer) * layer_stride);
-            check(cudaMemcpy2DAsync(cursor, width_bytes, k_src, src_pitch,
-                                    width_bytes, size_t(kv), cudaMemcpyDeviceToHost, stream));
-            cursor += layer_bytes;
-            check(cudaMemcpy2DAsync(cursor, width_bytes, v_src, src_pitch,
-                                    width_bytes, size_t(kv), cudaMemcpyDeviceToHost, stream));
-            cursor += layer_bytes;
+        if (kv_quant == 1) {
+            const int gph = d >> 5;
+            const size_t layer_stride = size_t(kv) * size_t(time) * size_t(d);
+            const size_t src_pitch = size_t(time) * size_t(d) * sizeof(int8_t);
+            const size_t width_bytes = size_t(kv_len) * size_t(d) * sizeof(int8_t);
+            const size_t layer_bytes = width_bytes * size_t(kv);
+            const size_t sl_stride = size_t(kv) * size_t(time) * size_t(gph);
+            const size_t s_pitch = size_t(time) * size_t(gph) * sizeof(BF);
+            const size_t s_width = size_t(kv_len) * size_t(gph) * sizeof(BF);
+            const size_t s_layer = s_width * size_t(kv);
+            for (int layer = 0; layer < depth; ++layer) {
+                check(cudaMemcpy2DAsync(cursor, width_bytes, kv_k8.p + size_t(layer) * layer_stride,
+                                        src_pitch, width_bytes, size_t(kv), cudaMemcpyDeviceToHost, stream));
+                cursor += layer_bytes;
+                check(cudaMemcpy2DAsync(cursor, width_bytes, kv_v8.p + size_t(layer) * layer_stride,
+                                        src_pitch, width_bytes, size_t(kv), cudaMemcpyDeviceToHost, stream));
+                cursor += layer_bytes;
+                check(cudaMemcpy2DAsync(cursor, s_width, kv_k8_scale.p + size_t(layer) * sl_stride,
+                                        s_pitch, s_width, size_t(kv), cudaMemcpyDeviceToHost, stream));
+                cursor += s_layer;
+                check(cudaMemcpy2DAsync(cursor, s_width, kv_v8_scale.p + size_t(layer) * sl_stride,
+                                        s_pitch, s_width, size_t(kv), cudaMemcpyDeviceToHost, stream));
+                cursor += s_layer;
+            }
+        } else {
+            const size_t elem_bytes = bf16 ? sizeof(BF) : sizeof(float);
+            const size_t layer_stride = size_t(kv) * size_t(time) * size_t(d);
+            const size_t src_pitch = size_t(time) * size_t(d) * elem_bytes;
+            const size_t width_bytes = size_t(kv_len) * size_t(d) * elem_bytes;
+            const size_t layer_bytes = width_bytes * size_t(kv);
+            for (int layer = 0; layer < depth; ++layer) {
+                const void* k_src = bf16
+                    ? static_cast<const void*>(kv_k16.p + size_t(layer) * layer_stride)
+                    : static_cast<const void*>(kv_k32.p + size_t(layer) * layer_stride);
+                const void* v_src = bf16
+                    ? static_cast<const void*>(kv_v16.p + size_t(layer) * layer_stride)
+                    : static_cast<const void*>(kv_v32.p + size_t(layer) * layer_stride);
+                check(cudaMemcpy2DAsync(cursor, width_bytes, k_src, src_pitch,
+                                        width_bytes, size_t(kv), cudaMemcpyDeviceToHost, stream));
+                cursor += layer_bytes;
+                check(cudaMemcpy2DAsync(cursor, width_bytes, v_src, src_pitch,
+                                        width_bytes, size_t(kv), cudaMemcpyDeviceToHost, stream));
+                cursor += layer_bytes;
+            }
         }
         check(cudaGetLastError());
         check(cudaStreamSynchronize(stream));
     }
 
     void kv_snapshot_restore(const void* host_src, size_t src_bytes, int new_kv_len) {
+        require(!paged_kv, "Use paged KV page table instead of contiguous kv_snapshot_restore");
         require(host_src != nullptr, "Invalid kv_snapshot_restore pointer");
         require(new_kv_len > 0 && new_kv_len <= time, "Invalid kv_snapshot_restore length");
         const size_t needed = kv_snapshot_bytes(new_kv_len);
         require(src_bytes >= needed, "kv_snapshot_restore buffer too small");
         ensure_kv_buffers(std::min(time, 256));
-        const size_t elem_bytes = bf16 ? sizeof(BF) : sizeof(float);
-        const size_t layer_stride = size_t(kv) * size_t(time) * size_t(d);
-        const size_t dst_pitch = size_t(time) * size_t(d) * elem_bytes;
-        const size_t width_bytes = size_t(new_kv_len) * size_t(d) * elem_bytes;
-        const size_t layer_bytes = width_bytes * size_t(kv);
         const uint8_t* cursor = static_cast<const uint8_t*>(host_src);
-        for (int layer = 0; layer < depth; ++layer) {
-            void* k_dst = bf16
-                ? static_cast<void*>(kv_k16.p + size_t(layer) * layer_stride)
-                : static_cast<void*>(kv_k32.p + size_t(layer) * layer_stride);
-            void* v_dst = bf16
-                ? static_cast<void*>(kv_v16.p + size_t(layer) * layer_stride)
-                : static_cast<void*>(kv_v32.p + size_t(layer) * layer_stride);
-            check(cudaMemcpy2DAsync(k_dst, dst_pitch, cursor, width_bytes,
-                                    width_bytes, size_t(kv), cudaMemcpyHostToDevice, stream));
-            cursor += layer_bytes;
-            check(cudaMemcpy2DAsync(v_dst, dst_pitch, cursor, width_bytes,
-                                    width_bytes, size_t(kv), cudaMemcpyHostToDevice, stream));
-            cursor += layer_bytes;
+        if (kv_quant == 1) {
+            const int gph = d >> 5;
+            const size_t layer_stride = size_t(kv) * size_t(time) * size_t(d);
+            const size_t dst_pitch = size_t(time) * size_t(d) * sizeof(int8_t);
+            const size_t width_bytes = size_t(new_kv_len) * size_t(d) * sizeof(int8_t);
+            const size_t layer_bytes = width_bytes * size_t(kv);
+            const size_t sl_stride = size_t(kv) * size_t(time) * size_t(gph);
+            const size_t s_pitch = size_t(time) * size_t(gph) * sizeof(BF);
+            const size_t s_width = size_t(new_kv_len) * size_t(gph) * sizeof(BF);
+            const size_t s_layer = s_width * size_t(kv);
+            for (int layer = 0; layer < depth; ++layer) {
+                check(cudaMemcpy2DAsync(kv_k8.p + size_t(layer) * layer_stride, dst_pitch, cursor,
+                                        width_bytes, width_bytes, size_t(kv), cudaMemcpyHostToDevice, stream));
+                cursor += layer_bytes;
+                check(cudaMemcpy2DAsync(kv_v8.p + size_t(layer) * layer_stride, dst_pitch, cursor,
+                                        width_bytes, width_bytes, size_t(kv), cudaMemcpyHostToDevice, stream));
+                cursor += layer_bytes;
+                check(cudaMemcpy2DAsync(kv_k8_scale.p + size_t(layer) * sl_stride, s_pitch, cursor,
+                                        s_width, s_width, size_t(kv), cudaMemcpyHostToDevice, stream));
+                cursor += s_layer;
+                check(cudaMemcpy2DAsync(kv_v8_scale.p + size_t(layer) * sl_stride, s_pitch, cursor,
+                                        s_width, s_width, size_t(kv), cudaMemcpyHostToDevice, stream));
+                cursor += s_layer;
+            }
+        } else {
+            const size_t elem_bytes = bf16 ? sizeof(BF) : sizeof(float);
+            const size_t layer_stride = size_t(kv) * size_t(time) * size_t(d);
+            const size_t dst_pitch = size_t(time) * size_t(d) * elem_bytes;
+            const size_t width_bytes = size_t(new_kv_len) * size_t(d) * elem_bytes;
+            const size_t layer_bytes = width_bytes * size_t(kv);
+            for (int layer = 0; layer < depth; ++layer) {
+                void* k_dst = bf16
+                    ? static_cast<void*>(kv_k16.p + size_t(layer) * layer_stride)
+                    : static_cast<void*>(kv_k32.p + size_t(layer) * layer_stride);
+                void* v_dst = bf16
+                    ? static_cast<void*>(kv_v16.p + size_t(layer) * layer_stride)
+                    : static_cast<void*>(kv_v32.p + size_t(layer) * layer_stride);
+                check(cudaMemcpy2DAsync(k_dst, dst_pitch, cursor, width_bytes,
+                                        width_bytes, size_t(kv), cudaMemcpyHostToDevice, stream));
+                cursor += layer_bytes;
+                check(cudaMemcpy2DAsync(v_dst, dst_pitch, cursor, width_bytes,
+                                        width_bytes, size_t(kv), cudaMemcpyHostToDevice, stream));
+                cursor += layer_bytes;
+            }
         }
         kv_len = new_kv_len;
         tap_last_rows = 0;
@@ -2766,8 +3576,9 @@ struct Decoder {
             }
             check(cudaMemcpyAsync(out,logits.x,size_t(vocab)*sizeof(float),cudaMemcpyDeviceToHost,stream));
         } else {
-            check(cudaMemcpyAsync(out,logits.x+size_t(position)*vocab,size_t(vocab)*sizeof(float),
-                                  cudaMemcpyDeviceToHost,stream));
+            gemm(true, false, vocab, 1, h, head_weight.x, final_hidden.x + size_t(position) * h, logits.x);
+            check(cudaMemcpyAsync(out, logits.x, size_t(vocab) * sizeof(float),
+                                  cudaMemcpyDeviceToHost, stream));
         }
         check(cudaGetLastError());
         check(cudaStreamSynchronize(stream));
@@ -2835,8 +3646,7 @@ struct Decoder {
             }
         }
         group_step<<<1,1,0,stream>>>(step.p,scale.p,rate);
-        adamw<<<blocks(train_count),threads,0,stream>>>(trainable.p,gradient,m.p,v.p,
-            0,train_count,scale.p,rate,wd);
+        launch_adamw(gradient, rate);
         check(cudaGetLastError());
         check(cudaStreamSynchronize(stream));
         ++updates;
@@ -2895,8 +3705,7 @@ struct Decoder {
             }
         }
         group_step<<<1,1,0,stream>>>(step.p,scale.p,rate);
-        adamw<<<blocks(train_count),threads,0,stream>>>(trainable.p,gradient,m.p,v.p,
-            0,train_count,scale.p,rate,wd);
+        launch_adamw(gradient, rate);
         check(cudaGetLastError());
         check(cudaStreamSynchronize(stream));
         ++updates;
@@ -3019,8 +3828,7 @@ struct Decoder {
             }
         }
         group_step<<<1, 1, 0, stream>>>(step.p, scale.p, rate);
-        adamw<<<blocks(train_count), threads, 0, stream>>>(
-            trainable.p, final_grad, m.p, v.p, 0, train_count, scale.p, rate, wd);
+        launch_adamw(final_grad, rate);
         check(cudaGetLastError());
         check(cudaStreamSynchronize(stream));
         ++updates;
@@ -3128,6 +3936,9 @@ struct Decoder {
                 if (compact_head()) {
                     mixed(true, false, vocab, n, h, head_weight.low,
                           cast(final_hidden.x + size_t(start) * h, inputs().p, n * h), logits.x);
+                } else {
+                    gemm(true, false, vocab, n, h, head_weight.x,
+                         final_hidden.x + size_t(start) * h, logits.x);
                 }
                 grpo_loss_grad<<<n, threads, 0, stream>>>(
                     logits.x, tokens.p + rows + start,
@@ -3140,6 +3951,13 @@ struct Decoder {
                 if (compact_head()) {
                     mixed(false, false, h, n, vocab, head_weight.low, head_dy,
                           final_hidden.g + size_t(start) * h);
+                } else {
+                    gemm(false, false, h, n, vocab, head_weight.x, logits.g,
+                         final_hidden.g + size_t(start) * h);
+                    if (head_weight.g) {
+                        gemm(false, true, h, vocab, n, final_hidden.x + size_t(start) * h,
+                             logits.g, head_weight.g, true, start == 0 ? 0.f : 1.f);
+                    }
                 }
             }
             for (auto it = backward.rbegin(); it != backward.rend(); ++it) (*it)();
@@ -3178,8 +3996,7 @@ struct Decoder {
                 check(cublasSscal(blas, train_count, &factor, accumulated.p, 1));
             }
             group_step<<<1, 1, 0, stream>>>(step.p, scale.p, rate);
-            adamw<<<blocks(train_count), threads, 0, stream>>>(
-                trainable.p, accumulated.p, m.p, v.p, 0, train_count, scale.p, rate, wd);
+            launch_adamw(accumulated.p, rate);
             check(cudaGetLastError());
             check(cudaStreamSynchronize(stream));
             ++updates;
@@ -3313,6 +4130,7 @@ API const char* lm_tensor_v2(void* handle,int idx,void* data,int n,int read,int 
         void* device;
         int element=sizeof(float);
         if (idx<0) {
+            require(e.optim_mode == 0, "8-bit AdamW state cannot be accessed as FP32 moment buffer");
             require((idx==-1 || idx==-2) && n==e.train_count, "Invalid moment buffer");
             device=idx==-1 ? e.m.p : e.v.p;
         } else {
@@ -3477,6 +4295,57 @@ API const char* lm_kv_snapshot_restore(void* handle,const void* host_src,size_t 
 }
 API int lm_kv_len(void* handle) {
     return static_cast<Decoder*>(handle)->kv_len;
+}
+API const char* lm_set_kv_quant(void* handle,int mode) {
+    return guarded([&] {
+        static_cast<Decoder*>(handle)->set_kv_quant(mode);
+    });
+}
+API const char* lm_set_optimizer_mode(void* handle,int mode) {
+    return guarded([&] {
+        static_cast<Decoder*>(handle)->set_optimizer_mode(mode);
+    });
+}
+API const char* lm_write_ggml(void* handle,int index,int ggml_type,const void* bytes,size_t byte_len) {
+    return guarded([&] {
+        static_cast<Decoder*>(handle)->write_ggml(index,ggml_type,bytes,byte_len);
+    });
+}
+API const char* lm_paged_kv_init(void* handle,int max_pages,int page_size) {
+    return guarded([&] {
+        static_cast<Decoder*>(handle)->paged_kv_init(max_pages,page_size);
+    });
+}
+API const char* lm_paged_kv_set_table(void* handle,const int* page_ids,int num_pages,int logical_kv_len) {
+    return guarded([&] {
+        static_cast<Decoder*>(handle)->paged_kv_set_table(page_ids,num_pages,logical_kv_len);
+    });
+}
+API const char* lm_paged_kv_copy_page(void* handle,int src_page,int dst_page) {
+    return guarded([&] {
+        static_cast<Decoder*>(handle)->paged_kv_copy_page(src_page,dst_page);
+    });
+}
+API const char* swage_ggml_gemv_check(int ggml_type,const void* host_w,size_t w_bytes,
+                                      const float* host_x,float* host_y,int rows,int cols) {
+    return guarded([&] {
+        require(host_w && host_x && host_y && rows > 0 && cols > 0, "Invalid swage_ggml_gemv_check args");
+        const int blk_elems = ggml_cuda::block_elements(ggml_type);
+        const size_t blk_bytes = ggml_cuda::block_bytes(ggml_type);
+        require(blk_elems > 0 && (cols % blk_elems) == 0, "Unsupported GGML type or unaligned cols");
+        const size_t expected = size_t(rows) * size_t(cols / blk_elems) * blk_bytes;
+        require(w_bytes == expected, "GGML weight byte length mismatch");
+        Buffer<uint8_t> dev_w;
+        Buffer<float> dev_x, dev_y;
+        dev_w.reserve(w_bytes);
+        dev_x.reserve(size_t(cols));
+        dev_y.reserve(size_t(rows));
+        check(cudaMemcpy(dev_w.p, host_w, w_bytes, cudaMemcpyHostToDevice));
+        check(cudaMemcpy(dev_x.p, host_x, size_t(cols) * sizeof(float), cudaMemcpyHostToDevice));
+        ggml_cuda::launch_gemv(ggml_type, dev_w.p, dev_x.p, dev_y.p, rows, cols, nullptr);
+        check(cudaGetLastError());
+        check(cudaMemcpy(host_y, dev_y.p, size_t(rows) * sizeof(float), cudaMemcpyDeviceToHost));
+    });
 }
 API const char* lm_scores(void* handle,int start,int count,float* output) {
     return guarded([&] {
@@ -3858,6 +4727,22 @@ API const char* qwen35_load_tensor(void* handle,const char* name,const void* dat
                                    size_t count,int elem_bytes) {
     return guarded([&] {
         static_cast<Qwen35Engine*>(handle)->load_tensor(name,data,count,elem_bytes);
+    });
+}
+API const char* qwen35_load_ggml(void* handle,const char* name,int ggml_type,
+                                 const void* bytes,size_t byte_len) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->load_ggml(name,ggml_type,bytes,byte_len);
+    });
+}
+API const char* qwen35_set_kv_quant(void* handle,int mode) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->set_kv_quant(mode);
+    });
+}
+API const char* qwen35_set_optimizer_mode(void* handle,int mode) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->set_optimizer_mode(mode);
     });
 }
 API const char* qwen35_prefill(void* handle,const int* ids,int count,float* out_logits) {

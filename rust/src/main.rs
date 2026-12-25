@@ -7,6 +7,7 @@ mod config;
 mod cuda_runtime;
 mod decoder;
 mod diloco;
+mod export_gguf;
 mod ffi;
 mod generate;
 mod gguf;
@@ -35,6 +36,7 @@ use crate::chat::{run_chat, ChatArgs};
 use crate::config::parse_config;
 use crate::decoder::{Decoder, DecoderOptions};
 use crate::diloco::{resolve_token, serve_coordinator, CoordinatorConfig};
+use crate::export_gguf::{run_export_gguf, ExportGgufArgs};
 use crate::ffi::NativeLib;
 use crate::generate::{generate_text, GenerateArgs};
 use crate::grpo::{run_grpo, GrpoArgs};
@@ -77,6 +79,8 @@ enum Commands {
     Pack(PackCmd),
     /// Merge a PEFT/swage LoRA or rsLoRA adapter into standalone BF16/FP16/FP32 safetensors
     Merge(MergeCmd),
+    /// Export a safetensors or packed NF4 model (optionally with LoRA adapter) to GGUF v3
+    ExportGguf(ExportGgufCmd),
     /// Estimate NF4 memory for a local model config or HuggingFace repo ID
     Plan(PlanCmd),
     /// Train a local decoder or HuggingFace repo ID
@@ -93,6 +97,26 @@ enum Commands {
     Chat(ChatCmd),
     /// Run an OpenAI-compatible HTTP server with streaming SSE, tool calls, and prefix cache reuse
     Serve(ServeCmd),
+}
+
+#[derive(Args)]
+struct ExportGgufCmd {
+    /// Source model directory or HuggingFace repo ID (safetensors or swage_nf4_v1)
+    model: String,
+    /// Destination .gguf output path
+    output: PathBuf,
+    /// Output quantization format: f16, q8_0, or q4_k_m
+    #[arg(long, default_value = "q8_0")]
+    quant: String,
+    /// Optional LoRA/rsLoRA adapter directory to fold before quantizing
+    #[arg(long)]
+    adapter: Option<PathBuf>,
+    #[arg(long)]
+    revision: Option<String>,
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -324,6 +348,9 @@ struct GrpoCmd {
     lr: f64,
     #[arg(long, default_value_t = 0.0)]
     wd: f64,
+    /// Optimizer state format: adamw or adamw8bit
+    #[arg(long, default_value = "adamw")]
+    optim: String,
     #[arg(long, default_value_t = 1.0)]
     max_grad_norm: f64,
     #[arg(long, default_value_t = 0)]
@@ -532,6 +559,9 @@ struct TrainCmd {
     lr: f64,
     #[arg(long, default_value_t = 0.01)]
     wd: f64,
+    /// Optimizer state format: adamw or adamw8bit
+    #[arg(long, default_value = "adamw")]
+    optim: String,
     /// Insert empty <think></think> block before assistant responses for Qwen3 chatml SFT
     #[arg(long)]
     no_think: bool,
@@ -576,6 +606,9 @@ struct GenerateCmd {
     /// Quantize lm_head to NF4 during inference to speed up decode and save VRAM
     #[arg(long)]
     quantize_lm_head: bool,
+    /// KV-cache quantization format: bf16 or q8_0
+    #[arg(long, default_value = "bf16")]
+    kv_cache_quant: String,
     /// Speculative decoding mode: none, suffix, draft, dflash, or mtp (Qwen 3.5 built-in)
     #[arg(long, default_value = "none")]
     speculative: String,
@@ -666,6 +699,9 @@ struct ChatCmd {
     no_nf4: bool,
     #[arg(long)]
     no_quantize_lm_head: bool,
+    /// KV-cache quantization format: bf16 or q8_0
+    #[arg(long, default_value = "bf16")]
+    kv_cache_quant: String,
     #[arg(long, default_value = "none")]
     speculative: String,
     #[arg(long)]
@@ -738,6 +774,15 @@ struct ServeCmd {
     /// Force NF4 quantization of lm_head even when --adapter is set
     #[arg(long, conflicts_with = "no_quantize_lm_head")]
     quantize_lm_head: bool,
+    /// KV-cache quantization format: bf16 or q8_0
+    #[arg(long, default_value = "bf16")]
+    kv_cache_quant: String,
+    /// Enable GPU paged KV block pool size (0 disables paged KV, default auto when Decoder)
+    #[arg(long, default_value_t = 0)]
+    paged_kv_pages: usize,
+    /// Maximum prompt tokens processed per interleaved prefill chunk
+    #[arg(long, default_value_t = 512)]
+    prefill_chunk_tokens: usize,
     #[arg(long, default_value = "none")]
     speculative: String,
     #[arg(long)]
@@ -995,6 +1040,24 @@ fn dispatch(cli: Cli) -> Result<()> {
                 }
             }
         }
+        Commands::ExportGguf(cmd) => {
+            let report = run_export_gguf(&ExportGgufArgs {
+                model: cmd.model,
+                output: cmd.output,
+                quant: cmd.quant,
+                adapter: cmd.adapter,
+                revision: cmd.revision,
+                cache_dir: cmd.cache_dir,
+            })?;
+            if cmd.json || !ui::ui_enabled() {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                eprintln!(
+                    "Exported {} tensors ({}, {} bytes) to {} in {:.2}s",
+                    report.tensors, report.quant, report.bytes, report.output, report.seconds
+                );
+            }
+        }
         Commands::Merge(cmd) => {
             let report = run_merge(MergeArgs {
                 model: cmd.model,
@@ -1090,6 +1153,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 seed: cmd.seed,
                 lr: cmd.lr,
                 wd: cmd.wd,
+                optim: cmd.optim,
                 no_think: cmd.no_think,
                 lib_override,
             })?;
@@ -1170,6 +1234,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 targets: cmd.targets,
                 lr: cmd.lr,
                 wd: cmd.wd,
+                optim: cmd.optim,
                 max_grad_norm: cmd.max_grad_norm,
                 warmup_steps: cmd.warmup_steps,
                 decay_steps: cmd.decay_steps,
@@ -1253,6 +1318,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 system: cmd.system,
                 chat_template: cmd.chat_template,
                 quantize_lm_head: cmd.quantize_lm_head,
+                kv_cache_quant: cmd.kv_cache_quant,
                 speculative: cmd.speculative,
                 draft_model: cmd.draft_model,
                 draft_adapter: cmd.draft_adapter,
@@ -1283,6 +1349,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 seed: cmd.seed,
                 nf4: !cmd.no_nf4,
                 quantize_lm_head: !cmd.no_quantize_lm_head,
+                kv_cache_quant: cmd.kv_cache_quant,
                 speculative: cmd.speculative,
                 draft_model: cmd.draft_model,
                 draft_adapter: cmd.draft_adapter,
@@ -1325,6 +1392,9 @@ fn dispatch(cli: Cli) -> Result<()> {
                     cmd.no_quantize_lm_head,
                     cmd.quantize_lm_head,
                 ),
+                kv_cache_quant: cmd.kv_cache_quant,
+                paged_kv_pages: cmd.paged_kv_pages,
+                prefill_chunk_tokens: cmd.prefill_chunk_tokens,
                 speculative: cmd.speculative,
                 draft_model: cmd.draft_model,
                 draft_adapter: cmd.draft_adapter,

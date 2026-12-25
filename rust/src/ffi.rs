@@ -615,6 +615,20 @@ pub type FnLmGrpoGroupV2 = unsafe extern "C" fn(
     *mut f32,
     *mut f32,
 ) -> *const c_char;
+pub type FnLmSetKvQuant = unsafe extern "C" fn(*mut c_void, i32) -> *const c_char;
+pub type FnLmSetOptimizerMode = unsafe extern "C" fn(*mut c_void, i32) -> *const c_char;
+pub type FnLmWriteGgml =
+    unsafe extern "C" fn(*mut c_void, i32, i32, *const c_void, usize) -> *const c_char;
+pub type FnLmPagedKvInit = unsafe extern "C" fn(*mut c_void, i32, i32) -> *const c_char;
+pub type FnLmPagedKvSetTable =
+    unsafe extern "C" fn(*mut c_void, *const i32, i32, i32) -> *const c_char;
+pub type FnLmPagedKvCopyPage = unsafe extern "C" fn(*mut c_void, i32, i32) -> *const c_char;
+pub type FnSwageGgmlGemvCheck =
+    unsafe extern "C" fn(i32, *const c_void, usize, *const f32, *mut f32, i32, i32) -> *const c_char;
+pub type FnQwen35LoadGgml =
+    unsafe extern "C" fn(*mut c_void, *const c_char, i32, *const c_void, usize) -> *const c_char;
+pub type FnQwen35SetKvQuant = unsafe extern "C" fn(*mut c_void, i32) -> *const c_char;
+pub type FnQwen35SetOptimizerMode = unsafe extern "C" fn(*mut c_void, i32) -> *const c_char;
 pub type FnLmClose = unsafe extern "C" fn(*mut c_void);
 
 #[allow(dead_code)]
@@ -1011,6 +1025,14 @@ pub struct NativeLib {
     pub lm_kv_snapshot_save: Option<FnLmKvSnapshotSave>,
     pub lm_kv_snapshot_restore: Option<FnLmKvSnapshotRestore>,
     pub lm_kv_len: Option<FnLmKvLen>,
+    pub lm_set_kv_quant: Option<FnLmSetKvQuant>,
+    pub lm_set_optimizer_mode: Option<FnLmSetOptimizerMode>,
+    pub lm_write_ggml: Option<FnLmWriteGgml>,
+    pub lm_paged_kv_init: Option<FnLmPagedKvInit>,
+    pub lm_paged_kv_set_table: Option<FnLmPagedKvSetTable>,
+    pub lm_paged_kv_copy_page: Option<FnLmPagedKvCopyPage>,
+    #[allow(dead_code)]
+    pub swage_ggml_gemv_check: Option<FnSwageGgmlGemvCheck>,
     pub lm_set_tap_layers: Option<FnLmSetTapLayers>,
     pub dflash_create: Option<FnDflashCreate>,
     pub dflash_load_tensor: Option<FnDflashLoadTensor>,
@@ -1036,6 +1058,9 @@ pub struct NativeLib {
     pub qwen35_load_expert_batch: Option<FnQwen35LoadExpertBatch>,
     pub qwen35_moe_cache_stats: Option<FnQwen35MoeCacheStats>,
     pub qwen35_load_tensor: Option<FnQwen35LoadTensor>,
+    pub qwen35_load_ggml: Option<FnQwen35LoadGgml>,
+    pub qwen35_set_kv_quant: Option<FnQwen35SetKvQuant>,
+    pub qwen35_set_optimizer_mode: Option<FnQwen35SetOptimizerMode>,
     pub qwen35_prefill: Option<FnQwen35Prefill>,
     pub qwen35_prefill_append: Option<FnQwen35PrefillAppend>,
     pub qwen35_prefill_snap: Option<FnQwen35PrefillSnap>,
@@ -1175,6 +1200,29 @@ impl NativeLib {
                     FnLmKvSnapshotRestore
                 ),
                 lm_kv_len: load_opt!(library, "lm_kv_len", FnLmKvLen),
+                lm_set_kv_quant: load_opt!(library, "lm_set_kv_quant", FnLmSetKvQuant),
+                lm_set_optimizer_mode: load_opt!(
+                    library,
+                    "lm_set_optimizer_mode",
+                    FnLmSetOptimizerMode
+                ),
+                lm_write_ggml: load_opt!(library, "lm_write_ggml", FnLmWriteGgml),
+                lm_paged_kv_init: load_opt!(library, "lm_paged_kv_init", FnLmPagedKvInit),
+                lm_paged_kv_set_table: load_opt!(
+                    library,
+                    "lm_paged_kv_set_table",
+                    FnLmPagedKvSetTable
+                ),
+                lm_paged_kv_copy_page: load_opt!(
+                    library,
+                    "lm_paged_kv_copy_page",
+                    FnLmPagedKvCopyPage
+                ),
+                swage_ggml_gemv_check: load_opt!(
+                    library,
+                    "swage_ggml_gemv_check",
+                    FnSwageGgmlGemvCheck
+                ),
                 lm_set_tap_layers: load_opt!(library, "lm_set_tap_layers", FnLmSetTapLayers),
                 dflash_create: load_opt!(library, "dflash_create", FnDflashCreate),
                 dflash_load_tensor: load_opt!(library, "dflash_load_tensor", FnDflashLoadTensor),
@@ -1227,6 +1275,17 @@ impl NativeLib {
                     FnQwen35MoeCacheStats
                 ),
                 qwen35_load_tensor: load_opt!(library, "qwen35_load_tensor", FnQwen35LoadTensor),
+                qwen35_load_ggml: load_opt!(library, "qwen35_load_ggml", FnQwen35LoadGgml),
+                qwen35_set_kv_quant: load_opt!(
+                    library,
+                    "qwen35_set_kv_quant",
+                    FnQwen35SetKvQuant
+                ),
+                qwen35_set_optimizer_mode: load_opt!(
+                    library,
+                    "qwen35_set_optimizer_mode",
+                    FnQwen35SetOptimizerMode
+                ),
                 qwen35_prefill: load_opt!(library, "qwen35_prefill", FnQwen35Prefill),
                 qwen35_prefill_append: load_opt!(
                     library,

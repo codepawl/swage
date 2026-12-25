@@ -90,6 +90,7 @@ pub struct TrainArgs {
     pub seed: u64,
     pub lr: f64,
     pub wd: f64,
+    pub optim: String,
     pub lib_override: Option<PathBuf>,
 }
 
@@ -968,6 +969,14 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
         alpha
     };
     model.init_lora(args.rank, effective_alpha, target_mask, args.seed)?;
+    if args.optim.eq_ignore_ascii_case("adamw8bit") {
+        model.set_optimizer_mode(1)?;
+    } else if !args.optim.eq_ignore_ascii_case("adamw") {
+        bail!(
+            "Unsupported --optim `{}` (expected adamw or adamw8bit)",
+            args.optim
+        );
+    }
     let base_label = args.base_id.clone().unwrap_or_else(|| args.base.clone());
     let lora_count = model.lora_count();
 
@@ -2075,6 +2084,8 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         async_checkpoints: args.async_checkpoints,
         packed: args.pack,
         quantize_lm_head: false,
+        kv_cache_quant: "bf16",
+        optim_mode: &args.optim,
         lib_override: args.lib_override.as_deref(),
     };
     let mut decoder = Decoder::new(

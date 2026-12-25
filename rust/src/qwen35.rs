@@ -245,7 +245,7 @@ impl Qwen35Model {
         host_layers: usize,
         lib_override: Option<&Path>,
     ) -> Result<Self> {
-        Self::load_with_moe_offload(
+        Self::load_with_moe_offload_inner(
             base_dir,
             config,
             max_time,
@@ -256,6 +256,8 @@ impl Qwen35Model {
             host_layers,
             0,
             lib_override,
+            true,
+            false,
         )
     }
 
@@ -283,6 +285,7 @@ impl Qwen35Model {
             expert_cache_slots,
             lib_override,
             true,
+            true,
         )
     }
 
@@ -298,6 +301,7 @@ impl Qwen35Model {
         expert_cache_slots: usize,
         lib_override: Option<&Path>,
         use_batch_experts: bool,
+        allow_native_ggml: bool,
     ) -> Result<Self> {
         let library = NativeLib::load(lib_override)?;
         let load_fn = library
@@ -621,6 +625,50 @@ impl Qwen35Model {
                 let rows = shape.first().copied().unwrap_or(0);
                 let cols = shape.get(1).copied().unwrap_or(1);
                 let cname = CString::new(hf_name.as_str())?;
+                let is_ggml_native_type = matches!(
+                    info.ggml_type,
+                    crate::gguf::GGML_TYPE_Q8_0
+                        | crate::gguf::GGML_TYPE_Q4_K
+                        | crate::gguf::GGML_TYPE_Q6_K
+                );
+                let is_supported_q35_ggml_name = hf_name.ends_with(".mlp.gate_proj.weight")
+                    || hf_name.ends_with(".mlp.up_proj.weight")
+                    || hf_name.ends_with(".mlp.down_proj.weight")
+                    || hf_name.ends_with(".mlp.shared_expert.gate_proj.weight")
+                    || hf_name.ends_with(".mlp.shared_expert.up_proj.weight")
+                    || hf_name.ends_with(".mlp.shared_expert.down_proj.weight")
+                    || hf_name.ends_with(".self_attn.q_proj.weight")
+                    || hf_name.ends_with(".self_attn.k_proj.weight")
+                    || hf_name.ends_with(".self_attn.v_proj.weight")
+                    || hf_name.ends_with(".self_attn.o_proj.weight")
+                    || (!config.tie_word_embeddings && hf_name == "lm_head.weight")
+                    || (q35_layout.is_none()
+                        && (hf_name.ends_with(".linear_attn.in_proj_qkv.weight")
+                            || hf_name.ends_with(".linear_attn.in_proj_z.weight")
+                            || hf_name.ends_with(".linear_attn.out_proj.weight")));
+                if allow_native_ggml
+                    && host_layers == 0
+                    && info.dims.len() == 2
+                    && is_ggml_native_type
+                    && is_supported_q35_ggml_name
+                {
+                    if let Some(load_ggml_fn) = model.library.qwen35_load_ggml {
+                        let (block_elems, _) = crate::gguf::ggml_type_geometry(info.ggml_type)?;
+                        if cols % block_elems == 0 {
+                            let raw_bytes = gguf_file.tensor_bytes(info)?;
+                            unsafe {
+                                check_status(load_ggml_fn(
+                                    model.handle,
+                                    cname.as_ptr(),
+                                    info.ggml_type as i32,
+                                    raw_bytes.as_ptr() as *const c_void,
+                                    raw_bytes.len(),
+                                ))?;
+                            }
+                            continue;
+                        }
+                    }
+                }
                 if info.dims.len() == 1 || hf_name.ends_with(".linear_attn.conv1d.weight") {
                     let mut values = gguf_file.dequantize_to_f32(info)?;
                     crate::gguf::transform_qwen35_gguf_f32(&arch, &hf_name, &mut values)?;
@@ -1019,6 +1067,28 @@ impl Qwen35Model {
         self.library.qwen35_state_bytes.is_some()
             && self.library.qwen35_state_save.is_some()
             && self.library.qwen35_state_restore.is_some()
+    }
+
+    pub fn set_kv_quant(&self, mode: i32) -> Result<()> {
+        let func = self
+            .library
+            .qwen35_set_kv_quant
+            .context("Rebuild the native library for Qwen 3.5 q8_0 KV cache")?;
+        unsafe {
+            check_status(func(self.handle, mode))?;
+        }
+        Ok(())
+    }
+
+    pub fn set_optimizer_mode(&self, mode: i32) -> Result<()> {
+        let func = self
+            .library
+            .qwen35_set_optimizer_mode
+            .context("Rebuild the native library for Qwen 3.5 8-bit AdamW")?;
+        unsafe {
+            check_status(func(self.handle, mode))?;
+        }
+        Ok(())
     }
 
     pub fn state_save(&self, include_mtp: bool) -> Result<(Vec<u8>, usize, usize)> {
@@ -3279,6 +3349,7 @@ pub(crate) mod tests {
             targets: Some("all".into()),
             lr: 1e-3,
             wd: 0.0,
+            optim: "adamw".into(),
             max_grad_norm: 1.0,
             warmup_steps: 0,
             decay_steps: 0,
@@ -3545,6 +3616,7 @@ pub(crate) mod tests {
             seed: 42,
             lr: 2e-2,
             wd: 0.0,
+            optim: "adamw".into(),
             lib_override: None,
         }
     }
@@ -4502,11 +4574,11 @@ pub(crate) mod tests {
 
         for cache_slots in [0usize, 4usize] {
             let single = Qwen35Model::load_with_moe_offload_inner(
-                &root, &config, 32, true, true, true, false, 0, cache_slots, None, false,
+                &root, &config, 32, true, true, true, false, 0, cache_slots, None, false, false,
             )
             .unwrap();
             let batched = Qwen35Model::load_with_moe_offload_inner(
-                &root, &config, 32, true, true, true, false, 0, cache_slots, None, true,
+                &root, &config, 32, true, true, true, false, 0, cache_slots, None, true, false,
             )
             .unwrap();
 
@@ -4537,6 +4609,57 @@ pub(crate) mod tests {
                 );
             }
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn kv_cache_q8_0_parity_qwen35() {
+        let root = std::env::temp_dir().join(format!("swage_q35_kvq8_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let config = write_tiny_qwen35_dir(&root, true);
+        let prompt = vec![1i32, 3, 5, 7, 9, 11, 13, 15];
+
+        let bf16_model = Qwen35Model::load(&root, &config, 32, true, false, false, false, None).unwrap();
+        let q8_model = Qwen35Model::load(&root, &config, 32, true, false, false, false, None).unwrap();
+        q8_model.set_kv_quant(1).unwrap();
+
+        let ref_pre = bf16_model.prefill(&prompt).unwrap();
+        let q8_pre = q8_model.prefill(&prompt).unwrap();
+        let pre_diff = ref_pre
+            .iter()
+            .zip(&q8_pre)
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        assert!(pre_diff < 0.2, "qwen35 q8_0 prefill max_diff={pre_diff}");
+
+        let (bf16_snap, _, _) = bf16_model.state_save(false).unwrap();
+        let (q8_snap, saved_kv, _) = q8_model.state_save(false).unwrap();
+        assert_eq!(saved_kv, prompt.len());
+        assert!(
+            q8_snap.len() < bf16_snap.len(),
+            "expected q8_0 state snapshot smaller than bf16 ({} vs {})",
+            q8_snap.len(),
+            bf16_snap.len()
+        );
+
+        let ref_dec = bf16_model.decode_step(17).unwrap();
+        let q8_dec = q8_model.decode_step(17).unwrap();
+        let dec_diff = ref_dec
+            .iter()
+            .zip(&q8_dec)
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        assert!(dec_diff < 0.25, "qwen35 q8_0 decode max_diff={dec_diff}");
+
+        q8_model.state_restore(&q8_snap, saved_kv, false, 0).unwrap();
+        let restored = q8_model.decode_step(17).unwrap();
+        let restore_diff = q8_dec
+            .iter()
+            .zip(&restored)
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        assert!(restore_diff < 1e-5, "qwen35 q8_0 restore diff={restore_diff}");
+
         let _ = fs::remove_dir_all(&root);
     }
 }

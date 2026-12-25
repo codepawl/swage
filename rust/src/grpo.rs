@@ -94,6 +94,7 @@ pub struct GrpoArgs {
     pub targets: Option<String>,
     pub lr: f64,
     pub wd: f64,
+    pub optim: String,
     pub max_grad_norm: f64,
     pub warmup_steps: usize,
     pub decay_steps: usize,
@@ -2211,6 +2212,14 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
         };
         model.init_lora(rank, effective_alpha, target_mask, args.seed)?;
     }
+    if args.optim.eq_ignore_ascii_case("adamw8bit") {
+        model.set_optimizer_mode(1)?;
+    } else if !args.optim.eq_ignore_ascii_case("adamw") {
+        bail!(
+            "Unsupported --optim `{}` (expected adamw or adamw8bit)",
+            args.optim
+        );
+    }
     let rollout_mode = if env_enabled && use_batch_multi_turn {
         format!("multi_turn({max_turns})+ragged_batch(B={})", args.group_size)
     } else if env_enabled {
@@ -3211,6 +3220,7 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
             async_checkpoints: args.async_checkpoints,
             backend: &args.backend,
             quantize_lm_head: false,
+            optim_mode: &args.optim,
             lib_override: args.lib_override.as_deref(),
             ..Default::default()
         },
@@ -4038,6 +4048,7 @@ mod tests {
             targets: None,
             lr: 5e-4,
             wd: 0.0,
+            optim: "adamw".into(),
             max_grad_norm: 1.0,
             warmup_steps: 0,
             decay_steps: 0,
@@ -4120,6 +4131,7 @@ mod tests {
             system: None,
             chat_template: "auto".to_string(),
             quantize_lm_head: true,
+            kv_cache_quant: "bf16".to_string(),
             speculative: "dflash".to_string(),
             draft_model: Some(draft_dir.display().to_string()),
             draft_adapter: None,
@@ -4439,6 +4451,7 @@ mod tests {
             targets: Some("all".into()),
             lr: 1e-3,
             wd: 0.0,
+            optim: "adamw".into(),
             max_grad_norm: 1.0,
             warmup_steps: 0,
             decay_steps: 0,
@@ -4769,6 +4782,7 @@ mod tests {
             targets: Some("all".into()),
             lr: 1e-3,
             wd: 0.0,
+            optim: "adamw".into(),
             max_grad_norm: 1.0,
             warmup_steps: 0,
             decay_steps: 0,

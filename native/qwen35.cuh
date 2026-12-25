@@ -7,6 +7,8 @@ struct Q35Matrix {
     int cols = 0;
     bool loaded = false;
     bool marlin = false;
+    int ggml_type = 0;
+    Buffer<unsigned char> ggml_raw;
     Buffer<unsigned char> codes;
     unsigned char* codes_ptr = nullptr;
     unsigned char* host_codes_ptr = nullptr;
@@ -77,6 +79,308 @@ __global__ void qwen35_kv_write(const float* k_rot, const float* v_in, T* k_cach
     } else {
         k_cache[dst] = k_rot[i];
         v_cache[dst] = v_in[i];
+    }
+}
+
+__global__ void qwen35_kv_write_q8(const float* k_rot, const float* v_in,
+                                   int8_t* k_cache, BF* k_scales,
+                                   int8_t* v_cache, BF* v_scales,
+                                   int m, int base_pos, int max_time, int kv_heads, int d,
+                                   const int* pos_dev) {
+    const int groups_per_head = d >> 5;
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int total_warps = m * kv_heads * groups_per_head;
+    if (warp >= total_warps) return;
+    const int lane = threadIdx.x & 31;
+    const int group_idx = warp % groups_per_head;
+    const int head = (warp / groups_per_head) % kv_heads;
+    const int row = warp / (kv_heads * groups_per_head);
+    const int j = group_idx * 32 + lane;
+    const int pos = (pos_dev ? *pos_dev : base_pos) + row;
+    const size_t src = (size_t(row) * kv_heads + head) * d + j;
+    const float k_val = k_rot[src];
+    const float v_val = v_in[src];
+    float k_max = fabsf(k_val);
+    float v_max = fabsf(v_val);
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        k_max = fmaxf(k_max, __shfl_xor_sync(0xffffffff, k_max, offset));
+        v_max = fmaxf(v_max, __shfl_xor_sync(0xffffffff, v_max, offset));
+    }
+    const float k_scale = k_max > 0.f ? k_max / 127.f : 0.f;
+    const float v_scale = v_max > 0.f ? v_max / 127.f : 0.f;
+    const float k_inv = k_scale > 0.f ? 1.f / k_scale : 0.f;
+    const float v_inv = v_scale > 0.f ? 1.f / v_scale : 0.f;
+    const size_t dst = (size_t(head) * max_time + pos) * d + j;
+    int qk = __float2int_rn(k_val * k_inv);
+    int qv = __float2int_rn(v_val * v_inv);
+    qk = qk < -127 ? -127 : (qk > 127 ? 127 : qk);
+    qv = qv < -127 ? -127 : (qv > 127 ? 127 : qv);
+    k_cache[dst] = static_cast<int8_t>(qk);
+    v_cache[dst] = static_cast<int8_t>(qv);
+    if (lane == 0) {
+        const size_t s_dst = (size_t(head) * max_time + pos) * groups_per_head + group_idx;
+        k_scales[s_dst] = __float2bfloat16_rn(k_scale);
+        v_scales[s_dst] = __float2bfloat16_rn(v_scale);
+    }
+}
+
+__global__ void qwen35_kv_attention_gated_q8(const float* q,
+                                             const int8_t* k_cache, const BF* k_scales,
+                                             const int8_t* v_cache, const BF* v_scales,
+                                             const float* gate, float* out,
+                                             int base_pos, int max_time, int heads, int kv_heads, int d,
+                                             const int* pos_dev) {
+    extern __shared__ float smem[];
+    float* s_max = smem;
+    float* s_sum = smem + 8;
+    float* s_acc = smem + 16;
+
+    const int q_row = blockIdx.x;
+    const int head = blockIdx.y;
+    const int kv_head = head / (heads / kv_heads);
+    const int cur_pos = (pos_dev ? *pos_dev : base_pos) + q_row;
+    const int end = cur_pos + 1;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int groups_per_head = d >> 5;
+    const float scale = rsqrtf(float(d));
+
+    const float* q_ptr = q + (size_t(q_row) * heads + head) * d;
+    const float* g_ptr = gate + (size_t(q_row) * heads + head) * d;
+    float* out_ptr = out + (size_t(q_row) * heads + head) * d;
+    const int8_t* k_base = k_cache + size_t(kv_head) * max_time * d;
+    const BF* ks_base = k_scales + size_t(kv_head) * max_time * groups_per_head;
+    const int8_t* v_base = v_cache + size_t(kv_head) * max_time * d;
+    const BF* vs_base = v_scales + size_t(kv_head) * max_time * groups_per_head;
+
+    float q_reg[8];
+    float acc_reg[8];
+    const int num_elems = (d + 31) >> 5;
+    for (int e = 0; e < num_elems; ++e) {
+        int col = lane + e * 32;
+        q_reg[e] = (col < d) ? q_ptr[col] : 0.f;
+        acc_reg[e] = 0.f;
+    }
+
+    float max_score = -FLT_MAX;
+    float sum_exp = 0.f;
+    for (int key_pos = warp; key_pos < end; key_pos += 8) {
+        const int8_t* k_row = k_base + size_t(key_pos) * d;
+        const BF* ks_row = ks_base + size_t(key_pos) * groups_per_head;
+        float dot = 0.f;
+        for (int e = 0; e < num_elems; ++e) {
+            int col = lane + e * 32;
+            if (col < d) {
+                float kval = float(k_row[col]) * __bfloat162float(ks_row[e]);
+                dot = fmaf(q_reg[e], kval, dot);
+            }
+        }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            dot += __shfl_xor_sync(0xffffffff, dot, offset);
+        }
+        float score = dot * scale;
+        float next_max = fmaxf(max_score, score);
+        float alpha = (sum_exp > 0.f) ? expf(max_score - next_max) : 0.f;
+        float weight = expf(score - next_max);
+        max_score = next_max;
+        sum_exp = sum_exp * alpha + weight;
+        const int8_t* v_row = v_base + size_t(key_pos) * d;
+        const BF* vs_row = vs_base + size_t(key_pos) * groups_per_head;
+        for (int e = 0; e < num_elems; ++e) {
+            int col = lane + e * 32;
+            if (col < d) {
+                float vval = float(v_row[col]) * __bfloat162float(vs_row[e]);
+                acc_reg[e] = fmaf(weight, vval, acc_reg[e] * alpha);
+            }
+        }
+    }
+
+    if (lane == 0) {
+        s_max[warp] = max_score;
+        s_sum[warp] = sum_exp;
+    }
+    for (int e = 0; e < num_elems; ++e) {
+        int col = lane + e * 32;
+        if (col < d) s_acc[warp * d + col] = acc_reg[e];
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float global_max = -FLT_MAX;
+        for (int w = 0; w < 8; ++w) {
+            if (s_sum[w] > 0.f) global_max = fmaxf(global_max, s_max[w]);
+        }
+        float global_sum = 0.f;
+        float factors[8];
+        for (int w = 0; w < 8; ++w) {
+            factors[w] = (s_sum[w] > 0.f) ? expf(s_max[w] - global_max) : 0.f;
+            global_sum += s_sum[w] * factors[w];
+        }
+        float inv_sum = (global_sum > 0.f) ? (1.f / global_sum) : 0.f;
+        for (int e = 0; e < num_elems; ++e) {
+            int col = lane + e * 32;
+            if (col < d) {
+                float merged = 0.f;
+                for (int w = 0; w < 8; ++w) {
+                    if (factors[w] != 0.f) merged += s_acc[w * d + col] * factors[w];
+                }
+                float g = g_ptr[col];
+                float sig = 1.f / (1.f + expf(-g));
+                out_ptr[col] = (merged * inv_sum) * sig;
+            }
+        }
+    }
+}
+
+__global__ void qwen35_kv_write_batch_q8(const float* k_rot, const float* v_in,
+                                         int8_t* k_cache, BF* k_scales,
+                                         int8_t* v_cache, BF* v_scales,
+                                         int batch, int base_pos, int max_time, int kv_heads, int d,
+                                         const int* pos_dev, const int* pos_per_slot = nullptr,
+                                         const int* active_per_slot = nullptr) {
+    const int groups_per_head = d >> 5;
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int total_warps = batch * kv_heads * groups_per_head;
+    if (warp >= total_warps) return;
+    const int lane = threadIdx.x & 31;
+    const int group_idx = warp % groups_per_head;
+    const int head = (warp / groups_per_head) % kv_heads;
+    const int slot = warp / (kv_heads * groups_per_head);
+    if (active_per_slot && !active_per_slot[slot]) return;
+    const int j = group_idx * 32 + lane;
+    const int pos = pos_per_slot ? pos_per_slot[slot] : (pos_dev ? *pos_dev : base_pos);
+    const size_t src = (size_t(slot) * kv_heads + head) * d + j;
+    const float k_val = k_rot[src];
+    const float v_val = v_in[src];
+    float k_max = fabsf(k_val);
+    float v_max = fabsf(v_val);
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        k_max = fmaxf(k_max, __shfl_xor_sync(0xffffffff, k_max, offset));
+        v_max = fmaxf(v_max, __shfl_xor_sync(0xffffffff, v_max, offset));
+    }
+    const float k_scale = k_max > 0.f ? k_max / 127.f : 0.f;
+    const float v_scale = v_max > 0.f ? v_max / 127.f : 0.f;
+    const float k_inv = k_scale > 0.f ? 1.f / k_scale : 0.f;
+    const float v_inv = v_scale > 0.f ? 1.f / v_scale : 0.f;
+    const size_t dst = ((size_t(slot) * kv_heads + head) * max_time + pos) * d + j;
+    int qk = __float2int_rn(k_val * k_inv);
+    int qv = __float2int_rn(v_val * v_inv);
+    qk = qk < -127 ? -127 : (qk > 127 ? 127 : qk);
+    qv = qv < -127 ? -127 : (qv > 127 ? 127 : qv);
+    k_cache[dst] = static_cast<int8_t>(qk);
+    v_cache[dst] = static_cast<int8_t>(qv);
+    if (lane == 0) {
+        const size_t s_dst = ((size_t(slot) * kv_heads + head) * max_time + pos) * groups_per_head + group_idx;
+        k_scales[s_dst] = __float2bfloat16_rn(k_scale);
+        v_scales[s_dst] = __float2bfloat16_rn(v_scale);
+    }
+}
+
+__global__ void qwen35_kv_attention_gated_batch_q8(const float* q,
+                                                   const int8_t* k_cache, const BF* k_scales,
+                                                   const int8_t* v_cache, const BF* v_scales,
+                                                   const float* gate, float* out,
+                                                   int base_pos, int max_time, int heads, int kv_heads, int d,
+                                                   const int* pos_dev, const int* pos_per_slot = nullptr,
+                                                   const int* active_per_slot = nullptr) {
+    extern __shared__ float smem[];
+    float* s_max = smem;
+    float* s_sum = smem + 8;
+    float* s_acc = smem + 16;
+
+    const int slot = blockIdx.x;
+    const int head = blockIdx.y;
+    if (active_per_slot && !active_per_slot[slot]) return;
+    const int kv_head = head / (heads / kv_heads);
+    const int cur_pos = pos_per_slot ? pos_per_slot[slot] : (pos_dev ? *pos_dev : base_pos);
+    const int end = cur_pos + 1;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int groups_per_head = d >> 5;
+    const float scale = rsqrtf(float(d));
+
+    const float* q_ptr = q + (size_t(slot) * heads + head) * d;
+    const float* g_ptr = gate + (size_t(slot) * heads + head) * d;
+    float* out_ptr = out + (size_t(slot) * heads + head) * d;
+    const int8_t* k_base = k_cache + (size_t(slot) * kv_heads + kv_head) * max_time * d;
+    const BF* ks_base = k_scales + (size_t(slot) * kv_heads + kv_head) * max_time * groups_per_head;
+    const int8_t* v_base = v_cache + (size_t(slot) * kv_heads + kv_head) * max_time * d;
+    const BF* vs_base = v_scales + (size_t(slot) * kv_heads + kv_head) * max_time * groups_per_head;
+
+    float q_reg[8];
+    float acc_reg[8];
+    const int num_elems = (d + 31) >> 5;
+    for (int e = 0; e < num_elems; ++e) {
+        int col = lane + e * 32;
+        q_reg[e] = (col < d) ? q_ptr[col] : 0.f;
+        acc_reg[e] = 0.f;
+    }
+
+    float max_score = -FLT_MAX;
+    float sum_exp = 0.f;
+    for (int key_pos = warp; key_pos < end; key_pos += 8) {
+        const int8_t* k_row = k_base + size_t(key_pos) * d;
+        const BF* ks_row = ks_base + size_t(key_pos) * groups_per_head;
+        float dot = 0.f;
+        for (int e = 0; e < num_elems; ++e) {
+            int col = lane + e * 32;
+            if (col < d) dot = fmaf(q_reg[e], float(k_row[col]) * __bfloat162float(ks_row[e]), dot);
+        }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            dot += __shfl_xor_sync(0xffffffff, dot, offset);
+        }
+        float score = dot * scale;
+        float next_max = fmaxf(max_score, score);
+        float alpha = (sum_exp > 0.f) ? expf(max_score - next_max) : 0.f;
+        float weight = expf(score - next_max);
+        max_score = next_max;
+        sum_exp = sum_exp * alpha + weight;
+        const int8_t* v_row = v_base + size_t(key_pos) * d;
+        const BF* vs_row = vs_base + size_t(key_pos) * groups_per_head;
+        for (int e = 0; e < num_elems; ++e) {
+            int col = lane + e * 32;
+            if (col < d) acc_reg[e] = fmaf(weight, float(v_row[col]) * __bfloat162float(vs_row[e]), acc_reg[e] * alpha);
+        }
+    }
+
+    if (lane == 0) {
+        s_max[warp] = max_score;
+        s_sum[warp] = sum_exp;
+    }
+    for (int e = 0; e < num_elems; ++e) {
+        int col = lane + e * 32;
+        if (col < d) s_acc[warp * d + col] = acc_reg[e];
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float global_max = -FLT_MAX;
+        for (int w = 0; w < 8; ++w) {
+            if (s_sum[w] > 0.f) global_max = fmaxf(global_max, s_max[w]);
+        }
+        float global_sum = 0.f;
+        float factors[8];
+        for (int w = 0; w < 8; ++w) {
+            factors[w] = (s_sum[w] > 0.f) ? expf(s_max[w] - global_max) : 0.f;
+            global_sum += s_sum[w] * factors[w];
+        }
+        float inv_sum = (global_sum > 0.f) ? (1.f / global_sum) : 0.f;
+        for (int e = 0; e < num_elems; ++e) {
+            int col = lane + e * 32;
+            if (col < d) {
+                float merged = 0.f;
+                for (int w = 0; w < 8; ++w) {
+                    if (factors[w] != 0.f) merged += s_acc[w * d + col] * factors[w];
+                }
+                float g = g_ptr[col];
+                float sig = 1.f / (1.f + expf(-g));
+                out_ptr[col] = (merged * inv_sum) * sig;
+            }
+        }
     }
 }
 
@@ -1797,6 +2101,8 @@ struct Qwen35Engine {
     bool host_embeddings = false;
     float eps = 1e-6f;
     int kv_len = 0;
+    int kv_quant = 0;
+    int optim_mode = 0;
     bool decode_graph_enabled = true;
     bool decode_warmed = false;
     bool decode_graph_lora = false;
@@ -1820,8 +2126,12 @@ struct Qwen35Engine {
         bool k_norm_loaded = false;
         Buffer<BF> kv_k16, kv_v16;
         Buffer<float> kv_k32, kv_v32;
+        Buffer<int8_t> kv_k8, kv_v8;
+        Buffer<BF> kv_k8_scale, kv_v8_scale;
         Buffer<BF> batch_kv_k16, batch_kv_v16;
         Buffer<float> batch_kv_k32, batch_kv_v32;
+        Buffer<int8_t> batch_kv_k8, batch_kv_v8;
+        Buffer<BF> batch_kv_k8_scale, batch_kv_v8_scale;
 
         // Linear attention (Gated DeltaNet)
         Q35Matrix in_proj_qkv, in_proj_z, in_proj_b, in_proj_a, out_proj;
@@ -1863,6 +2173,10 @@ struct Qwen35Engine {
         Buffer<float> lora_grads;
         Buffer<float> lora_m;
         Buffer<float> lora_v;
+        Buffer<int8_t> lora_m8;
+        Buffer<uint8_t> lora_v8;
+        Buffer<float> lora_m8_scale;
+        Buffer<float> lora_v8_scale;
         Buffer<int> lora_step_dev;
         Buffer<float> lora_scale_buf;
         Buffer<float> lora_mid;
@@ -2487,7 +2801,13 @@ struct Qwen35Engine {
         mtp.layer.q_norm.reserve(d);
         mtp.layer.k_norm.reserve(d);
         size_t kv_elems = size_t(kv_heads) * max_time * d;
-        if (use_nf4) {
+        if (kv_quant == 1) {
+            size_t scale_elems = size_t(kv_heads) * max_time * (d >> 5);
+            mtp.layer.kv_k8.reserve(kv_elems);
+            mtp.layer.kv_v8.reserve(kv_elems);
+            mtp.layer.kv_k8_scale.reserve(scale_elems);
+            mtp.layer.kv_v8_scale.reserve(scale_elems);
+        } else if (use_nf4) {
             mtp.layer.kv_k16.reserve(kv_elems);
             mtp.layer.kv_v16.reserve(kv_elems);
         } else {
@@ -2961,6 +3281,148 @@ struct Qwen35Engine {
         release_expert_load_staging();
     }
 
+    void set_kv_quant(int mode) {
+        require(mode == 0 || mode == 1, "Invalid Qwen 3.5 KV cache quant mode");
+        require(kv_len == 0, "Cannot change Qwen 3.5 KV cache quant while kv_len > 0");
+        if (mode == 1) {
+            require((d % 32) == 0, "q8_0 KV cache requires head_dim divisible by 32");
+        }
+        if (mode == kv_quant) return;
+        kv_quant = mode;
+        const size_t kv_elems = size_t(kv_heads) * max_time * d;
+        const size_t scale_elems = size_t(kv_heads) * max_time * (d >> 5);
+        auto switch_layer = [&](Layer& layer) {
+            if (layer.is_linear) return;
+            layer.kv_k16 = Buffer<BF>();
+            layer.kv_v16 = Buffer<BF>();
+            layer.kv_k32 = Buffer<float>();
+            layer.kv_v32 = Buffer<float>();
+            layer.kv_k8 = Buffer<int8_t>();
+            layer.kv_v8 = Buffer<int8_t>();
+            layer.kv_k8_scale = Buffer<BF>();
+            layer.kv_v8_scale = Buffer<BF>();
+            layer.batch_kv_k16 = Buffer<BF>();
+            layer.batch_kv_v16 = Buffer<BF>();
+            layer.batch_kv_k32 = Buffer<float>();
+            layer.batch_kv_v32 = Buffer<float>();
+            layer.batch_kv_k8 = Buffer<int8_t>();
+            layer.batch_kv_v8 = Buffer<int8_t>();
+            layer.batch_kv_k8_scale = Buffer<BF>();
+            layer.batch_kv_v8_scale = Buffer<BF>();
+            if (kv_quant == 1) {
+                layer.kv_k8.reserve(kv_elems);
+                layer.kv_v8.reserve(kv_elems);
+                layer.kv_k8_scale.reserve(scale_elems);
+                layer.kv_v8_scale.reserve(scale_elems);
+            } else if (use_nf4) {
+                layer.kv_k16.reserve(kv_elems);
+                layer.kv_v16.reserve(kv_elems);
+            } else {
+                layer.kv_k32.reserve(kv_elems);
+                layer.kv_v32.reserve(kv_elems);
+            }
+        };
+        for (int l = 0; l < depth; ++l) switch_layer(*layers[l]);
+        if (mtp.allocated) switch_layer(mtp.layer);
+        batch_cap = 0;
+        invalidate_decode_graph();
+        invalidate_batch_decode_graph();
+        check(cudaStreamSynchronize(stream));
+    }
+
+    void set_optimizer_mode(int mode) {
+        require(mode == 0 || mode == 1, "Invalid Qwen 3.5 optimizer mode");
+        if (mode == optim_mode) return;
+        optim_mode = mode;
+        if (train.initialized && train.lora_count > 0) {
+            if (mode == 1) {
+                train.lora_m = Buffer<float>();
+                train.lora_v = Buffer<float>();
+                const size_t num_groups = (size_t(train.lora_count) + 255) / 256;
+                train.lora_m8.reserve(size_t(train.lora_count));
+                train.lora_v8.reserve(size_t(train.lora_count));
+                train.lora_m8_scale.reserve(num_groups);
+                train.lora_v8_scale.reserve(num_groups);
+                check(cudaMemsetAsync(train.lora_m8.p, 0, size_t(train.lora_count) * sizeof(int8_t), stream));
+                check(cudaMemsetAsync(train.lora_v8.p, 0, size_t(train.lora_count) * sizeof(uint8_t), stream));
+                check(cudaMemsetAsync(train.lora_m8_scale.p, 0, num_groups * sizeof(float), stream));
+                check(cudaMemsetAsync(train.lora_v8_scale.p, 0, num_groups * sizeof(float), stream));
+            } else {
+                train.lora_m8 = Buffer<int8_t>();
+                train.lora_v8 = Buffer<uint8_t>();
+                train.lora_m8_scale = Buffer<float>();
+                train.lora_v8_scale = Buffer<float>();
+                train.lora_m.reserve(size_t(train.lora_count));
+                train.lora_v.reserve(size_t(train.lora_count));
+                check(cudaMemsetAsync(train.lora_m.p, 0, size_t(train.lora_count) * sizeof(float), stream));
+                check(cudaMemsetAsync(train.lora_v.p, 0, size_t(train.lora_count) * sizeof(float), stream));
+            }
+            check(cudaStreamSynchronize(stream));
+        }
+    }
+
+    Q35Matrix* find_matrix_by_name(const char* raw_name) {
+        if (!raw_name) return nullptr;
+        std::string name(raw_name);
+        if (name.rfind("model.language_model.", 0) == 0) {
+            name = name.substr(std::strlen("model.language_model."));
+        } else if (name.rfind("model.", 0) == 0) {
+            name = name.substr(std::strlen("model."));
+        }
+        if (name == "embed_tokens.weight") return host_embeddings ? nullptr : &embed_weight;
+        if (name == "lm_head.weight") return tied ? nullptr : &head_weight;
+        if (name.rfind("layers.", 0) != 0) return nullptr;
+        size_t dot = name.find('.', 7);
+        if (dot == std::string::npos) return nullptr;
+        int l = std::stoi(name.substr(7, dot - 7));
+        if (l < 0 || l >= depth) return nullptr;
+        std::string sub = name.substr(dot + 1);
+        auto& layer = *layers[l];
+        if (!is_moe) {
+            if (sub == "mlp.gate_proj.weight") return &layer.gate_proj;
+            if (sub == "mlp.up_proj.weight") return &layer.up_proj;
+            if (sub == "mlp.down_proj.weight") return &layer.down_proj;
+        } else {
+            if (sub == "mlp.shared_expert.gate_proj.weight") return &layer.shared_gate_proj;
+            if (sub == "mlp.shared_expert.up_proj.weight") return &layer.shared_up_proj;
+            if (sub == "mlp.shared_expert.down_proj.weight") return &layer.shared_down_proj;
+        }
+        if (!layer.is_linear) {
+            if (sub == "self_attn.q_proj.weight") return &layer.q_proj;
+            if (sub == "self_attn.k_proj.weight") return &layer.k_proj;
+            if (sub == "self_attn.v_proj.weight") return &layer.v_proj;
+            if (sub == "self_attn.o_proj.weight") return &layer.o_proj;
+        } else {
+            if (sub == "linear_attn.in_proj_qkv.weight") return &layer.in_proj_qkv;
+            if (sub == "linear_attn.in_proj_z.weight") return &layer.in_proj_z;
+            if (sub == "linear_attn.out_proj.weight") return &layer.out_proj;
+        }
+        return nullptr;
+    }
+
+    void load_ggml(const char* raw_name, int ggml_type, const void* bytes, size_t byte_len) {
+        require(raw_name && bytes && byte_len > 0, "Invalid qwen35_load_ggml arguments");
+        Q35Matrix* mat = find_matrix_by_name(raw_name);
+        require(mat != nullptr, "Unsupported tensor name for qwen35_load_ggml");
+        const int blk_elems = ggml_cuda::block_elements(ggml_type);
+        const size_t blk_bytes = ggml_cuda::block_bytes(ggml_type);
+        require(blk_elems > 0 && (mat->cols % blk_elems) == 0,
+                "Unsupported GGML type or unaligned cols for qwen35_load_ggml");
+        const size_t expected = size_t(mat->rows) * size_t(mat->cols / blk_elems) * blk_bytes;
+        require(byte_len == expected, "GGML tensor byte length mismatch");
+        mat->ggml_raw.reserve(byte_len);
+        check(cudaMemcpyAsync(mat->ggml_raw.p, bytes, byte_len, cudaMemcpyHostToDevice, stream));
+        check(cudaStreamSynchronize(stream));
+        mat->ggml_type = ggml_type;
+        mat->codes = Buffer<unsigned char>();
+        mat->codes_ptr = nullptr;
+        mat->absmax = Buffer<BF>();
+        mat->low = Buffer<BF>();
+        mat->f32 = Buffer<float>();
+        mat->marlin = false;
+        mat->loaded = true;
+    }
+
     void linear_raw(const float* in, int m,
                     unsigned char* mat_codes, const BF* mat_absmax,
                     const BF* mat_low, const float* mat_f32,
@@ -3032,6 +3494,39 @@ struct Qwen35Engine {
     }
 
     void linear(const float* in, int m, const Q35Matrix& mat, float* out) {
+        if (mat.ggml_type != 0 && mat.ggml_raw.p) {
+            if (m <= 4) {
+                for (int r = 0; r < m; ++r) {
+                    ggml_cuda::launch_gemv(
+                        mat.ggml_type, mat.ggml_raw.p, in + size_t(r) * mat.cols,
+                        out + size_t(r) * mat.rows, mat.rows, mat.cols, stream);
+                }
+                return;
+            }
+            const size_t blk_bytes = ggml_cuda::block_bytes(mat.ggml_type);
+            const int blk_elems = ggml_cuda::block_elements(mat.ggml_type);
+            const size_t row_bytes = size_t(mat.cols / blk_elems) * blk_bytes;
+            const int row_chunk = std::max(1, std::min(mat.rows, int((size_t(8) * 1024 * 1024) / size_t(mat.cols))));
+            expand_w16.reserve(size_t(row_chunk) * size_t(mat.cols));
+            tmp_in16.reserve(size_t(m) * size_t(mat.cols));
+            qwen35_f32_to_bf16_copy<<<blocks(m * mat.cols), threads, 0, stream>>>(
+                in, tmp_in16.p, m * mat.cols);
+            const float one = 1.f;
+            const float zero = 0.f;
+            for (int r0 = 0; r0 < mat.rows; r0 += row_chunk) {
+                const int rc = std::min(row_chunk, mat.rows - r0);
+                ggml_cuda::launch_expand_bf16(
+                    mat.ggml_type, mat.ggml_raw.p + size_t(r0) * row_bytes, expand_w16.p, rc, mat.cols, stream);
+                check_blas(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                        rc, m, mat.cols, &one,
+                                        expand_w16.p, CUDA_R_16BF, mat.cols,
+                                        tmp_in16.p, CUDA_R_16BF, mat.cols,
+                                        &zero, out + r0, CUDA_R_32F, mat.rows,
+                                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                           "qwen35_ggml_cublas", rc, m, mat.cols);
+            }
+            return;
+        }
         linear_raw(in, m, mat.dev_codes(), mat.absmax.p, mat.low.p, mat.f32.p,
                    mat.rows, mat.cols, mat.marlin, out);
     }
@@ -3464,7 +3959,16 @@ struct Qwen35Engine {
         qwen35_partial_rope<<<blocks(m * kv_dim), threads, 0, stream>>>(
             k_buf.p, k_rot.p, rope.p, m, base_pos, kv_heads, d, rotary_dim, pdev);
         linear_maybe_lora(norm_buf.p, m, layer.v_proj, layer.lora_v, v_buf.p);
-        if (use_nf4) {
+        if (kv_quant == 1) {
+            const int total_warps = m * kv_heads * (d >> 5);
+            qwen35_kv_write_q8<<<(total_warps + 3) / 4, 128, 0, stream>>>(
+                k_rot.p, v_buf.p, layer.kv_k8.p, layer.kv_k8_scale.p,
+                layer.kv_v8.p, layer.kv_v8_scale.p, m, base_pos, max_time, kv_heads, d, pdev);
+            qwen35_kv_attention_gated_q8<<<dim3(m, heads), threads, attn_smem, stream>>>(
+                q_rot.p, layer.kv_k8.p, layer.kv_k8_scale.p,
+                layer.kv_v8.p, layer.kv_v8_scale.p, gate_attn.p, attn_out.p,
+                base_pos, max_time, heads, kv_heads, d, pdev);
+        } else if (use_nf4) {
             qwen35_kv_write<BF><<<blocks(m * kv_dim), threads, 0, stream>>>(
                 k_rot.p, v_buf.p, layer.kv_k16.p, layer.kv_v16.p,
                 m, base_pos, max_time, kv_heads, d, pdev);
@@ -3636,8 +4140,11 @@ struct Qwen35Engine {
         for (int l = 0; l < depth; ++l) {
             if (!layers[l]->is_linear) ++num_attn;
         }
+        const size_t per_tok_bytes = (kv_quant == 1)
+            ? (size_t(d) * sizeof(int8_t) + size_t(d >> 5) * sizeof(BF))
+            : (size_t(d) * elem_bytes);
         const size_t kv_section_bytes =
-            size_t(2) * size_t(num_attn) * size_t(kv_heads) * size_t(snap_kv_len) * size_t(d) * elem_bytes;
+            size_t(2) * size_t(num_attn) * size_t(kv_heads) * size_t(snap_kv_len) * per_tok_bytes;
         uint8_t* conv_stage_base = state_stage_host + kv_section_bytes;
         uint8_t* ssm_stage_base = conv_stage_base + all_conv_state.capacity * sizeof(float);
         const int snap_target_pos = snap_rel_len - 1;
@@ -3654,25 +4161,51 @@ struct Qwen35Engine {
         }
         check(cudaMemcpyAsync(logits_host, logits_dev.p, size_t(vocab) * sizeof(float),
                               cudaMemcpyDeviceToHost, stream));
-        const size_t pitch_bytes = size_t(max_time) * size_t(d) * elem_bytes;
-        const size_t width_bytes = size_t(snap_kv_len) * size_t(d) * elem_bytes;
-        const size_t layer_bytes = width_bytes * size_t(kv_heads);
         uint8_t* cursor = state_stage_host;
-        for (int l = 0; l < depth; ++l) {
-            auto& layer = *layers[l];
-            if (layer.is_linear) continue;
-            const void* k_src = use_nf4 ? static_cast<const void*>(layer.kv_k16.p)
-                                        : static_cast<const void*>(layer.kv_k32.p);
-            const void* v_src = use_nf4 ? static_cast<const void*>(layer.kv_v16.p)
-                                        : static_cast<const void*>(layer.kv_v32.p);
-            check(cudaMemcpy2DAsync(cursor, width_bytes, k_src, pitch_bytes,
-                                    width_bytes, size_t(kv_heads),
-                                    cudaMemcpyDeviceToHost, stream));
-            cursor += layer_bytes;
-            check(cudaMemcpy2DAsync(cursor, width_bytes, v_src, pitch_bytes,
-                                    width_bytes, size_t(kv_heads),
-                                    cudaMemcpyDeviceToHost, stream));
-            cursor += layer_bytes;
+        if (kv_quant == 1) {
+            const int gph = d >> 5;
+            const size_t pitch_bytes = size_t(max_time) * size_t(d) * sizeof(int8_t);
+            const size_t width_bytes = size_t(snap_kv_len) * size_t(d) * sizeof(int8_t);
+            const size_t layer_bytes = width_bytes * size_t(kv_heads);
+            const size_t s_pitch = size_t(max_time) * size_t(gph) * sizeof(BF);
+            const size_t s_width = size_t(snap_kv_len) * size_t(gph) * sizeof(BF);
+            const size_t s_layer = s_width * size_t(kv_heads);
+            for (int l = 0; l < depth; ++l) {
+                auto& layer = *layers[l];
+                if (layer.is_linear) continue;
+                check(cudaMemcpy2DAsync(cursor, width_bytes, layer.kv_k8.p, pitch_bytes,
+                                        width_bytes, size_t(kv_heads), cudaMemcpyDeviceToHost, stream));
+                cursor += layer_bytes;
+                check(cudaMemcpy2DAsync(cursor, width_bytes, layer.kv_v8.p, pitch_bytes,
+                                        width_bytes, size_t(kv_heads), cudaMemcpyDeviceToHost, stream));
+                cursor += layer_bytes;
+                check(cudaMemcpy2DAsync(cursor, s_width, layer.kv_k8_scale.p, s_pitch,
+                                        s_width, size_t(kv_heads), cudaMemcpyDeviceToHost, stream));
+                cursor += s_layer;
+                check(cudaMemcpy2DAsync(cursor, s_width, layer.kv_v8_scale.p, s_pitch,
+                                        s_width, size_t(kv_heads), cudaMemcpyDeviceToHost, stream));
+                cursor += s_layer;
+            }
+        } else {
+            const size_t pitch_bytes = size_t(max_time) * size_t(d) * elem_bytes;
+            const size_t width_bytes = size_t(snap_kv_len) * size_t(d) * elem_bytes;
+            const size_t layer_bytes = width_bytes * size_t(kv_heads);
+            for (int l = 0; l < depth; ++l) {
+                auto& layer = *layers[l];
+                if (layer.is_linear) continue;
+                const void* k_src = use_nf4 ? static_cast<const void*>(layer.kv_k16.p)
+                                            : static_cast<const void*>(layer.kv_k32.p);
+                const void* v_src = use_nf4 ? static_cast<const void*>(layer.kv_v16.p)
+                                            : static_cast<const void*>(layer.kv_v32.p);
+                check(cudaMemcpy2DAsync(cursor, width_bytes, k_src, pitch_bytes,
+                                        width_bytes, size_t(kv_heads),
+                                        cudaMemcpyDeviceToHost, stream));
+                cursor += layer_bytes;
+                check(cudaMemcpy2DAsync(cursor, width_bytes, v_src, pitch_bytes,
+                                        width_bytes, size_t(kv_heads),
+                                        cudaMemcpyDeviceToHost, stream));
+                cursor += layer_bytes;
+            }
         }
         kv_len = start_pos + count;
         check(cudaGetLastError());
@@ -3758,10 +4291,16 @@ struct Qwen35Engine {
         if (batch_cap < batch_size) {
             invalidate_batch_decode_graph();
             const size_t kv_slot_elems = size_t(kv_heads) * max_time * d;
+            const size_t scale_slot_elems = size_t(kv_heads) * max_time * (d >> 5);
             for (int l = 0; l < depth; ++l) {
                 auto& layer = *layers[l];
                 if (!layer.is_linear) {
-                    if (use_nf4) {
+                    if (kv_quant == 1) {
+                        layer.batch_kv_k8.reserve(size_t(batch_size) * kv_slot_elems);
+                        layer.batch_kv_v8.reserve(size_t(batch_size) * kv_slot_elems);
+                        layer.batch_kv_k8_scale.reserve(size_t(batch_size) * scale_slot_elems);
+                        layer.batch_kv_v8_scale.reserve(size_t(batch_size) * scale_slot_elems);
+                    } else if (use_nf4) {
                         layer.batch_kv_k16.reserve(size_t(batch_size) * kv_slot_elems);
                         layer.batch_kv_v16.reserve(size_t(batch_size) * kv_slot_elems);
                     } else {
@@ -3793,16 +4332,19 @@ struct Qwen35Engine {
         require(len >= 0 && len <= max_time, "Invalid Qwen 3.5 state snapshot length");
         require(mtp_len >= 0 && mtp_len <= max_time, "Invalid Qwen 3.5 MTP snapshot length");
         const size_t elem_bytes = use_nf4 ? sizeof(BF) : sizeof(float);
+        const size_t per_tok_bytes = (kv_quant == 1)
+            ? (size_t(d) * sizeof(int8_t) + size_t(d >> 5) * sizeof(BF))
+            : (size_t(d) * elem_bytes);
         int num_attn = 0;
         for (int l = 0; l < depth; ++l) {
             if (!layers[l]->is_linear) ++num_attn;
         }
-        size_t total = size_t(2) * size_t(num_attn) * size_t(kv_heads) * size_t(len) * size_t(d) * elem_bytes;
+        size_t total = size_t(2) * size_t(num_attn) * size_t(kv_heads) * size_t(len) * per_tok_bytes;
         if (num_linear > 0) {
             total += (all_conv_state.capacity + all_ssm_state.capacity) * sizeof(float);
         }
         if (include_mtp && has_mtp()) {
-            total += size_t(2) * size_t(kv_heads) * size_t(mtp_len) * size_t(d) * elem_bytes;
+            total += size_t(2) * size_t(kv_heads) * size_t(mtp_len) * per_tok_bytes;
             total += size_t(h) * sizeof(float);
         }
         return total;
@@ -3820,24 +4362,50 @@ struct Qwen35Engine {
         ensure_state_stage(needed);
         const size_t elem_bytes = use_nf4 ? sizeof(BF) : sizeof(float);
         const size_t pitch_bytes = size_t(max_time) * size_t(d) * elem_bytes;
-        const size_t width_bytes = size_t(kv_len) * size_t(d) * elem_bytes;
-        const size_t layer_bytes = width_bytes * size_t(kv_heads);
         uint8_t* cursor = state_stage_host;
-        for (int l = 0; l < depth; ++l) {
-            auto& layer = *layers[l];
-            if (layer.is_linear) continue;
-            const void* k_src = use_nf4 ? static_cast<const void*>(layer.kv_k16.p)
-                                        : static_cast<const void*>(layer.kv_k32.p);
-            const void* v_src = use_nf4 ? static_cast<const void*>(layer.kv_v16.p)
-                                        : static_cast<const void*>(layer.kv_v32.p);
-            check(cudaMemcpy2DAsync(cursor, width_bytes, k_src, pitch_bytes,
-                                    width_bytes, size_t(kv_heads),
-                                    cudaMemcpyDeviceToHost, stream));
-            cursor += layer_bytes;
-            check(cudaMemcpy2DAsync(cursor, width_bytes, v_src, pitch_bytes,
-                                    width_bytes, size_t(kv_heads),
-                                    cudaMemcpyDeviceToHost, stream));
-            cursor += layer_bytes;
+        if (kv_quant == 1) {
+            const int gph = d >> 5;
+            const size_t qpitch = size_t(max_time) * size_t(d) * sizeof(int8_t);
+            const size_t qwidth = size_t(kv_len) * size_t(d) * sizeof(int8_t);
+            const size_t qlayer = qwidth * size_t(kv_heads);
+            const size_t spitch = size_t(max_time) * size_t(gph) * sizeof(BF);
+            const size_t swidth = size_t(kv_len) * size_t(gph) * sizeof(BF);
+            const size_t slayer = swidth * size_t(kv_heads);
+            for (int l = 0; l < depth; ++l) {
+                auto& layer = *layers[l];
+                if (layer.is_linear) continue;
+                check(cudaMemcpy2DAsync(cursor, qwidth, layer.kv_k8.p, qpitch,
+                                        qwidth, size_t(kv_heads), cudaMemcpyDeviceToHost, stream));
+                cursor += qlayer;
+                check(cudaMemcpy2DAsync(cursor, qwidth, layer.kv_v8.p, qpitch,
+                                        qwidth, size_t(kv_heads), cudaMemcpyDeviceToHost, stream));
+                cursor += qlayer;
+                check(cudaMemcpy2DAsync(cursor, swidth, layer.kv_k8_scale.p, spitch,
+                                        swidth, size_t(kv_heads), cudaMemcpyDeviceToHost, stream));
+                cursor += slayer;
+                check(cudaMemcpy2DAsync(cursor, swidth, layer.kv_v8_scale.p, spitch,
+                                        swidth, size_t(kv_heads), cudaMemcpyDeviceToHost, stream));
+                cursor += slayer;
+            }
+        } else {
+            const size_t width_bytes = size_t(kv_len) * size_t(d) * elem_bytes;
+            const size_t layer_bytes = width_bytes * size_t(kv_heads);
+            for (int l = 0; l < depth; ++l) {
+                auto& layer = *layers[l];
+                if (layer.is_linear) continue;
+                const void* k_src = use_nf4 ? static_cast<const void*>(layer.kv_k16.p)
+                                            : static_cast<const void*>(layer.kv_k32.p);
+                const void* v_src = use_nf4 ? static_cast<const void*>(layer.kv_v16.p)
+                                            : static_cast<const void*>(layer.kv_v32.p);
+                check(cudaMemcpy2DAsync(cursor, width_bytes, k_src, pitch_bytes,
+                                        width_bytes, size_t(kv_heads),
+                                        cudaMemcpyDeviceToHost, stream));
+                cursor += layer_bytes;
+                check(cudaMemcpy2DAsync(cursor, width_bytes, v_src, pitch_bytes,
+                                        width_bytes, size_t(kv_heads),
+                                        cudaMemcpyDeviceToHost, stream));
+                cursor += layer_bytes;
+            }
         }
         if (num_linear > 0) {
             const size_t conv_bytes = all_conv_state.capacity * sizeof(float);
@@ -3851,20 +4419,42 @@ struct Qwen35Engine {
         }
         if (save_mtp) {
             if (mtp_len > 0) {
-                const size_t mtp_width = size_t(mtp_len) * size_t(d) * elem_bytes;
-                const size_t mtp_layer_bytes = mtp_width * size_t(kv_heads);
-                const void* mk_src = use_nf4 ? static_cast<const void*>(mtp.layer.kv_k16.p)
-                                             : static_cast<const void*>(mtp.layer.kv_k32.p);
-                const void* mv_src = use_nf4 ? static_cast<const void*>(mtp.layer.kv_v16.p)
-                                             : static_cast<const void*>(mtp.layer.kv_v32.p);
-                check(cudaMemcpy2DAsync(cursor, mtp_width, mk_src, pitch_bytes,
-                                        mtp_width, size_t(kv_heads),
-                                        cudaMemcpyDeviceToHost, stream));
-                cursor += mtp_layer_bytes;
-                check(cudaMemcpy2DAsync(cursor, mtp_width, mv_src, pitch_bytes,
-                                        mtp_width, size_t(kv_heads),
-                                        cudaMemcpyDeviceToHost, stream));
-                cursor += mtp_layer_bytes;
+                if (kv_quant == 1) {
+                    const int gph = d >> 5;
+                    const size_t qpitch = size_t(max_time) * size_t(d) * sizeof(int8_t);
+                    const size_t qwidth = size_t(mtp_len) * size_t(d) * sizeof(int8_t);
+                    const size_t qlayer = qwidth * size_t(kv_heads);
+                    const size_t spitch = size_t(max_time) * size_t(gph) * sizeof(BF);
+                    const size_t swidth = size_t(mtp_len) * size_t(gph) * sizeof(BF);
+                    const size_t slayer = swidth * size_t(kv_heads);
+                    check(cudaMemcpy2DAsync(cursor, qwidth, mtp.layer.kv_k8.p, qpitch,
+                                            qwidth, size_t(kv_heads), cudaMemcpyDeviceToHost, stream));
+                    cursor += qlayer;
+                    check(cudaMemcpy2DAsync(cursor, qwidth, mtp.layer.kv_v8.p, qpitch,
+                                            qwidth, size_t(kv_heads), cudaMemcpyDeviceToHost, stream));
+                    cursor += qlayer;
+                    check(cudaMemcpy2DAsync(cursor, swidth, mtp.layer.kv_k8_scale.p, spitch,
+                                            swidth, size_t(kv_heads), cudaMemcpyDeviceToHost, stream));
+                    cursor += slayer;
+                    check(cudaMemcpy2DAsync(cursor, swidth, mtp.layer.kv_v8_scale.p, spitch,
+                                            swidth, size_t(kv_heads), cudaMemcpyDeviceToHost, stream));
+                    cursor += slayer;
+                } else {
+                    const size_t mtp_width = size_t(mtp_len) * size_t(d) * elem_bytes;
+                    const size_t mtp_layer_bytes = mtp_width * size_t(kv_heads);
+                    const void* mk_src = use_nf4 ? static_cast<const void*>(mtp.layer.kv_k16.p)
+                                                 : static_cast<const void*>(mtp.layer.kv_k32.p);
+                    const void* mv_src = use_nf4 ? static_cast<const void*>(mtp.layer.kv_v16.p)
+                                                 : static_cast<const void*>(mtp.layer.kv_v32.p);
+                    check(cudaMemcpy2DAsync(cursor, mtp_width, mk_src, pitch_bytes,
+                                            mtp_width, size_t(kv_heads),
+                                            cudaMemcpyDeviceToHost, stream));
+                    cursor += mtp_layer_bytes;
+                    check(cudaMemcpy2DAsync(cursor, mtp_width, mv_src, pitch_bytes,
+                                            mtp_width, size_t(kv_heads),
+                                            cudaMemcpyDeviceToHost, stream));
+                    cursor += mtp_layer_bytes;
+                }
             }
             const size_t hid_bytes = size_t(h) * sizeof(float);
             check(cudaMemcpyAsync(cursor, mtp.last_target_hidden.p, hid_bytes,
@@ -3893,24 +4483,50 @@ struct Qwen35Engine {
         std::memcpy(state_stage_host, host_src, needed);
         const size_t elem_bytes = use_nf4 ? sizeof(BF) : sizeof(float);
         const size_t pitch_bytes = size_t(max_time) * size_t(d) * elem_bytes;
-        const size_t width_bytes = size_t(new_kv_len) * size_t(d) * elem_bytes;
-        const size_t layer_bytes = width_bytes * size_t(kv_heads);
         const uint8_t* cursor = state_stage_host;
-        for (int l = 0; l < depth; ++l) {
-            auto& layer = *layers[l];
-            if (layer.is_linear) continue;
-            void* k_dst = use_nf4 ? static_cast<void*>(layer.kv_k16.p)
-                                  : static_cast<void*>(layer.kv_k32.p);
-            void* v_dst = use_nf4 ? static_cast<void*>(layer.kv_v16.p)
-                                  : static_cast<void*>(layer.kv_v32.p);
-            check(cudaMemcpy2DAsync(k_dst, pitch_bytes, cursor, width_bytes,
-                                    width_bytes, size_t(kv_heads),
-                                    cudaMemcpyHostToDevice, stream));
-            cursor += layer_bytes;
-            check(cudaMemcpy2DAsync(v_dst, pitch_bytes, cursor, width_bytes,
-                                    width_bytes, size_t(kv_heads),
-                                    cudaMemcpyHostToDevice, stream));
-            cursor += layer_bytes;
+        if (kv_quant == 1) {
+            const int gph = d >> 5;
+            const size_t qpitch = size_t(max_time) * size_t(d) * sizeof(int8_t);
+            const size_t qwidth = size_t(new_kv_len) * size_t(d) * sizeof(int8_t);
+            const size_t qlayer = qwidth * size_t(kv_heads);
+            const size_t spitch = size_t(max_time) * size_t(gph) * sizeof(BF);
+            const size_t swidth = size_t(new_kv_len) * size_t(gph) * sizeof(BF);
+            const size_t slayer = swidth * size_t(kv_heads);
+            for (int l = 0; l < depth; ++l) {
+                auto& layer = *layers[l];
+                if (layer.is_linear) continue;
+                check(cudaMemcpy2DAsync(layer.kv_k8.p, qpitch, cursor, qwidth,
+                                        qwidth, size_t(kv_heads), cudaMemcpyHostToDevice, stream));
+                cursor += qlayer;
+                check(cudaMemcpy2DAsync(layer.kv_v8.p, qpitch, cursor, qwidth,
+                                        qwidth, size_t(kv_heads), cudaMemcpyHostToDevice, stream));
+                cursor += qlayer;
+                check(cudaMemcpy2DAsync(layer.kv_k8_scale.p, spitch, cursor, swidth,
+                                        swidth, size_t(kv_heads), cudaMemcpyHostToDevice, stream));
+                cursor += slayer;
+                check(cudaMemcpy2DAsync(layer.kv_v8_scale.p, spitch, cursor, swidth,
+                                        swidth, size_t(kv_heads), cudaMemcpyHostToDevice, stream));
+                cursor += slayer;
+            }
+        } else {
+            const size_t width_bytes = size_t(new_kv_len) * size_t(d) * elem_bytes;
+            const size_t layer_bytes = width_bytes * size_t(kv_heads);
+            for (int l = 0; l < depth; ++l) {
+                auto& layer = *layers[l];
+                if (layer.is_linear) continue;
+                void* k_dst = use_nf4 ? static_cast<void*>(layer.kv_k16.p)
+                                      : static_cast<void*>(layer.kv_k32.p);
+                void* v_dst = use_nf4 ? static_cast<void*>(layer.kv_v16.p)
+                                      : static_cast<void*>(layer.kv_v32.p);
+                check(cudaMemcpy2DAsync(k_dst, pitch_bytes, cursor, width_bytes,
+                                        width_bytes, size_t(kv_heads),
+                                        cudaMemcpyHostToDevice, stream));
+                cursor += layer_bytes;
+                check(cudaMemcpy2DAsync(v_dst, pitch_bytes, cursor, width_bytes,
+                                        width_bytes, size_t(kv_heads),
+                                        cudaMemcpyHostToDevice, stream));
+                cursor += layer_bytes;
+            }
         }
         if (num_linear > 0) {
             const size_t conv_bytes = all_conv_state.capacity * sizeof(float);
@@ -3924,20 +4540,42 @@ struct Qwen35Engine {
         }
         if (restore_mtp) {
             if (mtp_len > 0) {
-                const size_t mtp_width = size_t(mtp_len) * size_t(d) * elem_bytes;
-                const size_t mtp_layer_bytes = mtp_width * size_t(kv_heads);
-                void* mk_dst = use_nf4 ? static_cast<void*>(mtp.layer.kv_k16.p)
-                                       : static_cast<void*>(mtp.layer.kv_k32.p);
-                void* mv_dst = use_nf4 ? static_cast<void*>(mtp.layer.kv_v16.p)
-                                       : static_cast<void*>(mtp.layer.kv_v32.p);
-                check(cudaMemcpy2DAsync(mk_dst, pitch_bytes, cursor, mtp_width,
-                                        mtp_width, size_t(kv_heads),
-                                        cudaMemcpyHostToDevice, stream));
-                cursor += mtp_layer_bytes;
-                check(cudaMemcpy2DAsync(mv_dst, pitch_bytes, cursor, mtp_width,
-                                        mtp_width, size_t(kv_heads),
-                                        cudaMemcpyHostToDevice, stream));
-                cursor += mtp_layer_bytes;
+                if (kv_quant == 1) {
+                    const int gph = d >> 5;
+                    const size_t qpitch = size_t(max_time) * size_t(d) * sizeof(int8_t);
+                    const size_t qwidth = size_t(mtp_len) * size_t(d) * sizeof(int8_t);
+                    const size_t qlayer = qwidth * size_t(kv_heads);
+                    const size_t spitch = size_t(max_time) * size_t(gph) * sizeof(BF);
+                    const size_t swidth = size_t(mtp_len) * size_t(gph) * sizeof(BF);
+                    const size_t slayer = swidth * size_t(kv_heads);
+                    check(cudaMemcpy2DAsync(mtp.layer.kv_k8.p, qpitch, cursor, qwidth,
+                                            qwidth, size_t(kv_heads), cudaMemcpyHostToDevice, stream));
+                    cursor += qlayer;
+                    check(cudaMemcpy2DAsync(mtp.layer.kv_v8.p, qpitch, cursor, qwidth,
+                                            qwidth, size_t(kv_heads), cudaMemcpyHostToDevice, stream));
+                    cursor += qlayer;
+                    check(cudaMemcpy2DAsync(mtp.layer.kv_k8_scale.p, spitch, cursor, swidth,
+                                            swidth, size_t(kv_heads), cudaMemcpyHostToDevice, stream));
+                    cursor += slayer;
+                    check(cudaMemcpy2DAsync(mtp.layer.kv_v8_scale.p, spitch, cursor, swidth,
+                                            swidth, size_t(kv_heads), cudaMemcpyHostToDevice, stream));
+                    cursor += slayer;
+                } else {
+                    const size_t mtp_width = size_t(mtp_len) * size_t(d) * elem_bytes;
+                    const size_t mtp_layer_bytes = mtp_width * size_t(kv_heads);
+                    void* mk_dst = use_nf4 ? static_cast<void*>(mtp.layer.kv_k16.p)
+                                           : static_cast<void*>(mtp.layer.kv_k32.p);
+                    void* mv_dst = use_nf4 ? static_cast<void*>(mtp.layer.kv_v16.p)
+                                           : static_cast<void*>(mtp.layer.kv_v32.p);
+                    check(cudaMemcpy2DAsync(mk_dst, pitch_bytes, cursor, mtp_width,
+                                            mtp_width, size_t(kv_heads),
+                                            cudaMemcpyHostToDevice, stream));
+                    cursor += mtp_layer_bytes;
+                    check(cudaMemcpy2DAsync(mv_dst, pitch_bytes, cursor, mtp_width,
+                                            mtp_width, size_t(kv_heads),
+                                            cudaMemcpyHostToDevice, stream));
+                    cursor += mtp_layer_bytes;
+                }
             }
             const size_t hid_bytes = size_t(h) * sizeof(float);
             check(cudaMemcpyAsync(mtp.last_target_hidden.p, cursor, hid_bytes,
@@ -3967,7 +4605,29 @@ struct Qwen35Engine {
         for (int l = 0; l < depth; ++l) {
             auto& layer = *layers[l];
             if (!layer.is_linear) {
-                if (use_nf4) {
+                if (kv_quant == 1) {
+                    const size_t s_slot_elems = size_t(kv_heads) * max_time * (d >> 5);
+                    const size_t q_pitch = size_t(max_time) * d * sizeof(int8_t);
+                    const size_t q_width = size_t(kv_len) * d * sizeof(int8_t);
+                    const size_t s_pitch = size_t(max_time) * (d >> 5) * sizeof(BF);
+                    const size_t s_width = size_t(kv_len) * (d >> 5) * sizeof(BF);
+                    check(cudaMemcpy2DAsync(
+                        layer.batch_kv_k8.p + size_t(slot) * kv_slot_elems, q_pitch,
+                        layer.kv_k8.p, q_pitch, q_width, size_t(kv_heads),
+                        cudaMemcpyDeviceToDevice, stream));
+                    check(cudaMemcpy2DAsync(
+                        layer.batch_kv_v8.p + size_t(slot) * kv_slot_elems, q_pitch,
+                        layer.kv_v8.p, q_pitch, q_width, size_t(kv_heads),
+                        cudaMemcpyDeviceToDevice, stream));
+                    check(cudaMemcpy2DAsync(
+                        layer.batch_kv_k8_scale.p + size_t(slot) * s_slot_elems, s_pitch,
+                        layer.kv_k8_scale.p, s_pitch, s_width, size_t(kv_heads),
+                        cudaMemcpyDeviceToDevice, stream));
+                    check(cudaMemcpy2DAsync(
+                        layer.batch_kv_v8_scale.p + size_t(slot) * s_slot_elems, s_pitch,
+                        layer.kv_v8_scale.p, s_pitch, s_width, size_t(kv_heads),
+                        cudaMemcpyDeviceToDevice, stream));
+                } else if (use_nf4) {
                     check(cudaMemcpy2DAsync(
                         layer.batch_kv_k16.p + size_t(slot) * kv_slot_elems, pitch_bytes,
                         layer.kv_k16.p, pitch_bytes, width_bytes, size_t(kv_heads),
@@ -4016,7 +4676,29 @@ struct Qwen35Engine {
         for (int l = 0; l < depth; ++l) {
             auto& layer = *layers[l];
             if (!layer.is_linear) {
-                if (use_nf4) {
+                if (kv_quant == 1) {
+                    const size_t s_slot_elems = size_t(kv_heads) * max_time * (d >> 5);
+                    const size_t q_pitch = size_t(max_time) * d * sizeof(int8_t);
+                    const size_t q_width = size_t(slot_len) * d * sizeof(int8_t);
+                    const size_t s_pitch = size_t(max_time) * (d >> 5) * sizeof(BF);
+                    const size_t s_width = size_t(slot_len) * (d >> 5) * sizeof(BF);
+                    check(cudaMemcpy2DAsync(
+                        layer.kv_k8.p, q_pitch,
+                        layer.batch_kv_k8.p + size_t(slot) * kv_slot_elems, q_pitch,
+                        q_width, size_t(kv_heads), cudaMemcpyDeviceToDevice, stream));
+                    check(cudaMemcpy2DAsync(
+                        layer.kv_v8.p, q_pitch,
+                        layer.batch_kv_v8.p + size_t(slot) * kv_slot_elems, q_pitch,
+                        q_width, size_t(kv_heads), cudaMemcpyDeviceToDevice, stream));
+                    check(cudaMemcpy2DAsync(
+                        layer.kv_k8_scale.p, s_pitch,
+                        layer.batch_kv_k8_scale.p + size_t(slot) * s_slot_elems, s_pitch,
+                        s_width, size_t(kv_heads), cudaMemcpyDeviceToDevice, stream));
+                    check(cudaMemcpy2DAsync(
+                        layer.kv_v8_scale.p, s_pitch,
+                        layer.batch_kv_v8_scale.p + size_t(slot) * s_slot_elems, s_pitch,
+                        s_width, size_t(kv_heads), cudaMemcpyDeviceToDevice, stream));
+                } else if (use_nf4) {
                     check(cudaMemcpy2DAsync(
                         layer.kv_k16.p, pitch_bytes,
                         layer.batch_kv_k16.p + size_t(slot) * kv_slot_elems, pitch_bytes,
@@ -4069,25 +4751,51 @@ struct Qwen35Engine {
         for (int l = 0; l < depth; ++l) {
             auto& layer = *layers[l];
             if (!layer.is_linear) {
-                for (int slot = 0; slot < batch_size; ++slot) {
-                    if (use_nf4) {
+                if (kv_quant == 1) {
+                    const size_t s_slot_elems = size_t(kv_heads) * max_time * (d >> 5);
+                    const size_t q_pitch = size_t(max_time) * d * sizeof(int8_t);
+                    const size_t q_width = size_t(kv_len) * d * sizeof(int8_t);
+                    const size_t s_pitch = size_t(max_time) * (d >> 5) * sizeof(BF);
+                    const size_t s_width = size_t(kv_len) * (d >> 5) * sizeof(BF);
+                    for (int slot = 0; slot < batch_size; ++slot) {
                         check(cudaMemcpy2DAsync(
-                            layer.batch_kv_k16.p + size_t(slot) * kv_slot_elems, pitch_bytes,
-                            layer.kv_k16.p, pitch_bytes, width_bytes, size_t(kv_heads),
+                            layer.batch_kv_k8.p + size_t(slot) * kv_slot_elems, q_pitch,
+                            layer.kv_k8.p, q_pitch, q_width, size_t(kv_heads),
                             cudaMemcpyDeviceToDevice, stream));
                         check(cudaMemcpy2DAsync(
-                            layer.batch_kv_v16.p + size_t(slot) * kv_slot_elems, pitch_bytes,
-                            layer.kv_v16.p, pitch_bytes, width_bytes, size_t(kv_heads),
-                            cudaMemcpyDeviceToDevice, stream));
-                    } else {
-                        check(cudaMemcpy2DAsync(
-                            layer.batch_kv_k32.p + size_t(slot) * kv_slot_elems, pitch_bytes,
-                            layer.kv_k32.p, pitch_bytes, width_bytes, size_t(kv_heads),
+                            layer.batch_kv_v8.p + size_t(slot) * kv_slot_elems, q_pitch,
+                            layer.kv_v8.p, q_pitch, q_width, size_t(kv_heads),
                             cudaMemcpyDeviceToDevice, stream));
                         check(cudaMemcpy2DAsync(
-                            layer.batch_kv_v32.p + size_t(slot) * kv_slot_elems, pitch_bytes,
-                            layer.kv_v32.p, pitch_bytes, width_bytes, size_t(kv_heads),
+                            layer.batch_kv_k8_scale.p + size_t(slot) * s_slot_elems, s_pitch,
+                            layer.kv_k8_scale.p, s_pitch, s_width, size_t(kv_heads),
                             cudaMemcpyDeviceToDevice, stream));
+                        check(cudaMemcpy2DAsync(
+                            layer.batch_kv_v8_scale.p + size_t(slot) * s_slot_elems, s_pitch,
+                            layer.kv_v8_scale.p, s_pitch, s_width, size_t(kv_heads),
+                            cudaMemcpyDeviceToDevice, stream));
+                    }
+                } else {
+                    for (int slot = 0; slot < batch_size; ++slot) {
+                        if (use_nf4) {
+                            check(cudaMemcpy2DAsync(
+                                layer.batch_kv_k16.p + size_t(slot) * kv_slot_elems, pitch_bytes,
+                                layer.kv_k16.p, pitch_bytes, width_bytes, size_t(kv_heads),
+                                cudaMemcpyDeviceToDevice, stream));
+                            check(cudaMemcpy2DAsync(
+                                layer.batch_kv_v16.p + size_t(slot) * kv_slot_elems, pitch_bytes,
+                                layer.kv_v16.p, pitch_bytes, width_bytes, size_t(kv_heads),
+                                cudaMemcpyDeviceToDevice, stream));
+                        } else {
+                            check(cudaMemcpy2DAsync(
+                                layer.batch_kv_k32.p + size_t(slot) * kv_slot_elems, pitch_bytes,
+                                layer.kv_k32.p, pitch_bytes, width_bytes, size_t(kv_heads),
+                                cudaMemcpyDeviceToDevice, stream));
+                            check(cudaMemcpy2DAsync(
+                                layer.batch_kv_v32.p + size_t(slot) * kv_slot_elems, pitch_bytes,
+                                layer.kv_v32.p, pitch_bytes, width_bytes, size_t(kv_heads),
+                                cudaMemcpyDeviceToDevice, stream));
+                        }
                     }
                 }
             }
@@ -4159,7 +4867,19 @@ struct Qwen35Engine {
                     k_buf.p, k_rot.p, rope.p, batch_size, base_pos, kv_heads, d, rotary_dim, pdev,
                     pos_per_slot, max_time);
                 linear_maybe_lora(norm_buf.p, batch_size, layer.v_proj, layer.lora_v, v_buf.p);
-                if (use_nf4) {
+                if (kv_quant == 1) {
+                    const int total_warps = batch_size * kv_heads * (d >> 5);
+                    qwen35_kv_write_batch_q8<<<(total_warps + 3) / 4, 128, 0, stream>>>(
+                        k_rot.p, v_buf.p, layer.batch_kv_k8.p, layer.batch_kv_k8_scale.p,
+                        layer.batch_kv_v8.p, layer.batch_kv_v8_scale.p,
+                        batch_size, base_pos, max_time, kv_heads, d, pdev,
+                        pos_per_slot, active_per_slot);
+                    qwen35_kv_attention_gated_batch_q8<<<dim3(batch_size, heads), threads, attn_smem, stream>>>(
+                        q_rot.p, layer.batch_kv_k8.p, layer.batch_kv_k8_scale.p,
+                        layer.batch_kv_v8.p, layer.batch_kv_v8_scale.p, gate_attn.p, attn_out.p,
+                        base_pos, max_time, heads, kv_heads, d, pdev,
+                        pos_per_slot, active_per_slot);
+                } else if (use_nf4) {
                     qwen35_kv_write_batch<BF><<<blocks(batch_size * kv_dim), threads, 0, stream>>>(
                         k_rot.p, v_buf.p, layer.batch_kv_k16.p, layer.batch_kv_v16.p,
                         batch_size, base_pos, max_time, kv_heads, d, pdev,
@@ -4578,8 +5298,16 @@ struct Qwen35Engine {
         train.lora_count = int(offset);
         train.lora_params.reserve(offset);
         train.lora_grads.reserve(offset);
-        train.lora_m.reserve(offset);
-        train.lora_v.reserve(offset);
+        if (optim_mode == 1) {
+            const size_t num_groups = (offset + 255) / 256;
+            train.lora_m8.reserve(offset);
+            train.lora_v8.reserve(offset);
+            train.lora_m8_scale.reserve(num_groups);
+            train.lora_v8_scale.reserve(num_groups);
+        } else {
+            train.lora_m.reserve(offset);
+            train.lora_v.reserve(offset);
+        }
         train.lora_step_dev.reserve(1);
         train.lora_scale_buf.reserve(2);
         train.lora_mid.reserve(size_t(Decoder::kMaxVerifyTokens) * size_t(rank));
@@ -4617,8 +5345,16 @@ struct Qwen35Engine {
         check(cudaMemcpyAsync(train.lora_params.p, host_init.data(), offset * sizeof(float),
                               cudaMemcpyHostToDevice, stream));
         check(cudaMemsetAsync(train.lora_grads.p, 0, offset * sizeof(float), stream));
-        check(cudaMemsetAsync(train.lora_m.p, 0, offset * sizeof(float), stream));
-        check(cudaMemsetAsync(train.lora_v.p, 0, offset * sizeof(float), stream));
+        if (optim_mode == 1) {
+            const size_t num_groups = (offset + 255) / 256;
+            check(cudaMemsetAsync(train.lora_m8.p, 0, offset * sizeof(int8_t), stream));
+            check(cudaMemsetAsync(train.lora_v8.p, 0, offset * sizeof(uint8_t), stream));
+            check(cudaMemsetAsync(train.lora_m8_scale.p, 0, num_groups * sizeof(float), stream));
+            check(cudaMemsetAsync(train.lora_v8_scale.p, 0, num_groups * sizeof(float), stream));
+        } else {
+            check(cudaMemsetAsync(train.lora_m.p, 0, offset * sizeof(float), stream));
+            check(cudaMemsetAsync(train.lora_v.p, 0, offset * sizeof(float), stream));
+        }
         check(cudaMemsetAsync(train.lora_step_dev.p, 0, sizeof(int), stream));
         train.lora_enabled = true;
         train.initialized = true;
@@ -4949,6 +5685,7 @@ struct Qwen35Engine {
     }
 
     void optim_state(float* m_buf, float* v_buf, int count, int* step_ptr, int read) {
+        require(optim_mode == 0, "8-bit AdamW state cannot be accessed as FP32 moment buffer");
         require(train.initialized && m_buf && v_buf && step_ptr && count == train.lora_count,
                 "Invalid Qwen 3.5 optim_state arguments");
         if (read) {
@@ -5204,9 +5941,18 @@ struct Qwen35Engine {
         }
         if (out_grad_norm) *out_grad_norm = norm;
         group_step<<<1, 1, 0, stream>>>(train.lora_step_dev.p, train.lora_scale_buf.p, lr);
-        adamw<<<blocks(train.lora_count), threads, 0, stream>>>(
-            train.lora_params.p, train.lora_grads.p, train.lora_m.p, train.lora_v.p,
-            0, train.lora_count, train.lora_scale_buf.p, lr, wd);
+        if (optim_mode == 1) {
+            const int num_blocks = (train.lora_count + 255) / 256;
+            adamw_8bit<<<num_blocks, 256, 0, stream>>>(
+                train.lora_params.p, train.lora_grads.p,
+                train.lora_m8.p, train.lora_v8.p,
+                train.lora_m8_scale.p, train.lora_v8_scale.p,
+                0, train.lora_count, train.lora_scale_buf.p, lr, wd);
+        } else {
+            adamw<<<blocks(train.lora_count), threads, 0, stream>>>(
+                train.lora_params.p, train.lora_grads.p, train.lora_m.p, train.lora_v.p,
+                0, train.lora_count, train.lora_scale_buf.p, lr, wd);
+        }
         check(cudaGetLastError());
         check(cudaStreamSynchronize(stream));
     }

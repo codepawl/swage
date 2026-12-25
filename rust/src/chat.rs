@@ -41,6 +41,7 @@ pub struct ChatArgs {
     pub seed: u64,
     pub nf4: bool,
     pub quantize_lm_head: bool,
+    pub kv_cache_quant: String,
     pub speculative: String,
     pub draft_model: Option<String>,
     pub draft_adapter: Option<PathBuf>,
@@ -158,6 +159,14 @@ fn run_chat_qwen35(args: ChatArgs, resolved_base: &std::path::Path, raw_cfg: ser
         expert_cache_slots,
         args.lib_override.as_deref(),
     )?;
+    if args.kv_cache_quant.eq_ignore_ascii_case("q8_0") {
+        model.set_kv_quant(1)?;
+    } else if !args.kv_cache_quant.eq_ignore_ascii_case("bf16") {
+        bail!(
+            "Unsupported --kv-cache-quant `{}` (expected bf16 or q8_0)",
+            args.kv_cache_quant
+        );
+    }
     if use_mtp && !model.has_mtp() {
         bail!("This Qwen 3.5 checkpoint does not contain complete built-in mtp.* tensors");
     }
@@ -517,6 +526,7 @@ pub fn run_chat(args: ChatArgs) -> Result<()> {
             backend: &args.backend,
             graph: false,
             quantize_lm_head: nf4 && args.quantize_lm_head,
+            kv_cache_quant: &args.kv_cache_quant,
             lib_override: args.lib_override.as_deref(),
             ..Default::default()
         },

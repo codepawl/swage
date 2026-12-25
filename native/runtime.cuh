@@ -53,6 +53,74 @@ __global__ void adamw(float* w, const float* grad, float* m, float* v,
     w[i] = w[i] * (1.f - lr * wd) - scale[0] * mean / (sqrtf(var) * scale[1] + 1.e-8f);
 }
 
+// Blockwise 8-bit AdamW: 1 threadblock (256 threads) owns one 256-param quantization group.
+// Signed int8 first moment (scale = max|m|/127) and unsigned uint8 second moment (scale = max(v)/255).
+__global__ void adamw_8bit(float* w, const float* grad, int8_t* m8, uint8_t* v8,
+                           float* m_scale, float* v_scale, int begin, int n,
+                           const float* scale, float lr, float wd) {
+    const int blk = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int local_idx = blk * 256 + tid;
+    const bool active = local_idx < n;
+    const int i = begin + local_idx;
+
+    float m_new = 0.f;
+    float v_new = 0.f;
+    if (active) {
+        const float ms = m_scale[blk];
+        const float vs = v_scale[blk];
+        const float m_old = float(m8[local_idx]) * ms;
+        const float v_old = float(v8[local_idx]) * vs;
+        const float g = grad[i];
+        m_new = 0.9f * m_old + 0.1f * g;
+        v_new = 0.999f * v_old + 0.001f * g * g;
+        w[i] = w[i] * (1.f - lr * wd) - scale[0] * m_new / (sqrtf(v_new) * scale[1] + 1.e-8f);
+    }
+
+    float abs_m = active ? fabsf(m_new) : 0.f;
+    float max_v = active ? v_new : 0.f;
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        abs_m = fmaxf(abs_m, __shfl_xor_sync(0xffffffff, abs_m, offset));
+        max_v = fmaxf(max_v, __shfl_xor_sync(0xffffffff, max_v, offset));
+    }
+    __shared__ float s_m[8];
+    __shared__ float s_v[8];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    if (lane == 0) {
+        s_m[warp] = abs_m;
+        s_v[warp] = max_v;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float bm = (lane < 8) ? s_m[lane] : 0.f;
+        float bv = (lane < 8) ? s_v[lane] : 0.f;
+        #pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            bm = fmaxf(bm, __shfl_xor_sync(0xffffffff, bm, offset));
+            bv = fmaxf(bv, __shfl_xor_sync(0xffffffff, bv, offset));
+        }
+        if (lane == 0) {
+            s_m[0] = bm > 0.f ? bm / 127.f : 0.f;
+            s_v[0] = bv > 0.f ? bv / 255.f : 0.f;
+            m_scale[blk] = s_m[0];
+            v_scale[blk] = s_v[0];
+        }
+    }
+    __syncthreads();
+    if (active) {
+        const float ms_new = s_m[0];
+        const float vs_new = s_v[0];
+        int qm = ms_new > 0.f ? __float2int_rn(m_new / ms_new) : 0;
+        int qv = vs_new > 0.f ? __float2int_rn(v_new / vs_new) : 0;
+        qm = qm < -127 ? -127 : (qm > 127 ? 127 : qm);
+        qv = qv < 0 ? 0 : (qv > 255 ? 255 : qv);
+        m8[local_idx] = static_cast<int8_t>(qm);
+        v8[local_idx] = static_cast<uint8_t>(qv);
+    }
+}
+
 template<class T> struct Buffer {
     T* p = nullptr;
     size_t capacity = 0;

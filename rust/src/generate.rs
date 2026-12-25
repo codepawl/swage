@@ -67,6 +67,7 @@ pub struct GenerateArgs {
     pub system: Option<String>,
     pub chat_template: String,
     pub quantize_lm_head: bool,
+    pub kv_cache_quant: String,
     pub speculative: String,
     pub draft_model: Option<String>,
     pub draft_adapter: Option<PathBuf>,
@@ -1438,6 +1439,14 @@ fn generate_qwen35(args: GenerateArgs, resolved_base: &Path, raw_cfg: Value) -> 
         expert_cache_slots,
         args.lib_override.as_deref(),
     )?;
+    if args.kv_cache_quant.eq_ignore_ascii_case("q8_0") {
+        model.set_kv_quant(1)?;
+    } else if !args.kv_cache_quant.eq_ignore_ascii_case("bf16") {
+        bail!(
+            "Unsupported --kv-cache-quant `{}` (expected bf16 or q8_0)",
+            args.kv_cache_quant
+        );
+    }
     if use_mtp && !model.has_mtp() {
         bail!("This Qwen 3.5 checkpoint does not contain complete built-in mtp.* tensors");
     }
@@ -1823,6 +1832,7 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
             backend: &args.backend,
             graph: false,
             quantize_lm_head: args.quantize_lm_head,
+            kv_cache_quant: &args.kv_cache_quant,
             lib_override: args.lib_override.as_deref(),
             ..Default::default()
         },
@@ -2118,6 +2128,7 @@ mod tests {
             system: None,
             chat_template: "auto".to_string(),
             quantize_lm_head: true,
+            kv_cache_quant: "bf16".to_string(),
             speculative: speculative.to_string(),
             draft_model,
             draft_adapter: None,
@@ -2330,6 +2341,7 @@ mod tests {
             system: None,
             chat_template: "auto".to_string(),
             quantize_lm_head: true,
+            kv_cache_quant: "bf16".to_string(),
             speculative: speculative.to_string(),
             draft_model,
             draft_adapter: None,
