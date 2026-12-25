@@ -1,6 +1,57 @@
 # Swage benchmark
 
-Measured from 2026-12-19 to 2026-12-23 on one Windows desktop with an RTX 3060 12 GB. These measurements cover QLoRA training, KV-cache inference, speculative decoding (`DFlash` and `Qwen 3.5` MTP), on-policy GRPO, and Streaming DiLoCo overlap.
+Measured from 2026-12-19 to 2026-12-25 on one Windows 11 desktop (`RTX 3060 12 GB sm_86`, `i7-14700KF`, `64 GB DDR4-3600`). These measurements cover QLoRA training, KV-cache inference, speculative decoding (`DFlash` and `Qwen 3.5` MTP), on-policy GRPO, Streaming DiLoCo, and the Phase 1-10 serving/export suite.
+
+## December 2026 Showcase: Phases 1-10 (RTX 3060 12 GB, 2026-12-25)
+
+Reproduced by [`benchmarks/run_x_showcase.py`](benchmarks/run_x_showcase.py) and saved in [`benchmarks/x_showcase_2026_12.json`](benchmarks/x_showcase_2026_12.json) (commit `6161471`, `CUDA 13.5`, `vendor_build=true`, `torch_imported=false`, `python_runtime=false`).
+
+### 1. Zero-Python binary & startup
+
+| Artifact | Value |
+| --- | ---: |
+| `swage.exe` | `15.42 MB` |
+| `swage_native.dll` | `4.31 MB` |
+| Total native footprint | **`19.73 MB`** |
+| Cold `swage doctor --json` (incl. NF4 smoke step + device discovery) | **`377.3 ms`** |
+
+### 2. Running 27B Dense & 35B MoE models on a 12 GB consumer GPU
+
+| Model | Mode / Flags | Load (s) | Cold TTFT (ms) | Warm TTFT (ms) | Cached tok | Decode (tok/s) | Peak VRAM (MiB) | Peak RAM (GB) | Codeword |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `Qwen3.5-35B-A3B` (`Q4_K_M`, `20.5 GiB`) | VRAM LRU (`--n-cpu-moe 0 --kv-cache-quant q8_0`) | `39.86` | `2,562.7` | **`297.5`** | `555 / 577` | **`24.18`** | `11,298` | `37.64` | PASS (`ORION-7`) |
+| `Qwen3.5-35B-A3B` (`Q4_K_M`, `20.5 GiB`) | Hybrid CPU+GPU (`--n-cpu-moe 4 --kv-cache-quant q8_0`) | `41.29` | `62,679.8` | `3,961.8` | `555 / 577` | `6.58` | `11,906` | `37.77` | PASS (`ORION-7`) |
+| `Qwen3.5-27B` (`Q4_K_M`, `16.74 GB`) | `--host-layers 32 --kv-cache-quant q8_0` | `52.28` | `3,000.9` | **`807.0`** | `555 / 577` | `2.08` | `10,577` | `23.95` | PASS (`ORION-7`) |
+
+On PCIe DDR4-3600 hardware, VRAM LRU with async prefetch beat `--n-cpu-moe 4` CPU Marlin GEMV by `3.67x` decode (`24.18` vs `6.58 tok/s`) and `13.3x` warm TTFT (`297.5 ms` vs `3,961.8 ms`).
+
+### 3. `Qwen3.5-4B` serving features (RTX 3060 12 GB)
+
+| Check | Result | Notes |
+| --- | --- | --- |
+| KV cache `bf16` (`length=2048`) | `62.96 tok/s`, `4,667 MiB` VRAM, `580.3 ms` TTFT | Baseline |
+| KV cache `q8_0` (`length=2048`) | `48.09 tok/s`, `4,509 MiB` VRAM, `648.3 ms` TTFT | Saves `158 MiB` at `length=2048` |
+| Prefix cache: Cold | `962.0 ms` TTFT (`cached=0 / 559`) | Full prefill |
+| Prefix cache: Warm RAM | **`502.2 ms`** TTFT (`cached=555 / 576`) | `1.92x` faster vs cold |
+| Prefix cache: Warm Disk (`SWAGEKV1`) | **`644.3 ms`** TTFT (`cached=572 / 576`) | `1.49x` faster **after full server restart** |
+| Live Multi-LoRA swap (`qwen4b` -> `:a` -> `:b` -> `qwen4b`) | `185.0 / 165.1 / 154.4 / 118.3 ms` | Full HTTP completion per request, zero base reload |
+| `POST /v1/embeddings` (`2` inputs) | **`57.2 ms`** (`dim=2560`, unit L2 norms `[1.0, 1.0]`) | Mean-pooled normalized hidden states |
+| `POST /v1/rerank` (`2` docs) | **`50.9 ms`** (top doc `0.9115` vs `0.5160`) | Cosine similarity ranking |
+
+### 4. Zero-Python training, merge & GGUF export chain
+
+- **`Qwen3.5-4B` optimizer compare** (`--length 256 --rank 8 --targets q_proj,v_proj --epochs 1 --rslora --lr-schedule cosine --nf4`):
+  - `adamw`: `8.02 s`, `8.55 tok/s`, `best_loss=1.7574`, `6,024 MiB` peak VRAM.
+  - `adamw8bit`: `8.33 s`, `7.79 tok/s`, `best_loss=1.1474`, `5,937 MiB` peak VRAM (`-87 MiB`).
+- **`Qwen3.5-0.8B` full zero-Python chain** (`train -> merge -> export-gguf -> generate`):
+  - `swage train` (`adamw8bit`): **`2.61 s`**
+  - `swage merge --dtype bf16`: **`12.07 s`**
+  - `swage export-gguf --quant q4_k_m`: **`2.74 s`** (`501.6 MB` standalone GGUF)
+  - `swage generate` on exported GGUF: **`1.73 s` wall**, **`73.49 tok/s`** (`"What is 6 * 7? 6 * 7 = 42."`)
+
+Two real bugs were uncovered and fixed during this benchmark run: `qwen35_save_checkpoint` trying to read FP32 moments under `--optim adamw8bit` (`rust/src/train.rs`), and `swage export-gguf` missing `qwen35.ssm.*` metadata and norm/`A_log` transforms (`rust/src/export_gguf.rs`).
+
+---
 
 ## v0.4.0 Public Benchmark Suite (2026-12-23)
 

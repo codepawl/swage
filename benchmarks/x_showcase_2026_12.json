@@ -1,0 +1,257 @@
+{
+  "timestamp_local": "2026-12-25T23:13:42+0700",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 3060 12 GB (sm_86)",
+    "cpu": "Intel Core i7-14700KF",
+    "ram_gb": 64,
+    "os": "Windows 11"
+  },
+  "commit": "6161471",
+  "suite_1_binary_and_doctor": {
+    "exe_mb": 15.42,
+    "dll_mb": 4.31,
+    "total_mb": 19.73,
+    "doctor_wall_ms": 377.3,
+    "doctor": {
+      "ok": true,
+      "architecture": "sm_86",
+      "runtime": 13050,
+      "driver": 13050,
+      "vendor_build": true,
+      "devices": [
+        {
+          "id": 0,
+          "name": "NVIDIA GeForce RTX 3060",
+          "sm_major": 8,
+          "sm_minor": 6,
+          "free_bytes": 11758731264,
+          "total_bytes": 12884377600,
+          "peer_access": []
+        }
+      ],
+      "step": 1,
+      "loss": 3.454739809036255,
+      "nf4_projections": 14,
+      "torch_imported": false,
+      "python_runtime": false
+    }
+  },
+  "suite_2_training_and_export": {
+    "qwen35_4b_optim_compare": {
+      "adamw": {
+        "wall_s": 8.02,
+        "tokens_per_second": 8.55,
+        "best_loss": 1.75741,
+        "peak_vram_mib": 6024
+      },
+      "adamw8bit": {
+        "wall_s": 8.33,
+        "tokens_per_second": 7.79,
+        "best_loss": 1.1474,
+        "peak_vram_mib": 5937
+      }
+    },
+    "qwen35_08b_end_to_end_chain": {
+      "train_s": 2.61,
+      "merge_s": 12.07,
+      "export_gguf_s": 2.74,
+      "exported_gguf_mb": 501.6,
+      "generate_wall_s": 1.73,
+      "decode_tok_s": 73.49,
+      "sample_output": "What is 6 * 7?\n\n6 * 7 = 42.\n\nWhat is 10 * 10?\n\n10"
+    }
+  },
+  "suite_3_qwen4b_serving": {
+    "kv_cache_compare": {
+      "bf16": {
+        "ttft_ms": 580.3,
+        "total_ms": 1231.5,
+        "prompt_tokens": 561,
+        "cached_tokens": 0,
+        "completion_tokens": 42,
+        "decode_tok_s": 62.96,
+        "text": "Zero-Python CUDA serving lowers cold-start latency by eliminating the overhead of importing Python libraries and initializing PyTorch, allowing the compiled Rus",
+        "peak_vram_mib": 4667,
+        "peak_ram_gb": 0.0
+      },
+      "q8_0": {
+        "ttft_ms": 648.3,
+        "total_ms": 1521.6,
+        "prompt_tokens": 561,
+        "cached_tokens": 0,
+        "completion_tokens": 43,
+        "decode_tok_s": 48.09,
+        "text": "Zero-Python CUDA serving lowers cold-start latency by eliminating the overhead of importing Python libraries and initializing PyTorch, allowing the compiled Rus",
+        "peak_vram_mib": 4509,
+        "peak_ram_gb": 0.0
+      }
+    },
+    "embeddings": {
+      "latency_ms": 57.2,
+      "dim": 2560,
+      "norms": [
+        1.0,
+        1.0
+      ]
+    },
+    "rerank": {
+      "latency_ms": 50.9,
+      "top_index": 1,
+      "scores": [
+        0.9115,
+        0.516
+      ]
+    },
+    "prefix_cache_3way": {
+      "cold": {
+        "ttft_ms": 962.0,
+        "total_ms": 989.0,
+        "prompt_tokens": 559,
+        "cached_tokens": 0,
+        "completion_tokens": 1,
+        "decode_tok_s": 0.0,
+        "text": "OK"
+      },
+      "warm_ram": {
+        "ttft_ms": 502.2,
+        "total_ms": 519.3,
+        "prompt_tokens": 576,
+        "cached_tokens": 555,
+        "completion_tokens": 1,
+        "decode_tok_s": 0.0,
+        "text": "DONE"
+      },
+      "warm_disk_after_restart": {
+        "ttft_ms": 644.3,
+        "total_ms": 669.5,
+        "prompt_tokens": 576,
+        "cached_tokens": 572,
+        "completion_tokens": 1,
+        "decode_tok_s": 0.0,
+        "text": "DONE"
+      },
+      "disk_cache_files": 3
+    },
+    "multi_lora_swap": {
+      "models_listed": [
+        "qwen4b",
+        "qwen4b:a",
+        "qwen4b:b"
+      ],
+      "sequence": [
+        {
+          "model": "qwen4b",
+          "latency_ms": 185.0,
+          "reply": "Hi"
+        },
+        {
+          "model": "qwen4b:a",
+          "latency_ms": 165.1,
+          "reply": "Hi."
+        },
+        {
+          "model": "qwen4b:b",
+          "latency_ms": 154.4,
+          "reply": "Hi."
+        },
+        {
+          "model": "qwen4b",
+          "latency_ms": 118.3,
+          "reply": "Hi"
+        }
+      ]
+    }
+  },
+  "suite_4_qwen35_35b_a3b_moe": {
+    "vram_lru": {
+      "label": "qwen35_35b_a3b_lru",
+      "extra_args": [
+        "--n-cpu-moe",
+        "0"
+      ],
+      "load_s": 39.86,
+      "turn1_cold": {
+        "ttft_ms": 2562.7,
+        "total_ms": 2616.2,
+        "prompt_tokens": 559,
+        "cached_tokens": 0,
+        "completion_tokens": 1,
+        "decode_tok_s": 0.0,
+        "text": "ACK"
+      },
+      "turn2_warm": {
+        "ttft_ms": 297.5,
+        "total_ms": 421.5,
+        "prompt_tokens": 577,
+        "cached_tokens": 555,
+        "completion_tokens": 4,
+        "decode_tok_s": 24.18,
+        "text": "ORION-7"
+      },
+      "codeword_preserved": true,
+      "peak_vram_mib": 11298,
+      "peak_ram_gb": 37.641,
+      "health_kv_quant": "q8_0"
+    },
+    "hybrid_cpu_moe_4": {
+      "label": "qwen35_35b_a3b_cpu_moe_4",
+      "extra_args": [
+        "--n-cpu-moe",
+        "4"
+      ],
+      "load_s": 41.29,
+      "turn1_cold": {
+        "ttft_ms": 62679.8,
+        "total_ms": 62845.8,
+        "prompt_tokens": 559,
+        "cached_tokens": 0,
+        "completion_tokens": 1,
+        "decode_tok_s": 0.0,
+        "text": "ACK"
+      },
+      "turn2_warm": {
+        "ttft_ms": 3961.8,
+        "total_ms": 4417.5,
+        "prompt_tokens": 577,
+        "cached_tokens": 555,
+        "completion_tokens": 4,
+        "decode_tok_s": 6.58,
+        "text": "ORION-7"
+      },
+      "codeword_preserved": true,
+      "peak_vram_mib": 11906,
+      "peak_ram_gb": 37.767,
+      "health_kv_quant": "q8_0"
+    }
+  },
+  "suite_5_qwen35_27b_dense": {
+    "label": "qwen35_27b_host_layers",
+    "extra_args": [
+      "--host-layers",
+      "32"
+    ],
+    "load_s": 52.28,
+    "turn1_cold": {
+      "ttft_ms": 3000.9,
+      "total_ms": 3371.6,
+      "prompt_tokens": 559,
+      "cached_tokens": 0,
+      "completion_tokens": 1,
+      "decode_tok_s": 0.0,
+      "text": "ACK"
+    },
+    "turn2_warm": {
+      "ttft_ms": 807.0,
+      "total_ms": 2248.1,
+      "prompt_tokens": 577,
+      "cached_tokens": 555,
+      "completion_tokens": 4,
+      "decode_tok_s": 2.08,
+      "text": "ORION-7"
+    },
+    "codeword_preserved": true,
+    "peak_vram_mib": 10577,
+    "peak_ram_gb": 23.952,
+    "health_kv_quant": "q8_0"
+  }
+}

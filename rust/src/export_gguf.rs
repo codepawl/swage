@@ -733,10 +733,6 @@ fn build_metadata(base_dir: &Path, raw_config: &Value, quant: ExportQuant) -> Re
             MetaValue::F32(rope_theta),
         ),
         (
-            format!("{arch}.rope.dimension_count"),
-            MetaValue::U32(head_dim),
-        ),
-        (
             "swage.tie_word_embeddings".to_string(),
             MetaValue::Bool(tied),
         ),
@@ -747,6 +743,31 @@ fn build_metadata(base_dir: &Path, raw_config: &Value, quant: ExportQuant) -> Re
             format!("{arch}.vocab_size"),
             MetaValue::U32(vocab_size as u32),
         ));
+    }
+    let rope_dim = if matches!(arch.as_str(), "qwen35" | "qwen35moe") {
+        let factor = config["rope_parameters"]["partial_rotary_factor"]
+            .as_f64()
+            .or_else(|| config["partial_rotary_factor"].as_f64())
+            .unwrap_or(0.25);
+        ((head_dim as f64) * factor).round() as u32
+    } else {
+        head_dim
+    };
+    metadata.push((format!("{arch}.rope.dimension_count"), MetaValue::U32(rope_dim)));
+    if matches!(arch.as_str(), "qwen35" | "qwen35moe") {
+        let state_size = config["linear_key_head_dim"].as_u64().unwrap_or(128) as u32;
+        let group_count = config["linear_num_key_heads"].as_u64().unwrap_or(16) as u32;
+        let time_step_rank = config["linear_num_value_heads"].as_u64().unwrap_or(16) as u32;
+        let val_head_dim = config["linear_value_head_dim"].as_u64().unwrap_or(128) as u32;
+        let inner_size = time_step_rank * val_head_dim;
+        let conv_kernel = config["linear_conv_kernel_dim"].as_u64().unwrap_or(4) as u32;
+        let interval = config["full_attention_interval"].as_u64().unwrap_or(4) as u32;
+        metadata.push((format!("{arch}.ssm.state_size"), MetaValue::U32(state_size)));
+        metadata.push((format!("{arch}.ssm.group_count"), MetaValue::U32(group_count)));
+        metadata.push((format!("{arch}.ssm.time_step_rank"), MetaValue::U32(time_step_rank)));
+        metadata.push((format!("{arch}.ssm.inner_size"), MetaValue::U32(inner_size)));
+        metadata.push((format!("{arch}.ssm.conv_kernel"), MetaValue::U32(conv_kernel)));
+        metadata.push((format!("{arch}.full_attention_interval"), MetaValue::U32(interval)));
     }
     if let Some(window) = config["sliding_window"].as_u64().filter(|&count| count > 0) {
         metadata.push((
@@ -1052,12 +1073,29 @@ pub fn run_export_gguf(args: &ExportGgufArgs) -> Result<ExportGgufReport> {
             }
         }
 
-        if arch == "llama"
+        if matches!(arch.as_str(), "llama" | "mistral3")
             && hf_shape.len() == 2
             && (hf_name.ends_with(".self_attn.q_proj.weight")
                 || hf_name.ends_with(".self_attn.k_proj.weight"))
         {
             values = permute_rope_rows_f32(&values, hf_shape[0], hf_shape[1], head_dim);
+        }
+        if matches!(arch.as_str(), "qwen35" | "qwen35moe") {
+            let is_zero_centered_norm = hf_name == "model.language_model.norm.weight"
+                || hf_name == "model.norm.weight"
+                || hf_name.ends_with(".input_layernorm.weight")
+                || hf_name.ends_with(".post_attention_layernorm.weight")
+                || hf_name.ends_with(".self_attn.q_norm.weight")
+                || hf_name.ends_with(".self_attn.k_norm.weight");
+            if is_zero_centered_norm {
+                for element in &mut values {
+                    *element += 1.0;
+                }
+            } else if hf_name.ends_with(".linear_attn.A_log") {
+                for element in &mut values {
+                    *element = -element.exp();
+                }
+            }
         }
 
         let ggml_type = select_tensor_type(&hf_name, &hf_shape, quant);

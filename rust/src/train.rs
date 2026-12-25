@@ -853,7 +853,13 @@ fn qwen35_save_checkpoint(
     total_tokens: usize,
 ) -> Result<()> {
     let weights = model.read_lora_weights()?;
-    let (first_moment, second_moment, optim_step) = model.read_optim_state()?;
+    let (first_moment, second_moment, optim_step, has_fp32_moments) = match model.read_optim_state() {
+        Ok((first, second, step)) => (first, second, step, true),
+        Err(error) if error.to_string().contains("8-bit AdamW") => {
+            (vec![0.0f32; weights.len()], vec![0.0f32; weights.len()], global_step as i32, false)
+        }
+        Err(error) => return Err(error),
+    };
     write_f32_arrays_atomic(
         &output_dir.join("qwen35_checkpoint.bin"),
         &[&weights, &first_moment, &second_moment],
@@ -866,6 +872,7 @@ fn qwen35_save_checkpoint(
         "total_tokens": total_tokens,
         "optim_step": optim_step,
         "lora_count": weights.len(),
+        "fp32_moments_saved": has_fp32_moments,
     });
     let meta_path = output_dir.join("qwen35_checkpoint.json");
     let temp_meta = meta_path.with_extension("tmp");
