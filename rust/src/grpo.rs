@@ -96,6 +96,9 @@ pub struct GrpoArgs {
     pub wd: f64,
     pub optim: String,
     pub qat: String,
+    pub tensorboard_dir: Option<PathBuf>,
+    pub wandb_project: Option<String>,
+    pub wandb_run: Option<String>,
     pub max_grad_norm: f64,
     pub warmup_steps: usize,
     pub decay_steps: usize,
@@ -2953,6 +2956,32 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
         args.output.join("summary.json"),
         serde_json::to_string_pretty(&report)?,
     )?;
+    if args.tensorboard_dir.is_some() || args.wandb_project.is_some() {
+        if let Ok(mut telemetry) = crate::telemetry::TelemetryLogger::open(
+            args.tensorboard_dir.as_deref(),
+            args.wandb_project.as_deref(),
+            args.wandb_run.as_deref(),
+            &args.output,
+        ) {
+            let mut scalars = vec![
+                ("grpo/mean_rollout_tok_s", report.mean_rollout_tok_s),
+                ("grpo/optimizer_steps", report.optimizer_steps as f64),
+            ];
+            if let Some(reward) = report.final_valid_reward {
+                scalars.push(("grpo/final_valid_reward", reward));
+            }
+            if let Some(pass_rate) = report.final_valid_pass_rate {
+                scalars.push(("grpo/final_valid_pass_rate", pass_rate));
+            }
+            if let Some(best_reward) = report.best_valid_reward {
+                scalars.push(("grpo/best_valid_reward", best_reward));
+            }
+            if let Some(best_pass) = report.best_valid_pass_rate {
+                scalars.push(("grpo/best_valid_pass_rate", best_pass));
+            }
+            let _ = telemetry.log_scalars(report.steps as u64, &scalars);
+        }
+    }
     Ok(report)
 }
 
@@ -3778,6 +3807,32 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
         args.output.join("summary.json"),
         serde_json::to_string_pretty(&report)?,
     )?;
+    if args.tensorboard_dir.is_some() || args.wandb_project.is_some() {
+        if let Ok(mut telemetry) = crate::telemetry::TelemetryLogger::open(
+            args.tensorboard_dir.as_deref(),
+            args.wandb_project.as_deref(),
+            args.wandb_run.as_deref(),
+            &args.output,
+        ) {
+            let mut scalars = vec![
+                ("grpo/mean_rollout_tok_s", report.mean_rollout_tok_s),
+                ("grpo/optimizer_steps", report.optimizer_steps as f64),
+            ];
+            if let Some(reward) = report.final_valid_reward {
+                scalars.push(("grpo/final_valid_reward", reward));
+            }
+            if let Some(pass_rate) = report.final_valid_pass_rate {
+                scalars.push(("grpo/final_valid_pass_rate", pass_rate));
+            }
+            if let Some(best_reward) = report.best_valid_reward {
+                scalars.push(("grpo/best_valid_reward", best_reward));
+            }
+            if let Some(best_pass) = report.best_valid_pass_rate {
+                scalars.push(("grpo/best_valid_pass_rate", best_pass));
+            }
+            let _ = telemetry.log_scalars(report.steps as u64, &scalars);
+        }
+    }
     Ok(report)
 }
 
@@ -4062,6 +4117,9 @@ mod tests {
             wd: 0.0,
             optim: "adamw".into(),
             qat: "none".into(),
+            tensorboard_dir: None,
+            wandb_project: None,
+            wandb_run: None,
             max_grad_norm: 1.0,
             warmup_steps: 0,
             decay_steps: 0,
@@ -4467,6 +4525,9 @@ mod tests {
             wd: 0.0,
             optim: "adamw".into(),
             qat: "none".into(),
+            tensorboard_dir: None,
+            wandb_project: None,
+            wandb_run: None,
             max_grad_norm: 1.0,
             warmup_steps: 0,
             decay_steps: 0,
@@ -4799,6 +4860,9 @@ mod tests {
             wd: 0.0,
             optim: "adamw".into(),
             qat: "none".into(),
+            tensorboard_dir: None,
+            wandb_project: None,
+            wandb_run: None,
             max_grad_norm: 1.0,
             warmup_steps: 0,
             decay_steps: 0,

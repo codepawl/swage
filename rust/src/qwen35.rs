@@ -3520,6 +3520,9 @@ pub(crate) mod tests {
             wd: 0.0,
             optim: "adamw".into(),
             qat: "none".into(),
+            tensorboard_dir: None,
+            wandb_project: None,
+            wandb_run: None,
             max_grad_norm: 1.0,
             warmup_steps: 0,
             decay_steps: 0,
@@ -3788,6 +3791,9 @@ pub(crate) mod tests {
             wd: 0.0,
             optim: "adamw".into(),
             qat: "none".into(),
+            tensorboard_dir: None,
+            wandb_project: None,
+            wandb_run: None,
             lib_override: None,
         }
     }

@@ -4,6 +4,7 @@
 pub mod compat;
 pub mod http;
 pub mod openai;
+pub mod phase6;
 pub mod ui;
 
 use std::io::Write;
@@ -91,6 +92,13 @@ pub struct ServeArgs {
     pub runs_dir: Option<PathBuf>,
     pub prefix_cache_slots: usize,
     pub prefix_cache_ram_mb: usize,
+    pub prefix_cache_dir: Option<PathBuf>,
+    pub prefix_cache_disk_gb: f64,
+    pub adapter_specs: Vec<String>,
+    pub adapters_dir: Option<PathBuf>,
+    pub models_dir: Option<PathBuf>,
+    pub keep_alive: u64,
+    pub mmproj: Option<PathBuf>,
     pub max_batch_size: usize,
     pub batch_wait_ms: u64,
     pub host_embeddings: bool,
@@ -191,6 +199,16 @@ pub trait ServeBackend {
             501,
             "Not Implemented",
             "Detokenization endpoint is not implemented for this backend".to_string(),
+        ))
+    }
+    fn hidden_embeddings(
+        &mut self,
+        _text: &str,
+    ) -> std::result::Result<(Vec<f32>, usize), (u16, &'static str, String)> {
+        Err((
+            501,
+            "Not Implemented",
+            "Embeddings endpoint is not implemented for this backend".to_string(),
         ))
     }
     fn complete(
@@ -467,6 +485,10 @@ enum WorkerJob {
         skip_special_tokens: bool,
         reply_tx: mpsc::SyncSender<std::result::Result<String, (u16, &'static str, String)>>,
     },
+    Embed {
+        text: String,
+        reply_tx: mpsc::SyncSender<std::result::Result<(Vec<f32>, usize), (u16, &'static str, String)>>,
+    },
     Shutdown,
 }
 
@@ -547,6 +569,213 @@ fn handle_request(
             "text/plain; version=0.0.4; charset=utf-8",
             &state.meta.prometheus_text(),
         );
+    }
+
+    if request.method == "POST" && request.path == "/v1/embeddings" {
+        if !check_bearer_auth(&request.headers, api_key) {
+            return write_openai_error(
+                stream,
+                401,
+                "Unauthorized",
+                "Missing or invalid Bearer API key",
+                "authentication_error",
+            );
+        }
+        let body_val: Value = match serde_json::from_slice(&request.body) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                return write_openai_error(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &format!("Invalid JSON body: {error}"),
+                    "invalid_request_error",
+                );
+            }
+        };
+        let inputs: Vec<String> = match body_val.get("input") {
+            Some(Value::String(text)) => vec![text.clone()],
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(|item| item.as_str().map(String::from))
+                .collect(),
+            _ => {
+                return write_openai_error(
+                    stream,
+                    400,
+                    "Bad Request",
+                    "Expected `input` string or array of strings",
+                    "invalid_request_error",
+                );
+            }
+        };
+        if inputs.is_empty() {
+            return write_openai_error(
+                stream,
+                400,
+                "Bad Request",
+                "`input` cannot be empty",
+                "invalid_request_error",
+            );
+        }
+        let mut data = Vec::with_capacity(inputs.len());
+        let mut total_tokens = 0usize;
+        for (index, text) in inputs.into_iter().enumerate() {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            if state
+                .job_tx
+                .send(WorkerJob::Embed { text, reply_tx })
+                .is_err()
+            {
+                return write_openai_error(
+                    stream,
+                    503,
+                    "Service Unavailable",
+                    "Server worker stopped",
+                    "server_error",
+                );
+            }
+            match reply_rx.recv() {
+                Ok(Ok((embedding, token_count))) => {
+                    total_tokens += token_count;
+                    data.push(json!({
+                        "object": "embedding",
+                        "index": index,
+                        "embedding": embedding,
+                    }));
+                }
+                Ok(Err((status, reason, message))) => {
+                    return write_openai_error(stream, status, reason, &message, "server_error");
+                }
+                Err(_) => {
+                    return write_openai_error(
+                        stream,
+                        503,
+                        "Service Unavailable",
+                        "Embedding worker dropped response",
+                        "server_error",
+                    );
+                }
+            }
+        }
+        let payload = json!({
+            "object": "list",
+            "data": data,
+            "model": state.meta.model_id,
+            "usage": {
+                "prompt_tokens": total_tokens,
+                "total_tokens": total_tokens,
+            }
+        });
+        return write_json_response(stream, 200, "OK", &payload);
+    }
+
+    if request.method == "POST" && request.path == "/v1/rerank" {
+        if !check_bearer_auth(&request.headers, api_key) {
+            return write_openai_error(
+                stream,
+                401,
+                "Unauthorized",
+                "Missing or invalid Bearer API key",
+                "authentication_error",
+            );
+        }
+        let body_val: Value = match serde_json::from_slice(&request.body) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                return write_openai_error(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &format!("Invalid JSON body: {error}"),
+                    "invalid_request_error",
+                );
+            }
+        };
+        let Some(query) = body_val.get("query").and_then(Value::as_str) else {
+            return write_openai_error(
+                stream,
+                400,
+                "Bad Request",
+                "Missing `query` string",
+                "invalid_request_error",
+            );
+        };
+        let Some(doc_items) = body_val.get("documents").and_then(Value::as_array) else {
+            return write_openai_error(
+                stream,
+                400,
+                "Bad Request",
+                "Missing `documents` array",
+                "invalid_request_error",
+            );
+        };
+        let documents: Vec<String> = doc_items
+            .iter()
+            .filter_map(|item| {
+                item.as_str()
+                    .map(String::from)
+                    .or_else(|| item.get("text").and_then(Value::as_str).map(String::from))
+            })
+            .collect();
+        if documents.is_empty() {
+            return write_openai_error(
+                stream,
+                400,
+                "Bad Request",
+                "`documents` cannot be empty",
+                "invalid_request_error",
+            );
+        }
+        let top_n = body_val
+            .get("top_n")
+            .and_then(Value::as_u64)
+            .map(|value| value as usize);
+        let embed_one = |text: String| -> std::result::Result<(Vec<f32>, usize), (u16, &'static str, String)> {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            state
+                .job_tx
+                .send(WorkerJob::Embed { text, reply_tx })
+                .map_err(|_| (503, "Service Unavailable", "Server worker stopped".to_string()))?;
+            reply_rx
+                .recv()
+                .map_err(|_| (503, "Service Unavailable", "Embedding worker dropped response".to_string()))?
+        };
+        let (query_vec, mut total_tokens) = match embed_one(query.to_string()) {
+            Ok(pair) => pair,
+            Err((status, reason, message)) => {
+                return write_openai_error(stream, status, reason, &message, "server_error");
+            }
+        };
+        let mut doc_vecs = Vec::with_capacity(documents.len());
+        for doc in &documents {
+            match embed_one(doc.clone()) {
+                Ok((vec_out, count)) => {
+                    total_tokens += count;
+                    doc_vecs.push(vec_out);
+                }
+                Err((status, reason, message)) => {
+                    return write_openai_error(stream, status, reason, &message, "server_error");
+                }
+            }
+        }
+        let ranked = phase6::rank_documents(&query_vec, &doc_vecs, top_n);
+        let results: Vec<Value> = ranked
+            .into_iter()
+            .map(|(doc_index, score)| {
+                json!({
+                    "index": doc_index,
+                    "relevance_score": score,
+                    "document": { "text": documents[doc_index] },
+                })
+            })
+            .collect();
+        let payload = json!({
+            "model": state.meta.model_id,
+            "results": results,
+            "usage": { "total_tokens": total_tokens },
+        });
+        return write_json_response(stream, 200, "OK", &payload);
     }
 
     if request.method == "POST"
@@ -2296,6 +2525,10 @@ where
                     let _ = reply_tx.send(backend.detokenize_ids(&tokens, skip_special_tokens));
                     continue;
                 }
+                WorkerJob::Embed { text, reply_tx } => {
+                    let _ = reply_tx.send(backend.hidden_embeddings(&text));
+                    continue;
+                }
                 WorkerJob::Chat {
                     request,
                     request_tag,
@@ -2339,6 +2572,10 @@ where
                             reply_tx,
                         }) => {
                             let _ = reply_tx.send(backend.detokenize_ids(&tokens, skip_special_tokens));
+                            continue;
+                        }
+                        Ok(WorkerJob::Embed { text, reply_tx }) => {
+                            let _ = reply_tx.send(backend.hidden_embeddings(&text));
                             continue;
                         }
                         Ok(WorkerJob::Chat {
@@ -2390,6 +2627,10 @@ where
                                 reply_tx,
                             }) => {
                                 let _ = reply_tx.send(backend.detokenize_ids(&tokens, skip_special_tokens));
+                                continue;
+                            }
+                            Ok(WorkerJob::Embed { text, reply_tx }) => {
+                                let _ = reply_tx.send(backend.hidden_embeddings(&text));
                                 continue;
                             }
                             Ok(WorkerJob::Chat {
@@ -2576,6 +2817,8 @@ struct PrefixCachePool {
     hits: u64,
     saves: u64,
     entries: Vec<PrefixCacheEntry>,
+    disk_cache: Option<phase6::DiskPrefixCache>,
+    adapter_tag: String,
 }
 
 impl PrefixCachePool {
@@ -2588,7 +2831,15 @@ impl PrefixCachePool {
             hits: 0,
             saves: 0,
             entries: Vec::new(),
+            disk_cache: None,
+            adapter_tag: "base".to_string(),
         }
+    }
+
+    fn with_disk_cache(mut self, disk_cache: Option<phase6::DiskPrefixCache>, adapter_tag: String) -> Self {
+        self.disk_cache = disk_cache;
+        self.adapter_tag = adapter_tag;
+        self
     }
 
     fn enabled(&self) -> bool {
@@ -2634,6 +2885,15 @@ impl PrefixCachePool {
         if self.entries.len() < self.max_slots
             && self.used_bytes.saturating_add(entry.bytes.len()) <= self.max_bytes
         {
+            if let Some(ref disk) = self.disk_cache {
+                let _ = disk.save(
+                    &self.adapter_tag,
+                    &entry.tokens,
+                    &entry.bytes,
+                    entry.kv_len,
+                    entry.mtp_kv_len,
+                );
+            }
             entry.last_used = self.tick();
             self.used_bytes = self.used_bytes.saturating_add(entry.bytes.len());
             self.entries.push(entry);
@@ -2661,7 +2921,30 @@ impl PrefixCachePool {
                 best = Some((index, len));
             }
         }
-        let (hit_index, _) = best?;
+        let (hit_index, _) = match best {
+            Some(found) => found,
+            None => {
+                if let Some(ref disk) = self.disk_cache {
+                    if let Ok(Some((loaded, _))) =
+                        disk.load_best_prefix(&self.adapter_tag, prompt_ids, true)
+                    {
+                        if !require_mtp || loaded.aux_len > 0 {
+                            let entry = PrefixCacheEntry {
+                                tokens: loaded.tokens,
+                                bytes: loaded.snapshot,
+                                kv_len: loaded.kv_len,
+                                mtp_kv_len: loaded.aux_len,
+                                has_mtp: loaded.aux_len > 0,
+                                last_used: self.tick(),
+                            };
+                            self.hits = self.hits.saturating_add(1);
+                            return Some(entry);
+                        }
+                    }
+                }
+                return None;
+            }
+        };
         let now = self.tick();
         self.entries[hit_index].last_used = now;
         self.hits = self.hits.saturating_add(1);
@@ -2683,7 +2966,28 @@ impl PrefixCachePool {
                 best = Some((index, common));
             }
         }
-        let (hit_index, common) = best?;
+        let (hit_index, common) = match best {
+            Some(found) => found,
+            None => {
+                if let Some(ref disk) = self.disk_cache {
+                    if let Ok(Some((loaded, common))) =
+                        disk.load_best_prefix(&self.adapter_tag, prompt_ids, false)
+                    {
+                        let entry = PrefixCacheEntry {
+                            tokens: loaded.tokens,
+                            bytes: loaded.snapshot,
+                            kv_len: loaded.kv_len,
+                            mtp_kv_len: loaded.aux_len,
+                            has_mtp: loaded.aux_len > 0,
+                            last_used: self.tick(),
+                        };
+                        self.hits = self.hits.saturating_add(1);
+                        return Some((entry, common));
+                    }
+                }
+                return None;
+            }
+        };
         let now = self.tick();
         self.entries[hit_index].last_used = now;
         self.hits = self.hits.saturating_add(1);
@@ -2835,6 +3139,7 @@ struct LiveServeBackend {
     model: ServeModel,
     tokenizer: Tokenizer,
     model_id: String,
+    hidden_size: usize,
     template_name: String,
     tool_format: ToolFormat,
     backend_name: String,
@@ -2858,6 +3163,12 @@ struct LiveServeBackend {
     batched_requests: u64,
     last_tool_turn: Option<(Vec<(String, String)>, String)>,
     structured_engine: Option<StructuredEngine>,
+    #[allow(dead_code)]
+    multi_lora: phase6::MultiLoraRegistry,
+    #[allow(dead_code)]
+    model_router: phase6::ModelRouterState,
+    #[allow(dead_code)]
+    vision_projector: Option<crate::vision::VisionProjector>,
 }
 
 impl LiveServeBackend {
@@ -4126,6 +4437,36 @@ impl ServeBackend for LiveServeBackend {
             .map_err(|error| (400, "Bad Request", format!("Detokenize error: {error}")))
     }
 
+    fn hidden_embeddings(
+        &mut self,
+        text: &str,
+    ) -> std::result::Result<(Vec<f32>, usize), (u16, &'static str, String)> {
+        let encoded = self
+            .tokenizer
+            .encode(text, true)
+            .map_err(|error| (400, "Bad Request", format!("Tokenize error: {error}")))?;
+        let token_ids: Vec<i32> = encoded
+            .get_ids()
+            .iter()
+            .take(self.total_length)
+            .map(|&id| id as i32)
+            .collect();
+        if token_ids.is_empty() {
+            return Err((400, "Bad Request", "Input tokenized to 0 tokens".to_string()));
+        }
+        let hidden = match &mut self.model {
+            ServeModel::Qwen35 { model, .. } => model
+                .hidden_state(&token_ids, self.hidden_size)
+                .map_err(|error| (500, "Internal Server Error", error.to_string()))?,
+            ServeModel::Decoder { decoder, .. } => decoder
+                .hidden_state(&token_ids)
+                .map_err(|error| (500, "Internal Server Error", error.to_string()))?,
+        };
+        let pooled = phase6::mean_pool_and_l2_normalize(&hidden, token_ids.len(), self.hidden_size);
+        self.cached_token_ids.clear();
+        Ok((pooled, token_ids.len()))
+    }
+
     fn complete(
         &mut self,
         request: &ChatCompletionRequest,
@@ -4413,6 +4754,29 @@ fn load_qwen35_backend(
     if let Some(ref adapter_path) = args.adapter {
         let _ = model.load_lora_adapter(adapter_path, &config)?;
     }
+    let disk_cache = if let Some(ref cache_dir) = args.prefix_cache_dir {
+        let max_disk_bytes = (args.prefix_cache_disk_gb.max(0.0) * 1e9) as u64;
+        Some(phase6::DiskPrefixCache::open(
+            cache_dir.clone(),
+            max_disk_bytes,
+            &model_id,
+            &args.kv_cache_quant,
+        )?)
+    } else {
+        None
+    };
+    let multi_lora = phase6::MultiLoraRegistry::from_cli(&args.adapter_specs, args.adapters_dir.as_deref())?;
+    let model_router = phase6::ModelRouterState::scan_models_dir(args.models_dir.as_deref(), args.keep_alive)?;
+    let vision_projector = match args.mmproj.as_ref() {
+        Some(path) => Some(crate::vision::VisionProjector::load_mmproj_gguf(path, config.hidden_size)?),
+        None => None,
+    };
+    let adapter_tag = args
+        .adapter
+        .as_ref()
+        .and_then(|path| path.file_name().and_then(|os_str| os_str.to_str()))
+        .unwrap_or("base")
+        .to_string();
     Ok(LiveServeBackend {
         model: ServeModel::Qwen35 {
             model,
@@ -4421,6 +4785,7 @@ fn load_qwen35_backend(
         },
         tokenizer,
         model_id,
+        hidden_size: config.hidden_size,
         template_name,
         tool_format,
         backend_name: "qwen3_5".to_string(),
@@ -4439,7 +4804,8 @@ fn load_qwen35_backend(
         prefix_cache: PrefixCachePool::new(
             args.prefix_cache_slots,
             resolve_prefix_cache_budget_bytes(args.prefix_cache_ram_mb),
-        ),
+        )
+        .with_disk_cache(disk_cache, adapter_tag),
         gpu_radix_pages: None,
         prefill_chunk_tokens: args.prefill_chunk_tokens.max(64),
         max_batch_size: if config.is_moe() {
@@ -4451,6 +4817,9 @@ fn load_qwen35_backend(
         batched_requests: 0,
         last_tool_turn: None,
         structured_engine: None,
+        multi_lora,
+        model_router,
+        vision_projector,
     })
 }
 
@@ -4661,6 +5030,29 @@ fn load_decoder_backend(
     } else {
         None
     };
+    let disk_cache = if let Some(ref cache_dir) = args.prefix_cache_dir {
+        let max_disk_bytes = (args.prefix_cache_disk_gb.max(0.0) * 1e9) as u64;
+        Some(phase6::DiskPrefixCache::open(
+            cache_dir.clone(),
+            max_disk_bytes,
+            &model_id,
+            &args.kv_cache_quant,
+        )?)
+    } else {
+        None
+    };
+    let multi_lora = phase6::MultiLoraRegistry::from_cli(&args.adapter_specs, args.adapters_dir.as_deref())?;
+    let model_router = phase6::ModelRouterState::scan_models_dir(args.models_dir.as_deref(), args.keep_alive)?;
+    let vision_projector = match args.mmproj.as_ref() {
+        Some(path) => Some(crate::vision::VisionProjector::load_mmproj_gguf(path, config.hidden_size)?),
+        None => None,
+    };
+    let adapter_tag = args
+        .adapter
+        .as_ref()
+        .and_then(|path| path.file_name().and_then(|os_str| os_str.to_str()))
+        .unwrap_or("base")
+        .to_string();
     Ok(LiveServeBackend {
         model: ServeModel::Decoder {
             decoder,
@@ -4669,6 +5061,7 @@ fn load_decoder_backend(
         },
         tokenizer,
         model_id,
+        hidden_size: config.hidden_size,
         template_name,
         tool_format,
         backend_name: "decoder".to_string(),
@@ -4687,7 +5080,8 @@ fn load_decoder_backend(
         prefix_cache: PrefixCachePool::new(
             args.prefix_cache_slots,
             resolve_prefix_cache_budget_bytes(args.prefix_cache_ram_mb),
-        ),
+        )
+        .with_disk_cache(disk_cache, adapter_tag),
         gpu_radix_pages,
         prefill_chunk_tokens: args.prefill_chunk_tokens.max(64),
         max_batch_size: 1,
@@ -4695,6 +5089,9 @@ fn load_decoder_backend(
         batched_requests: 0,
         last_tool_turn: None,
         structured_engine: None,
+        multi_lora,
+        model_router,
+        vision_projector,
     })
 }
 
@@ -5483,6 +5880,13 @@ mod tests {
             runs_dir: None,
             prefix_cache_slots: 4,
             prefix_cache_ram_mb: 64,
+            prefix_cache_dir: None,
+            prefix_cache_disk_gb: 0.0,
+            adapter_specs: Vec::new(),
+            adapters_dir: None,
+            models_dir: None,
+            keep_alive: 0,
+            mmproj: None,
             max_batch_size: 1,
             batch_wait_ms: 0,
             host_embeddings: false,
@@ -5696,7 +6100,7 @@ mod tests {
                 },
                 Some("secret-key"),
                 8,
-                Some(7),
+                Some(9),
             )
             .unwrap();
         });
@@ -5779,6 +6183,24 @@ mod tests {
         );
         let tok_reply = send_raw_http(port, &tok_req);
         assert!(tok_reply.starts_with("HTTP/1.1 501"), "{tok_reply}");
+
+        let emb_body = json!({"input": ["hello", "world"]}).to_string();
+        let emb_req = format!(
+            "POST /v1/embeddings HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            emb_body.len(),
+            emb_body
+        );
+        let emb_reply = send_raw_http(port, &emb_req);
+        assert!(emb_reply.starts_with("HTTP/1.1 501"), "{emb_reply}");
+
+        let rerank_body = json!({"query": "rust", "documents": ["a", "b"]}).to_string();
+        let rerank_req = format!(
+            "POST /v1/rerank HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            rerank_body.len(),
+            rerank_body
+        );
+        let rerank_reply = send_raw_http(port, &rerank_req);
+        assert!(rerank_reply.starts_with("HTTP/1.1 501"), "{rerank_reply}");
 
         server.join().unwrap();
     }

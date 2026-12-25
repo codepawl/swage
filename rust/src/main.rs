@@ -20,9 +20,11 @@ mod qwen35;
 mod serve;
 mod speculative;
 mod structured;
+mod telemetry;
 mod train;
 mod train_draft;
 mod ui;
+mod vision;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -354,6 +356,15 @@ struct GrpoCmd {
     /// Quantization-Aware Training fake-quant mode: none, int4, or fp8
     #[arg(long, default_value = "none")]
     qat: String,
+    /// Optional directory to write TensorBoard TFRecord scalar events
+    #[arg(long)]
+    tensorboard_dir: Option<PathBuf>,
+    /// Optional W&B project name (writes local JSONL/summary and posts when WANDB_API_KEY is set)
+    #[arg(long)]
+    wandb_project: Option<String>,
+    /// Optional W&B run name
+    #[arg(long)]
+    wandb_run: Option<String>,
     #[arg(long, default_value_t = 1.0)]
     max_grad_norm: f64,
     #[arg(long, default_value_t = 0)]
@@ -568,6 +579,15 @@ struct TrainCmd {
     /// Quantization-Aware Training fake-quant mode: none, int4, or fp8
     #[arg(long, default_value = "none")]
     qat: String,
+    /// Optional directory to write TensorBoard TFRecord scalar events
+    #[arg(long)]
+    tensorboard_dir: Option<PathBuf>,
+    /// Optional W&B project name (writes local JSONL/summary and posts when WANDB_API_KEY is set)
+    #[arg(long)]
+    wandb_project: Option<String>,
+    /// Optional W&B run name
+    #[arg(long)]
+    wandb_run: Option<String>,
     /// Insert empty <think></think> block before assistant responses for Qwen3 chatml SFT
     #[arg(long)]
     no_think: bool,
@@ -826,6 +846,27 @@ struct ServeCmd {
     /// Host-RAM budget in MiB for prefix cache snapshots (clamped to 25% of available RAM)
     #[arg(long, default_value_t = 4096)]
     prefix_cache_ram_mb: usize,
+    /// Optional directory for disk-persisted prefix cache snapshots (`*.swagekv`)
+    #[arg(long)]
+    prefix_cache_dir: Option<PathBuf>,
+    /// Maximum disk prefix cache size in GB (LRU eviction)
+    #[arg(long, default_value_t = 8.0)]
+    prefix_cache_disk_gb: f64,
+    /// Named LoRA adapter for dynamic per-request selection (`name=path`, repeatable)
+    #[arg(long = "adapter-spec")]
+    adapter_specs: Vec<String>,
+    /// Directory containing named LoRA adapter subdirectories
+    #[arg(long)]
+    adapters_dir: Option<PathBuf>,
+    /// Directory of models for JIT multi-model routing
+    #[arg(long)]
+    models_dir: Option<PathBuf>,
+    /// Idle TTL in seconds for JIT model router (0 keeps model loaded)
+    #[arg(long, default_value_t = 300)]
+    keep_alive: u64,
+    /// Optional `mmproj` GGUF vision projector for multimodal `image_url` inputs
+    #[arg(long)]
+    mmproj: Option<PathBuf>,
     /// Maximum concurrent micro-batch size for Qwen 3.5 decode (1 disables batching, max 8)
     #[arg(long, default_value_t = 4)]
     max_batch_size: usize,
@@ -1170,6 +1211,9 @@ fn dispatch(cli: Cli) -> Result<()> {
                 wd: cmd.wd,
                 optim: cmd.optim,
                 qat: cmd.qat,
+                tensorboard_dir: cmd.tensorboard_dir,
+                wandb_project: cmd.wandb_project,
+                wandb_run: cmd.wandb_run,
                 no_think: cmd.no_think,
                 lib_override,
             })?;
@@ -1252,6 +1296,9 @@ fn dispatch(cli: Cli) -> Result<()> {
                 wd: cmd.wd,
                 optim: cmd.optim,
                 qat: cmd.qat,
+                tensorboard_dir: cmd.tensorboard_dir,
+                wandb_project: cmd.wandb_project,
+                wandb_run: cmd.wandb_run,
                 max_grad_norm: cmd.max_grad_norm,
                 warmup_steps: cmd.warmup_steps,
                 decay_steps: cmd.decay_steps,
@@ -1427,6 +1474,13 @@ fn dispatch(cli: Cli) -> Result<()> {
                 runs_dir: cmd.runs_dir,
                 prefix_cache_slots: cmd.prefix_cache_slots,
                 prefix_cache_ram_mb: cmd.prefix_cache_ram_mb,
+                prefix_cache_dir: cmd.prefix_cache_dir,
+                prefix_cache_disk_gb: cmd.prefix_cache_disk_gb,
+                adapter_specs: cmd.adapter_specs,
+                adapters_dir: cmd.adapters_dir,
+                models_dir: cmd.models_dir,
+                keep_alive: cmd.keep_alive,
+                mmproj: cmd.mmproj,
                 max_batch_size: cmd.max_batch_size,
                 batch_wait_ms: cmd.batch_wait_ms,
                 host_embeddings: cmd.host_embeddings,

@@ -9,7 +9,47 @@ use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use tokenizers::Tokenizer;
 
-pub const CHAT_TEMPLATES: [&str; 5] = ["auto", "chatml", "llama3", "llama2", "plain"];
+pub const CHAT_TEMPLATES: [&str; 6] = ["auto", "jinja", "chatml", "llama3", "llama2", "plain"];
+
+/// Evaluates a HuggingFace Jinja2 `chat_template` natively using `minijinja`.
+#[allow(dead_code)]
+pub fn render_jinja_chat_template(
+    template_str: &str,
+    messages: &Value,
+    tools: Option<&Value>,
+    add_generation_prompt: bool,
+    enable_thinking: bool,
+    bos_token: &str,
+    eos_token: &str,
+) -> Result<String> {
+    let mut env = minijinja::Environment::new();
+    env.set_trim_blocks(true);
+    env.set_lstrip_blocks(true);
+    env.add_filter("tojson", |value: minijinja::Value| -> std::result::Result<String, minijinja::Error> {
+        serde_json::to_string(&value).map_err(|error| {
+            minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, error.to_string())
+        })
+    });
+    env.add_function("raise_exception", |message: String| -> std::result::Result<String, minijinja::Error> {
+        Err(minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, message))
+    });
+    env.add_template("chat", template_str)
+        .context("Failed to compile Jinja2 chat_template")?;
+    let template = env.get_template("chat")?;
+    let mut ctx_map = serde_json::Map::new();
+    ctx_map.insert("messages".to_string(), messages.clone());
+    ctx_map.insert("add_generation_prompt".to_string(), serde_json::json!(add_generation_prompt));
+    ctx_map.insert("enable_thinking".to_string(), serde_json::json!(enable_thinking));
+    ctx_map.insert("bos_token".to_string(), serde_json::json!(bos_token));
+    ctx_map.insert("eos_token".to_string(), serde_json::json!(eos_token));
+    if let Some(tool_list) = tools {
+        ctx_map.insert("tools".to_string(), tool_list.clone());
+    }
+    let rendered = template
+        .render(Value::Object(ctx_map))
+        .context("Failed to render Jinja2 chat_template")?;
+    Ok(rendered)
+}
 
 fn read_template_hint(base_dir: Option<&Path>) -> String {
     let Some(dir) = base_dir else {
@@ -743,5 +783,33 @@ mod tests {
             .unwrap();
             assert_eq!(incremental, full, "template={template} delta mismatch");
         }
+    }
+
+    #[test]
+    fn jinja_chat_template_renders_qwen_llama_gemma_and_mistral() {
+        let messages = json!([
+            {"role": "system", "content": "Be concise."},
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello"},
+            {"role": "user", "content": "2+2?"}
+        ]);
+        let qwen_tpl = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% if not enable_thinking %}<think>\n\n</think>\n\n{% endif %}{% endif %}";
+        let qwen_out = render_jinja_chat_template(qwen_tpl, &messages, None, true, false, "", "<|im_end|>").unwrap();
+        assert!(qwen_out.contains("<|im_start|>system\nBe concise.<|im_end|>"));
+        assert!(qwen_out.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+
+        let llama_tpl = "{{ bos_token }}{% for m in messages %}<|start_header_id|>{{ m.role }}<|end_header_id|>\n\n{{ m.content }}<|eot_id|>{% endfor %}{% if add_generation_prompt %}<|start_header_id|>assistant<|end_header_id|>\n\n{% endif %}";
+        let llama_out = render_jinja_chat_template(llama_tpl, &messages, None, true, true, "<|begin_of_text|>", "<|eot_id|>").unwrap();
+        assert!(llama_out.starts_with("<|begin_of_text|><|start_header_id|>system"));
+        assert!(llama_out.ends_with("<|start_header_id|>assistant<|end_header_id|>\n\n"));
+
+        let gemma_tpl = "{{ bos_token }}{% for m in messages %}<start_of_turn>{{ m.role }}\n{{ m.content }}<end_of_turn>\n{% endfor %}{% if add_generation_prompt %}<start_of_turn>model\n{% endif %}";
+        let gemma_out = render_jinja_chat_template(gemma_tpl, &messages, None, true, true, "<bos>", "<end_of_turn>").unwrap();
+        assert!(gemma_out.starts_with("<bos><start_of_turn>system"));
+        assert!(gemma_out.ends_with("<start_of_turn>model\n"));
+
+        let mistral_tpl = "{{ bos_token }}{% for m in messages %}{% if m.role == 'user' %}[INST] {{ m.content }} [/INST]{% elif m.role == 'assistant' %}{{ m.content }}{{ eos_token }}{% endif %}{% endfor %}";
+        let mistral_out = render_jinja_chat_template(mistral_tpl, &messages, None, true, true, "<s>", "</s>").unwrap();
+        assert!(mistral_out.contains("[INST] Hi [/INST]Hello</s>[INST] 2+2? [/INST]"));
     }
 }

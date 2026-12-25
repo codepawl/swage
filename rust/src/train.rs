@@ -92,6 +92,9 @@ pub struct TrainArgs {
     pub wd: f64,
     pub optim: String,
     pub qat: String,
+    pub tensorboard_dir: Option<PathBuf>,
+    pub wandb_project: Option<String>,
+    pub wandb_run: Option<String>,
     pub lib_override: Option<PathBuf>,
 }
 
@@ -1075,6 +1078,17 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
     let started = Instant::now();
     let mut final_train_loss = 0.0f64;
     let init_valid: f64;
+    let mut telemetry = if args.tensorboard_dir.is_some() || args.wandb_project.is_some() {
+        crate::telemetry::TelemetryLogger::open(
+            args.tensorboard_dir.as_deref(),
+            args.wandb_project.as_deref(),
+            args.wandb_run.as_deref(),
+            &args.output,
+        )
+        .ok()
+    } else {
+        None
+    };
 
     if args.dpo {
         let mut dpo_train = read_dpo_records(&args.train, &tokenizer, primary_eos, length, &template_name)?;
@@ -1249,6 +1263,17 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
                     "ts_ms": crate::ui::unix_timestamp_ms(),
                 }),
             );
+            if let Some(ref mut logger) = telemetry {
+                let _ = logger.log_scalars(
+                    global_step as u64,
+                    &[
+                        ("train/loss", train_loss),
+                        ("valid/loss", valid_loss),
+                        ("valid/dpo_acc", valid_acc),
+                        ("train/lr", args.lr),
+                    ],
+                );
+            }
             if args.diloco.is_none() {
                 qwen35_save_checkpoint(
                     &args.output,
@@ -1479,6 +1504,16 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
                     "ts_ms": crate::ui::unix_timestamp_ms(),
                 }),
             );
+            if let Some(ref mut logger) = telemetry {
+                let _ = logger.log_scalars(
+                    global_step as u64,
+                    &[
+                        ("train/loss", train_loss),
+                        ("valid/loss", valid_loss),
+                        ("train/lr", args.lr),
+                    ],
+                );
+            }
             if args.diloco.is_none() {
                 qwen35_save_checkpoint(
                     &args.output,
@@ -1938,6 +1973,17 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
     let checkpoint_path = args.output.join("last.safetensors");
     let mut step = 0usize;
     let mut history: Vec<Value> = Vec::new();
+    let mut telemetry = if args.tensorboard_dir.is_some() || args.wandb_project.is_some() {
+        crate::telemetry::TelemetryLogger::open(
+            args.tensorboard_dir.as_deref(),
+            args.wandb_project.as_deref(),
+            args.wandb_run.as_deref(),
+            &args.output,
+        )
+        .ok()
+    } else {
+        None
+    };
     let mut progress = EpochProgress {
         position: 0,
         loss_sum: 0.0,
@@ -2403,6 +2449,17 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
             let metrics_tmp = args.output.join("metrics.tmp");
             fs::write(&metrics_tmp, serde_json::to_string_pretty(&history)?)?;
             fs::rename(&metrics_tmp, args.output.join("metrics.json"))?;
+            if let Some(ref mut logger) = telemetry {
+                let mut scalars = Vec::new();
+                if let Some(loss_val) = row.get("loss").and_then(Value::as_f64) {
+                    scalars.push(("train/loss", loss_val));
+                }
+                if let Some(valid_val) = row.get("valid_loss").and_then(Value::as_f64) {
+                    scalars.push(("valid/loss", valid_val));
+                }
+                scalars.push(("train/lr", args.lr));
+                let _ = logger.log_scalars(decoder.step as u64, &scalars);
+            }
             println!("{}", serde_json::to_string(&row)?);
             if args.stop_after > 0 && decoder.step == args.stop_after {
                 progress.finish_summary(
@@ -2701,6 +2758,17 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         let temp_metrics = args.output.join("metrics.tmp");
         fs::write(&temp_metrics, serde_json::to_string_pretty(&history)?)?;
         fs::rename(&temp_metrics, args.output.join("metrics.json"))?;
+        if let Some(ref mut logger) = telemetry {
+            let mut scalars = Vec::new();
+            if let Some(loss_val) = row.get("loss").and_then(Value::as_f64) {
+                scalars.push(("train/loss", loss_val));
+            }
+            if let Some(valid_val) = row.get("valid_loss").and_then(Value::as_f64) {
+                scalars.push(("valid/loss", valid_val));
+            }
+            scalars.push(("train/lr", args.lr));
+            let _ = logger.log_scalars(decoder.step as u64, &scalars);
+        }
         println!("{}", row);
         if args.stop_after > 0 && decoder.step == args.stop_after {
             sft_progress.finish_summary(

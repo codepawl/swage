@@ -294,6 +294,29 @@ pub fn extract_text_content(content: Option<&Value>) -> String {
     }
 }
 
+/// Extracts `image_url.url` strings from OpenAI multipart chat message `content` arrays.
+#[allow(dead_code)]
+pub fn extract_image_urls(content: Option<&Value>) -> Vec<String> {
+    let Some(Value::Array(items)) = content else {
+        return Vec::new();
+    };
+    let mut urls = Vec::new();
+    for item in items {
+        if item.get("type").and_then(Value::as_str) == Some("image_url") {
+            if let Some(url) = item
+                .get("image_url")
+                .and_then(|image_obj| image_obj.get("url"))
+                .and_then(Value::as_str)
+            {
+                urls.push(url.to_string());
+            } else if let Some(url) = item.get("image_url").and_then(Value::as_str) {
+                urls.push(url.to_string());
+            }
+        }
+    }
+    urls
+}
+
 fn tool_choice_is_none(tool_choice: Option<&Value>) -> bool {
     matches!(tool_choice.and_then(Value::as_str), Some("none"))
 }
