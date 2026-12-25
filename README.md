@@ -116,6 +116,31 @@ For AI coding agents, link or copy [skills/use-swage/SKILL.md](skills/use-swage/
 
    `swage grpo` on `Qwen3.5-4B` NF4 reuses one frozen base for policy and reference log-probs alongside built-in `mtp.*` rollouts (`--draft-tokens 0` disables MTP). We ran a 40 train / 20 valid arithmetic task (`rank=8`, `all`, `10` steps, `9` optimizer updates, `5,612 MiB` peak VRAM, `111.67s`). Greedy held-out pass rate rises from `8/20` (`40.0%`) to `15/20` (`75.0%`) at step 5 (`11/20` at step 10). MTP `K=2` rollouts run at `59.09 tok/s` (`2.70 tok/verify`) vs `48.74 tok/s` without MTP (`1.21x`), and reloading `best/` solves a held-out prompt at `73.2 tok/s` (`7/8` accepted, `4,307 MiB` VRAM). On longer 2-line reasoning rollouts, MTP `K=2` reaches `66.57 tok/s` vs `48.50 tok/s` without MTP (`1.37x`).
 
+8. Serve long-context RLM loops with host-RAM prefix caching and train multi-turn masked GRPO agents on one 12 GB GPU.
+
+   ```sh
+   swage serve Qwen/Qwen3.5-4B --speculative mtp --no-think \
+     --prefix-cache-slots 8 --max-batch-size 4 --port 8080
+   python examples/rlm/rlm_env_server.py --port 8765 --max-turns 3 --format-bonus 0.15
+   python examples/rlm/rlm_client.py --base-url http://127.0.0.1:8080 --context-file notes.txt --question "Sum APPROVED net amounts."
+   swage grpo Qwen/Qwen3.5-4B data/train.jsonl runs/rlm-grpo \
+     --valid data/valid.jsonl --rank 8 --targets all --steps 16 \
+     --prompts-per-step 2 --group-size 4 --max-turns 3 --max-turn-tokens 512 \
+     --length 1920 --env-url http://127.0.0.1:8765/step --chat --no-think --lr 0.00003
+   ```
+
+   We ran a controlled 3-way eval on `Qwen3.5-4B` NF4 (`RTX 3060 12 GB`, 20 held-out noisy log aggregation tasks, greedy `temperature=0.0`). Training used 16 multi-turn masked GRPO updates (`8,126 MiB` peak VRAM, zero Python runtime inside `swage`).
+
+   | Setup | Pass / N | Accuracy | Wilson 95% CI | Completion tokens | Wall time (s) | Cache ratio |
+   | --- | ---: | ---: | --- | ---: | ---: | ---: |
+   | Direct 4B (`length=4608`, `max_tokens=1024`) | 0/20 | 0.0% | `[0.000, 0.161]` | 20,480 | 453.3 | 0.0% |
+   | Pre-GRPO RLM 4B (`max_turns=3`, `max_turn_tokens=512`) | 1/20 | 5.0% | `[0.009, 0.236]` | 21,386 | 276.5 | 45.1% |
+   | Post-GRPO RLM 4B (`best/` via `swage serve`) | 14/20 | 70.0% | `[0.481, 0.855]` | 7,265 | 106.2 | 42.4% |
+
+   All 20 Direct 4B runs hit the 1,024-token output limit. Post-GRPO RLM beats Pre-GRPO RLM with exact paired McNemar `p = 0.000244` (`13` wins, `0` losses). It cuts completion tokens by 66% and runs `2.60x` faster than Pre-GRPO RLM (`4.27x` faster than Direct 4B).
+
+   Ragged batched multi-turn GRPO rollouts (`B=4`) run at `135.56 tok/s` vs `72.75 tok/s` for sequential MTP (`K=2`) rollouts (`1.863x`). Peak VRAM increases by `61 MiB` (`8,241` vs `8,180 MiB`), and all 20 greedy validation turns match sequential output verbatim. `swage serve` defaults to BF16 `lm_head` when `--adapter` is set. Pass `--quantize-lm-head` to force NF4 quantization for `lm_head`.
+
 See [native/LLM.md](native/LLM.md) for checkpoint resume, manual offload flags, sequence packing, HuggingFace caching, and JSONL formatting. See [native/BENCHMARKS.md](native/BENCHMARKS.md) to reproduce the engine comparisons.
 
 ### What `swage` includes
@@ -125,13 +150,13 @@ See [native/LLM.md](native/LLM.md) for checkpoint resume, manual offload flags, 
 - Pre-packed `swage pack` checkpoints (`swage_nf4_v1` NF4-64 inside open `safetensors` with `swage_quant_config.json`), usable directly for both QLoRA training and inference.
 - Native GGUF loader supporting 15 GGML quant types (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`) across `llama`, `mistral`, `qwen2`, `qwen3`, and `qwen35`. Pass local `.gguf` files or `org/repo:quant` specs across `download`, `plan`, `generate`, `chat`, `serve`, `train`, `grpo`, and `pack`.
 - Monochrome Telemetry terminal progress (`indicatif` + `OSC 9;4`, `SWAGE_NO_UI=1` opt-out, `--json` on `doctor`/`plan`).
-- OpenAI-compatible HTTP server (`swage serve`) with an embedded local web console at `GET /` (Chat SSE + `<think>`, read-only Runs SVG charts via `--runs-dir <dir>`, API snippets, `--no-ui` opt-out) and non-blocking `/health`, `/v1/models`, and `/v1/models/{id}`. It supports SSE completions, `response_format`, `--max-queue` (`503`), Bearer auth, CORS, dual `<tool_call>` formats, and KV/DeltaNet prefix cache reuse.
+- OpenAI-compatible HTTP server (`swage serve`) with an embedded local web console at `GET /` (Chat SSE + `<think>`, read-only Runs SVG charts via `--runs-dir <dir>`, API snippets, `--no-ui` opt-out) and non-blocking `/health`, `/v1/models`, and `/v1/models/{id}`. It supports SSE completions, `response_format`, `--max-queue` (`503`), Bearer auth, CORS, and dual `<tool_call>` formats. It also supports host-RAM prefix caching (`--prefix-cache-slots`), `Qwen 3.5` micro-batching (`--max-batch-size`), and BF16 `lm_head` defaults with `--adapter`.
 - Native 4-bit QLoRA (NF4-64) with BF16 compute and exact BF16 scales.
 - Configurable LoRA targets (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`, or presets `qv`, `attn`, `mlp`, `all`) and `--alpha`.
 - Automatic `--fit` planning, async checkpoint offload, streamed embeddings, RAM-prefetched frozen NF4 layers, and automatic cuBLASLt `--tune` (`--no-tune` opt-out).
 - Optional `--pack` SFT sequence packing with block-diagonal FlashAttention, RoPE position resets, and `--target-tokens-per-step` dynamic accumulation.
 - Single-GPU `--dpo` alignment (`--beta`, `prompt`/`chosen`/`rejected` JSONL) reusing one frozen base model as the reference.
-- Native single-GPU on-policy `swage grpo` RL (`math`, `json`, `exact`, `contains`, `cmd`, and `http` verifiers, PPO clip, Schulman KL, DAPO-style `--resample-max-tries`, DFlash rollouts, and batched `Qwen 3.5` rollouts) reusing the same Marlin NF4 base.
+- Native single-GPU on-policy `swage grpo` RL (`math`, `json`, `exact`, `contains`, `cmd`, and `http` verifiers, PPO clip, Schulman KL, DAPO-style `--resample-max-tries`, multi-turn masked `--env-url` and `--env-cmd` rollouts, DFlash rollouts, and ragged-batched `Qwen 3.5` rollouts) reusing the same Marlin NF4 base.
 - Native `Qwen 3.5` Dense hybrid engine (`0.8B` to `9B`). It supports QLoRA SFT, `--pack`, `--target-tokens-per-step`, `--dpo`, `--diloco`, `--resume`, GRPO with `--speculative mtp`, and PEFT `--adapter` reload.
 - `mistral` model support when `--length` fits inside `sliding_window` (no new kernels required).
 - Streaming DiLoCo (`swage coordinator` and `--diloco`) for asynchronous multi-machine training over LAN or Tailscale with BF16 fragment transfers and background I/O overlap.

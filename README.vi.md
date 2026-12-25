@@ -114,6 +114,31 @@ Nếu dùng AI agent, gắn skill [skills/use-swage/SKILL.md](skills/use-swage/S
 
    `swage grpo` trên `Qwen3.5-4B` NF4 dùng lại 1 bản nền đóng băng cho policy và reference log-prob cùng rollout `mtp.*` có sẵn (`--draft-tokens 0` để tắt). Trên bài toán 40 train / 20 valid (`rank=8`, `all`, `10` bước, `9` bước cập nhật optimizer thật, đỉnh `5,612 MiB` VRAM, `111.67s`), tỷ lệ đúng greedy trên `valid` tăng từ `8/20` (`40.0%`) lên đỉnh `15/20` (`75.0%`) ở bước 5 (`11/20` ở bước 10). Rollout MTP `K=2` đạt `59.09 tok/s` (`2.70 tok/verify`) so với `48.74 tok/s` khi tắt MTP (`1.21x`), nạp lại `best/` giải đúng mẫu mới ở `73.2 tok/s` (accept `7/8`, `4,307 MiB` VRAM). Với rollout có 2 dòng giải ngắn, MTP `K=2` đạt `66.57 tok/s` so với `48.50 tok/s` khi tắt MTP (`1.37x`).
 
+8. Chạy server RLM ngữ cảnh dài có prefix cache trên host RAM và huấn luyện agent bằng multi-turn masked GRPO trên 1 card 12 GB.
+
+   ```sh
+   swage serve Qwen/Qwen3.5-4B --speculative mtp --no-think \
+     --prefix-cache-slots 8 --max-batch-size 4 --port 8080
+   python examples/rlm/rlm_env_server.py --port 8765 --max-turns 3 --format-bonus 0.15
+   python examples/rlm/rlm_client.py --base-url http://127.0.0.1:8080 --context-file notes.txt --question "Sum APPROVED net amounts."
+   swage grpo Qwen/Qwen3.5-4B data/train.jsonl runs/rlm-grpo \
+     --valid data/valid.jsonl --rank 8 --targets all --steps 16 \
+     --prompts-per-step 2 --group-size 4 --max-turns 3 --max-turn-tokens 512 \
+     --length 1920 --env-url http://127.0.0.1:8765/step --chat --no-think --lr 0.00003
+   ```
+
+   Kết quả kiểm chứng 3 chiều trên `Qwen3.5-4B` NF4 (`RTX 3060 12 GB`, 20 bài tổng hợp log có nhiễu giữ riêng, greedy `temperature=0.0`). Quá trình huấn luyện chạy 16 bước multi-turn masked GRPO (đỉnh `8,126 MiB` VRAM, 0 runtime Python trong `swage`).
+
+   | Cấu hình | Pass / N | Accuracy | Wilson 95% CI | Completion tokens | Thời gian (s) | Cache ratio |
+   | --- | ---: | ---: | --- | ---: | ---: | ---: |
+   | Direct 4B (`length=4608`, `max_tokens=1024`) | 0/20 | 0.0% | `[0.000, 0.161]` | 20,480 | 453.3 | 0.0% |
+   | Pre-GRPO RLM 4B (`max_turns=3`, `max_turn_tokens=512`) | 1/20 | 5.0% | `[0.009, 0.236]` | 21,386 | 276.5 | 45.1% |
+   | Post-GRPO RLM 4B (`best/` qua `swage serve`) | 14/20 | 70.0% | `[0.481, 0.855]` | 7,265 | 106.2 | 42.4% |
+
+   Cả 20 lượt Direct 4B đều chạm trần 1,024 token đầu ra. Post-GRPO RLM vượt Pre-GRPO RLM với kiểm định exact paired McNemar `p = 0.000244` (`13` thắng, `0` thua), giảm 66% số token sinh ra và nhanh hơn `2.60x` (`4.27x` so với Direct 4B).
+
+   Rollout multi-turn GRPO gộp batch bất đồng bộ (`ragged_batch`, `B=4`) đạt `135.56 tok/s` so với `72.75 tok/s` của rollout MTP tuần tự (`K=2`), tức nhanh hơn `1.863x`. Đỉnh VRAM chỉ tăng `61 MiB` (`8,241` so với `8,180 MiB`) và cả 20 lượt valid greedy khớp tuyệt đối đầu ra tuần tự. `swage serve` mặc định giữ BF16 `lm_head` khi nạp `--adapter`. Truyền `--quantize-lm-head` nếu muốn ép lượng tử NF4 cho `lm_head`.
+
 Xem [native/LLM.md](native/LLM.md) cho dừng/tiếp tục giữa epoch, cờ bộ nhớ thủ công, sequence packing, cache HuggingFace và định dạng JSONL. Xem [native/BENCHMARKS.md](native/BENCHMARKS.md) để chạy lại các bài so sánh.
 
 ### Các tính năng chính của `swage`
@@ -123,13 +148,13 @@ Xem [native/LLM.md](native/LLM.md) cho dừng/tiếp tục giữa epoch, cờ b�
 - Lệnh `swage pack` đóng gói NF4-64 (`swage_nf4_v1`) ngay trong file `safetensors` mở kèm `swage_quant_config.json`, dùng thẳng cho cả huấn luyện QLoRA lẫn inference.
 - Bộ nạp GGUF gốc hỗ trợ 15 kiểu quant GGML (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`) cho `llama`, `mistral`, `qwen2`, `qwen3` và `qwen35`. Truyền file `.gguf` cục bộ hoặc `org/repo:quant` thẳng cho `download`, `plan`, `generate`, `chat`, `serve`, `train`, `grpo` và `pack`.
 - Thanh tiến trình terminal Monochrome Telemetry (`indicatif` + `OSC 9;4`, tắt bằng `SWAGE_NO_UI=1`, hỗ trợ `--json` ở `doctor`/`plan`).
-- Server HTTP tương thích OpenAI (`swage serve`) kèm giao diện web cục bộ nhúng sẵn tại `GET /` (Chat SSE + `<think>`, chart SVG chỉ đọc cho training runs qua `--runs-dir <dir>`, mẫu API, tắt bằng `--no-ui`) và giữ `/health`, `/v1/models`, `/v1/models/{id}` không bị chặn khi GPU đang sinh. Hỗ trợ `/v1/chat/completions`, `/v1/completions`, `response_format`, `--max-queue` (`503`), Bearer auth, CORS, tool call XML/JSON và prefix cache cho tool nhiều tham số.
+- Server HTTP tương thích OpenAI (`swage serve`) kèm giao diện web cục bộ nhúng sẵn tại `GET /` (Chat SSE + `<think>`, chart SVG chỉ đọc cho training runs qua `--runs-dir <dir>`, mẫu API, tắt bằng `--no-ui`) và giữ `/health`, `/v1/models`, `/v1/models/{id}` không bị chặn khi GPU đang sinh. Hỗ trợ `/v1/chat/completions`, `/v1/completions`, `response_format`, `--max-queue` (`503`), Bearer auth, CORS, tool call XML/JSON, prefix cache nhiều slot trên host RAM (`--prefix-cache-slots`), micro-batch cho `Qwen 3.5` (`--max-batch-size`) và mặc định giữ BF16 `lm_head` khi nạp `--adapter`.
 - QLoRA 4-bit (NF4-64) tính bằng BF16 và lưu hệ số scale BF16 chính xác.
 - Chọn lớp LoRA linh hoạt (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`, preset `qv`, `attn`, `mlp`, `all`) kèm `--alpha`.
 - Tự căn `--fit`, offload checkpoint bất đồng bộ, stream embedding, nạp trước lớp NF4 đóng băng từ RAM và tự bật `--tune` (`--no-tune` để tắt).
 - Hỗ trợ `--pack` đóng gói nhiều mẫu ngắn với block-diagonal FlashAttention, reset vị trí RoPE và `--target-tokens-per-step` tự gom theo ngân sách token.
 - Hỗ trợ `--dpo` trên 1 GPU (`--beta`, JSONL `prompt`/`chosen`/`rejected`) dùng lại đúng 1 bản trọng số NF4 làm reference model.
-- Hỗ trợ RL on-policy `swage grpo` gốc trên 1 GPU (verifier `math`, `json`, `exact`, `contains`, `cmd`, `http`, PPO clip, KL Schulman, `--resample-max-tries` kiểu DAPO, rollout `DFlash` và rollout gộp batch cho `Qwen 3.5`) dùng chung trọng số NF4 Marlin.
+- Hỗ trợ RL on-policy `swage grpo` gốc trên 1 GPU (verifier `math`, `json`, `exact`, `contains`, `cmd`, `http`, PPO clip, KL Schulman, `--resample-max-tries` kiểu DAPO, multi-turn masked rollout qua `--env-url` / `--env-cmd`, rollout `DFlash` và rollout `ragged_batch` cho `Qwen 3.5`) dùng chung trọng số NF4 Marlin.
 - Hỗ trợ huấn luyện và inference gốc `Qwen 3.5` Dense hybrid (`0.8B` đến `9B`) gồm QLoRA SFT, `--pack`, `--target-tokens-per-step`, `--dpo`, `--diloco`, `--resume`, GRPO kèm `--speculative mtp` và `--adapter` PEFT.
 - Mở hỗ trợ `mistral` khi `--length` nằm trong `sliding_window` (không cần thêm kernel mới).
 - Streaming DiLoCo (`swage coordinator` và `--diloco`) giúp nhiều máy qua LAN hoặc Tailscale train bất đồng bộ bằng mảnh LoRA BF16 chạy nền chồng lấp với bước GPU.

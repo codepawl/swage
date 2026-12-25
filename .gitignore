@@ -10,3 +10,4 @@ data/
 *.gguf
 *.nf4
 rust/target/
+.worktrees/
