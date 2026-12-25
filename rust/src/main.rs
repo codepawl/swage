@@ -503,6 +503,15 @@ struct GenerateCmd {
     /// Repetition penalty (>= 1.0 disables penalty)
     #[arg(long, default_value_t = 1.0)]
     repeat_penalty: f64,
+    /// Min-P sampling threshold relative to the top token probability (0 disables)
+    #[arg(long, default_value_t = 0.0)]
+    min_p: f64,
+    /// OpenAI-style presence penalty (-2.0..=2.0)
+    #[arg(long, default_value_t = 0.0)]
+    presence_penalty: f64,
+    /// OpenAI-style frequency penalty (-2.0..=2.0)
+    #[arg(long, default_value_t = 0.0)]
+    frequency_penalty: f64,
     #[arg(long, default_value_t = 42)]
     seed: u64,
     #[arg(long)]
@@ -588,6 +597,12 @@ struct ChatCmd {
     top_p: f64,
     #[arg(long, default_value_t = 1.0)]
     repeat_penalty: f64,
+    #[arg(long, default_value_t = 0.0)]
+    min_p: f64,
+    #[arg(long, default_value_t = 0.0)]
+    presence_penalty: f64,
+    #[arg(long, default_value_t = 0.0)]
+    frequency_penalty: f64,
     #[arg(long, default_value_t = 42)]
     seed: u64,
     #[arg(long)]
@@ -650,6 +665,12 @@ struct ServeCmd {
     top_p: f64,
     #[arg(long, default_value_t = 1.0)]
     repeat_penalty: f64,
+    #[arg(long, default_value_t = 0.0)]
+    min_p: f64,
+    #[arg(long, default_value_t = 0.0)]
+    presence_penalty: f64,
+    #[arg(long, default_value_t = 0.0)]
+    frequency_penalty: f64,
     #[arg(long, default_value_t = 42)]
     seed: u64,
     #[arg(long)]
@@ -1115,6 +1136,9 @@ fn dispatch(cli: Cli) -> Result<()> {
                 top_k: cmd.top_k,
                 top_p: cmd.top_p,
                 repeat_penalty: cmd.repeat_penalty,
+                min_p: cmd.min_p,
+                presence_penalty: cmd.presence_penalty,
+                frequency_penalty: cmd.frequency_penalty,
                 seed: cmd.seed,
                 nf4: cmd.nf4,
                 bf16: cmd.bf16,
@@ -1159,6 +1183,9 @@ fn dispatch(cli: Cli) -> Result<()> {
                 top_k: cmd.top_k,
                 top_p: cmd.top_p,
                 repeat_penalty: cmd.repeat_penalty,
+                min_p: cmd.min_p,
+                presence_penalty: cmd.presence_penalty,
+                frequency_penalty: cmd.frequency_penalty,
                 seed: cmd.seed,
                 nf4: !cmd.no_nf4,
                 quantize_lm_head: !cmd.no_quantize_lm_head,
@@ -1193,6 +1220,9 @@ fn dispatch(cli: Cli) -> Result<()> {
                 top_k: cmd.top_k,
                 top_p: cmd.top_p,
                 repeat_penalty: cmd.repeat_penalty,
+                min_p: cmd.min_p,
+                presence_penalty: cmd.presence_penalty,
+                frequency_penalty: cmd.frequency_penalty,
                 seed: cmd.seed,
                 nf4: !cmd.no_nf4,
                 quantize_lm_head: serve::resolve_serve_quantize_lm_head(

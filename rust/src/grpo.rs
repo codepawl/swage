@@ -1719,6 +1719,7 @@ fn evaluate_grpo_valid(
         top_k: 40,
         top_p: 0.95,
         repeat_penalty,
+        ..SamplingParams::default()
     };
     let mut reward_sum = 0.0f64;
     let mut pass_sum = 0.0f64;
@@ -2104,6 +2105,7 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
             top_k: 0,
             top_p: 1.0,
             repeat_penalty: 1.0,
+            ..SamplingParams::default()
         };
         let mut reward_sum = 0.0f64;
         let mut pass_sum = 0usize;
@@ -2277,6 +2279,7 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
         top_k: args.top_k,
         top_p: args.top_p,
         repeat_penalty: args.repeat_penalty,
+        ..SamplingParams::default()
     };
     let mut order_cursor = 0usize;
     let mut epoch_index = 0usize;
@@ -3103,6 +3106,7 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
         top_k: args.top_k,
         top_p: args.top_p,
         repeat_penalty: args.repeat_penalty,
+        ..SamplingParams::default()
     };
     let mut epoch_idx = 1usize;
     let mut order = epoch_order(args.seed, epoch_idx, train_records.len());
@@ -3842,6 +3846,9 @@ mod tests {
             top_k: 40,
             top_p: 0.95,
             repeat_penalty: 1.0,
+            min_p: 0.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
             seed: 42,
             nf4: true,
             bf16: true,
@@ -4349,6 +4356,7 @@ mod tests {
             top_k: 0,
             top_p: 1.0,
             repeat_penalty: 1.0,
+            ..SamplingParams::default()
         };
         let record_early = read_grpo_records(
             &train_path,

@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use tokenizers::Tokenizer;
 use toktrie_hf_tokenizers::{ByteTokenizer, ByteTokenizerEnv};
 
-use crate::speculative::{apply_repeat_penalty, sampling_sparse, SamplingParams};
+use crate::speculative::{apply_sampling_penalties, sampling_sparse, SamplingParams};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ResponseFormatSpec {
@@ -24,6 +24,8 @@ pub enum ResponseFormatSpec {
         schema: Value,
         strict: bool,
     },
+    Regex(String),
+    Grammar(String),
 }
 
 impl ResponseFormatSpec {
@@ -84,8 +86,25 @@ pub fn parse_response_format(raw: Option<&Value>) -> Result<ResponseFormatSpec> 
                 strict,
             })
         }
+        "regex" => {
+            let pattern = object
+                .get("regex")
+                .or_else(|| object.get("pattern"))
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .context("response_format.regex (or pattern) must be a non-empty string")?;
+            Ok(ResponseFormatSpec::Regex(pattern.to_string()))
+        }
+        "grammar" => {
+            let grammar = object
+                .get("grammar")
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+                .context("response_format.grammar must be a non-empty Lark string")?;
+            Ok(ResponseFormatSpec::Grammar(grammar.to_string()))
+        }
         other => bail!(
-            "Unsupported response_format.type `{other}` (expected text, json_object, or json_schema)"
+            "Unsupported response_format.type `{other}` (expected text, json_object, json_schema, regex, or grammar)"
         ),
     }
 }
@@ -158,16 +177,21 @@ impl StructuredEngine {
         spec: &ResponseFormatSpec,
         wait_for_close_think: bool,
     ) -> Result<Option<StructuredConstraint>> {
-        let schema = match spec {
+        let grammar = match spec {
             ResponseFormatSpec::Text => return Ok(None),
-            ResponseFormatSpec::JsonObject => json!({ "type": "object" }),
-            ResponseFormatSpec::JsonSchema { schema, .. } => schema.clone(),
+            ResponseFormatSpec::JsonObject => {
+                TopLevelGrammar::from_json_schema(json!({ "type": "object" }))
+            }
+            ResponseFormatSpec::JsonSchema { schema, .. } => {
+                TopLevelGrammar::from_json_schema(schema.clone())
+            }
+            ResponseFormatSpec::Regex(pattern) => TopLevelGrammar::from_regex(pattern),
+            ResponseFormatSpec::Grammar(lark) => TopLevelGrammar::from_lark(lark.clone()),
         };
-        let grammar = TopLevelGrammar::from_json_schema(schema);
         let parser = self
             .factory
             .create_parser(grammar)
-            .context("Failed to compile JSON schema into llguidance grammar")?;
+            .context("Failed to compile response_format into llguidance grammar")?;
         let constraint = Constraint::new(parser);
         Ok(Some(StructuredConstraint {
             constraint,
@@ -238,9 +262,9 @@ impl StructuredConstraint {
         rng: &mut ChaCha8Rng,
     ) -> Result<Option<usize>> {
         if self.waiting_for_close_think {
-            let token_id = if sampling.repeat_penalty > 1.0 {
+            let token_id = if sampling.has_penalties() {
                 let mut adjusted = logits.to_vec();
-                apply_repeat_penalty(&mut adjusted, history, sampling.repeat_penalty);
+                apply_sampling_penalties(&mut adjusted, history, sampling);
                 sampling_sparse(&adjusted, sampling)?.sample(rng)
             } else {
                 sampling_sparse(logits, sampling)?.sample(rng)
@@ -255,9 +279,9 @@ impl StructuredConstraint {
             return Ok(None);
         }
         let Some(allowed_mask) = step_result.sample_mask.as_ref() else {
-            let token_id = if sampling.repeat_penalty > 1.0 {
+            let token_id = if sampling.has_penalties() {
                 let mut adjusted = logits.to_vec();
-                apply_repeat_penalty(&mut adjusted, history, sampling.repeat_penalty);
+                apply_sampling_penalties(&mut adjusted, history, sampling);
                 sampling_sparse(&adjusted, sampling)?.sample(rng)
             } else {
                 sampling_sparse(logits, sampling)?.sample(rng)
@@ -265,9 +289,9 @@ impl StructuredConstraint {
             return Ok(Some(token_id));
         };
         let adjusted_owned;
-        let source_logits = if sampling.repeat_penalty > 1.0 {
+        let source_logits = if sampling.has_penalties() {
             let mut adjusted = logits.to_vec();
-            apply_repeat_penalty(&mut adjusted, history, sampling.repeat_penalty);
+            apply_sampling_penalties(&mut adjusted, history, sampling);
             adjusted_owned = adjusted;
             adjusted_owned.as_slice()
         } else {
@@ -505,5 +529,52 @@ mod tests {
             MaskOutcome::Continue
         ));
         assert!(post_logits.iter().any(|value| value.is_infinite() && value.is_sign_negative()));
+    }
+
+    #[test]
+    fn regex_and_lark_grammar_constraints_compile_and_restrict_tokens() {
+        let (tokenizer, vocab_size) = build_ascii_byte_tokenizer();
+        let engine = StructuredEngine::from_tokenizer(&tokenizer, vocab_size).unwrap();
+
+        let token_id_of = |text: &str| -> usize {
+            let encoded = tokenizer.encode(text, false).unwrap();
+            assert_eq!(encoded.get_ids().len(), 1);
+            encoded.get_ids()[0] as usize
+        };
+        let regex_spec =
+            parse_response_format(Some(&json!({"type": "regex", "regex": "YES|NO"}))).unwrap();
+        assert_eq!(regex_spec, ResponseFormatSpec::Regex("YES|NO".to_string()));
+        let mut regex_constraint = engine.create_constraint(&regex_spec, false).unwrap().unwrap();
+        let mut logits = vec![0.0f32; vocab_size];
+        assert!(matches!(
+            regex_constraint.mask_logits(&mut logits, &[0]).unwrap(),
+            MaskOutcome::Continue
+        ));
+        assert!(logits[token_id_of("Y")].is_finite());
+        assert!(logits[token_id_of("N")].is_finite());
+        assert!(
+            logits[token_id_of("A")].is_infinite()
+                && logits[token_id_of("A")].is_sign_negative()
+        );
+
+        let lark_src = r#"start: "ok" | "err""#;
+        let grammar_spec =
+            parse_response_format(Some(&json!({"type": "grammar", "grammar": lark_src}))).unwrap();
+        assert_eq!(grammar_spec, ResponseFormatSpec::Grammar(lark_src.to_string()));
+        let mut grammar_constraint = engine
+            .create_constraint(&grammar_spec, false)
+            .unwrap()
+            .unwrap();
+        let mut g_logits = vec![0.0f32; vocab_size];
+        assert!(matches!(
+            grammar_constraint.mask_logits(&mut g_logits, &[0]).unwrap(),
+            MaskOutcome::Continue
+        ));
+        assert!(g_logits[token_id_of("o")].is_finite());
+        assert!(g_logits[token_id_of("e")].is_finite());
+        assert!(
+            g_logits[token_id_of("z")].is_infinite()
+                && g_logits[token_id_of("z")].is_sign_negative()
+        );
     }
 }

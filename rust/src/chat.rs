@@ -35,6 +35,9 @@ pub struct ChatArgs {
     pub top_k: usize,
     pub top_p: f64,
     pub repeat_penalty: f64,
+    pub min_p: f64,
+    pub presence_penalty: f64,
+    pub frequency_penalty: f64,
     pub seed: u64,
     pub nf4: bool,
     pub quantize_lm_head: bool,
@@ -71,6 +74,9 @@ fn run_chat_qwen35(args: ChatArgs, resolved_base: &std::path::Path, raw_cfg: ser
         top_k: args.top_k,
         top_p: args.top_p,
         repeat_penalty: args.repeat_penalty,
+        min_p: args.min_p,
+        presence_penalty: args.presence_penalty,
+        frequency_penalty: args.frequency_penalty,
     };
     sampling.validate()?;
     let config = parse_qwen35_config(raw_cfg)?;
@@ -351,6 +357,9 @@ pub fn run_chat(args: ChatArgs) -> Result<()> {
         top_k: args.top_k,
         top_p: args.top_p,
         repeat_penalty: args.repeat_penalty,
+        min_p: args.min_p,
+        presence_penalty: args.presence_penalty,
+        frequency_penalty: args.frequency_penalty,
     };
     sampling.validate()?;
     let mut resolved_speculative = match args.speculative.trim().to_ascii_lowercase().as_str() {

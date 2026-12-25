@@ -24,7 +24,7 @@ use crate::hub::resolve_model;
 use crate::memory_plan::auto_fit;
 use crate::qwen35::Qwen35Model;
 use crate::speculative::{
-    apply_repeat_penalty, sampling_sparse, verify_proposal, AdaptiveFallback, DFlashDrafter,
+    apply_sampling_penalties, sampling_sparse, verify_proposal, AdaptiveFallback, DFlashDrafter,
     DraftProposal, Drafter, ModelDrafter, SamplingParams, SuffixDrafter,
 };
 use crate::structured::{
@@ -44,6 +44,9 @@ pub struct GenerateArgs {
     pub top_k: usize,
     pub top_p: f64,
     pub repeat_penalty: f64,
+    pub min_p: f64,
+    pub presence_penalty: f64,
+    pub frequency_penalty: f64,
     pub seed: u64,
     pub nf4: bool,
     pub bf16: bool,
@@ -111,6 +114,76 @@ pub struct GenerateReport {
 }
 
 #[derive(Debug, Clone)]
+pub struct TopLogprobItem {
+    pub token_id: u32,
+    pub logprob: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct TokenLogprobItem {
+    pub token_id: u32,
+    pub logprob: f32,
+    pub top_logprobs: Vec<TopLogprobItem>,
+}
+
+/// Compute exact log-softmax logprob for `chosen` plus the top `top_k` entries.
+pub fn compute_token_logprob(logits: &[f32], chosen: usize, top_k: usize) -> TokenLogprobItem {
+    if logits.is_empty() {
+        return TokenLogprobItem {
+            token_id: chosen as u32,
+            logprob: f32::NEG_INFINITY,
+            top_logprobs: Vec::new(),
+        };
+    }
+    let mut max_logit = f32::NEG_INFINITY;
+    for &value in logits {
+        if value.is_finite() && value > max_logit {
+            max_logit = value;
+        }
+    }
+    let mut sum_exp = 0.0f64;
+    for &value in logits {
+        if value.is_finite() {
+            sum_exp += f64::from(value - max_logit).exp();
+        }
+    }
+    let log_z = f64::from(max_logit) + sum_exp.ln();
+    let chosen_val = logits.get(chosen).copied().unwrap_or(f32::NEG_INFINITY);
+    let chosen_logprob = if chosen_val.is_finite() {
+        (f64::from(chosen_val) - log_z) as f32
+    } else {
+        f32::NEG_INFINITY
+    };
+    let mut top_logprobs = Vec::new();
+    if top_k > 0 {
+        let mut pairs: Vec<(usize, f32)> = logits
+            .iter()
+            .enumerate()
+            .filter(|(_, &value)| value.is_finite())
+            .map(|(idx, &value)| (idx, value))
+            .collect();
+        let keep = top_k.min(pairs.len());
+        pairs.select_nth_unstable_by(keep.saturating_sub(1), |left, right| {
+            right.1.total_cmp(&left.1).then_with(|| left.0.cmp(&right.0))
+        });
+        pairs.truncate(keep);
+        pairs.sort_by(|left, right| right.1.total_cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+        top_logprobs = pairs
+            .into_iter()
+            .map(|(idx, value)| TopLogprobItem {
+                token_id: idx as u32,
+                logprob: (f64::from(value) - log_z) as f32,
+            })
+            .collect();
+    }
+    TokenLogprobItem {
+        token_id: chosen as u32,
+        logprob: chosen_logprob,
+        top_logprobs,
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct TurnOutcome {
     pub generated: Vec<u32>,
     pub completion: String,
@@ -120,6 +193,7 @@ pub struct TurnOutcome {
     pub total_drafted: usize,
     pub total_accepted: usize,
     pub fallback_decode_tokens: usize,
+    pub logprobs: Vec<TokenLogprobItem>,
 }
 
 #[cfg(test)]
@@ -135,6 +209,7 @@ pub fn sample_next_token(
         top_k,
         top_p,
         repeat_penalty: 1.0,
+        ..SamplingParams::default()
     };
     Ok(sampling_sparse(logits, sampling)?.sample(rng))
 }
@@ -145,9 +220,9 @@ pub fn sample_next_token_with_history(
     sampling: SamplingParams,
     rng: &mut ChaCha8Rng,
 ) -> Result<usize> {
-    if sampling.repeat_penalty > 1.0 {
+    if sampling.has_penalties() {
         let mut adjusted = logits.to_vec();
-        apply_repeat_penalty(&mut adjusted, history, sampling.repeat_penalty);
+        apply_sampling_penalties(&mut adjusted, history, sampling);
         Ok(sampling_sparse(&adjusted, sampling)?.sample(rng))
     } else {
         Ok(sampling_sparse(logits, sampling)?.sample(rng))
@@ -321,6 +396,50 @@ pub fn run_generation_turn_with_constraint<F>(
     stream: bool,
     stop_strings: &[String],
     constraint: Option<&mut StructuredConstraint>,
+    on_delta: F,
+    rng: &mut ChaCha8Rng,
+) -> Result<TurnOutcome>
+where
+    F: FnMut(&str) -> Result<bool>,
+{
+    run_generation_turn_with_options(
+        decoder,
+        drafter,
+        tokenizer,
+        initial_logits,
+        token_ids,
+        limit,
+        total_length,
+        draft_tokens,
+        sampling,
+        stop_tokens,
+        stop_on_eos,
+        stream,
+        stop_strings,
+        constraint,
+        None,
+        on_delta,
+        rng,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_generation_turn_with_options<F>(
+    decoder: &Decoder,
+    drafter: Option<&mut Box<dyn Drafter>>,
+    tokenizer: &Tokenizer,
+    initial_logits: Vec<f32>,
+    token_ids: &mut Vec<i32>,
+    limit: usize,
+    total_length: usize,
+    draft_tokens: usize,
+    sampling: SamplingParams,
+    stop_tokens: &[usize],
+    stop_on_eos: bool,
+    stream: bool,
+    stop_strings: &[String],
+    constraint: Option<&mut StructuredConstraint>,
+    collect_top_logprobs: Option<usize>,
     mut on_delta: F,
     rng: &mut ChaCha8Rng,
 ) -> Result<TurnOutcome>
@@ -330,12 +449,18 @@ where
     sampling.validate()?;
     let vocab_size = decoder.vocab;
     let mut generated: Vec<u32> = Vec::new();
+    let mut logprobs: Vec<TokenLogprobItem> = Vec::new();
     let mut emitted_text = String::new();
     let mut stop_reason = "length".to_string();
     let mut verify_steps = 0usize;
     let mut total_drafted = 0usize;
     let mut total_accepted = 0usize;
     let mut fallback_decode_tokens = 0usize;
+    let effective_drafter = if collect_top_logprobs.is_some() {
+        None
+    } else {
+        drafter
+    };
 
     let mut emit_token = |token_id: usize,
                           token_ids: &mut Vec<i32>,
@@ -367,7 +492,7 @@ where
     let decode_started = Instant::now();
     if let Some(active_constraint) = constraint {
         let mut logits = initial_logits;
-        let mut active_drafter = drafter;
+        let mut active_drafter = effective_drafter;
         for step_index in 0..limit {
             let Some(next_token) = active_constraint.sample_next(
                 &logits,
@@ -385,6 +510,9 @@ where
             {
                 stop_reason = "eos".into();
                 break;
+            }
+            if let Some(top_k) = collect_top_logprobs {
+                logprobs.push(compute_token_logprob(&logits, next_token, top_k));
             }
             let stopped = emit_token(
                 next_token,
@@ -425,7 +553,7 @@ where
                 }
             }
         }
-    } else if let Some(active_drafter) = drafter {
+    } else if let Some(active_drafter) = effective_drafter {
         let mut fallback = AdaptiveFallback::new(active_drafter.supports_adaptive_fallback());
         let first_token =
             sample_next_token_with_history(&initial_logits, token_ids, sampling, rng)?;
@@ -649,6 +777,12 @@ where
         let mut logits = initial_logits;
         for step_index in 0..limit {
             let next_token = sample_next_token_with_history(&logits, token_ids, sampling, rng)?;
+            let is_eos = stop_on_eos && stop_tokens.contains(&next_token);
+            if !is_eos {
+                if let Some(top_k) = collect_top_logprobs {
+                    logprobs.push(compute_token_logprob(&logits, next_token, top_k));
+                }
+            }
             let stopped = emit_token(
                 next_token,
                 token_ids,
@@ -693,6 +827,7 @@ where
         total_drafted,
         total_accepted,
         fallback_decode_tokens,
+        logprobs,
     })
 }
 
@@ -842,6 +977,50 @@ pub fn run_qwen35_turn_with_constraint<F>(
     stream: bool,
     stop_strings: &[String],
     constraint: Option<&mut StructuredConstraint>,
+    on_delta: F,
+    rng: &mut ChaCha8Rng,
+) -> Result<TurnOutcome>
+where
+    F: FnMut(&str) -> Result<bool>,
+{
+    run_qwen35_turn_with_options(
+        model,
+        tokenizer,
+        initial_logits,
+        token_ids,
+        limit,
+        total_length,
+        use_mtp,
+        draft_tokens,
+        sampling,
+        stop_tokens,
+        stop_on_eos,
+        stream,
+        stop_strings,
+        constraint,
+        None,
+        on_delta,
+        rng,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_qwen35_turn_with_options<F>(
+    model: &Qwen35Model,
+    tokenizer: &Tokenizer,
+    initial_logits: Vec<f32>,
+    token_ids: &mut Vec<i32>,
+    limit: usize,
+    total_length: usize,
+    use_mtp: bool,
+    draft_tokens: usize,
+    sampling: SamplingParams,
+    stop_tokens: &[usize],
+    stop_on_eos: bool,
+    stream: bool,
+    stop_strings: &[String],
+    constraint: Option<&mut StructuredConstraint>,
+    collect_top_logprobs: Option<usize>,
     mut on_delta: F,
     rng: &mut ChaCha8Rng,
 ) -> Result<TurnOutcome>
@@ -850,11 +1029,13 @@ where
 {
     sampling.validate()?;
     let mut generated: Vec<u32> = Vec::new();
+    let mut logprobs: Vec<TokenLogprobItem> = Vec::new();
     let mut emitted_text = String::new();
     let mut stop_reason = "length".to_string();
     let mut verify_steps = 0usize;
     let mut total_drafted = 0usize;
     let mut total_accepted = 0usize;
+    let effective_mtp = use_mtp && collect_top_logprobs.is_none();
 
     let mut emit_token = |token_id: usize,
                           token_ids: &mut Vec<i32>,
@@ -904,6 +1085,9 @@ where
                 stop_reason = "eos".into();
                 break;
             }
+            if let Some(top_k) = collect_top_logprobs {
+                logprobs.push(compute_token_logprob(&logits, next_token, top_k));
+            }
             let stopped = emit_token(
                 next_token,
                 token_ids,
@@ -932,7 +1116,7 @@ where
                 logits = model.decode_step(next_token as i32)?;
             }
         }
-    } else if use_mtp {
+    } else if effective_mtp {
         let first_token =
             sample_next_token_with_history(&initial_logits, token_ids, sampling, rng)?;
         let mut stopped = emit_token(
@@ -943,8 +1127,7 @@ where
             &mut stop_reason,
         )?;
         let mut current_token = first_token as i32;
-        let greedy_no_penalty =
-            sampling.is_greedy() && (sampling.repeat_penalty - 1.0).abs() <= 1e-6;
+        let greedy_no_penalty = sampling.is_greedy() && !sampling.has_penalties();
 
         while !stopped {
             let remaining = limit - generated.len();
@@ -972,9 +1155,9 @@ where
                 let mut prev_token = current_token;
                 for step_index in 0..max_k {
                     let draft_logits = model.mtp_draft_logits(prev_token, step_index)?;
-                    let dist = if sampling.repeat_penalty > 1.0 {
+                    let dist = if sampling.has_penalties() {
                         let mut adjusted = draft_logits;
-                        apply_repeat_penalty(&mut adjusted, &draft_history, sampling.repeat_penalty);
+                        apply_sampling_penalties(&mut adjusted, &draft_history, sampling);
                         sampling_sparse(&adjusted, sampling)?
                     } else {
                         sampling_sparse(&draft_logits, sampling)?
@@ -1035,6 +1218,12 @@ where
         let mut logits = initial_logits;
         for step_index in 0..limit {
             let next_token = sample_next_token_with_history(&logits, token_ids, sampling, rng)?;
+            let is_eos = stop_on_eos && stop_tokens.contains(&next_token);
+            if !is_eos {
+                if let Some(top_k) = collect_top_logprobs {
+                    logprobs.push(compute_token_logprob(&logits, next_token, top_k));
+                }
+            }
             let stopped = emit_token(
                 next_token,
                 token_ids,
@@ -1079,6 +1268,7 @@ where
         total_drafted,
         total_accepted,
         fallback_decode_tokens: 0,
+        logprobs,
     })
 }
 
@@ -1254,6 +1444,9 @@ fn generate_qwen35(args: GenerateArgs, resolved_base: &Path, raw_cfg: Value) -> 
         top_k: args.top_k,
         top_p: args.top_p,
         repeat_penalty: args.repeat_penalty,
+        min_p: args.min_p,
+        presence_penalty: args.presence_penalty,
+        frequency_penalty: args.frequency_penalty,
     };
     sampling.validate()?;
 
@@ -1698,6 +1891,9 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
         top_k: args.top_k,
         top_p: args.top_p,
         repeat_penalty: args.repeat_penalty,
+        min_p: args.min_p,
+        presence_penalty: args.presence_penalty,
+        frequency_penalty: args.frequency_penalty,
     };
 
     let outcome = run_generation_turn_with_constraint(
@@ -1890,6 +2086,9 @@ mod tests {
             top_k: 40,
             top_p: 0.95,
             repeat_penalty: 1.0,
+            min_p: 0.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
             seed: 42,
             nf4: true,
             bf16: true,
@@ -2099,6 +2298,9 @@ mod tests {
             top_k: 40,
             top_p: 0.95,
             repeat_penalty: 1.0,
+            min_p: 0.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
             seed: 42,
             nf4: true,
             bf16: true,
