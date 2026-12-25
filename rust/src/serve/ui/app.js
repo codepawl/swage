@@ -158,23 +158,41 @@
     let cursor = 0;
     while (cursor < text.length) {
       const openTick = text.indexOf("`", cursor);
-      if (openTick === -1) {
+      const openBold = text.indexOf("**", cursor);
+      const hasTick = openTick !== -1;
+      const hasBold = openBold !== -1;
+      if (!hasTick && !hasBold) {
         parent.appendChild(document.createTextNode(text.slice(cursor)));
         break;
       }
-      const closeTick = text.indexOf("`", openTick + 1);
-      if (closeTick === -1) {
-        parent.appendChild(document.createTextNode(text.slice(cursor)));
-        break;
+      if (hasTick && (!hasBold || openTick < openBold)) {
+        const closeTick = text.indexOf("`", openTick + 1);
+        if (closeTick === -1) {
+          parent.appendChild(document.createTextNode(text.slice(cursor)));
+          break;
+        }
+        if (openTick > cursor) {
+          parent.appendChild(document.createTextNode(text.slice(cursor, openTick)));
+        }
+        const codeElement = document.createElement("code");
+        codeElement.className = "inline-code";
+        codeElement.textContent = text.slice(openTick + 1, closeTick);
+        parent.appendChild(codeElement);
+        cursor = closeTick + 1;
+      } else {
+        const closeBold = text.indexOf("**", openBold + 2);
+        if (closeBold === -1) {
+          parent.appendChild(document.createTextNode(text.slice(cursor)));
+          break;
+        }
+        if (openBold > cursor) {
+          parent.appendChild(document.createTextNode(text.slice(cursor, openBold)));
+        }
+        const strongElement = document.createElement("strong");
+        strongElement.textContent = text.slice(openBold + 2, closeBold);
+        parent.appendChild(strongElement);
+        cursor = closeBold + 2;
       }
-      if (openTick > cursor) {
-        parent.appendChild(document.createTextNode(text.slice(cursor, openTick)));
-      }
-      const codeElement = document.createElement("code");
-      codeElement.className = "inline-code";
-      codeElement.textContent = text.slice(openTick + 1, closeTick);
-      parent.appendChild(codeElement);
-      cursor = closeTick + 1;
     }
   }
 

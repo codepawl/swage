@@ -10,11 +10,11 @@ The current preview runs on one NVIDIA GPU per worker process.
 
 - Windows x64: verified on an RTX 3060 12 GB with CUDA 13.5 and Python 3.13.
 - Linux x64: verified on Ubuntu 24.04.1 with CUDA 12.8 and an NVIDIA L4 (`sm_89`). All `58/58` Rust GPU tests passed.
-- Supported models: Llama, Mistral (when `--length <= sliding_window`), Qwen2 (Q/K/V biases), Qwen3 (per-head RMSNorm and decoupled `head_dim`), `Qwen 3.5` Dense (`0.8B` to `9B`, Gated DeltaNet, `head_dim=256`, built-in `mtp.*`), and `DFlash` drafts.
+- Supported models: Llama, Mistral (when `--length <= sliding_window`), Qwen2 (Q/K/V biases), Qwen3 (per-head RMSNorm and decoupled `head_dim`), `Qwen 3.5` Dense (`0.8B` to `27B`, Gated DeltaNet, `head_dim=256`, built-in `mtp.*`), `Qwen 3.5` MoE inference (`Qwen3.5-35B-A3B`, `Qwen3.6-35B-A3B`), and `DFlash` drafts.
 - Weight formats: local `model.safetensors`, sharded `model.safetensors.index.json`, HF repo IDs, `swage_nf4_v1` dirs (`swage pack`), local `.gguf`, or `org/repo:quant`.
 - CUDA runtime: `swage` fetches missing `cublas` and `cublasLt` wheels from PyPI automatically on first run. Set `SWAGE_NO_AUTO_CUDA=1` or `HF_HUB_OFFLINE=1` to disable it.
 
-Sliding-window overflow beyond `sliding_window`, MoE, split multi-part GGUF shards (`-00001-of-00002.gguf`), and third-party prequantized safetensors formats (AWQ/GPTQ) are outside this preview.
+Sliding-window overflow beyond `sliding_window`, MoE training, split multi-part GGUF shards (`-00001-of-00002.gguf`), and third-party prequantized safetensors formats (AWQ/GPTQ) are outside this preview.
 
 ## Install `swage` and `swage-cuda`
 
@@ -110,7 +110,7 @@ swage serve unsloth/Qwen3-0.6B-GGUF:UD-Q4_K_XL --port 8080 --no-think
 swage download unsloth/Qwen3.5-4B-GGUF:Q4_K_M
 ```
 
-- Supported GGUF architectures: `llama`, `mistral`, `qwen2`, `qwen3`, and `qwen35` (Gated DeltaNet hybrid).
+- Supported GGUF architectures: `llama`, `mistral`, `qwen2`, `qwen3`, `qwen35` (Gated DeltaNet hybrid), and `qwen35moe` (inference only in Phase 1).
 - Supported GGML quantization types: `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, and `IQ4_XS`.
 - Selector matching checks exact filenames first and skips `mmproj*` during fuzzy search. It prefers non-`UD` suffix matches and rejects split multi-part shards.
 - `swage` un-permutes interleaved RoPE rows for Llama and Mistral automatically. For `qwen35`, it subtracts the pre-added `+1.0` offset from the five zero-centered RMSNorms (leaving `ssm_norm.weight` untouched) and converts `ssm_a` back to `A_log = ln(-ssm_a)`.
@@ -218,6 +218,15 @@ Pass `--env-cmd "<command>"` or `--env-url "<url>"` to run multi-turn RL loops w
 `--fit` enables `host_embeddings` automatically for untied `9B` checkpoints so training and inference fit inside 12 GB VRAM. QLoRA supports ten linear targets: `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`, `in_proj_qkv`, `in_proj_z`, and `out_proj`. Use presets `qv`, `attn`, `mlp`, or `all`, or pass a comma-separated list.
 
 Pass `--adapter runs/qwen35-sft/best` to `swage generate` or `swage chat` for PEFT reload with or without `--speculative mtp`. On `0.8B`, prefer FP32 when exact greedy parity with vanilla is required. `Qwen 3.5` now supports `--pack`, `--target-tokens-per-step`, `--dpo` (reusing one frozen base), `--diloco` (via the shared `TrainableParamStore` trait), and `--resume` (`qwen35_checkpoint.json` and `qwen35_checkpoint.bin` storing LoRA weights, AdamW moments, and step).
+
+### Qwen 3.5 MoE inference (`qwen3_5_moe` / `qwen35moe`)
+
+`swage plan`, `generate`, `chat`, and `serve` run `Qwen 3.5` MoE checkpoints (`Qwen3.5-35B-A3B`, `Qwen3.6-35B-A3B`) on a single 12 GB GPU. The dense backbone and shared expert stay in VRAM. Routed experts stay in pinned host RAM (`NF4-64` Marlin format) with an auto-sized VRAM hot-expert LRU cache.
+
+- Native ABI symbols: `qwen35_create_v3`, `qwen35_load_expert_tensor`, `qwen35_load_expert_batch`, and `qwen35_moe_cache_stats`.
+- Upload pipeline: the loader dequantizes up to `32` GGUF expert slices in parallel into one reusable buffer. It packs and repacks each batch with one GPU sync, then frees staging buffers before inference.
+- Runtime pipeline: `run_moe_mlp_block` uses CUDA event overlap between router top-k readback, shared expert compute, and early PCIe prefetch. Prefill uses dynamic `prefill_chunk = 512` and zero-allocation pinned CSR grouping.
+- Phase 1 limits: `--speculative mtp`, `--max-batch-size > 1`, `train`, `grpo`, and `pack` are disabled for MoE.
 
 ## OpenAI-compatible HTTP server (`swage serve`)
 

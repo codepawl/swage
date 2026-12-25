@@ -511,12 +511,12 @@ impl GgufFile {
         dequantize_bytes_to_bf16(raw, count, info.ggml_type)
     }
 
-    pub fn dequantize_slice_to_f32(
+    fn slice_raw_range(
         &self,
         info: &GgufTensorInfo,
         slice_index: usize,
         slice_count: usize,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<(&[u8], usize)> {
         let raw = self.tensor_bytes(info)?;
         let total = info.numel()?;
         if slice_count == 0 || slice_index >= slice_count || total % slice_count != 0 {
@@ -536,35 +536,46 @@ impl GgufFile {
         let slice_bytes = (slice_elems / block_elems) * block_bytes;
         let start = slice_index * slice_bytes;
         let end = start + slice_bytes;
-        dequantize_bytes_to_f32(&raw[start..end], slice_elems, info.ggml_type)
+        Ok((&raw[start..end], slice_elems))
     }
 
-    pub fn dequantize_slice_to_bf16(
+    pub fn dequantize_slice_into_f32(
         &self,
         info: &GgufTensorInfo,
         slice_index: usize,
         slice_count: usize,
-    ) -> Result<Vec<u8>> {
-        let raw = self.tensor_bytes(info)?;
-        let total = info.numel()?;
-        if slice_count == 0 || slice_index >= slice_count || total % slice_count != 0 {
+        out: &mut [f32],
+    ) -> Result<usize> {
+        let (slice_raw, slice_elems) = self.slice_raw_range(info, slice_index, slice_count)?;
+        if out.len() != slice_elems {
             bail!(
-                "Invalid GGUF slice {slice_index}/{slice_count} for `{}` (numel={total})",
-                info.name
+                "GGUF f32 output slice mismatch for `{}`: expected {slice_elems}, got {}",
+                info.name,
+                out.len()
             );
         }
-        let slice_elems = total / slice_count;
-        let (block_elems, block_bytes) = ggml_type_geometry(info.ggml_type)?;
-        if slice_elems % block_elems != 0 {
+        dequantize_bytes_into_f32_seq(slice_raw, out, info.ggml_type)?;
+        Ok(slice_elems)
+    }
+
+    pub fn dequantize_slice_into_bf16(
+        &self,
+        info: &GgufTensorInfo,
+        slice_index: usize,
+        slice_count: usize,
+        out: &mut [u8],
+    ) -> Result<usize> {
+        let (slice_raw, slice_elems) = self.slice_raw_range(info, slice_index, slice_count)?;
+        if out.len() != slice_elems * 2 {
             bail!(
-                "GGUF slice element count {slice_elems} for `{}` not divisible by block size {block_elems}",
-                info.name
+                "GGUF bf16 output slice mismatch for `{}`: expected {}, got {}",
+                info.name,
+                slice_elems * 2,
+                out.len()
             );
         }
-        let slice_bytes = (slice_elems / block_elems) * block_bytes;
-        let start = slice_index * slice_bytes;
-        let end = start + slice_bytes;
-        dequantize_bytes_to_bf16(&raw[start..end], slice_elems, info.ggml_type)
+        dequantize_bytes_into_bf16_seq(slice_raw, out, slice_elems, info.ggml_type)?;
+        Ok(slice_elems)
     }
 }
 
@@ -980,6 +991,215 @@ pub fn dequantize_bytes_to_bf16(raw: &[u8], count: usize, ggml_type: u32) -> Res
             dst.copy_from_slice(&bf16::from_f32(value).to_le_bytes());
         });
     Ok(output)
+}
+
+fn dequantize_bytes_into_f32_seq(raw: &[u8], output: &mut [f32], ggml_type: u32) -> Result<()> {
+    let count = output.len();
+    let (block_elems, block_bytes) = ggml_type_geometry(ggml_type)?;
+    if count % block_elems != 0 {
+        bail!("Element count {count} not divisible by block size {block_elems}");
+    }
+    let expected_bytes = (count / block_elems) * block_bytes;
+    if raw.len() != expected_bytes {
+        bail!(
+            "GGUF byte length mismatch for {}: expected {expected_bytes}, got {}",
+            ggml_type_name(ggml_type),
+            raw.len()
+        );
+    }
+    match ggml_type {
+        GGML_TYPE_F32 => {
+            for (dst, src) in output.iter_mut().zip(raw.chunks_exact(4)) {
+                *dst = f32::from_le_bytes([src[0], src[1], src[2], src[3]]);
+            }
+        }
+        GGML_TYPE_F16 => {
+            for (dst, src) in output.iter_mut().zip(raw.chunks_exact(2)) {
+                *dst = read_f16_le(src);
+            }
+        }
+        GGML_TYPE_BF16 => {
+            for (dst, src) in output.iter_mut().zip(raw.chunks_exact(2)) {
+                *dst = bf16::from_le_bytes([src[0], src[1]]).to_f32();
+            }
+        }
+        GGML_TYPE_Q4_0 => {
+            for (dst, src) in output
+                .chunks_exact_mut(QK_LEGACY)
+                .zip(raw.chunks_exact(block_bytes))
+            {
+                dequant_q4_0_block(src, dst);
+            }
+        }
+        GGML_TYPE_Q4_1 => {
+            for (dst, src) in output
+                .chunks_exact_mut(QK_LEGACY)
+                .zip(raw.chunks_exact(block_bytes))
+            {
+                dequant_q4_1_block(src, dst);
+            }
+        }
+        GGML_TYPE_Q5_0 => {
+            for (dst, src) in output
+                .chunks_exact_mut(QK_LEGACY)
+                .zip(raw.chunks_exact(block_bytes))
+            {
+                dequant_q5_0_block(src, dst);
+            }
+        }
+        GGML_TYPE_Q5_1 => {
+            for (dst, src) in output
+                .chunks_exact_mut(QK_LEGACY)
+                .zip(raw.chunks_exact(block_bytes))
+            {
+                dequant_q5_1_block(src, dst);
+            }
+        }
+        GGML_TYPE_Q8_0 => {
+            for (dst, src) in output
+                .chunks_exact_mut(QK_LEGACY)
+                .zip(raw.chunks_exact(block_bytes))
+            {
+                dequant_q8_0_block(src, dst);
+            }
+        }
+        GGML_TYPE_Q2_K => {
+            for (dst, src) in output
+                .chunks_exact_mut(QK_K)
+                .zip(raw.chunks_exact(block_bytes))
+            {
+                dequant_q2_k_block(src, dst);
+            }
+        }
+        GGML_TYPE_Q3_K => {
+            for (dst, src) in output
+                .chunks_exact_mut(QK_K)
+                .zip(raw.chunks_exact(block_bytes))
+            {
+                dequant_q3_k_block(src, dst);
+            }
+        }
+        GGML_TYPE_Q4_K => {
+            for (dst, src) in output
+                .chunks_exact_mut(QK_K)
+                .zip(raw.chunks_exact(block_bytes))
+            {
+                dequant_q4_k_block(src, dst);
+            }
+        }
+        GGML_TYPE_Q5_K => {
+            for (dst, src) in output
+                .chunks_exact_mut(QK_K)
+                .zip(raw.chunks_exact(block_bytes))
+            {
+                dequant_q5_k_block(src, dst);
+            }
+        }
+        GGML_TYPE_Q6_K => {
+            for (dst, src) in output
+                .chunks_exact_mut(QK_K)
+                .zip(raw.chunks_exact(block_bytes))
+            {
+                dequant_q6_k_block(src, dst);
+            }
+        }
+        GGML_TYPE_IQ4_NL => {
+            for (dst, src) in output
+                .chunks_exact_mut(QK_LEGACY)
+                .zip(raw.chunks_exact(block_bytes))
+            {
+                dequant_iq4_nl_block(src, dst);
+            }
+        }
+        GGML_TYPE_IQ4_XS => {
+            for (dst, src) in output
+                .chunks_exact_mut(QK_K)
+                .zip(raw.chunks_exact(block_bytes))
+            {
+                dequant_iq4_xs_block(src, dst);
+            }
+        }
+        other => bail!(
+            "Unsupported GGUF tensor quantization type id {other} ({})",
+            ggml_type_name(other)
+        ),
+    }
+    Ok(())
+}
+
+fn dequantize_bytes_into_bf16_seq(
+    raw: &[u8],
+    output: &mut [u8],
+    count: usize,
+    ggml_type: u32,
+) -> Result<()> {
+    if ggml_type == GGML_TYPE_BF16 {
+        let expected = count * 2;
+        if raw.len() != expected || output.len() != expected {
+            bail!("GGUF BF16 byte mismatch: expected {expected}, got {}", raw.len());
+        }
+        output.copy_from_slice(raw);
+        return Ok(());
+    }
+    let (block_elems, block_bytes) = ggml_type_geometry(ggml_type)?;
+    if count % block_elems != 0 {
+        bail!("Element count {count} not divisible by block size {block_elems}");
+    }
+    let expected_bytes = (count / block_elems) * block_bytes;
+    if raw.len() != expected_bytes {
+        bail!(
+            "GGUF byte length mismatch for {}: expected {expected_bytes}, got {}",
+            ggml_type_name(ggml_type),
+            raw.len()
+        );
+    }
+    // Decode into a reusable stack buffer per block to avoid heap allocation per expert slice.
+    let mut block_f32 = [0.0f32; QK_K];
+    let mut elem_offset = 0usize;
+    match ggml_type {
+        GGML_TYPE_F32 => {
+            for (dst, src) in output.chunks_exact_mut(2).zip(raw.chunks_exact(4)) {
+                let value = f32::from_le_bytes([src[0], src[1], src[2], src[3]]);
+                dst.copy_from_slice(&bf16::from_f32(value).to_le_bytes());
+            }
+        }
+        GGML_TYPE_F16 => {
+            for (dst, src) in output.chunks_exact_mut(2).zip(raw.chunks_exact(2)) {
+                dst.copy_from_slice(&bf16::from_f32(read_f16_le(src)).to_le_bytes());
+            }
+        }
+        _ => {
+            let num_blocks = count / block_elems;
+            for block_idx in 0..num_blocks {
+                let src = &raw[block_idx * block_bytes..(block_idx + 1) * block_bytes];
+                let dst_f32 = &mut block_f32[..block_elems];
+                match ggml_type {
+                    GGML_TYPE_Q4_0 => dequant_q4_0_block(src, dst_f32),
+                    GGML_TYPE_Q4_1 => dequant_q4_1_block(src, dst_f32),
+                    GGML_TYPE_Q5_0 => dequant_q5_0_block(src, dst_f32),
+                    GGML_TYPE_Q5_1 => dequant_q5_1_block(src, dst_f32),
+                    GGML_TYPE_Q8_0 => dequant_q8_0_block(src, dst_f32),
+                    GGML_TYPE_Q2_K => dequant_q2_k_block(src, dst_f32),
+                    GGML_TYPE_Q3_K => dequant_q3_k_block(src, dst_f32),
+                    GGML_TYPE_Q4_K => dequant_q4_k_block(src, dst_f32),
+                    GGML_TYPE_Q5_K => dequant_q5_k_block(src, dst_f32),
+                    GGML_TYPE_Q6_K => dequant_q6_k_block(src, dst_f32),
+                    GGML_TYPE_IQ4_NL => dequant_iq4_nl_block(src, dst_f32),
+                    GGML_TYPE_IQ4_XS => dequant_iq4_xs_block(src, dst_f32),
+                    other => bail!(
+                        "Unsupported GGUF tensor quantization type id {other} ({})",
+                        ggml_type_name(other)
+                    ),
+                }
+                let out_slice = &mut output[elem_offset * 2..(elem_offset + block_elems) * 2];
+                for (dst, &value) in out_slice.chunks_exact_mut(2).zip(dst_f32.iter()) {
+                    dst.copy_from_slice(&bf16::from_f32(value).to_le_bytes());
+                }
+                elem_offset += block_elems;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Convert llama.cpp interleaved RoPE `[head, pair, 2, cols]` Q/K rows into HuggingFace

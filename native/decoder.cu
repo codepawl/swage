@@ -769,6 +769,10 @@ struct CopyLane {
         check(cudaMemcpyAsync(dst,src,bytes,kind,stream));
         check(cudaEventRecord(ready,stream));
     }
+    void enqueue_immediate(void* dst,const void* src,size_t bytes,cudaMemcpyKind kind) {
+        check(cudaMemcpyAsync(dst,src,bytes,kind,stream));
+        check(cudaEventRecord(ready,stream));
+    }
     void wait(cudaStream_t compute) {
         check(cudaStreamWaitEvent(compute,ready,0));
     }
@@ -3792,6 +3796,14 @@ API const char* qwen35_load_expert_tensor(void* handle,int layer_idx,int expert_
     return guarded([&] {
         static_cast<Qwen35Engine*>(handle)->load_expert_tensor(
             layer_idx,expert_idx,proj_kind,data,count,elem_bytes);
+    });
+}
+API const char* qwen35_load_expert_batch(void* handle,int layer_idx,int proj_kind,
+                                         int start_expert,int count_experts,
+                                         const void* data,size_t per_expert_count,int elem_bytes) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->load_expert_batch(
+            layer_idx,proj_kind,start_expert,count_experts,data,per_expert_count,elem_bytes);
     });
 }
 API const char* qwen35_moe_cache_stats(void* handle,unsigned long long* out_hits,

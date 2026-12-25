@@ -413,6 +413,16 @@ pub type FnQwen35LoadExpertTensor = unsafe extern "C" fn(
     usize,
     i32,
 ) -> *const c_char;
+pub type FnQwen35LoadExpertBatch = unsafe extern "C" fn(
+    *mut c_void,
+    i32,
+    i32,
+    i32,
+    i32,
+    *const c_void,
+    usize,
+    i32,
+) -> *const c_char;
 pub type FnQwen35MoeCacheStats =
     unsafe extern "C" fn(*mut c_void, *mut u64, *mut u64, *mut i32) -> *const c_char;
 pub type FnQwen35LoadTensor =
@@ -983,6 +993,7 @@ pub struct NativeLib {
     pub qwen35_create_v2: Option<FnQwen35CreateV2>,
     pub qwen35_create_v3: Option<FnQwen35CreateV3>,
     pub qwen35_load_expert_tensor: Option<FnQwen35LoadExpertTensor>,
+    pub qwen35_load_expert_batch: Option<FnQwen35LoadExpertBatch>,
     pub qwen35_moe_cache_stats: Option<FnQwen35MoeCacheStats>,
     pub qwen35_load_tensor: Option<FnQwen35LoadTensor>,
     pub qwen35_prefill: Option<FnQwen35Prefill>,
@@ -1160,6 +1171,11 @@ impl NativeLib {
                     library,
                     "qwen35_load_expert_tensor",
                     FnQwen35LoadExpertTensor
+                ),
+                qwen35_load_expert_batch: load_opt!(
+                    library,
+                    "qwen35_load_expert_batch",
+                    FnQwen35LoadExpertBatch
                 ),
                 qwen35_moe_cache_stats: load_opt!(
                     library,

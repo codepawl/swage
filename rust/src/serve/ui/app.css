@@ -149,9 +149,23 @@ body {
 
 .topbar-brand {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 12px;
   min-width: 0;
+}
+
+.brand-lockup {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.brand-mark {
+  width: 17px;
+  height: 17px;
+  flex-shrink: 0;
+  color: var(--ink);
 }
 
 .wordmark {
@@ -753,6 +767,12 @@ textarea:focus-visible {
   background: var(--surface);
   font-family: var(--font-mono);
   font-size: 12.5px;
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: var(--ink-muted);
+  opacity: 1;
 }
 
 .message-telemetry {

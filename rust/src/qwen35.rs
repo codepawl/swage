@@ -271,6 +271,34 @@ impl Qwen35Model {
         expert_cache_slots: usize,
         lib_override: Option<&Path>,
     ) -> Result<Self> {
+        Self::load_with_moe_offload_inner(
+            base_dir,
+            config,
+            max_time,
+            use_nf4,
+            quantize_lm_head,
+            host_embeddings,
+            load_mtp,
+            host_layers,
+            expert_cache_slots,
+            lib_override,
+            true,
+        )
+    }
+
+    fn load_with_moe_offload_inner(
+        base_dir: &Path,
+        config: &Qwen35Config,
+        max_time: usize,
+        use_nf4: bool,
+        quantize_lm_head: bool,
+        host_embeddings: bool,
+        load_mtp: bool,
+        host_layers: usize,
+        expert_cache_slots: usize,
+        lib_override: Option<&Path>,
+        use_batch_experts: bool,
+    ) -> Result<Self> {
         let library = NativeLib::load(lib_override)?;
         let load_fn = library
             .qwen35_load_tensor
@@ -376,6 +404,12 @@ impl Qwen35Model {
             quantize_lm_head: effective_quant_head,
         };
         let load_expert_fn = model.library.qwen35_load_expert_tensor;
+        let load_expert_batch_fn = if use_batch_experts {
+            model.library.qwen35_load_expert_batch
+        } else {
+            None
+        };
+        const EXPERT_BATCH: usize = 32;
 
         if crate::gguf::is_gguf_path(base_dir) {
             let gguf_file = crate::gguf::GgufFile::open(base_dir)?;
@@ -399,8 +433,9 @@ impl Qwen35Model {
                         None
                     };
                     if let Some(kind) = proj_kind {
-                        let exp_fn = load_expert_fn
-                            .context("Rebuild the native library for Qwen 3.5 MoE expert loading")?;
+                        if load_expert_batch_fn.is_none() && load_expert_fn.is_none() {
+                            bail!("Rebuild the native library for Qwen 3.5 MoE expert loading");
+                        }
                         let after = hf_name
                             .strip_prefix("model.language_model.layers.")
                             .context("Malformed MoE expert layer name")?;
@@ -410,48 +445,174 @@ impl Qwen35Model {
                         let num_experts = config.num_experts;
                         let expected_slice_elems =
                             config.hidden_size * config.moe_intermediate_size;
-                        for expert_idx in 0..num_experts {
+                        let mut bf16_batch = Vec::<u8>::new();
+                        let mut f32_batch = Vec::<f32>::new();
+                        let mut start_expert = 0usize;
+                        while start_expert < num_experts {
+                            let batch_len = EXPERT_BATCH.min(num_experts - start_expert);
+                            let worker_count = std::thread::available_parallelism()
+                                .map(|count| count.get())
+                                .unwrap_or(4)
+                                .min(8)
+                                .min(batch_len);
                             if use_nf4 {
-                                let bf16_bytes =
-                                    gguf_file.dequantize_slice_to_bf16(info, expert_idx, num_experts)?;
-                                let count = bf16_bytes.len() / 2;
-                                if count != expected_slice_elems {
-                                    bail!(
-                                        "Unexpected MoE GGUF expert slice size for `{hf_name}`: {count} vs {expected_slice_elems}"
-                                    );
+                                let slice_bytes = expected_slice_elems * 2;
+                                bf16_batch.resize(batch_len * slice_bytes, 0u8);
+                                let per_worker = (batch_len + worker_count - 1) / worker_count;
+                                let mut worker_results = Vec::with_capacity(worker_count);
+                                std::thread::scope(|scope| {
+                                    let mut handles = Vec::with_capacity(worker_count);
+                                    for (chunk_index, chunk) in bf16_batch
+                                        .chunks_mut(per_worker * slice_bytes)
+                                        .enumerate()
+                                    {
+                                        let chunk_start = start_expert + chunk_index * per_worker;
+                                        let gguf_ref = &gguf_file;
+                                        let info_ref = info;
+                                        handles.push(scope.spawn(move || -> Result<()> {
+                                            for (local_idx, dst) in
+                                                chunk.chunks_exact_mut(slice_bytes).enumerate()
+                                            {
+                                                let count = gguf_ref.dequantize_slice_into_bf16(
+                                                    info_ref,
+                                                    chunk_start + local_idx,
+                                                    num_experts,
+                                                    dst,
+                                                )?;
+                                                if count != expected_slice_elems {
+                                                    bail!(
+                                                        "Unexpected MoE GGUF expert slice size: {count} vs {expected_slice_elems}"
+                                                    );
+                                                }
+                                            }
+                                            Ok(())
+                                        }));
+                                    }
+                                    for handle in handles {
+                                        worker_results.push(
+                                            handle
+                                                .join()
+                                                .map_err(|_| anyhow::anyhow!("MoE GGUF dequant worker panicked"))?,
+                                        );
+                                    }
+                                    Ok::<(), anyhow::Error>(())
+                                })?;
+                                for result in worker_results {
+                                    result?;
                                 }
-                                unsafe {
-                                    check_status(exp_fn(
-                                        model.handle,
-                                        layer_idx,
-                                        expert_idx as i32,
-                                        kind,
-                                        bf16_bytes.as_ptr() as *const c_void,
-                                        count,
-                                        2,
-                                    ))?;
+                                if let Some(batch_fn) = load_expert_batch_fn {
+                                    unsafe {
+                                        check_status(batch_fn(
+                                            model.handle,
+                                            layer_idx,
+                                            kind,
+                                            start_expert as i32,
+                                            batch_len as i32,
+                                            bf16_batch.as_ptr() as *const c_void,
+                                            expected_slice_elems,
+                                            2,
+                                        ))?;
+                                    }
+                                } else {
+                                    let exp_fn = load_expert_fn.unwrap();
+                                    for local_idx in 0..batch_len {
+                                        let slice_ptr = bf16_batch
+                                            [local_idx * slice_bytes..(local_idx + 1) * slice_bytes]
+                                            .as_ptr()
+                                            as *const c_void;
+                                        unsafe {
+                                            check_status(exp_fn(
+                                                model.handle,
+                                                layer_idx,
+                                                (start_expert + local_idx) as i32,
+                                                kind,
+                                                slice_ptr,
+                                                expected_slice_elems,
+                                                2,
+                                            ))?;
+                                        }
+                                    }
                                 }
                             } else {
-                                let values =
-                                    gguf_file.dequantize_slice_to_f32(info, expert_idx, num_experts)?;
-                                if values.len() != expected_slice_elems {
-                                    bail!(
-                                        "Unexpected MoE GGUF expert slice size for `{hf_name}`: {} vs {expected_slice_elems}",
-                                        values.len()
-                                    );
+                                f32_batch.resize(batch_len * expected_slice_elems, 0.0f32);
+                                let per_worker = (batch_len + worker_count - 1) / worker_count;
+                                let mut worker_results = Vec::with_capacity(worker_count);
+                                std::thread::scope(|scope| {
+                                    let mut handles = Vec::with_capacity(worker_count);
+                                    for (chunk_index, chunk) in f32_batch
+                                        .chunks_mut(per_worker * expected_slice_elems)
+                                        .enumerate()
+                                    {
+                                        let chunk_start = start_expert + chunk_index * per_worker;
+                                        let gguf_ref = &gguf_file;
+                                        let info_ref = info;
+                                        handles.push(scope.spawn(move || -> Result<()> {
+                                            for (local_idx, dst) in chunk
+                                                .chunks_exact_mut(expected_slice_elems)
+                                                .enumerate()
+                                            {
+                                                let count = gguf_ref.dequantize_slice_into_f32(
+                                                    info_ref,
+                                                    chunk_start + local_idx,
+                                                    num_experts,
+                                                    dst,
+                                                )?;
+                                                if count != expected_slice_elems {
+                                                    bail!(
+                                                        "Unexpected MoE GGUF expert slice size: {count} vs {expected_slice_elems}"
+                                                    );
+                                                }
+                                            }
+                                            Ok(())
+                                        }));
+                                    }
+                                    for handle in handles {
+                                        worker_results.push(
+                                            handle
+                                                .join()
+                                                .map_err(|_| anyhow::anyhow!("MoE GGUF dequant worker panicked"))?,
+                                        );
+                                    }
+                                    Ok::<(), anyhow::Error>(())
+                                })?;
+                                for result in worker_results {
+                                    result?;
                                 }
-                                unsafe {
-                                    check_status(exp_fn(
-                                        model.handle,
-                                        layer_idx,
-                                        expert_idx as i32,
-                                        kind,
-                                        values.as_ptr() as *const c_void,
-                                        values.len(),
-                                        4,
-                                    ))?;
+                                if let Some(batch_fn) = load_expert_batch_fn {
+                                    unsafe {
+                                        check_status(batch_fn(
+                                            model.handle,
+                                            layer_idx,
+                                            kind,
+                                            start_expert as i32,
+                                            batch_len as i32,
+                                            f32_batch.as_ptr() as *const c_void,
+                                            expected_slice_elems,
+                                            4,
+                                        ))?;
+                                    }
+                                } else {
+                                    let exp_fn = load_expert_fn.unwrap();
+                                    for local_idx in 0..batch_len {
+                                        let slice_ptr = f32_batch[local_idx * expected_slice_elems
+                                            ..(local_idx + 1) * expected_slice_elems]
+                                            .as_ptr()
+                                            as *const c_void;
+                                        unsafe {
+                                            check_status(exp_fn(
+                                                model.handle,
+                                                layer_idx,
+                                                (start_expert + local_idx) as i32,
+                                                kind,
+                                                slice_ptr,
+                                                expected_slice_elems,
+                                                4,
+                                            ))?;
+                                        }
+                                    }
                                 }
                             }
+                            start_expert += batch_len;
                         }
                         continue;
                     }
@@ -594,8 +755,9 @@ impl Qwen35Model {
                     && (name.ends_with(".mlp.experts.gate_up_proj")
                         || name.ends_with(".mlp.experts.down_proj"))
                 {
-                    let exp_fn = load_expert_fn
-                        .context("Rebuild the native library for Qwen 3.5 MoE expert loading")?;
+                    if load_expert_batch_fn.is_none() && load_expert_fn.is_none() {
+                        bail!("Rebuild the native library for Qwen 3.5 MoE expert loading");
+                    }
                     let stripped = name
                         .strip_prefix("model.language_model.layers.")
                         .or_else(|| name.strip_prefix("model.layers."))
@@ -620,29 +782,77 @@ impl Qwen35Model {
                                 raw_bytes.len()
                             );
                         }
-                        for expert_idx in 0..config.num_experts {
-                            let base = expert_idx * 2 * per_mat_bytes;
-                            unsafe {
-                                check_status(exp_fn(
-                                    model.handle,
-                                    layer_idx,
-                                    expert_idx as i32,
-                                    0,
-                                    raw_bytes[base..base + per_mat_bytes].as_ptr() as *const c_void,
-                                    per_mat_elems,
-                                    elem_bytes as i32,
-                                ))?;
-                                check_status(exp_fn(
-                                    model.handle,
-                                    layer_idx,
-                                    expert_idx as i32,
-                                    1,
-                                    raw_bytes[base + per_mat_bytes..base + 2 * per_mat_bytes]
-                                        .as_ptr()
-                                        as *const c_void,
-                                    per_mat_elems,
-                                    elem_bytes as i32,
-                                ))?;
+                        if let Some(batch_fn) = load_expert_batch_fn {
+                            let mut gate_batch = Vec::<u8>::with_capacity(
+                                EXPERT_BATCH.min(config.num_experts) * per_mat_bytes,
+                            );
+                            let mut up_batch = Vec::<u8>::with_capacity(
+                                EXPERT_BATCH.min(config.num_experts) * per_mat_bytes,
+                            );
+                            let mut start_expert = 0usize;
+                            while start_expert < config.num_experts {
+                                let batch_len = EXPERT_BATCH.min(config.num_experts - start_expert);
+                                gate_batch.clear();
+                                up_batch.clear();
+                                for local_idx in 0..batch_len {
+                                    let expert_idx = start_expert + local_idx;
+                                    let base = expert_idx * 2 * per_mat_bytes;
+                                    gate_batch.extend_from_slice(&raw_bytes[base..base + per_mat_bytes]);
+                                    up_batch.extend_from_slice(
+                                        &raw_bytes[base + per_mat_bytes..base + 2 * per_mat_bytes],
+                                    );
+                                }
+                                unsafe {
+                                    check_status(batch_fn(
+                                        model.handle,
+                                        layer_idx,
+                                        0,
+                                        start_expert as i32,
+                                        batch_len as i32,
+                                        gate_batch.as_ptr() as *const c_void,
+                                        per_mat_elems,
+                                        elem_bytes as i32,
+                                    ))?;
+                                    check_status(batch_fn(
+                                        model.handle,
+                                        layer_idx,
+                                        1,
+                                        start_expert as i32,
+                                        batch_len as i32,
+                                        up_batch.as_ptr() as *const c_void,
+                                        per_mat_elems,
+                                        elem_bytes as i32,
+                                    ))?;
+                                }
+                                start_expert += batch_len;
+                            }
+                        } else {
+                            let exp_fn = load_expert_fn
+                                .context("Rebuild the native library for Qwen 3.5 MoE expert loading")?;
+                            for expert_idx in 0..config.num_experts {
+                                let base = expert_idx * 2 * per_mat_bytes;
+                                unsafe {
+                                    check_status(exp_fn(
+                                        model.handle,
+                                        layer_idx,
+                                        expert_idx as i32,
+                                        0,
+                                        raw_bytes[base..base + per_mat_bytes].as_ptr() as *const c_void,
+                                        per_mat_elems,
+                                        elem_bytes as i32,
+                                    ))?;
+                                    check_status(exp_fn(
+                                        model.handle,
+                                        layer_idx,
+                                        expert_idx as i32,
+                                        1,
+                                        raw_bytes[base + per_mat_bytes..base + 2 * per_mat_bytes]
+                                            .as_ptr()
+                                            as *const c_void,
+                                        per_mat_elems,
+                                        elem_bytes as i32,
+                                    ))?;
+                                }
                             }
                         }
                     } else {
@@ -653,18 +863,42 @@ impl Qwen35Model {
                                 raw_bytes.len()
                             );
                         }
-                        for expert_idx in 0..config.num_experts {
-                            let base = expert_idx * per_mat_bytes;
-                            unsafe {
-                                check_status(exp_fn(
-                                    model.handle,
-                                    layer_idx,
-                                    expert_idx as i32,
-                                    2,
-                                    raw_bytes[base..base + per_mat_bytes].as_ptr() as *const c_void,
-                                    per_mat_elems,
-                                    elem_bytes as i32,
-                                ))?;
+                        if let Some(batch_fn) = load_expert_batch_fn {
+                            let mut start_expert = 0usize;
+                            while start_expert < config.num_experts {
+                                let batch_len = EXPERT_BATCH.min(config.num_experts - start_expert);
+                                let start_byte = start_expert * per_mat_bytes;
+                                let end_byte = start_byte + batch_len * per_mat_bytes;
+                                unsafe {
+                                    check_status(batch_fn(
+                                        model.handle,
+                                        layer_idx,
+                                        2,
+                                        start_expert as i32,
+                                        batch_len as i32,
+                                        raw_bytes[start_byte..end_byte].as_ptr() as *const c_void,
+                                        per_mat_elems,
+                                        elem_bytes as i32,
+                                    ))?;
+                                }
+                                start_expert += batch_len;
+                            }
+                        } else {
+                            let exp_fn = load_expert_fn
+                                .context("Rebuild the native library for Qwen 3.5 MoE expert loading")?;
+                            for expert_idx in 0..config.num_experts {
+                                let base = expert_idx * per_mat_bytes;
+                                unsafe {
+                                    check_status(exp_fn(
+                                        model.handle,
+                                        layer_idx,
+                                        expert_idx as i32,
+                                        2,
+                                        raw_bytes[base..base + per_mat_bytes].as_ptr() as *const c_void,
+                                        per_mat_elems,
+                                        elem_bytes as i32,
+                                    ))?;
+                                }
                             }
                         }
                     }
@@ -4161,6 +4395,52 @@ pub(crate) mod tests {
         let (hits, misses, slots) = offloaded.moe_cache_stats().unwrap();
         assert_eq!(slots, 4);
         assert!(misses > 0, "expected evictions/misses: hits={hits} misses={misses}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn qwen35_moe_batch_load_matches_single_load() {
+        let root = std::env::temp_dir().join(format!("swage-qwen35-moe-batch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (config, _weights) = write_tiny_qwen35_moe_dir(&root, 256, 128, 128, 8, 2, true);
+
+        for cache_slots in [0usize, 4usize] {
+            let single = Qwen35Model::load_with_moe_offload_inner(
+                &root, &config, 32, true, true, true, false, 0, cache_slots, None, false,
+            )
+            .unwrap();
+            let batched = Qwen35Model::load_with_moe_offload_inner(
+                &root, &config, 32, true, true, true, false, 0, cache_slots, None, true,
+            )
+            .unwrap();
+
+            let prompt = vec![1i32, 3, 5, 7, 9, 11];
+            let single_pre = single.prefill(&prompt).unwrap();
+            let batched_pre = batched.prefill(&prompt).unwrap();
+            let diff_pre = single_pre
+                .iter()
+                .zip(batched_pre.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                diff_pre < 1e-5,
+                "MoE batch vs single prefill cache_slots={cache_slots} diff={diff_pre}"
+            );
+
+            for next_tok in [13i32, 15, 17] {
+                let single_dec = single.decode_step(next_tok).unwrap();
+                let batched_dec = batched.decode_step(next_tok).unwrap();
+                let diff_dec = single_dec
+                    .iter()
+                    .zip(batched_dec.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    diff_dec < 1e-5,
+                    "MoE batch vs single decode cache_slots={cache_slots} tok={next_tok} diff={diff_dec}"
+                );
+            }
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

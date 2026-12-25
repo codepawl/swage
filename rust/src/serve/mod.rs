@@ -1151,6 +1151,20 @@ fn handle_request(
     )
 }
 
+fn is_client_disconnect_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io_err| {
+            matches!(
+                io_err.kind(),
+                std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+            )
+        })
+    })
+}
+
 #[cfg(test)]
 pub fn serve_listener<B: ServeBackend + Send + 'static>(
     listener: TcpListener,
@@ -1409,7 +1423,9 @@ where
                 }
             };
             if let Err(error) = handle_request(&mut stream, &parsed, &shared) {
-                eprintln!("[serve] request error: {error}");
+                if !is_client_disconnect_error(&error) {
+                    eprintln!("[serve] request error: {error}");
+                }
             }
             let _ = stream.flush();
         });
@@ -4212,5 +4228,22 @@ mod tests {
         assert!(!resolve_serve_quantize_lm_head(true, true, false, false));
         assert!(resolve_serve_quantize_lm_head(true, true, false, true));
         assert!(!resolve_serve_quantize_lm_head(false, true, false, true));
+    }
+
+    #[test]
+    fn client_disconnect_errors_are_classified_cleanly() {
+        for kind in [
+            std::io::ErrorKind::ConnectionAborted,
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::UnexpectedEof,
+        ] {
+            let err: anyhow::Error = std::io::Error::new(kind, "peer gone").into();
+            assert!(is_client_disconnect_error(&err.context("writing response")));
+        }
+        let invalid: anyhow::Error =
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "bad frame").into();
+        assert!(!is_client_disconnect_error(&invalid));
+        assert!(!is_client_disconnect_error(&anyhow::anyhow!("internal failure")));
     }
 }
