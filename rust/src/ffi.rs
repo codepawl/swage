@@ -388,6 +388,39 @@ pub type FnQwen35DecodeStep =
 pub type FnQwen35BatchFork = unsafe extern "C" fn(*mut c_void, i32) -> *const c_char;
 pub type FnQwen35DecodeBatch =
     unsafe extern "C" fn(*mut c_void, *const i32, i32, *mut f32) -> *const c_char;
+pub type FnQwen35BatchLoadSlot = unsafe extern "C" fn(*mut c_void, i32, i32) -> *const c_char;
+pub type FnQwen35BatchSaveSlot = unsafe extern "C" fn(*mut c_void, i32) -> *const c_char;
+pub type FnQwen35DecodeBatchRagged = unsafe extern "C" fn(
+    *mut c_void,
+    *const i32,
+    *const i32,
+    i32,
+    *mut f32,
+) -> *const c_char;
+pub type FnQwen35StateBytes =
+    unsafe extern "C" fn(*mut c_void, i32, i32, i32, *mut usize) -> *const c_char;
+pub type FnQwen35StateSave = unsafe extern "C" fn(
+    *mut c_void,
+    *mut c_void,
+    usize,
+    i32,
+    *mut i32,
+    *mut i32,
+) -> *const c_char;
+pub type FnQwen35StateRestore = unsafe extern "C" fn(
+    *mut c_void,
+    *const c_void,
+    usize,
+    i32,
+    i32,
+    i32,
+) -> *const c_char;
+pub type FnLmKvSnapshotBytes =
+    unsafe extern "C" fn(*mut c_void, i32, *mut usize) -> *const c_char;
+pub type FnLmKvSnapshotSave =
+    unsafe extern "C" fn(*mut c_void, *mut c_void, usize, *mut i32) -> *const c_char;
+pub type FnLmKvSnapshotRestore =
+    unsafe extern "C" fn(*mut c_void, *const c_void, usize, i32) -> *const c_char;
 pub type FnQwen35KvLen = unsafe extern "C" fn(*mut c_void) -> i32;
 pub type FnQwen35HasMtp = unsafe extern "C" fn(*mut c_void) -> i32;
 pub type FnQwen35MtpStepGreedy =
@@ -877,6 +910,9 @@ pub struct NativeLib {
     pub lm_verify_step: Option<FnLmVerifyStep>,
     pub lm_verify_step_greedy: Option<FnLmVerifyStepGreedy>,
     pub lm_kv_truncate: Option<FnLmKvTruncate>,
+    pub lm_kv_snapshot_bytes: Option<FnLmKvSnapshotBytes>,
+    pub lm_kv_snapshot_save: Option<FnLmKvSnapshotSave>,
+    pub lm_kv_snapshot_restore: Option<FnLmKvSnapshotRestore>,
     pub lm_kv_len: Option<FnLmKvLen>,
     pub lm_set_tap_layers: Option<FnLmSetTapLayers>,
     pub dflash_create: Option<FnDflashCreate>,
@@ -903,6 +939,12 @@ pub struct NativeLib {
     pub qwen35_decode_step: Option<FnQwen35DecodeStep>,
     pub qwen35_batch_fork: Option<FnQwen35BatchFork>,
     pub qwen35_decode_batch: Option<FnQwen35DecodeBatch>,
+    pub qwen35_batch_load_slot: Option<FnQwen35BatchLoadSlot>,
+    pub qwen35_batch_save_slot: Option<FnQwen35BatchSaveSlot>,
+    pub qwen35_decode_batch_ragged: Option<FnQwen35DecodeBatchRagged>,
+    pub qwen35_state_bytes: Option<FnQwen35StateBytes>,
+    pub qwen35_state_save: Option<FnQwen35StateSave>,
+    pub qwen35_state_restore: Option<FnQwen35StateRestore>,
     pub qwen35_kv_len: Option<FnQwen35KvLen>,
     pub qwen35_has_mtp: Option<FnQwen35HasMtp>,
     pub qwen35_mtp_step_greedy: Option<FnQwen35MtpStepGreedy>,
@@ -1009,6 +1051,21 @@ impl NativeLib {
                     FnLmVerifyStepGreedy
                 ),
                 lm_kv_truncate: load_opt!(library, "lm_kv_truncate", FnLmKvTruncate),
+                lm_kv_snapshot_bytes: load_opt!(
+                    library,
+                    "lm_kv_snapshot_bytes",
+                    FnLmKvSnapshotBytes
+                ),
+                lm_kv_snapshot_save: load_opt!(
+                    library,
+                    "lm_kv_snapshot_save",
+                    FnLmKvSnapshotSave
+                ),
+                lm_kv_snapshot_restore: load_opt!(
+                    library,
+                    "lm_kv_snapshot_restore",
+                    FnLmKvSnapshotRestore
+                ),
                 lm_kv_len: load_opt!(library, "lm_kv_len", FnLmKvLen),
                 lm_set_tap_layers: load_opt!(library, "lm_set_tap_layers", FnLmSetTapLayers),
                 dflash_create: load_opt!(library, "dflash_create", FnDflashCreate),
@@ -1057,6 +1114,36 @@ impl NativeLib {
                     library,
                     "qwen35_decode_batch",
                     FnQwen35DecodeBatch
+                ),
+                qwen35_batch_load_slot: load_opt!(
+                    library,
+                    "qwen35_batch_load_slot",
+                    FnQwen35BatchLoadSlot
+                ),
+                qwen35_batch_save_slot: load_opt!(
+                    library,
+                    "qwen35_batch_save_slot",
+                    FnQwen35BatchSaveSlot
+                ),
+                qwen35_decode_batch_ragged: load_opt!(
+                    library,
+                    "qwen35_decode_batch_ragged",
+                    FnQwen35DecodeBatchRagged
+                ),
+                qwen35_state_bytes: load_opt!(
+                    library,
+                    "qwen35_state_bytes",
+                    FnQwen35StateBytes
+                ),
+                qwen35_state_save: load_opt!(
+                    library,
+                    "qwen35_state_save",
+                    FnQwen35StateSave
+                ),
+                qwen35_state_restore: load_opt!(
+                    library,
+                    "qwen35_state_restore",
+                    FnQwen35StateRestore
                 ),
                 qwen35_kv_len: load_opt!(library, "qwen35_kv_len", FnQwen35KvLen),
                 qwen35_has_mtp: load_opt!(library, "qwen35_has_mtp", FnQwen35HasMtp),

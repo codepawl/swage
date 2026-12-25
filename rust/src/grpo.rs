@@ -8,14 +8,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use rand::SeedableRng;
+use rand::{RngCore, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokenizers::Tokenizer;
 
 use crate::chat_template::{
-    detect_chat_template, encode_chat_prompt_with_options, turn_stop_token_id,
+    detect_chat_template, encode_chat_prompt_with_options, encode_chat_turn_delta,
+    turn_stop_token_id,
 };
 use crate::config::{
     is_qwen35_raw_config, parse_dflash_config, parse_qwen35_config, read_config,
@@ -64,6 +65,11 @@ pub struct GrpoArgs {
     pub verifier_cmd: Option<String>,
     pub verifier_url: Option<String>,
     pub verifier_timeout_ms: u64,
+    pub env_cmd: Option<String>,
+    pub env_url: Option<String>,
+    pub env_timeout_ms: u64,
+    pub max_turns: Option<usize>,
+    pub max_turn_tokens: Option<usize>,
     pub format_bonus: f32,
     pub steps: usize,
     pub prompts_per_step: usize,
@@ -140,6 +146,8 @@ pub struct GrpoReport {
     pub mean_rollout_tok_s: f64,
     pub dflash_enabled: bool,
     pub dflash_tokens_per_verify: f64,
+    pub multi_turn_enabled: bool,
+    pub mean_turns: f64,
     pub total_seconds: f64,
     pub torch_imported: bool,
     pub python_runtime: bool,
@@ -858,6 +866,7 @@ pub fn compute_group_advantages(rewards: &[f32]) -> (Vec<f32>, bool) {
     (advantages, false)
 }
 
+#[cfg(test)]
 pub fn build_grpo_sequence(
     prompt_ids: &[i32],
     completion_ids: &[i32],
@@ -892,6 +901,796 @@ pub fn build_grpo_sequence(
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ExternalEnvConfig {
+    pub command: Option<String>,
+    pub url: Option<String>,
+    pub timeout_ms: u64,
+}
+
+impl ExternalEnvConfig {
+    pub fn is_enabled(&self) -> bool {
+        self.command.as_deref().is_some_and(|text| !text.trim().is_empty())
+            || self.url.as_deref().is_some_and(|text| !text.trim().is_empty())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EnvStepResponse {
+    pub observation: String,
+    pub done: bool,
+    pub reward: Option<f32>,
+    pub passed: Option<bool>,
+}
+
+pub fn parse_env_step_output(raw: &str) -> Result<EnvStepResponse> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("Empty environment step response");
+    }
+    let parsed: Value = serde_json::from_str(trimmed)
+        .with_context(|| format!("Invalid environment step JSON: {trimmed}"))?;
+    let object = parsed
+        .as_object()
+        .context("Environment step output must be a JSON object")?;
+    let observation = object
+        .get("observation")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let done = object.get("done").and_then(Value::as_bool).unwrap_or(false);
+    let reward = match object.get("reward") {
+        Some(Value::Null) | None => None,
+        Some(val) => {
+            let reward_value = val
+                .as_f64()
+                .context("Environment step `reward` must be a number or null")?
+                as f32;
+            if !reward_value.is_finite() {
+                bail!("Environment step `reward` must be finite");
+            }
+            Some(reward_value)
+        }
+    };
+    let passed = match object.get("passed") {
+        Some(Value::Null) | None => None,
+        Some(val) => Some(
+            val.as_bool()
+                .context("Environment step `passed` must be a boolean or null")?,
+        ),
+    };
+    Ok(EnvStepResponse {
+        observation,
+        done,
+        reward,
+        passed,
+    })
+}
+
+fn run_external_env_cmd(command: &str, payload: &Value, timeout_ms: u64) -> Result<EnvStepResponse> {
+    let body = serde_json::to_vec(payload)?;
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let mut proc_cmd = Command::new("cmd");
+        proc_cmd.arg("/C").raw_arg(command);
+        proc_cmd
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut proc_cmd = Command::new("sh");
+        proc_cmd.args(["-c", command]);
+        proc_cmd
+    };
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .with_context(|| "Failed to spawn --env-cmd process")?;
+    if let Some(mut stdin_pipe) = child.stdin.take() {
+        let _ = stdin_pipe.write_all(&body);
+    }
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = thread::spawn(move || {
+        let mut buffer = String::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_string(&mut buffer);
+        }
+        buffer
+    });
+    let stderr_reader = thread::spawn(move || {
+        let mut buffer = String::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_string(&mut buffer);
+        }
+        buffer
+    });
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
+    let exit_status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    kill_process_tree(&mut child);
+                    bail!("--env-cmd timed out after {timeout_ms}ms");
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => {
+                kill_process_tree(&mut child);
+                bail!("--env-cmd wait error: {error}");
+            }
+        }
+    };
+    let stdout_text = stdout_reader.join().unwrap_or_default();
+    let stderr_text = stderr_reader.join().unwrap_or_default();
+    if !exit_status.success() {
+        bail!("--env-cmd exited with {exit_status}: {}", stderr_text.trim());
+    }
+    parse_env_step_output(&stdout_text)
+}
+
+fn run_external_env_http(url: &str, payload: &Value, timeout_ms: u64) -> Result<EnvStepResponse> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_millis(timeout_ms.max(1)))
+        .build();
+    let response = agent
+        .post(url)
+        .send_json(payload.clone())
+        .map_err(|error| anyhow::anyhow!("--env-url request failed: {error}"))?;
+    let text = response
+        .into_string()
+        .map_err(|error| anyhow::anyhow!("--env-url read failed: {error}"))?;
+    parse_env_step_output(&text)
+}
+
+pub fn step_external_env(
+    env_cfg: &ExternalEnvConfig,
+    payload: &Value,
+) -> EnvStepResponse {
+    let result = if let Some(ref url) = env_cfg.url {
+        run_external_env_http(url, payload, env_cfg.timeout_ms)
+    } else if let Some(ref command) = env_cfg.command {
+        run_external_env_cmd(command, payload, env_cfg.timeout_ms)
+    } else {
+        Err(anyhow::anyhow!("No external environment configured"))
+    };
+    match result {
+        Ok(step_resp) => step_resp,
+        Err(error) => {
+            eprintln!("[grpo-env] {error}");
+            EnvStepResponse {
+                observation: String::new(),
+                done: true,
+                reward: Some(0.0),
+                passed: Some(false),
+            }
+        }
+    }
+}
+
+pub fn build_masked_grpo_sequence(
+    traj_tokens: &[i32],
+    assistant_mask: &[bool],
+    max_length: usize,
+    pad_to_length: bool,
+) -> Option<(Vec<i32>, Vec<i32>)> {
+    if traj_tokens.len() < 2 || traj_tokens.len() != assistant_mask.len() || max_length == 0 {
+        return None;
+    }
+    let usable_pairs = (traj_tokens.len() - 1).min(max_length);
+    if pad_to_length {
+        let mut inputs = vec![0i32; max_length];
+        let mut targets = vec![-100i32; max_length];
+        let mut supervised = 0usize;
+        for index in 0..usable_pairs {
+            inputs[index] = traj_tokens[index];
+            if assistant_mask[index + 1] {
+                targets[index] = traj_tokens[index + 1];
+                supervised += 1;
+            }
+        }
+        if supervised == 0 {
+            None
+        } else {
+            Some((inputs, targets))
+        }
+    } else {
+        let mut inputs = Vec::with_capacity(usable_pairs);
+        let mut targets = Vec::with_capacity(usable_pairs);
+        let mut supervised = 0usize;
+        for index in 0..usable_pairs {
+            inputs.push(traj_tokens[index]);
+            if assistant_mask[index + 1] {
+                targets.push(traj_tokens[index + 1]);
+                supervised += 1;
+            } else {
+                targets.push(-100i32);
+            }
+        }
+        if supervised == 0 {
+            None
+        } else {
+            Some((inputs, targets))
+        }
+    }
+}
+
+fn resolve_multi_turn_config(args: &GrpoArgs) -> Result<(ExternalEnvConfig, usize, usize)> {
+    let env_cfg = ExternalEnvConfig {
+        command: args.env_cmd.clone(),
+        url: args.env_url.clone(),
+        timeout_ms: args.env_timeout_ms,
+    };
+    let env_enabled = env_cfg.is_enabled();
+    if env_enabled && env_cfg.timeout_ms == 0 {
+        bail!("--env-timeout-ms must be greater than 0");
+    }
+    if env_cfg.command.is_some() && env_cfg.url.is_some() {
+        bail!("Pass either --env-cmd or --env-url, not both");
+    }
+    let max_turns = args.max_turns.unwrap_or(if env_enabled { 4 } else { 1 });
+    if max_turns == 0 {
+        bail!("--max-turns must be at least 1");
+    }
+    if max_turns > 1 && !env_enabled {
+        bail!("--max-turns > 1 requires --env-cmd or --env-url");
+    }
+    let max_turn_tokens = args.max_turn_tokens.unwrap_or(args.max_new_tokens);
+    if max_turn_tokens == 0 {
+        bail!("--max-turn-tokens must be at least 1");
+    }
+    Ok((env_cfg, max_turns, max_turn_tokens))
+}
+
+struct MultiTurnOutcome {
+    traj_tokens: Vec<i32>,
+    assistant_mask: Vec<bool>,
+    final_completion: String,
+    turns_used: usize,
+    gen_tokens: usize,
+    decode_seconds: f64,
+    verify_steps: usize,
+    total_accepted: usize,
+    env_reward: Option<f32>,
+    env_passed: Option<bool>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_qwen35_multi_turn_rollout(
+    model: &Qwen35Model,
+    tokenizer: &Tokenizer,
+    record: &GrpoRecord,
+    session_id: &str,
+    env_cfg: &ExternalEnvConfig,
+    max_turns: usize,
+    max_turn_tokens: usize,
+    total_length: usize,
+    mtp_enabled: bool,
+    draft_k: usize,
+    sampling: SamplingParams,
+    stop_tokens: &[usize],
+    primary_eos: usize,
+    stop_append_id: i32,
+    template_name: &str,
+    no_think: bool,
+    rng: &mut ChaCha8Rng,
+) -> Result<MultiTurnOutcome> {
+    let mut traj_tokens = record.prompt_ids.clone();
+    let mut assistant_mask = vec![false; record.prompt_ids.len()];
+    let mut active_tokens = record.prompt_ids.clone();
+    let mut history: Vec<Value> = Vec::new();
+    let mut next_logits = model.prefill(&record.prompt_ids)?;
+    let mut final_completion = String::new();
+    let mut turns_used = 0usize;
+    let mut gen_tokens = 0usize;
+    let mut decode_seconds = 0.0f64;
+    let mut verify_steps = 0usize;
+    let mut total_accepted = 0usize;
+    let mut env_reward = None;
+    let mut env_passed = None;
+
+    for turn_index in 0..max_turns {
+        let remaining = total_length.saturating_sub(model.kv_len());
+        let limit = max_turn_tokens.min(remaining);
+        if limit == 0 {
+            break;
+        }
+        let outcome = run_qwen35_turn(
+            model,
+            tokenizer,
+            next_logits,
+            &mut active_tokens,
+            limit,
+            total_length,
+            mtp_enabled,
+            draft_k,
+            sampling,
+            stop_tokens,
+            true,
+            false,
+            rng,
+        )?;
+        turns_used += 1;
+        gen_tokens += outcome.generated.len();
+        decode_seconds += outcome.decode_seconds;
+        verify_steps += outcome.verify_steps;
+        total_accepted += outcome.total_accepted;
+        final_completion = outcome.completion.clone();
+        for &tok_id in &outcome.generated {
+            traj_tokens.push(tok_id as i32);
+            assistant_mask.push(true);
+        }
+        history.push(json!({ "role": "assistant", "content": outcome.completion }));
+
+        let payload = json!({
+            "session_id": session_id,
+            "turn": turn_index,
+            "prompt": record.prompt_text,
+            "completion": outcome.completion,
+            "history": history,
+            "answer": record.answer,
+            "metadata": record.metadata,
+        });
+        let step_resp = step_external_env(env_cfg, &payload);
+        if step_resp.reward.is_some() {
+            env_reward = step_resp.reward;
+            env_passed = step_resp.passed;
+        }
+        let is_terminal = step_resp.done || turn_index + 1 >= max_turns;
+        if is_terminal {
+            if outcome.stop_reason == "eos" && traj_tokens.len() < total_length + 1 {
+                traj_tokens.push(stop_append_id);
+                assistant_mask.push(true);
+            }
+            break;
+        }
+        history.push(json!({ "role": "user", "content": step_resp.observation }));
+        let delta = encode_chat_turn_delta(
+            &step_resp.observation,
+            tokenizer,
+            primary_eos,
+            template_name,
+            no_think,
+            true,
+        )?;
+        if delta.is_empty() || traj_tokens.len() + delta.len() + 2 > total_length {
+            break;
+        }
+        let kv_len_now = model.kv_len();
+        let mut append_ids = Vec::with_capacity(traj_tokens.len().saturating_sub(kv_len_now) + delta.len());
+        if kv_len_now < traj_tokens.len() {
+            append_ids.extend_from_slice(&traj_tokens[kv_len_now..]);
+        }
+        append_ids.extend_from_slice(&delta);
+        for (offset, &tok_id) in delta.iter().enumerate() {
+            traj_tokens.push(tok_id);
+            let is_supervised_turn_end = offset == 0 && outcome.stop_reason == "eos";
+            assistant_mask.push(is_supervised_turn_end);
+        }
+        active_tokens.extend_from_slice(&delta);
+        next_logits = model.prefill_append(&append_ids)?;
+    }
+
+    Ok(MultiTurnOutcome {
+        traj_tokens,
+        assistant_mask,
+        final_completion,
+        turns_used,
+        gen_tokens,
+        decode_seconds,
+        verify_steps,
+        total_accepted,
+        env_reward,
+        env_passed,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_qwen35_batched_multi_turn_rollouts(
+    model: &Qwen35Model,
+    tokenizer: &Tokenizer,
+    records: &[&GrpoRecord],
+    session_ids: &[String],
+    shared_prompt: bool,
+    env_cfg: &ExternalEnvConfig,
+    max_turns: usize,
+    max_turn_tokens: usize,
+    total_length: usize,
+    sampling: SamplingParams,
+    stop_tokens: &[usize],
+    primary_eos: usize,
+    stop_append_id: i32,
+    template_name: &str,
+    no_think: bool,
+    rng: &mut ChaCha8Rng,
+) -> Result<(Vec<MultiTurnOutcome>, f64)> {
+    sampling.validate()?;
+    let batch_size = records.len();
+    if batch_size == 0 || session_ids.len() != batch_size {
+        bail!("Invalid batched multi-turn rollout arguments");
+    }
+    let mut slot_rngs: Vec<ChaCha8Rng> = (0..batch_size)
+        .map(|_| ChaCha8Rng::seed_from_u64(rng.next_u64()))
+        .collect();
+    let mut traj_tokens: Vec<Vec<i32>> = records
+        .iter()
+        .map(|record| record.prompt_ids.clone())
+        .collect();
+    let mut assistant_mask: Vec<Vec<bool>> = records
+        .iter()
+        .map(|record| vec![false; record.prompt_ids.len()])
+        .collect();
+    let mut active_tokens: Vec<Vec<i32>> = records
+        .iter()
+        .map(|record| record.prompt_ids.clone())
+        .collect();
+    let mut histories: Vec<Vec<Value>> = vec![Vec::new(); batch_size];
+    let mut slot_done: Vec<bool> = vec![false; batch_size];
+    let mut final_completions: Vec<String> = vec![String::new(); batch_size];
+    let mut turns_used: Vec<usize> = vec![0usize; batch_size];
+    let mut gen_tokens: Vec<usize> = vec![0usize; batch_size];
+    let mut env_rewards: Vec<Option<f32>> = vec![None; batch_size];
+    let mut env_passed: Vec<Option<bool>> = vec![None; batch_size];
+    let mut slot_kv_len: Vec<usize> = vec![0usize; batch_size];
+    let mut next_logits: Vec<Vec<f32>> = Vec::with_capacity(batch_size);
+
+    if shared_prompt {
+        let initial_logits = model.prefill(&records[0].prompt_ids)?;
+        for slot in 0..batch_size {
+            model.batch_load_slot(slot, batch_size)?;
+            slot_kv_len[slot] = records[0].prompt_ids.len();
+            next_logits.push(initial_logits.clone());
+        }
+    } else {
+        for slot in 0..batch_size {
+            let initial_logits = model.prefill(&records[slot].prompt_ids)?;
+            model.batch_load_slot(slot, batch_size)?;
+            slot_kv_len[slot] = records[slot].prompt_ids.len();
+            next_logits.push(initial_logits);
+        }
+    }
+
+    let vocab_size = model.vocab;
+    let mut total_decode_seconds = 0.0f64;
+
+    for turn_index in 0..max_turns {
+        let mut turn_limit: Vec<usize> = vec![0usize; batch_size];
+        let mut participating: Vec<usize> = Vec::new();
+        for slot in 0..batch_size {
+            if slot_done[slot] {
+                continue;
+            }
+            let remaining = total_length.saturating_sub(slot_kv_len[slot]);
+            let limit = max_turn_tokens.min(remaining);
+            if limit > 0 {
+                turn_limit[slot] = limit;
+                participating.push(slot);
+            } else {
+                slot_done[slot] = true;
+            }
+        }
+        if participating.is_empty() {
+            break;
+        }
+
+        let max_turn_limit = participating
+            .iter()
+            .map(|&slot| turn_limit[slot])
+            .max()
+            .unwrap_or(0);
+        let mut turn_generated: Vec<Vec<u32>> = vec![Vec::new(); batch_size];
+        let mut turn_stop_reason: Vec<&'static str> = vec!["length"; batch_size];
+        let mut decoding_active: Vec<bool> = vec![false; batch_size];
+        let mut current_tokens: Vec<i32> = vec![primary_eos as i32; batch_size];
+
+        let turn_decode_started = Instant::now();
+        for &slot in &participating {
+            let first_token = sample_next_token_with_history(
+                &next_logits[slot],
+                &active_tokens[slot],
+                sampling,
+                &mut slot_rngs[slot],
+            )?;
+            if stop_tokens.contains(&first_token) {
+                turn_stop_reason[slot] = "eos";
+                decoding_active[slot] = false;
+                current_tokens[slot] = primary_eos as i32;
+            } else {
+                active_tokens[slot].push(first_token as i32);
+                turn_generated[slot].push(first_token as u32);
+                current_tokens[slot] = first_token as i32;
+                decoding_active[slot] = turn_generated[slot].len() < turn_limit[slot]
+                    && slot_kv_len[slot] < total_length;
+            }
+        }
+
+        for _step_in_turn in 1..max_turn_limit {
+            let mut slot_active: Vec<i32> = vec![0; batch_size];
+            let mut any_active = false;
+            for &slot in &participating {
+                if decoding_active[slot] && slot_kv_len[slot] < total_length {
+                    slot_active[slot] = 1;
+                    any_active = true;
+                }
+            }
+            if !any_active {
+                break;
+            }
+            let batch_logits = model.decode_batch_ragged(&current_tokens, &slot_active)?;
+            for &slot in &participating {
+                if slot_active[slot] == 0 {
+                    continue;
+                }
+                slot_kv_len[slot] += 1;
+                let logits_slice = &batch_logits[slot * vocab_size..(slot + 1) * vocab_size];
+                let next_token = sample_next_token_with_history(
+                    logits_slice,
+                    &active_tokens[slot],
+                    sampling,
+                    &mut slot_rngs[slot],
+                )?;
+                if stop_tokens.contains(&next_token) {
+                    turn_stop_reason[slot] = "eos";
+                    decoding_active[slot] = false;
+                    current_tokens[slot] = primary_eos as i32;
+                } else {
+                    active_tokens[slot].push(next_token as i32);
+                    turn_generated[slot].push(next_token as u32);
+                    current_tokens[slot] = next_token as i32;
+                    if turn_generated[slot].len() >= turn_limit[slot]
+                        || slot_kv_len[slot] >= total_length
+                    {
+                        decoding_active[slot] = false;
+                    }
+                }
+            }
+        }
+        total_decode_seconds += turn_decode_started.elapsed().as_secs_f64();
+
+        let mut env_payloads: Vec<Value> = Vec::with_capacity(participating.len());
+        for &slot in &participating {
+            let completion = tokenizer
+                .decode(&turn_generated[slot], true)
+                .map_err(|error| anyhow::anyhow!("Decode error: {error}"))?;
+            turns_used[slot] += 1;
+            gen_tokens[slot] += turn_generated[slot].len();
+            final_completions[slot] = completion.clone();
+            for &tok_id in &turn_generated[slot] {
+                traj_tokens[slot].push(tok_id as i32);
+                assistant_mask[slot].push(true);
+            }
+            histories[slot].push(json!({ "role": "assistant", "content": completion }));
+            env_payloads.push(json!({
+                "session_id": session_ids[slot],
+                "turn": turn_index,
+                "prompt": records[slot].prompt_text,
+                "completion": completion,
+                "history": histories[slot],
+                "answer": records[slot].answer,
+                "metadata": records[slot].metadata,
+            }));
+        }
+
+        let step_responses: Vec<EnvStepResponse> = thread::scope(|scope| {
+            let handles: Vec<_> = env_payloads
+                .iter()
+                .map(|payload| scope.spawn(move || step_external_env(env_cfg, payload)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or(EnvStepResponse {
+                        observation: String::new(),
+                        done: true,
+                        reward: Some(0.0),
+                        passed: Some(false),
+                    })
+                })
+                .collect()
+        });
+
+        for (&slot, step_response) in participating.iter().zip(step_responses.into_iter()) {
+            if step_response.reward.is_some() {
+                env_rewards[slot] = step_response.reward;
+                env_passed[slot] = step_response.passed;
+            }
+            let is_terminal = step_response.done || turn_index + 1 >= max_turns;
+            if is_terminal {
+                if turn_stop_reason[slot] == "eos" && traj_tokens[slot].len() < total_length + 1 {
+                    traj_tokens[slot].push(stop_append_id);
+                    assistant_mask[slot].push(true);
+                }
+                slot_done[slot] = true;
+                continue;
+            }
+            histories[slot].push(json!({ "role": "user", "content": step_response.observation }));
+            let delta = encode_chat_turn_delta(
+                &step_response.observation,
+                tokenizer,
+                primary_eos,
+                template_name,
+                no_think,
+                true,
+            )?;
+            let unsynced_count = traj_tokens[slot].len().saturating_sub(slot_kv_len[slot]);
+            if delta.is_empty()
+                || slot_kv_len[slot] + unsynced_count + delta.len() + 2 > total_length
+            {
+                slot_done[slot] = true;
+                continue;
+            }
+            let mut append_ids = Vec::with_capacity(unsynced_count + delta.len());
+            if slot_kv_len[slot] < traj_tokens[slot].len() {
+                append_ids.extend_from_slice(&traj_tokens[slot][slot_kv_len[slot]..]);
+            }
+            append_ids.extend_from_slice(&delta);
+            for (offset, &tok_id) in delta.iter().enumerate() {
+                traj_tokens[slot].push(tok_id);
+                let is_supervised_turn_end = offset == 0 && turn_stop_reason[slot] == "eos";
+                assistant_mask[slot].push(is_supervised_turn_end);
+            }
+            active_tokens[slot].extend_from_slice(&delta);
+            model.batch_save_slot(slot)?;
+            next_logits[slot] = model.prefill_append(&append_ids)?;
+            model.batch_load_slot(slot, batch_size)?;
+            slot_kv_len[slot] = model.kv_len();
+        }
+    }
+
+    let outcomes = (0..batch_size)
+        .map(|slot| MultiTurnOutcome {
+            traj_tokens: std::mem::take(&mut traj_tokens[slot]),
+            assistant_mask: std::mem::take(&mut assistant_mask[slot]),
+            final_completion: std::mem::take(&mut final_completions[slot]),
+            turns_used: turns_used[slot],
+            gen_tokens: gen_tokens[slot],
+            decode_seconds: 0.0,
+            verify_steps: 0,
+            total_accepted: 0,
+            env_reward: env_rewards[slot],
+            env_passed: env_passed[slot],
+        })
+        .collect();
+    Ok((outcomes, total_decode_seconds))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_decoder_multi_turn_rollout(
+    decoder: &Decoder,
+    drafter: Option<&mut Box<dyn Drafter>>,
+    tokenizer: &Tokenizer,
+    record: &GrpoRecord,
+    session_id: &str,
+    env_cfg: &ExternalEnvConfig,
+    max_turns: usize,
+    max_turn_tokens: usize,
+    total_length: usize,
+    draft_tokens: usize,
+    sampling: SamplingParams,
+    stop_tokens: &[usize],
+    primary_eos: usize,
+    stop_append_id: i32,
+    template_name: &str,
+    no_think: bool,
+    rng: &mut ChaCha8Rng,
+) -> Result<MultiTurnOutcome> {
+    let mut traj_tokens = record.prompt_ids.clone();
+    let mut assistant_mask = vec![false; record.prompt_ids.len()];
+    let mut active_tokens = record.prompt_ids.clone();
+    let mut history: Vec<Value> = Vec::new();
+    let mut active_drafter = drafter;
+    let mut next_logits = decoder.prefill(&record.prompt_ids)?;
+    if let Some(ref mut current_drafter) = active_drafter {
+        current_drafter.prefill(&record.prompt_ids)?;
+    }
+    let mut final_completion = String::new();
+    let mut turns_used = 0usize;
+    let mut gen_tokens = 0usize;
+    let mut decode_seconds = 0.0f64;
+    let mut verify_steps = 0usize;
+    let mut total_accepted = 0usize;
+    let mut env_reward = None;
+    let mut env_passed = None;
+
+    for turn_index in 0..max_turns {
+        let remaining = total_length.saturating_sub(decoder.kv_len());
+        let limit = max_turn_tokens.min(remaining);
+        if limit == 0 {
+            break;
+        }
+        let outcome = run_generation_turn(
+            decoder,
+            active_drafter.as_deref_mut(),
+            tokenizer,
+            next_logits,
+            &mut active_tokens,
+            limit,
+            total_length,
+            draft_tokens,
+            sampling,
+            stop_tokens,
+            true,
+            false,
+            rng,
+        )?;
+        turns_used += 1;
+        gen_tokens += outcome.generated.len();
+        decode_seconds += outcome.decode_seconds;
+        verify_steps += outcome.verify_steps;
+        total_accepted += outcome.total_accepted;
+        final_completion = outcome.completion.clone();
+        for &tok_id in &outcome.generated {
+            traj_tokens.push(tok_id as i32);
+            assistant_mask.push(true);
+        }
+        history.push(json!({ "role": "assistant", "content": outcome.completion }));
+
+        let payload = json!({
+            "session_id": session_id,
+            "turn": turn_index,
+            "prompt": record.prompt_text,
+            "completion": outcome.completion,
+            "history": history,
+            "answer": record.answer,
+            "metadata": record.metadata,
+        });
+        let step_resp = step_external_env(env_cfg, &payload);
+        if step_resp.reward.is_some() {
+            env_reward = step_resp.reward;
+            env_passed = step_resp.passed;
+        }
+        let is_terminal = step_resp.done || turn_index + 1 >= max_turns;
+        if is_terminal {
+            if outcome.stop_reason == "eos" && traj_tokens.len() < total_length + 1 {
+                traj_tokens.push(stop_append_id);
+                assistant_mask.push(true);
+            }
+            break;
+        }
+        history.push(json!({ "role": "user", "content": step_resp.observation }));
+        let delta = encode_chat_turn_delta(
+            &step_resp.observation,
+            tokenizer,
+            primary_eos,
+            template_name,
+            no_think,
+            true,
+        )?;
+        if delta.is_empty() || traj_tokens.len() + delta.len() + 2 > total_length {
+            break;
+        }
+        for (offset, &tok_id) in delta.iter().enumerate() {
+            traj_tokens.push(tok_id);
+            let is_supervised_turn_end = offset == 0 && outcome.stop_reason == "eos";
+            assistant_mask.push(is_supervised_turn_end);
+        }
+        active_tokens.extend_from_slice(&delta);
+        if let Some(ref mut current_drafter) = active_drafter {
+            current_drafter.flush_before_target_append(decoder)?;
+        }
+        next_logits = decoder.prefill_append(&delta)?;
+        if let Some(ref mut current_drafter) = active_drafter {
+            current_drafter.on_target_appended(&delta)?;
+        }
+    }
+
+    Ok(MultiTurnOutcome {
+        traj_tokens,
+        assistant_mask,
+        final_completion,
+        turns_used,
+        gen_tokens,
+        decode_seconds,
+        verify_steps,
+        total_accepted,
+        env_reward,
+        env_passed,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_grpo_valid(
     decoder: &Decoder,
@@ -903,8 +1702,15 @@ fn evaluate_grpo_valid(
     draft_tokens: usize,
     repeat_penalty: f64,
     stop_tokens: &[usize],
+    primary_eos: usize,
+    stop_append_id: i32,
+    template_name: &str,
+    no_think: bool,
     format_bonus: f32,
     external_verifier: &ExternalVerifierConfig,
+    env_cfg: &ExternalEnvConfig,
+    max_turns: usize,
+    max_turn_tokens: usize,
     seed: u64,
 ) -> Result<(f64, f64)> {
     decoder.set_lora_enabled(true)?;
@@ -917,31 +1723,67 @@ fn evaluate_grpo_valid(
     let mut reward_sum = 0.0f64;
     let mut pass_sum = 0.0f64;
     let mut active_drafter = drafter;
-    for (idx, rec) in records.iter().enumerate() {
-        let mut token_ids = rec.prompt_ids.clone();
-        let logits = decoder.prefill(&rec.prompt_ids)?;
-        if let Some(ref mut d) = active_drafter {
-            d.prefill(&rec.prompt_ids)?;
-        }
-        let limit = max_new_tokens.min(total_length - rec.prompt_ids.len());
-        let mut rng = ChaCha8Rng::seed_from_u64(seed.wrapping_add(idx as u64));
-        let outcome = run_generation_turn(
-            decoder,
-            active_drafter.as_deref_mut(),
-            tokenizer,
-            logits,
-            &mut token_ids,
-            limit,
-            total_length,
-            draft_tokens,
-            greedy,
-            stop_tokens,
-            true,
-            false,
-            &mut rng,
-        )?;
-        let (reward, passed) =
-            score_completion_with_external(&outcome.completion, rec, format_bonus, external_verifier);
+    for (record_index, record) in records.iter().enumerate() {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed.wrapping_add(record_index as u64));
+        let (reward, passed) = if env_cfg.is_enabled() {
+            let session_id = format!("eval_{record_index}");
+            let multi = run_decoder_multi_turn_rollout(
+                decoder,
+                active_drafter.as_deref_mut(),
+                tokenizer,
+                record,
+                &session_id,
+                env_cfg,
+                max_turns,
+                max_turn_tokens,
+                total_length,
+                draft_tokens,
+                greedy,
+                stop_tokens,
+                primary_eos,
+                stop_append_id,
+                template_name,
+                no_think,
+                &mut rng,
+            )?;
+            match multi.env_reward {
+                Some(env_reward) => (env_reward, multi.env_passed.unwrap_or(env_reward >= 0.5)),
+                None => score_completion_with_external(
+                    &multi.final_completion,
+                    record,
+                    format_bonus,
+                    external_verifier,
+                ),
+            }
+        } else {
+            let mut token_ids = record.prompt_ids.clone();
+            let logits = decoder.prefill(&record.prompt_ids)?;
+            if let Some(ref mut current_drafter) = active_drafter {
+                current_drafter.prefill(&record.prompt_ids)?;
+            }
+            let limit = max_new_tokens.min(total_length - record.prompt_ids.len());
+            let outcome = run_generation_turn(
+                decoder,
+                active_drafter.as_deref_mut(),
+                tokenizer,
+                logits,
+                &mut token_ids,
+                limit,
+                total_length,
+                draft_tokens,
+                greedy,
+                stop_tokens,
+                true,
+                false,
+                &mut rng,
+            )?;
+            score_completion_with_external(
+                &outcome.completion,
+                record,
+                format_bonus,
+                external_verifier,
+            )
+        };
         reward_sum += f64::from(reward);
         if passed {
             pass_sum += 1.0;
@@ -1166,23 +2008,17 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
         &external_verifier,
     )?;
 
+    let (env_cfg, max_turns, max_turn_tokens) = resolve_multi_turn_config(&args)?;
+    let env_enabled = env_cfg.is_enabled();
     let disable_batch_env =
         std::env::var("SWAGE_QWEN35_NO_BATCH_ROLLOUT").as_deref() == Ok("1");
-    let use_batch_candidate =
-        !disable_batch_env && args.group_size >= 2 && args.group_size <= 16;
-    let load_mtp = !disable_mtp && (!use_batch_candidate || valid_records.is_some());
-
-    let external_verifier = ExternalVerifierConfig {
-        command: args.verifier_cmd.clone(),
-        url: args.verifier_url.clone(),
-        timeout_ms: args.verifier_timeout_ms,
-    };
-    validate_external_verifier_config(
-        &args.verifier,
-        &train_records,
-        valid_records.as_deref(),
-        &external_verifier,
-    )?;
+    let use_batch_single_turn =
+        !env_enabled && !disable_batch_env && args.group_size >= 2 && args.group_size <= 16;
+    let use_batch_multi_turn_candidate =
+        env_enabled && !disable_batch_env && args.group_size >= 2 && args.group_size <= 16;
+    let load_mtp = !disable_mtp
+        && ((!use_batch_single_turn && !use_batch_multi_turn_candidate)
+            || (valid_records.is_some() && !use_batch_multi_turn_candidate));
 
     fs::create_dir_all(&args.output)?;
     let model = Qwen35Model::load(
@@ -1196,13 +2032,22 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
         args.lib_override.as_deref(),
     )?;
     let mtp_enabled = load_mtp && model.has_mtp();
-    let use_batch_rollout = use_batch_candidate && model.has_batch_decode();
+    let use_batch_rollout = use_batch_single_turn && model.has_batch_decode();
+    let use_batch_multi_turn = use_batch_multi_turn_candidate && model.has_ragged_batch_decode();
     if let Some(ref adapter_dir) = adapter_path_opt {
         let _ = model.load_lora_adapter(adapter_dir, &config)?;
     } else {
         model.init_lora(rank, alpha, target_mask, args.seed)?;
     }
-    let rollout_mode = if use_batch_rollout {
+    let rollout_mode = if env_enabled && use_batch_multi_turn {
+        format!("multi_turn({max_turns})+ragged_batch(B={})", args.group_size)
+    } else if env_enabled {
+        if mtp_enabled {
+            format!("multi_turn({max_turns})+mtp(k={draft_k})")
+        } else {
+            format!("multi_turn({max_turns})")
+        }
+    } else if use_batch_rollout {
         format!("batched(B={})", args.group_size)
     } else if mtp_enabled {
         format!("mtp(k={draft_k})")
@@ -1233,36 +2078,154 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
         };
         let mut reward_sum = 0.0f64;
         let mut pass_sum = 0usize;
-        for record in records {
-            let initial_logits = active_model.prefill(&record.prompt_ids)?;
-            let mut ids = record.prompt_ids.clone();
-            let limit = args
-                .max_new_tokens
-                .min(args.length.saturating_sub(record.prompt_ids.len()));
-            let outcome = run_qwen35_turn(
-                active_model,
-                &tokenizer,
-                initial_logits,
-                &mut ids,
-                limit,
-                args.length,
-                mtp_enabled,
-                draft_k,
-                greedy,
-                &stop_tokens,
-                true,
-                false,
-                eval_rng,
-            )?;
-            let (reward, passed) = score_completion_with_external(
-                &outcome.completion,
-                record,
-                args.format_bonus,
-                &external_verifier,
-            );
-            reward_sum += reward as f64;
-            if passed {
-                pass_sum += 1;
+        if env_enabled && use_batch_multi_turn {
+            let chunk_size = args.group_size.min(8).max(1);
+            for (chunk_index, chunk) in records.chunks(chunk_size).enumerate() {
+                if chunk.len() >= 2 {
+                    let record_refs: Vec<&GrpoRecord> = chunk.iter().collect();
+                    let session_ids: Vec<String> = (0..chunk.len())
+                        .map(|offset| format!("qwen35_eval_{}", chunk_index * chunk_size + offset))
+                        .collect();
+                    let (outcomes, _decode_seconds) = run_qwen35_batched_multi_turn_rollouts(
+                        active_model,
+                        &tokenizer,
+                        &record_refs,
+                        &session_ids,
+                        false,
+                        &env_cfg,
+                        max_turns,
+                        max_turn_tokens,
+                        args.length,
+                        greedy,
+                        &stop_tokens,
+                        primary_eos,
+                        stop_append_id,
+                        &template_name,
+                        args.no_think,
+                        eval_rng,
+                    )?;
+                    for (record, multi) in record_refs.iter().zip(outcomes.into_iter()) {
+                        let (reward, passed) = match multi.env_reward {
+                            Some(env_reward) => {
+                                (env_reward, multi.env_passed.unwrap_or(env_reward >= 0.5))
+                            }
+                            None => score_completion_with_external(
+                                &multi.final_completion,
+                                record,
+                                args.format_bonus,
+                                &external_verifier,
+                            ),
+                        };
+                        reward_sum += reward as f64;
+                        if passed {
+                            pass_sum += 1;
+                        }
+                    }
+                } else {
+                    let record = &chunk[0];
+                    let session_id = format!("qwen35_eval_{}", chunk_index * chunk_size);
+                    let multi = run_qwen35_multi_turn_rollout(
+                        active_model,
+                        &tokenizer,
+                        record,
+                        &session_id,
+                        &env_cfg,
+                        max_turns,
+                        max_turn_tokens,
+                        args.length,
+                        mtp_enabled,
+                        draft_k,
+                        greedy,
+                        &stop_tokens,
+                        primary_eos,
+                        stop_append_id,
+                        &template_name,
+                        args.no_think,
+                        eval_rng,
+                    )?;
+                    let (reward, passed) = match multi.env_reward {
+                        Some(env_reward) => {
+                            (env_reward, multi.env_passed.unwrap_or(env_reward >= 0.5))
+                        }
+                        None => score_completion_with_external(
+                            &multi.final_completion,
+                            record,
+                            args.format_bonus,
+                            &external_verifier,
+                        ),
+                    };
+                    reward_sum += reward as f64;
+                    if passed {
+                        pass_sum += 1;
+                    }
+                }
+            }
+        } else {
+            for (record_index, record) in records.iter().enumerate() {
+                let (reward, passed) = if env_enabled {
+                    let session_id = format!("qwen35_eval_{record_index}");
+                    let multi = run_qwen35_multi_turn_rollout(
+                        active_model,
+                        &tokenizer,
+                        record,
+                        &session_id,
+                        &env_cfg,
+                        max_turns,
+                        max_turn_tokens,
+                        args.length,
+                        mtp_enabled,
+                        draft_k,
+                        greedy,
+                        &stop_tokens,
+                        primary_eos,
+                        stop_append_id,
+                        &template_name,
+                        args.no_think,
+                        eval_rng,
+                    )?;
+                    match multi.env_reward {
+                        Some(env_reward) => {
+                            (env_reward, multi.env_passed.unwrap_or(env_reward >= 0.5))
+                        }
+                        None => score_completion_with_external(
+                            &multi.final_completion,
+                            record,
+                            args.format_bonus,
+                            &external_verifier,
+                        ),
+                    }
+                } else {
+                    let initial_logits = active_model.prefill(&record.prompt_ids)?;
+                    let mut ids = record.prompt_ids.clone();
+                    let limit = args
+                        .max_new_tokens
+                        .min(args.length.saturating_sub(record.prompt_ids.len()));
+                    let outcome = run_qwen35_turn(
+                        active_model,
+                        &tokenizer,
+                        initial_logits,
+                        &mut ids,
+                        limit,
+                        args.length,
+                        mtp_enabled,
+                        draft_k,
+                        greedy,
+                        &stop_tokens,
+                        true,
+                        false,
+                        eval_rng,
+                    )?;
+                    score_completion_with_external(
+                        &outcome.completion,
+                        record,
+                        args.format_bonus,
+                        &external_verifier,
+                    )
+                };
+                reward_sum += reward as f64;
+                if passed {
+                    pass_sum += 1;
+                }
             }
         }
         let total = records.len() as f64;
@@ -1296,6 +2259,8 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
     let mut total_rollout_seconds = 0.0f64;
     let mut total_verify_steps = 0usize;
     let mut total_accepted = 0usize;
+    let mut total_turns_sum = 0usize;
+    let mut total_rollout_count = 0usize;
     let mut last_eval = init_eval;
     let mut progress = crate::ui::StepProgress::new("GRPO", args.steps);
 
@@ -1307,7 +2272,7 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
         let mut step_non_zero_groups = 0usize;
         let mut step_resampled = 0usize;
 
-        for _ in 0..args.prompts_per_step {
+        for prompt_slot in 0..args.prompts_per_step {
             let mut chosen_group: Option<(Vec<(Vec<i32>, Vec<i32>)>, Vec<f32>)> = None;
             for attempt in 0..=args.resample_max_tries {
                 let record_index = next_prompt_index(
@@ -1367,6 +2332,120 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
                             for position in (prompt_len - 1)..inputs.len() {
                                 labels[position] = seq_tokens[position + 1];
                             }
+                            group_seqs.push((inputs, labels));
+                        } else {
+                            group_seqs.push((Vec::new(), Vec::new()));
+                        }
+                    }
+                } else if env_enabled && use_batch_multi_turn {
+                    let record_refs: Vec<&GrpoRecord> = vec![record; args.group_size];
+                    let session_ids: Vec<String> = (0..args.group_size)
+                        .map(|sample_slot| {
+                            format!("s{step}_p{prompt_slot}_a{attempt}_g{sample_slot}")
+                        })
+                        .collect();
+                    let (outcomes, decode_seconds) = run_qwen35_batched_multi_turn_rollouts(
+                        &model,
+                        &tokenizer,
+                        &record_refs,
+                        &session_ids,
+                        true,
+                        &env_cfg,
+                        max_turns,
+                        max_turn_tokens,
+                        args.length,
+                        rollout_sampling,
+                        &stop_tokens,
+                        primary_eos,
+                        stop_append_id,
+                        &template_name,
+                        args.no_think,
+                        &mut rng,
+                    )?;
+                    total_rollout_seconds += decode_seconds;
+                    for multi in outcomes {
+                        total_rollout_tokens += multi.gen_tokens;
+                        total_turns_sum += multi.turns_used;
+                        total_rollout_count += 1;
+                        let (reward, passed) = match multi.env_reward {
+                            Some(env_reward) => {
+                                (env_reward, multi.env_passed.unwrap_or(env_reward >= 0.5))
+                            }
+                            None => score_completion_with_external(
+                                &multi.final_completion,
+                                record,
+                                args.format_bonus,
+                                &external_verifier,
+                            ),
+                        };
+                        step_reward_sum += reward as f64;
+                        step_reward_count += 1;
+                        if passed {
+                            step_pass_count += 1;
+                        }
+                        group_rewards.push(reward);
+                        if let Some((inputs, labels)) = build_masked_grpo_sequence(
+                            &multi.traj_tokens,
+                            &multi.assistant_mask,
+                            args.length,
+                            false,
+                        ) {
+                            group_seqs.push((inputs, labels));
+                        } else {
+                            group_seqs.push((Vec::new(), Vec::new()));
+                        }
+                    }
+                } else if env_enabled {
+                    for sample_slot in 0..args.group_size {
+                        let session_id = format!("s{step}_p{prompt_slot}_a{attempt}_g{sample_slot}");
+                        let multi = run_qwen35_multi_turn_rollout(
+                            &model,
+                            &tokenizer,
+                            record,
+                            &session_id,
+                            &env_cfg,
+                            max_turns,
+                            max_turn_tokens,
+                            args.length,
+                            mtp_enabled,
+                            draft_k,
+                            rollout_sampling,
+                            &stop_tokens,
+                            primary_eos,
+                            stop_append_id,
+                            &template_name,
+                            args.no_think,
+                            &mut rng,
+                        )?;
+                        total_rollout_tokens += multi.gen_tokens;
+                        total_rollout_seconds += multi.decode_seconds;
+                        total_verify_steps += multi.verify_steps;
+                        total_accepted += multi.total_accepted;
+                        total_turns_sum += multi.turns_used;
+                        total_rollout_count += 1;
+                        let (reward, passed) = match multi.env_reward {
+                            Some(env_reward) => {
+                                (env_reward, multi.env_passed.unwrap_or(env_reward >= 0.5))
+                            }
+                            None => score_completion_with_external(
+                                &multi.final_completion,
+                                record,
+                                args.format_bonus,
+                                &external_verifier,
+                            ),
+                        };
+                        step_reward_sum += reward as f64;
+                        step_reward_count += 1;
+                        if passed {
+                            step_pass_count += 1;
+                        }
+                        group_rewards.push(reward);
+                        if let Some((inputs, labels)) = build_masked_grpo_sequence(
+                            &multi.traj_tokens,
+                            &multi.assistant_mask,
+                            args.length,
+                            false,
+                        ) {
                             group_seqs.push((inputs, labels));
                         } else {
                             group_seqs.push((Vec::new(), Vec::new()));
@@ -1632,6 +2711,12 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
         } else {
             0.0
         },
+        multi_turn_enabled: env_enabled,
+        mean_turns: if env_enabled && total_rollout_count > 0 {
+            total_turns_sum as f64 / total_rollout_count as f64
+        } else {
+            1.0
+        },
         total_seconds: started_total.elapsed().as_secs_f64(),
         torch_imported: false,
         python_runtime: false,
@@ -1667,6 +2752,8 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
         bail!("Output directory already exists: {}", args.output.display());
     }
 
+    let (env_cfg, max_turns, max_turn_tokens) = resolve_multi_turn_config(&args)?;
+    let env_enabled = env_cfg.is_enabled();
     let started_total = Instant::now();
     let (base_path, repo_id, _) = resolve_model(
         &args.base,
@@ -1950,8 +3037,15 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
             effective_draft_tokens,
             args.repeat_penalty,
             &stop_tokens,
+            primary_eos,
+            stop_append_id,
+            &resolved_template,
+            args.no_think,
             args.format_bonus,
             &external_verifier,
+            &env_cfg,
+            max_turns,
+            max_turn_tokens,
             args.seed.wrapping_add(1_000_000),
         )?;
         initial_valid_reward = Some(val_rew);
@@ -1991,6 +3085,8 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
     let mut total_decode_seconds = 0.0f64;
     let mut total_verify_steps = 0usize;
     let mut total_accepted_tokens = 0usize;
+    let mut total_turns_sum = 0usize;
+    let mut total_rollout_count = 0usize;
     let mut progress = crate::ui::StepProgress::new("GRPO", args.steps);
 
     for step_idx in 1..=args.steps {
@@ -2009,7 +3105,7 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
 
         decoder.set_lora_enabled(true)?;
         for prompt_slot in 0..args.prompts_per_step {
-            let mut chosen_group: Option<(&GrpoRecord, Vec<Vec<i32>>, Vec<f32>)> = None;
+            let mut chosen_group: Option<(&GrpoRecord, Vec<(Vec<i32>, Vec<bool>)>, Vec<f32>)> = None;
             for attempt in 0..=args.resample_max_tries {
                 let record_index = next_prompt_index(
                     &mut order,
@@ -2025,11 +3121,6 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
                 let limit = args.max_new_tokens.min(args.length - rec.prompt_ids.len());
 
                 for sample_slot in 0..args.group_size {
-                    let mut token_ids = rec.prompt_ids.clone();
-                    let logits = decoder.prefill(&rec.prompt_ids)?;
-                    if let Some(ref mut d) = drafter {
-                        d.prefill(&rec.prompt_ids)?;
-                    }
                     let rollout_seed = args
                         .seed
                         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -2038,43 +3129,103 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
                         .wrapping_add((attempt as u64) * 17)
                         .wrapping_add(sample_slot as u64);
                     let mut rng = ChaCha8Rng::seed_from_u64(rollout_seed);
-                    let outcome = run_generation_turn(
-                        &decoder,
-                        drafter.as_mut(),
-                        &tokenizer,
-                        logits,
-                        &mut token_ids,
-                        limit,
-                        args.length,
-                        effective_draft_tokens,
-                        sampling,
-                        &stop_tokens,
-                        true,
-                        false,
-                        &mut rng,
-                    )?;
-                    let (reward, passed) = score_completion_with_external(
-                        &outcome.completion,
-                        rec,
-                        args.format_bonus,
-                        &external_verifier,
-                    );
-                    rewards.push(reward);
-                    step_reward_sum += f64::from(reward);
-                    if passed {
-                        step_pass_sum += 1.0;
-                    }
-                    step_rollout_count += 1;
-                    step_gen_tokens += outcome.generated.len();
-                    step_decode_seconds += outcome.decode_seconds;
-                    step_verify_steps += outcome.verify_steps;
-                    step_accepted += outcome.total_accepted;
+                    if env_enabled {
+                        let session_id = format!("d_s{step_idx}_p{prompt_slot}_a{attempt}_g{sample_slot}");
+                        let multi = run_decoder_multi_turn_rollout(
+                            &decoder,
+                            drafter.as_mut(),
+                            &tokenizer,
+                            rec,
+                            &session_id,
+                            &env_cfg,
+                            max_turns,
+                            max_turn_tokens,
+                            args.length,
+                            effective_draft_tokens,
+                            sampling,
+                            &stop_tokens,
+                            primary_eos,
+                            stop_append_id,
+                            &resolved_template,
+                            args.no_think,
+                            &mut rng,
+                        )?;
+                        let (reward, passed) = match multi.env_reward {
+                            Some(env_reward) => {
+                                (env_reward, multi.env_passed.unwrap_or(env_reward >= 0.5))
+                            }
+                            None => score_completion_with_external(
+                                &multi.final_completion,
+                                rec,
+                                args.format_bonus,
+                                &external_verifier,
+                            ),
+                        };
+                        rewards.push(reward);
+                        step_reward_sum += f64::from(reward);
+                        if passed {
+                            step_pass_sum += 1.0;
+                        }
+                        step_rollout_count += 1;
+                        total_turns_sum += multi.turns_used;
+                        total_rollout_count += 1;
+                        step_gen_tokens += multi.gen_tokens;
+                        step_decode_seconds += multi.decode_seconds;
+                        step_verify_steps += multi.verify_steps;
+                        step_accepted += multi.total_accepted;
+                        rollouts.push((multi.traj_tokens, multi.assistant_mask));
+                    } else {
+                        let mut token_ids = rec.prompt_ids.clone();
+                        let logits = decoder.prefill(&rec.prompt_ids)?;
+                        if let Some(ref mut current_drafter) = drafter {
+                            current_drafter.prefill(&rec.prompt_ids)?;
+                        }
+                        let outcome = run_generation_turn(
+                            &decoder,
+                            drafter.as_mut(),
+                            &tokenizer,
+                            logits,
+                            &mut token_ids,
+                            limit,
+                            args.length,
+                            effective_draft_tokens,
+                            sampling,
+                            &stop_tokens,
+                            true,
+                            false,
+                            &mut rng,
+                        )?;
+                        let (reward, passed) = score_completion_with_external(
+                            &outcome.completion,
+                            rec,
+                            args.format_bonus,
+                            &external_verifier,
+                        );
+                        rewards.push(reward);
+                        step_reward_sum += f64::from(reward);
+                        if passed {
+                            step_pass_sum += 1.0;
+                        }
+                        step_rollout_count += 1;
+                        total_turns_sum += 1;
+                        total_rollout_count += 1;
+                        step_gen_tokens += outcome.generated.len();
+                        step_decode_seconds += outcome.decode_seconds;
+                        step_verify_steps += outcome.verify_steps;
+                        step_accepted += outcome.total_accepted;
 
-                    let mut comp_ids: Vec<i32> = outcome.generated.iter().map(|&id| id as i32).collect();
-                    if outcome.stop_reason == "eos" {
-                        comp_ids.push(stop_append_id);
+                        let mut traj_tokens = rec.prompt_ids.clone();
+                        let mut assistant_mask = vec![false; rec.prompt_ids.len()];
+                        for &token_id in &outcome.generated {
+                            traj_tokens.push(token_id as i32);
+                            assistant_mask.push(true);
+                        }
+                        if outcome.stop_reason == "eos" {
+                            traj_tokens.push(stop_append_id);
+                            assistant_mask.push(true);
+                        }
+                        rollouts.push((traj_tokens, assistant_mask));
                     }
-                    rollouts.push(comp_ids);
                 }
 
                 let (advs, zero_var) = compute_group_advantages(&rewards);
@@ -2089,11 +3240,13 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
                     zero_var_groups += 1;
                 }
             }
-            let Some((rec, rollouts, advs)) = chosen_group else {
+            let Some((_rec, rollouts, advs)) = chosen_group else {
                 continue;
             };
-            for (comp_ids, adv) in rollouts.into_iter().zip(advs.into_iter()) {
-                if let Some(seq) = build_grpo_sequence(&rec.prompt_ids, &comp_ids, args.length) {
+            for ((traj_tokens, assistant_mask), adv) in rollouts.into_iter().zip(advs.into_iter()) {
+                if let Some(seq) =
+                    build_masked_grpo_sequence(&traj_tokens, &assistant_mask, args.length, true)
+                {
                     step_seqs.push(seq);
                     step_advs.push(adv);
                 }
@@ -2217,8 +3370,15 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
                     effective_draft_tokens,
                     args.repeat_penalty,
                     &stop_tokens,
+                    primary_eos,
+                    stop_append_id,
+                    &resolved_template,
+                    args.no_think,
                     args.format_bonus,
                     &external_verifier,
+                    &env_cfg,
+                    max_turns,
+                    max_turn_tokens,
                     args.seed.wrapping_add(1_000_000),
                 )?;
                 final_valid_reward = Some(val_rew);
@@ -2306,6 +3466,12 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
         mean_rollout_tok_s,
         dflash_enabled,
         dflash_tokens_per_verify,
+        multi_turn_enabled: env_enabled,
+        mean_turns: if env_enabled && total_rollout_count > 0 {
+            total_turns_sum as f64 / total_rollout_count as f64
+        } else {
+            1.0
+        },
         total_seconds: started_total.elapsed().as_secs_f64(),
         torch_imported: false,
         python_runtime: false,
@@ -2567,6 +3733,11 @@ mod tests {
             verifier_cmd: None,
             verifier_url: None,
             verifier_timeout_ms: 10_000,
+            env_cmd: None,
+            env_url: None,
+            env_timeout_ms: 15_000,
+            max_turns: None,
+            max_turn_tokens: None,
             format_bonus: 0.0,
             steps: 3,
             prompts_per_step: 2,
@@ -2809,5 +3980,652 @@ mod tests {
             (1.0, true)
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn build_masked_grpo_sequence_masks_observations_only() {
+        let traj = vec![10, 11, 12, 20, 21, 30, 31, 40, 41];
+        let mask = vec![false, false, false, true, true, false, false, true, true];
+        let (inputs, labels) = build_masked_grpo_sequence(&traj, &mask, 12, true).unwrap();
+        assert_eq!(inputs.len(), 12);
+        assert_eq!(labels.len(), 12);
+        // Position 2 predicts token 3 (assistant turn 0 start = 20).
+        assert_eq!(labels[0], -100);
+        assert_eq!(labels[1], -100);
+        assert_eq!(labels[2], 20);
+        assert_eq!(labels[3], 21);
+        // Observation tokens (30, 31) MUST be masked.
+        assert_eq!(labels[4], -100);
+        assert_eq!(labels[5], -100);
+        // Assistant turn 1 tokens (40, 41) supervised.
+        assert_eq!(labels[6], 40);
+        assert_eq!(labels[7], 41);
+        // Padding masked.
+        assert_eq!(labels[8], -100);
+
+        let (unpad_inputs, unpad_labels) =
+            build_masked_grpo_sequence(&traj, &mask, 12, false).unwrap();
+        assert_eq!(unpad_inputs.len(), traj.len() - 1);
+        assert_eq!(unpad_labels, vec![-100, -100, 20, 21, -100, -100, 40, 41]);
+    }
+
+    #[test]
+    fn grpo_multi_turn_env_url_end_to_end_masked_update() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let root = std::env::temp_dir().join(format!("swage-grpo-mt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let model_dir = root.join("model");
+        let out_dir = root.join("out");
+        let config = crate::qwen35::tests::write_tiny_qwen35_dir_pub(&model_dir, false);
+        crate::qwen35::tests::write_tiny_wordlevel_tokenizer_pub(&model_dir, config.vocab_size);
+        let train_path = root.join("train.jsonl");
+        let valid_path = root.join("valid.jsonl");
+        fs::write(
+            &train_path,
+            "{\"prompt\":\"t1 t2\",\"answer\":\"t3\"}\n\
+             {\"prompt\":\"t2 t3\",\"answer\":\"t4\"}\n",
+        )
+        .unwrap();
+        fs::write(&valid_path, "{\"prompt\":\"t1 t2\",\"answer\":\"t3\"}\n").unwrap();
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let step_calls = Arc::new(AtomicUsize::new(0));
+        let terminal_calls = Arc::new(AtomicUsize::new(0));
+        let stop_bg = Arc::clone(&stop_flag);
+        let calls_bg = Arc::clone(&step_calls);
+        let term_bg = Arc::clone(&terminal_calls);
+        let env_server = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut request_bytes = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        loop {
+                            match stream.read(&mut chunk) {
+                                Ok(0) => break,
+                                Ok(read_len) => {
+                                    request_bytes.extend_from_slice(&chunk[..read_len]);
+                                    let snap = String::from_utf8_lossy(&request_bytes);
+                                    if let Some((headers, body)) = snap.split_once("\r\n\r\n") {
+                                        let need = headers
+                                            .lines()
+                                            .find_map(|line| {
+                                                let (name, value) = line.split_once(':')?;
+                                                if name.trim().eq_ignore_ascii_case("content-length") {
+                                                    value.trim().parse::<usize>().ok()
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                            .unwrap_or(0);
+                                        if body.len() >= need {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let _call_num = calls_bg.fetch_add(1, Ordering::Relaxed);
+                        let req_text = String::from_utf8_lossy(&request_bytes);
+                        let req_body = req_text.split_once("\r\n\r\n").map(|pair| pair.1).unwrap_or("{}");
+                        let parsed: Value = serde_json::from_str(req_body).unwrap_or(json!({}));
+                        let turn = parsed["turn"].as_u64().unwrap_or(0);
+                        let resp_json = if turn == 0 {
+                            json!({
+                                "observation": "t5 t6",
+                                "done": false,
+                                "reward": null,
+                                "passed": null
+                            })
+                        } else {
+                            let terminal_index = term_bg.fetch_add(1, Ordering::Relaxed);
+                            let reward = if terminal_index % 2 == 0 { 1.0 } else { 0.0 };
+                            json!({
+                                "observation": "",
+                                "done": true,
+                                "reward": reward,
+                                "passed": reward > 0.5
+                            })
+                        };
+                        let resp_body = resp_json.to_string();
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = stream.write_all(reply.as_bytes());
+                    }
+                    Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let report = run_grpo(GrpoArgs {
+            base: model_dir.to_string_lossy().to_string(),
+            train: train_path,
+            valid: Some(valid_path),
+            output: out_dir.clone(),
+            adapter: None,
+            draft_model: None,
+            draft_adapter: None,
+            draft_tokens: Some(0),
+            verifier: "contains".into(),
+            verifier_cmd: None,
+            verifier_url: None,
+            verifier_timeout_ms: 5_000,
+            env_cmd: None,
+            env_url: Some(format!("http://127.0.0.1:{port}/step")),
+            env_timeout_ms: 5_000,
+            max_turns: Some(2),
+            max_turn_tokens: Some(3),
+            format_bonus: 0.0,
+            steps: 2,
+            prompts_per_step: 1,
+            group_size: 2,
+            resample_max_tries: 0,
+            grpo_epochs: 1,
+            max_new_tokens: 3,
+            length: 48,
+            temperature: 0.8,
+            top_k: 0,
+            top_p: 1.0,
+            repeat_penalty: 1.0,
+            beta: 0.04,
+            clip_eps: 0.2,
+            rank: 2,
+            alpha: Some(4.0),
+            targets: Some("all".into()),
+            lr: 1e-3,
+            wd: 0.0,
+            max_grad_norm: 1.0,
+            warmup_steps: 0,
+            decay_steps: 0,
+            eval_every: 2,
+            seed: 23,
+            nf4: true,
+            fit: false,
+            vram_gb: None,
+            ram_gb: None,
+            host_embeddings: false,
+            stream_embeddings: false,
+            host_layers: 0,
+            host_checkpoints: false,
+            checkpoint_blocks: false,
+            checkpoint_layers: None,
+            async_checkpoints: false,
+            activation_storage: "bf16".into(),
+            backend: "native".into(),
+            chat: false,
+            no_think: true,
+            system: None,
+            chat_template: "plain".into(),
+            base_id: None,
+            revision: None,
+            cache_dir: None,
+            lib_override: None,
+        })
+        .unwrap();
+
+        stop_flag.store(true, Ordering::Relaxed);
+        env_server.join().unwrap();
+
+        assert!(report.multi_turn_enabled);
+        assert!(report.mean_turns >= 1.9, "mean_turns={}", report.mean_turns);
+        assert!(report.optimizer_steps >= 1, "expected >=1 optimizer update");
+        assert!(step_calls.load(Ordering::Relaxed) >= 4);
+        assert!(out_dir.join("best").join("adapter_model.safetensors").is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn grpo_qwen35_batched_multi_turn_parity_and_masked_update() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let root = std::env::temp_dir().join("swage_grpo_qwen35_ragged_mt_test");
+        let _ = fs::remove_dir_all(&root);
+        let model_dir = root.join("model");
+        let out_dir = root.join("out");
+        let config = crate::qwen35::tests::write_tiny_qwen35_dir_pub(&model_dir, false);
+        crate::qwen35::tests::write_tiny_wordlevel_tokenizer_pub(&model_dir, config.vocab_size);
+        let train_path = root.join("train.jsonl");
+        let valid_path = root.join("valid.jsonl");
+        fs::write(
+            &train_path,
+            "{\"prompt\":\"t1 t2\",\"answer\":\"t3\"}\n\
+             {\"prompt\":\"t2 t3\",\"answer\":\"t4\"}\n",
+        )
+        .unwrap();
+        fs::write(&valid_path, "{\"prompt\":\"t1 t2\",\"answer\":\"t3\"}\n").unwrap();
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let step_calls = Arc::new(AtomicUsize::new(0));
+        let terminal_calls = Arc::new(AtomicUsize::new(0));
+        let stop_background = Arc::clone(&stop_flag);
+        let calls_background = Arc::clone(&step_calls);
+        let terminal_background = Arc::clone(&terminal_calls);
+        let env_server = thread::spawn(move || {
+            while !stop_background.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut request_bytes = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        loop {
+                            match stream.read(&mut chunk) {
+                                Ok(0) => break,
+                                Ok(read_len) => {
+                                    request_bytes.extend_from_slice(&chunk[..read_len]);
+                                    let snapshot = String::from_utf8_lossy(&request_bytes);
+                                    if let Some((headers, body)) = snapshot.split_once("\r\n\r\n") {
+                                        let needed = headers
+                                            .lines()
+                                            .find_map(|line| {
+                                                let (name, value) = line.split_once(':')?;
+                                                if name.trim().eq_ignore_ascii_case("content-length") {
+                                                    value.trim().parse::<usize>().ok()
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                            .unwrap_or(0);
+                                        if body.len() >= needed {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let _call_count = calls_background.fetch_add(1, Ordering::Relaxed);
+                        let request_text = String::from_utf8_lossy(&request_bytes);
+                        let request_body = request_text
+                            .split_once("\r\n\r\n")
+                            .map(|pair| pair.1)
+                            .unwrap_or("{}");
+                        let parsed: Value = serde_json::from_str(request_body).unwrap_or(json!({}));
+                        let session_id = parsed["session_id"].as_str().unwrap_or("");
+                        let turn = parsed["turn"].as_u64().unwrap_or(0);
+                        let response_json = if session_id.contains("early") && turn == 0 {
+                            let terminal_index = terminal_background.fetch_add(1, Ordering::Relaxed);
+                            let reward = if terminal_index % 2 == 0 { 1.0 } else { 0.0 };
+                            json!({
+                                "observation": "",
+                                "done": true,
+                                "reward": reward,
+                                "passed": reward > 0.5
+                            })
+                        } else if turn == 0 {
+                            let observation = if session_id.contains("long") {
+                                "t5 t6 t7"
+                            } else {
+                                "t5"
+                            };
+                            json!({
+                                "observation": observation,
+                                "done": false,
+                                "reward": null,
+                                "passed": null
+                            })
+                        } else {
+                            let terminal_index = terminal_background.fetch_add(1, Ordering::Relaxed);
+                            let reward = if terminal_index % 2 == 0 { 1.0 } else { 0.0 };
+                            json!({
+                                "observation": "",
+                                "done": true,
+                                "reward": reward,
+                                "passed": reward > 0.5
+                            })
+                        };
+                        let response_body = response_json.to_string();
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                            response_body.len()
+                        );
+                        let _ = stream.write_all(reply.as_bytes());
+                    }
+                    Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let env_cfg = ExternalEnvConfig {
+            command: None,
+            url: Some(format!("http://127.0.0.1:{port}/step")),
+            timeout_ms: 5_000,
+        };
+        let tokenizer = crate::gguf::load_tokenizer_from_base(&model_dir).unwrap();
+        let primary_eos = config.eos_token_id.unwrap_or(0);
+        let stop_tokens = config.eos_token_ids.clone();
+        let stop_append_id = primary_eos as i32;
+        let greedy = SamplingParams {
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            repeat_penalty: 1.0,
+        };
+        let record_early = read_grpo_records(
+            &train_path,
+            &tokenizer,
+            primary_eos,
+            48,
+            "plain",
+            "contains",
+            false,
+            true,
+            None,
+        )
+        .unwrap()
+        .remove(0);
+        let record_long = read_grpo_records(
+            &train_path,
+            &tokenizer,
+            primary_eos,
+            48,
+            "plain",
+            "contains",
+            false,
+            true,
+            None,
+        )
+        .unwrap()
+        .remove(1);
+
+        let model = Qwen35Model::load(&model_dir, &config, 48, false, false, false, false, None)
+            .unwrap();
+        assert!(model.has_ragged_batch_decode());
+
+        let mut sequential_rng_first = ChaCha8Rng::seed_from_u64(11);
+        let sequential_early = run_qwen35_multi_turn_rollout(
+            &model,
+            &tokenizer,
+            &record_early,
+            "parity_early",
+            &env_cfg,
+            2,
+            3,
+            48,
+            false,
+            0,
+            greedy,
+            &stop_tokens,
+            primary_eos,
+            stop_append_id,
+            "plain",
+            true,
+            &mut sequential_rng_first,
+        )
+        .unwrap();
+        let mut sequential_rng_second = ChaCha8Rng::seed_from_u64(12);
+        let sequential_long = run_qwen35_multi_turn_rollout(
+            &model,
+            &tokenizer,
+            &record_long,
+            "parity_long",
+            &env_cfg,
+            2,
+            3,
+            48,
+            false,
+            0,
+            greedy,
+            &stop_tokens,
+            primary_eos,
+            stop_append_id,
+            "plain",
+            true,
+            &mut sequential_rng_second,
+        )
+        .unwrap();
+
+        let mut batch_rng = ChaCha8Rng::seed_from_u64(99);
+        let record_refs = [&record_early, &record_long];
+        let session_ids = vec!["parity_early".to_string(), "parity_long".to_string()];
+        let (batched_outcomes, batched_seconds) = run_qwen35_batched_multi_turn_rollouts(
+            &model,
+            &tokenizer,
+            &record_refs,
+            &session_ids,
+            false,
+            &env_cfg,
+            2,
+            3,
+            48,
+            greedy,
+            &stop_tokens,
+            primary_eos,
+            stop_append_id,
+            "plain",
+            true,
+            &mut batch_rng,
+        )
+        .unwrap();
+        assert!(batched_seconds >= 0.0);
+        assert_eq!(batched_outcomes.len(), 2);
+        assert_eq!(batched_outcomes[0].turns_used, 1);
+        assert_eq!(batched_outcomes[1].turns_used, 2);
+        assert_eq!(batched_outcomes[0].traj_tokens, sequential_early.traj_tokens);
+        assert_eq!(batched_outcomes[0].assistant_mask, sequential_early.assistant_mask);
+        assert_eq!(batched_outcomes[0].turns_used, sequential_early.turns_used);
+        assert_eq!(batched_outcomes[0].final_completion, sequential_early.final_completion);
+        assert_eq!(batched_outcomes[1].traj_tokens, sequential_long.traj_tokens);
+        assert_eq!(batched_outcomes[1].assistant_mask, sequential_long.assistant_mask);
+        assert_eq!(batched_outcomes[1].turns_used, sequential_long.turns_used);
+        assert_eq!(batched_outcomes[1].final_completion, sequential_long.final_completion);
+        drop(model);
+
+        let report = run_grpo(GrpoArgs {
+            base: model_dir.to_string_lossy().to_string(),
+            train: train_path,
+            valid: Some(valid_path),
+            output: out_dir.clone(),
+            adapter: None,
+            draft_model: None,
+            draft_adapter: None,
+            draft_tokens: Some(0),
+            verifier: "contains".into(),
+            verifier_cmd: None,
+            verifier_url: None,
+            verifier_timeout_ms: 5_000,
+            env_cmd: None,
+            env_url: Some(format!("http://127.0.0.1:{port}/step")),
+            env_timeout_ms: 5_000,
+            max_turns: Some(2),
+            max_turn_tokens: Some(3),
+            format_bonus: 0.0,
+            steps: 2,
+            prompts_per_step: 1,
+            group_size: 2,
+            resample_max_tries: 0,
+            grpo_epochs: 1,
+            max_new_tokens: 3,
+            length: 48,
+            temperature: 0.8,
+            top_k: 0,
+            top_p: 1.0,
+            repeat_penalty: 1.0,
+            beta: 0.04,
+            clip_eps: 0.2,
+            rank: 2,
+            alpha: Some(4.0),
+            targets: Some("all".into()),
+            lr: 1e-3,
+            wd: 0.0,
+            max_grad_norm: 1.0,
+            warmup_steps: 0,
+            decay_steps: 0,
+            eval_every: 2,
+            seed: 23,
+            nf4: false,
+            fit: false,
+            vram_gb: None,
+            ram_gb: None,
+            host_embeddings: false,
+            stream_embeddings: false,
+            host_layers: 0,
+            host_checkpoints: false,
+            checkpoint_blocks: false,
+            checkpoint_layers: None,
+            async_checkpoints: false,
+            activation_storage: "bf16".into(),
+            backend: "native".into(),
+            chat: false,
+            no_think: true,
+            system: None,
+            chat_template: "plain".into(),
+            base_id: None,
+            revision: None,
+            cache_dir: None,
+            lib_override: None,
+        })
+        .unwrap();
+
+        assert!(report.ok);
+        assert!(report.multi_turn_enabled);
+        assert!(report.optimizer_steps >= 1, "expected >=1 optimizer update");
+        assert!(report.mean_rollout_tok_s > 0.0);
+        assert!(out_dir.join("best").join("adapter_model.safetensors").is_file());
+
+        // Reload trained non-zero LoRA adapter and verify ragged B=2 / B=4 greedy parity
+        // after a set_lora_enabled(false) -> set_lora_enabled(true) graph invalidation toggle.
+        let lora_model = Qwen35Model::load(&model_dir, &config, 48, false, false, false, false, None)
+            .unwrap();
+        let _ = lora_model.load_lora_adapter(&out_dir.join("best"), &config).unwrap();
+        lora_model.set_lora_enabled(false).unwrap();
+        lora_model.set_lora_enabled(true).unwrap();
+
+        let mut lora_seq_rng_first = ChaCha8Rng::seed_from_u64(31);
+        let lora_seq_early = run_qwen35_multi_turn_rollout(
+            &lora_model,
+            &tokenizer,
+            &record_early,
+            "lora_parity_early",
+            &env_cfg,
+            2,
+            3,
+            48,
+            false,
+            0,
+            greedy,
+            &stop_tokens,
+            primary_eos,
+            stop_append_id,
+            "plain",
+            true,
+            &mut lora_seq_rng_first,
+        )
+        .unwrap();
+        let mut lora_seq_rng_second = ChaCha8Rng::seed_from_u64(32);
+        let lora_seq_long = run_qwen35_multi_turn_rollout(
+            &lora_model,
+            &tokenizer,
+            &record_long,
+            "lora_parity_long",
+            &env_cfg,
+            2,
+            3,
+            48,
+            false,
+            0,
+            greedy,
+            &stop_tokens,
+            primary_eos,
+            stop_append_id,
+            "plain",
+            true,
+            &mut lora_seq_rng_second,
+        )
+        .unwrap();
+
+        let mut lora_b2_rng = ChaCha8Rng::seed_from_u64(33);
+        let lora_b2_sessions = vec![
+            "lora_parity_early_b2".to_string(),
+            "lora_parity_long_b2".to_string(),
+        ];
+        let (lora_b2_outcomes, _) = run_qwen35_batched_multi_turn_rollouts(
+            &lora_model,
+            &tokenizer,
+            &record_refs,
+            &lora_b2_sessions,
+            false,
+            &env_cfg,
+            2,
+            3,
+            48,
+            greedy,
+            &stop_tokens,
+            primary_eos,
+            stop_append_id,
+            "plain",
+            true,
+            &mut lora_b2_rng,
+        )
+        .unwrap();
+        assert_eq!(lora_b2_outcomes[0].traj_tokens, lora_seq_early.traj_tokens, "LoRA B=2 early traj mismatch");
+        assert_eq!(lora_b2_outcomes[0].assistant_mask, lora_seq_early.assistant_mask, "LoRA B=2 early mask mismatch");
+        assert_eq!(lora_b2_outcomes[0].turns_used, lora_seq_early.turns_used);
+        assert_eq!(lora_b2_outcomes[0].final_completion, lora_seq_early.final_completion);
+        assert_eq!(lora_b2_outcomes[1].traj_tokens, lora_seq_long.traj_tokens, "LoRA B=2 long traj mismatch");
+        assert_eq!(lora_b2_outcomes[1].assistant_mask, lora_seq_long.assistant_mask, "LoRA B=2 long mask mismatch");
+        assert_eq!(lora_b2_outcomes[1].turns_used, lora_seq_long.turns_used);
+        assert_eq!(lora_b2_outcomes[1].final_completion, lora_seq_long.final_completion);
+
+        lora_model.set_lora_enabled(false).unwrap();
+        lora_model.set_lora_enabled(true).unwrap();
+        let mut lora_b4_rng = ChaCha8Rng::seed_from_u64(34);
+        let record_refs_b4 = [&record_early, &record_long, &record_early, &record_long];
+        let lora_b4_sessions = vec![
+            "lora_parity_early_b4_0".to_string(),
+            "lora_parity_long_b4_1".to_string(),
+            "lora_parity_early_b4_2".to_string(),
+            "lora_parity_long_b4_3".to_string(),
+        ];
+        let (lora_b4_outcomes, _) = run_qwen35_batched_multi_turn_rollouts(
+            &lora_model,
+            &tokenizer,
+            &record_refs_b4,
+            &lora_b4_sessions,
+            false,
+            &env_cfg,
+            2,
+            3,
+            48,
+            greedy,
+            &stop_tokens,
+            primary_eos,
+            stop_append_id,
+            "plain",
+            true,
+            &mut lora_b4_rng,
+        )
+        .unwrap();
+        for pair_offset in [0usize, 2usize] {
+            assert_eq!(lora_b4_outcomes[pair_offset].traj_tokens, lora_seq_early.traj_tokens, "LoRA B=4 early traj mismatch");
+            assert_eq!(lora_b4_outcomes[pair_offset].assistant_mask, lora_seq_early.assistant_mask);
+            assert_eq!(lora_b4_outcomes[pair_offset + 1].traj_tokens, lora_seq_long.traj_tokens, "LoRA B=4 long traj mismatch");
+            assert_eq!(lora_b4_outcomes[pair_offset + 1].assistant_mask, lora_seq_long.assistant_mask);
+        }
+        drop(lora_model);
+
+        stop_flag.store(true, Ordering::Relaxed);
+        env_server.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
     }
 }

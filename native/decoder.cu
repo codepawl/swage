@@ -2661,6 +2661,73 @@ struct Decoder {
         kv_len = new_len;
     }
 
+    size_t kv_snapshot_bytes(int len) const {
+        require(len >= 0 && len <= time, "Invalid kv_snapshot length");
+        const size_t elem_bytes = bf16 ? sizeof(BF) : sizeof(float);
+        return size_t(2) * size_t(depth) * size_t(kv) * size_t(len) * size_t(d) * elem_bytes;
+    }
+
+    void kv_snapshot_save(void* host_dst, size_t dst_bytes) {
+        require(host_dst != nullptr, "Invalid kv_snapshot_save pointer");
+        require(kv_len > 0 && kv_len <= time, "Call prefill before kv_snapshot_save");
+        const size_t needed = kv_snapshot_bytes(kv_len);
+        require(dst_bytes >= needed, "kv_snapshot_save buffer too small");
+        const size_t elem_bytes = bf16 ? sizeof(BF) : sizeof(float);
+        const size_t layer_stride = size_t(kv) * size_t(time) * size_t(d);
+        const size_t src_pitch = size_t(time) * size_t(d) * elem_bytes;
+        const size_t width_bytes = size_t(kv_len) * size_t(d) * elem_bytes;
+        const size_t layer_bytes = width_bytes * size_t(kv);
+        uint8_t* cursor = static_cast<uint8_t*>(host_dst);
+        for (int layer = 0; layer < depth; ++layer) {
+            const void* k_src = bf16
+                ? static_cast<const void*>(kv_k16.p + size_t(layer) * layer_stride)
+                : static_cast<const void*>(kv_k32.p + size_t(layer) * layer_stride);
+            const void* v_src = bf16
+                ? static_cast<const void*>(kv_v16.p + size_t(layer) * layer_stride)
+                : static_cast<const void*>(kv_v32.p + size_t(layer) * layer_stride);
+            check(cudaMemcpy2DAsync(cursor, width_bytes, k_src, src_pitch,
+                                    width_bytes, size_t(kv), cudaMemcpyDeviceToHost, stream));
+            cursor += layer_bytes;
+            check(cudaMemcpy2DAsync(cursor, width_bytes, v_src, src_pitch,
+                                    width_bytes, size_t(kv), cudaMemcpyDeviceToHost, stream));
+            cursor += layer_bytes;
+        }
+        check(cudaGetLastError());
+        check(cudaStreamSynchronize(stream));
+    }
+
+    void kv_snapshot_restore(const void* host_src, size_t src_bytes, int new_kv_len) {
+        require(host_src != nullptr, "Invalid kv_snapshot_restore pointer");
+        require(new_kv_len > 0 && new_kv_len <= time, "Invalid kv_snapshot_restore length");
+        const size_t needed = kv_snapshot_bytes(new_kv_len);
+        require(src_bytes >= needed, "kv_snapshot_restore buffer too small");
+        ensure_kv_buffers(std::min(time, 256));
+        const size_t elem_bytes = bf16 ? sizeof(BF) : sizeof(float);
+        const size_t layer_stride = size_t(kv) * size_t(time) * size_t(d);
+        const size_t dst_pitch = size_t(time) * size_t(d) * elem_bytes;
+        const size_t width_bytes = size_t(new_kv_len) * size_t(d) * elem_bytes;
+        const size_t layer_bytes = width_bytes * size_t(kv);
+        const uint8_t* cursor = static_cast<const uint8_t*>(host_src);
+        for (int layer = 0; layer < depth; ++layer) {
+            void* k_dst = bf16
+                ? static_cast<void*>(kv_k16.p + size_t(layer) * layer_stride)
+                : static_cast<void*>(kv_k32.p + size_t(layer) * layer_stride);
+            void* v_dst = bf16
+                ? static_cast<void*>(kv_v16.p + size_t(layer) * layer_stride)
+                : static_cast<void*>(kv_v32.p + size_t(layer) * layer_stride);
+            check(cudaMemcpy2DAsync(k_dst, dst_pitch, cursor, width_bytes,
+                                    width_bytes, size_t(kv), cudaMemcpyHostToDevice, stream));
+            cursor += layer_bytes;
+            check(cudaMemcpy2DAsync(v_dst, dst_pitch, cursor, width_bytes,
+                                    width_bytes, size_t(kv), cudaMemcpyHostToDevice, stream));
+            cursor += layer_bytes;
+        }
+        kv_len = new_kv_len;
+        tap_last_rows = 0;
+        check(cudaGetLastError());
+        check(cudaStreamSynchronize(stream));
+    }
+
     void logits_at(const int* input, int position, float* out) {
         require(input && out && position>=0 && position<rows, "Invalid logits position");
         for (auto& p : params) require(p.loaded, "Missing parameter");
@@ -3361,6 +3428,25 @@ API const char* lm_kv_truncate(void* handle,int new_len) {
         static_cast<Decoder*>(handle)->kv_truncate(new_len);
     });
 }
+API const char* lm_kv_snapshot_bytes(void* handle,int len,size_t* out_bytes) {
+    return guarded([&] {
+        require(out_bytes != nullptr, "Invalid out_bytes pointer");
+        *out_bytes = static_cast<Decoder*>(handle)->kv_snapshot_bytes(len);
+    });
+}
+API const char* lm_kv_snapshot_save(void* handle,void* host_dst,size_t dst_bytes,int* out_kv_len) {
+    return guarded([&] {
+        require(out_kv_len != nullptr, "Invalid out_kv_len pointer");
+        auto* decoder = static_cast<Decoder*>(handle);
+        decoder->kv_snapshot_save(host_dst, dst_bytes);
+        *out_kv_len = decoder->kv_len;
+    });
+}
+API const char* lm_kv_snapshot_restore(void* handle,const void* host_src,size_t src_bytes,int new_kv_len) {
+    return guarded([&] {
+        static_cast<Decoder*>(handle)->kv_snapshot_restore(host_src, src_bytes, new_kv_len);
+    });
+}
 API int lm_kv_len(void* handle) {
     return static_cast<Decoder*>(handle)->kv_len;
 }
@@ -3707,6 +3793,46 @@ API const char* qwen35_batch_fork(void* handle,int batch_size) {
 API const char* qwen35_decode_batch(void* handle,const int* token_ids,int batch_size,float* out_logits) {
     return guarded([&] {
         static_cast<Qwen35Engine*>(handle)->decode_batch(token_ids,batch_size,out_logits);
+    });
+}
+API const char* qwen35_batch_load_slot(void* handle,int slot,int batch_size) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->batch_load_slot(slot,batch_size);
+    });
+}
+API const char* qwen35_batch_save_slot(void* handle,int slot) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->batch_save_slot(slot);
+    });
+}
+API const char* qwen35_decode_batch_ragged(void* handle,const int* token_ids,
+                                           const int* slot_active,int batch_size,
+                                           float* out_logits) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->decode_batch_ragged(
+            token_ids,slot_active,batch_size,out_logits);
+    });
+}
+API const char* qwen35_state_bytes(void* handle,int len,int mtp_len,int include_mtp,
+                                   size_t* out_bytes) {
+    return guarded([&] {
+        require(out_bytes != nullptr, "Invalid out_bytes pointer");
+        *out_bytes = static_cast<Qwen35Engine*>(handle)->state_bytes(
+            len, mtp_len, include_mtp != 0);
+    });
+}
+API const char* qwen35_state_save(void* handle,void* host_dst,size_t dst_bytes,
+                                  int include_mtp,int* out_kv_len,int* out_mtp_kv_len) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->state_save(
+            host_dst, dst_bytes, include_mtp != 0, out_kv_len, out_mtp_kv_len);
+    });
+}
+API const char* qwen35_state_restore(void* handle,const void* host_src,size_t src_bytes,
+                                     int new_kv_len,int include_mtp,int new_mtp_kv_len) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->state_restore(
+            host_src, src_bytes, new_kv_len, include_mtp != 0, new_mtp_kv_len);
     });
 }
 API int qwen35_kv_len(void* handle) {

@@ -231,6 +231,21 @@ struct GrpoCmd {
     /// Timeout in milliseconds for external cmd/http verifiers
     #[arg(long, default_value_t = 10_000)]
     verifier_timeout_ms: u64,
+    /// Optional external environment step command for multi-turn GRPO rollouts
+    #[arg(long)]
+    env_cmd: Option<String>,
+    /// Optional external HTTP POST environment step endpoint for multi-turn GRPO rollouts
+    #[arg(long)]
+    env_url: Option<String>,
+    /// Timeout in milliseconds for external multi-turn environment step calls
+    #[arg(long, default_value_t = 15_000)]
+    env_timeout_ms: u64,
+    /// Maximum turns per rollout (defaults to 4 when --env-cmd/--env-url is set, else 1)
+    #[arg(long)]
+    max_turns: Option<usize>,
+    /// Maximum tokens generated per turn in multi-turn GRPO (defaults to --max-new-tokens)
+    #[arg(long)]
+    max_turn_tokens: Option<usize>,
     #[arg(long, default_value_t = 0.0)]
     format_bonus: f32,
     #[arg(long, default_value_t = 20)]
@@ -635,8 +650,12 @@ struct ServeCmd {
     seed: u64,
     #[arg(long)]
     no_nf4: bool,
-    #[arg(long)]
+    /// Keep lm_head in BF16/FP32 during inference (default when --adapter is set)
+    #[arg(long, conflicts_with = "quantize_lm_head")]
     no_quantize_lm_head: bool,
+    /// Force NF4 quantization of lm_head even when --adapter is set
+    #[arg(long, conflicts_with = "no_quantize_lm_head")]
+    quantize_lm_head: bool,
     #[arg(long, default_value = "none")]
     speculative: String,
     #[arg(long)]
@@ -659,6 +678,18 @@ struct ServeCmd {
     /// Optional directory scanned read-only for training run metrics (metrics.jsonl, metrics.json, summary.json)
     #[arg(long)]
     runs_dir: Option<PathBuf>,
+    /// Maximum number of host-RAM prefix cache slots (0 disables)
+    #[arg(long, default_value_t = 8)]
+    prefix_cache_slots: usize,
+    /// Host-RAM budget in MiB for prefix cache snapshots (clamped to 25% of available RAM)
+    #[arg(long, default_value_t = 4096)]
+    prefix_cache_ram_mb: usize,
+    /// Maximum concurrent micro-batch size for Qwen 3.5 decode (1 disables batching, max 8)
+    #[arg(long, default_value_t = 4)]
+    max_batch_size: usize,
+    /// Coalescing window in milliseconds when waiting for sibling requests to batch
+    #[arg(long, default_value_t = 5)]
+    batch_wait_ms: u64,
 }
 
 fn run_doctor(lib_override: Option<&std::path::Path>) -> Result<serde_json::Value> {
@@ -945,6 +976,11 @@ fn dispatch(cli: Cli) -> Result<()> {
                 verifier_cmd: cmd.verifier_cmd,
                 verifier_url: cmd.verifier_url,
                 verifier_timeout_ms: cmd.verifier_timeout_ms,
+                env_cmd: cmd.env_cmd,
+                env_url: cmd.env_url,
+                env_timeout_ms: cmd.env_timeout_ms,
+                max_turns: cmd.max_turns,
+                max_turn_tokens: cmd.max_turn_tokens,
                 format_bonus: cmd.format_bonus,
                 steps: cmd.steps,
                 prompts_per_step: cmd.prompts_per_step,
@@ -1080,6 +1116,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             })?;
         }
         Commands::Serve(cmd) => {
+            let has_adapter = cmd.adapter.is_some();
             run_serve(ServeArgs {
                 base: cmd.base,
                 host: cmd.host,
@@ -1098,7 +1135,12 @@ fn dispatch(cli: Cli) -> Result<()> {
                 repeat_penalty: cmd.repeat_penalty,
                 seed: cmd.seed,
                 nf4: !cmd.no_nf4,
-                quantize_lm_head: !cmd.no_quantize_lm_head,
+                quantize_lm_head: serve::resolve_serve_quantize_lm_head(
+                    !cmd.no_nf4,
+                    has_adapter,
+                    cmd.no_quantize_lm_head,
+                    cmd.quantize_lm_head,
+                ),
                 speculative: cmd.speculative,
                 draft_model: cmd.draft_model,
                 draft_adapter: cmd.draft_adapter,
@@ -1109,6 +1151,10 @@ fn dispatch(cli: Cli) -> Result<()> {
                 backend: cmd.backend,
                 no_ui: cmd.no_ui,
                 runs_dir: cmd.runs_dir,
+                prefix_cache_slots: cmd.prefix_cache_slots,
+                prefix_cache_ram_mb: cmd.prefix_cache_ram_mb,
+                max_batch_size: cmd.max_batch_size,
+                batch_wait_ms: cmd.batch_wait_ms,
                 lib_override,
             })?;
         }

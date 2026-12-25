@@ -26,8 +26,8 @@ use crate::config::{
 };
 use crate::decoder::{DFlashModel, Decoder, DecoderOptions};
 use crate::generate::{
-    load_adapter_metadata, run_generation_turn_with_constraint,
-    run_qwen35_turn_with_constraint,
+    emit_decoded_delta, load_adapter_metadata, run_generation_turn_with_constraint,
+    run_qwen35_turn_with_constraint, sample_next_token_with_history,
 };
 use crate::hub::resolve_model;
 use crate::memory_plan::auto_fit;
@@ -75,6 +75,10 @@ pub struct ServeArgs {
     pub backend: String,
     pub no_ui: bool,
     pub runs_dir: Option<PathBuf>,
+    pub prefix_cache_slots: usize,
+    pub prefix_cache_ram_mb: usize,
+    pub max_batch_size: usize,
+    pub batch_wait_ms: u64,
     pub lib_override: Option<PathBuf>,
 }
 
@@ -103,10 +107,46 @@ pub struct CompletionResult {
     pub decode_seconds: f64,
 }
 
+pub struct ServeLiveStats {
+    pub prefix_cache_slots_used: usize,
+    pub prefix_cache_ram_bytes: usize,
+    pub prefix_cache_hits: u64,
+    pub prefix_cache_saves: u64,
+    pub batched_requests: u64,
+}
+
+pub enum BatchRequest {
+    Chat {
+        request: ChatCompletionRequest,
+        request_tag: String,
+        event_tx: mpsc::SyncSender<WorkerEvent>,
+    },
+    Text {
+        request: TextCompletionRequest,
+        request_tag: String,
+        event_tx: mpsc::SyncSender<WorkerEvent>,
+    },
+}
+
 pub trait ServeBackend {
     fn model_id(&self) -> &str;
     fn kv_len(&self) -> usize;
     fn health_details(&self) -> Value;
+    fn max_batch_size(&self) -> usize {
+        1
+    }
+    fn batch_wait_ms(&self) -> u64 {
+        0
+    }
+    fn live_stats(&self) -> ServeLiveStats {
+        ServeLiveStats {
+            prefix_cache_slots_used: 0,
+            prefix_cache_ram_bytes: 0,
+            prefix_cache_hits: 0,
+            prefix_cache_saves: 0,
+            batched_requests: 0,
+        }
+    }
     fn expects_open_think(&self, _request: &ChatCompletionRequest) -> bool {
         false
     }
@@ -128,6 +168,39 @@ pub trait ServeBackend {
             "Text completions are not implemented for this backend".to_string(),
         ))
     }
+    fn complete_batch(&mut self, items: Vec<BatchRequest>) {
+        for item in items {
+            match item {
+                BatchRequest::Chat {
+                    request,
+                    request_tag,
+                    event_tx,
+                } => {
+                    let expect_think_open = self.expects_open_think(&request);
+                    let _ = event_tx.send(WorkerEvent::Started { expect_think_open });
+                    let result = self.complete(&request, &request_tag, &mut |delta| {
+                        Ok(event_tx.send(WorkerEvent::Delta(delta.to_string())).is_ok())
+                    });
+                    let kv_len = self.kv_len();
+                    let _ = event_tx.send(WorkerEvent::Done { result, kv_len });
+                }
+                BatchRequest::Text {
+                    request,
+                    request_tag,
+                    event_tx,
+                } => {
+                    let _ = event_tx.send(WorkerEvent::Started {
+                        expect_think_open: false,
+                    });
+                    let result = self.complete_text(&request, &request_tag, &mut |delta| {
+                        Ok(event_tx.send(WorkerEvent::Delta(delta.to_string())).is_ok())
+                    });
+                    let kv_len = self.kv_len();
+                    let _ = event_tx.send(WorkerEvent::Done { result, kv_len });
+                }
+            }
+        }
+    }
 }
 
 struct ServerMeta {
@@ -136,17 +209,45 @@ struct ServerMeta {
     kv_len: AtomicUsize,
     active_requests: AtomicUsize,
     queued_requests: AtomicUsize,
+    prefix_cache_slots_used: AtomicUsize,
+    prefix_cache_ram_bytes: AtomicUsize,
+    prefix_cache_hits: AtomicU64,
+    prefix_cache_saves: AtomicU64,
+    max_batch_size: usize,
+    batched_requests: AtomicU64,
 }
 
 impl ServerMeta {
     fn from_backend<B: ServeBackend>(backend: &B) -> Self {
+        let stats = backend.live_stats();
         Self {
             model_id: backend.model_id().to_string(),
             base_health: backend.health_details(),
             kv_len: AtomicUsize::new(backend.kv_len()),
             active_requests: AtomicUsize::new(0),
             queued_requests: AtomicUsize::new(0),
+            prefix_cache_slots_used: AtomicUsize::new(stats.prefix_cache_slots_used),
+            prefix_cache_ram_bytes: AtomicUsize::new(stats.prefix_cache_ram_bytes),
+            prefix_cache_hits: AtomicU64::new(stats.prefix_cache_hits),
+            prefix_cache_saves: AtomicU64::new(stats.prefix_cache_saves),
+            max_batch_size: backend.max_batch_size(),
+            batched_requests: AtomicU64::new(stats.batched_requests),
         }
+    }
+
+    fn sync_from_backend<B: ServeBackend>(&self, backend: &B) {
+        let stats = backend.live_stats();
+        self.kv_len.store(backend.kv_len(), Ordering::Relaxed);
+        self.prefix_cache_slots_used
+            .store(stats.prefix_cache_slots_used, Ordering::Relaxed);
+        self.prefix_cache_ram_bytes
+            .store(stats.prefix_cache_ram_bytes, Ordering::Relaxed);
+        self.prefix_cache_hits
+            .store(stats.prefix_cache_hits, Ordering::Relaxed);
+        self.prefix_cache_saves
+            .store(stats.prefix_cache_saves, Ordering::Relaxed);
+        self.batched_requests
+            .store(stats.batched_requests, Ordering::Relaxed);
     }
 
     fn health_json(&self) -> Value {
@@ -167,19 +268,42 @@ impl ServerMeta {
             "queued_requests".to_string(),
             json!(self.queued_requests.load(Ordering::Relaxed)),
         );
+        object.insert(
+            "prefix_cache_slots_used".to_string(),
+            json!(self.prefix_cache_slots_used.load(Ordering::Relaxed)),
+        );
+        object.insert(
+            "prefix_cache_ram_bytes".to_string(),
+            json!(self.prefix_cache_ram_bytes.load(Ordering::Relaxed)),
+        );
+        object.insert(
+            "prefix_cache_hits".to_string(),
+            json!(self.prefix_cache_hits.load(Ordering::Relaxed)),
+        );
+        object.insert(
+            "prefix_cache_saves".to_string(),
+            json!(self.prefix_cache_saves.load(Ordering::Relaxed)),
+        );
+        object.insert("max_batch_size".to_string(), json!(self.max_batch_size));
+        object.insert(
+            "batched_requests".to_string(),
+            json!(self.batched_requests.load(Ordering::Relaxed)),
+        );
         Value::Object(object)
     }
 }
 
 struct AtomicDecrementGuard<'a> {
     counter: &'a AtomicUsize,
+    amount: usize,
     active: bool,
 }
 
 impl<'a> AtomicDecrementGuard<'a> {
-    fn new(counter: &'a AtomicUsize) -> Self {
+    fn new_count(counter: &'a AtomicUsize, amount: usize) -> Self {
         Self {
             counter,
+            amount,
             active: true,
         }
     }
@@ -188,7 +312,7 @@ impl<'a> AtomicDecrementGuard<'a> {
 impl Drop for AtomicDecrementGuard<'_> {
     fn drop(&mut self) {
         if self.active {
-            self.counter.fetch_sub(1, Ordering::AcqRel);
+            self.counter.fetch_sub(self.amount, Ordering::AcqRel);
         }
     }
 }
@@ -211,7 +335,7 @@ fn try_acquire_queue_slot(queued: &AtomicUsize, max_queue: usize) -> bool {
     }
 }
 
-enum WorkerEvent {
+pub enum WorkerEvent {
     Started {
         expect_think_open: bool,
     },
@@ -1094,45 +1218,146 @@ where
         if ready_tx.send(Ok(Arc::clone(&meta))).is_err() {
             return;
         }
-        while let Ok(job) = job_rx.recv() {
-            match job {
+        let mut shutdown_pending = false;
+        while !shutdown_pending {
+            let first_job = match job_rx.recv() {
+                Ok(job) => job,
+                Err(_) => break,
+            };
+            let first_item = match first_job {
                 WorkerJob::Shutdown => break,
                 WorkerJob::Chat {
                     request,
                     request_tag,
                     event_tx,
-                } => {
-                    meta.queued_requests.fetch_sub(1, Ordering::AcqRel);
-                    meta.active_requests.fetch_add(1, Ordering::AcqRel);
-                    let _active_guard = AtomicDecrementGuard::new(&meta.active_requests);
-                    let expect_think_open = backend.expects_open_think(&request);
-                    let _ = event_tx.send(WorkerEvent::Started { expect_think_open });
-                    let result = backend.complete(&request, &request_tag, &mut |delta| {
-                        Ok(event_tx.send(WorkerEvent::Delta(delta.to_string())).is_ok())
-                    });
-                    let kv_len = backend.kv_len();
-                    meta.kv_len.store(kv_len, Ordering::Relaxed);
-                    let _ = event_tx.send(WorkerEvent::Done { result, kv_len });
-                }
+                } => BatchRequest::Chat {
+                    request,
+                    request_tag,
+                    event_tx,
+                },
                 WorkerJob::Text {
                     request,
                     request_tag,
                     event_tx,
-                } => {
-                    meta.queued_requests.fetch_sub(1, Ordering::AcqRel);
-                    meta.active_requests.fetch_add(1, Ordering::AcqRel);
-                    let _active_guard = AtomicDecrementGuard::new(&meta.active_requests);
-                    let _ = event_tx.send(WorkerEvent::Started {
-                        expect_think_open: false,
-                    });
-                    let result = backend.complete_text(&request, &request_tag, &mut |delta| {
-                        Ok(event_tx.send(WorkerEvent::Delta(delta.to_string())).is_ok())
-                    });
-                    let kv_len = backend.kv_len();
-                    meta.kv_len.store(kv_len, Ordering::Relaxed);
-                    let _ = event_tx.send(WorkerEvent::Done { result, kv_len });
+                } => BatchRequest::Text {
+                    request,
+                    request_tag,
+                    event_tx,
+                },
+            };
+            let max_batch = backend.max_batch_size().max(1);
+            let mut pending_batch = Vec::with_capacity(max_batch);
+            pending_batch.push(first_item);
+            if max_batch > 1 {
+                while pending_batch.len() < max_batch {
+                    match job_rx.try_recv() {
+                        Ok(WorkerJob::Shutdown) => {
+                            shutdown_pending = true;
+                            break;
+                        }
+                        Ok(WorkerJob::Chat {
+                            request,
+                            request_tag,
+                            event_tx,
+                        }) => pending_batch.push(BatchRequest::Chat {
+                            request,
+                            request_tag,
+                            event_tx,
+                        }),
+                        Ok(WorkerJob::Text {
+                            request,
+                            request_tag,
+                            event_tx,
+                        }) => pending_batch.push(BatchRequest::Text {
+                            request,
+                            request_tag,
+                            event_tx,
+                        }),
+                        Err(_) => break,
+                    }
+                }
+                let wait_ms = backend.batch_wait_ms();
+                if !shutdown_pending && pending_batch.len() < max_batch && wait_ms > 0 {
+                    let deadline =
+                        std::time::Instant::now() + Duration::from_millis(wait_ms);
+                    while pending_batch.len() < max_batch {
+                        let now = std::time::Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        match job_rx.recv_timeout(deadline - now) {
+                            Ok(WorkerJob::Shutdown) => {
+                                shutdown_pending = true;
+                                break;
+                            }
+                            Ok(WorkerJob::Chat {
+                                request,
+                                request_tag,
+                                event_tx,
+                            }) => pending_batch.push(BatchRequest::Chat {
+                                request,
+                                request_tag,
+                                event_tx,
+                            }),
+                            Ok(WorkerJob::Text {
+                                request,
+                                request_tag,
+                                event_tx,
+                            }) => pending_batch.push(BatchRequest::Text {
+                                request,
+                                request_tag,
+                                event_tx,
+                            }),
+                            Err(mpsc::RecvTimeoutError::Timeout) => break,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                shutdown_pending = true;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
+
+            let count = pending_batch.len();
+            meta.queued_requests.fetch_sub(count, Ordering::AcqRel);
+            meta.active_requests.fetch_add(count, Ordering::AcqRel);
+            let _active_guard = AtomicDecrementGuard::new_count(&meta.active_requests, count);
+            if count == 1 {
+                let single = pending_batch.pop().unwrap();
+                match single {
+                    BatchRequest::Chat {
+                        request,
+                        request_tag,
+                        event_tx,
+                    } => {
+                        let expect_think_open = backend.expects_open_think(&request);
+                        let _ = event_tx.send(WorkerEvent::Started { expect_think_open });
+                        let result = backend.complete(&request, &request_tag, &mut |delta| {
+                            Ok(event_tx.send(WorkerEvent::Delta(delta.to_string())).is_ok())
+                        });
+                        let kv_len = backend.kv_len();
+                        let _ = event_tx.send(WorkerEvent::Done { result, kv_len });
+                    }
+                    BatchRequest::Text {
+                        request,
+                        request_tag,
+                        event_tx,
+                    } => {
+                        let _ = event_tx.send(WorkerEvent::Started {
+                            expect_think_open: false,
+                        });
+                        let result =
+                            backend.complete_text(&request, &request_tag, &mut |delta| {
+                                Ok(event_tx.send(WorkerEvent::Delta(delta.to_string())).is_ok())
+                            });
+                        let kv_len = backend.kv_len();
+                        let _ = event_tx.send(WorkerEvent::Done { result, kv_len });
+                    }
+                }
+            } else {
+                backend.complete_batch(pending_batch);
+            }
+            meta.sync_from_backend(&backend);
         }
     });
 
@@ -1217,6 +1442,151 @@ enum ServeModel {
     },
 }
 
+fn resolve_prefix_cache_budget_bytes(ram_mb: usize) -> usize {
+    let requested = ram_mb.saturating_mul(1024 * 1024);
+    if requested == 0 {
+        return 0;
+    }
+    if let Some((avail_bytes, _)) = crate::ffi::system_memory_bytes() {
+        let quarter = (avail_bytes / 4) as usize;
+        return requested.min(quarter);
+    }
+    requested
+}
+
+#[derive(Clone)]
+struct PrefixCacheEntry {
+    tokens: Vec<i32>,
+    bytes: Vec<u8>,
+    kv_len: usize,
+    mtp_kv_len: usize,
+    has_mtp: bool,
+    last_used: u64,
+}
+
+struct PrefixCachePool {
+    max_slots: usize,
+    max_bytes: usize,
+    used_bytes: usize,
+    clock: u64,
+    hits: u64,
+    saves: u64,
+    entries: Vec<PrefixCacheEntry>,
+}
+
+impl PrefixCachePool {
+    fn new(max_slots: usize, max_bytes: usize) -> Self {
+        Self {
+            max_slots,
+            max_bytes,
+            used_bytes: 0,
+            clock: 0,
+            hits: 0,
+            saves: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        self.max_slots > 0 && self.max_bytes > 0
+    }
+
+    fn tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn insert_or_update(&mut self, mut entry: PrefixCacheEntry) {
+        if !self.enabled() || entry.kv_len == 0 || entry.bytes.len() > self.max_bytes {
+            return;
+        }
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|existing| existing.tokens == entry.tokens)
+        {
+            if entry.has_mtp || !self.entries[pos].has_mtp {
+                let removed = self.entries.swap_remove(pos);
+                self.used_bytes = self.used_bytes.saturating_sub(removed.bytes.len());
+            } else {
+                self.entries[pos].last_used = self.tick();
+                return;
+            }
+        }
+        while self.entries.len() >= self.max_slots
+            || self.used_bytes.saturating_add(entry.bytes.len()) > self.max_bytes
+        {
+            let Some((oldest_index, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, item)| item.last_used)
+            else {
+                break;
+            };
+            let evicted = self.entries.swap_remove(oldest_index);
+            self.used_bytes = self.used_bytes.saturating_sub(evicted.bytes.len());
+        }
+        if self.entries.len() < self.max_slots
+            && self.used_bytes.saturating_add(entry.bytes.len()) <= self.max_bytes
+        {
+            entry.last_used = self.tick();
+            self.used_bytes = self.used_bytes.saturating_add(entry.bytes.len());
+            self.entries.push(entry);
+            self.saves = self.saves.saturating_add(1);
+        }
+    }
+
+    fn find_best_exact_prefix(
+        &mut self,
+        prompt_ids: &[i32],
+        require_mtp: bool,
+    ) -> Option<PrefixCacheEntry> {
+        let mut best: Option<(usize, usize)> = None;
+        for (index, entry) in self.entries.iter().enumerate() {
+            if require_mtp && !entry.has_mtp {
+                continue;
+            }
+            let len = entry.tokens.len();
+            if len == 0 || len >= prompt_ids.len() || len != entry.kv_len {
+                continue;
+            }
+            if prompt_ids[..len] == entry.tokens[..]
+                && best.is_none_or(|(_, best_len)| len > best_len)
+            {
+                best = Some((index, len));
+            }
+        }
+        let (hit_index, _) = best?;
+        let now = self.tick();
+        self.entries[hit_index].last_used = now;
+        self.hits = self.hits.saturating_add(1);
+        Some(self.entries[hit_index].clone())
+    }
+
+    fn find_best_common_prefix(
+        &mut self,
+        prompt_ids: &[i32],
+    ) -> Option<(PrefixCacheEntry, usize)> {
+        let mut best: Option<(usize, usize)> = None;
+        for (index, entry) in self.entries.iter().enumerate() {
+            let max_len = entry.kv_len.min(entry.tokens.len());
+            let common = longest_common_prefix(&entry.tokens[..max_len], prompt_ids);
+            if common == 0 || common >= prompt_ids.len() {
+                continue;
+            }
+            if best.is_none_or(|(_, best_len)| common > best_len) {
+                best = Some((index, common));
+            }
+        }
+        let (hit_index, common) = best?;
+        let now = self.tick();
+        self.entries[hit_index].last_used = now;
+        self.hits = self.hits.saturating_add(1);
+        Some((self.entries[hit_index].clone(), common))
+    }
+}
+
 struct LiveServeBackend {
     model: ServeModel,
     tokenizer: Tokenizer,
@@ -1234,6 +1604,11 @@ struct LiveServeBackend {
     default_sampling: SamplingParams,
     default_seed: u64,
     cached_token_ids: Vec<i32>,
+    live_has_mtp: bool,
+    prefix_cache: PrefixCachePool,
+    max_batch_size: usize,
+    batch_wait_ms: u64,
+    batched_requests: u64,
     last_tool_turn: Option<(Vec<(String, String)>, String)>,
     structured_engine: Option<StructuredEngine>,
 }
@@ -1244,6 +1619,23 @@ impl LiveServeBackend {
             ServeModel::Qwen35 { model, .. } => model.vocab,
             ServeModel::Decoder { decoder, .. } => decoder.vocab,
         }
+    }
+
+    fn reusable_prompt_prefix_len(&self, prompt_ids: &[i32]) -> usize {
+        if self.template_name == "chatml" {
+            for marker in ["<think>\n\n</think>\n\n", "<think>\n"] {
+                if let Ok(encoded) = self.tokenizer.encode(marker, false) {
+                    let suffix: Vec<i32> = encoded.get_ids().iter().map(|id| *id as i32).collect();
+                    if !suffix.is_empty()
+                        && prompt_ids.len() > suffix.len()
+                        && prompt_ids.ends_with(&suffix)
+                    {
+                        return prompt_ids.len() - suffix.len();
+                    }
+                }
+            }
+        }
+        prompt_ids.len()
     }
 
     fn ensure_constraint(
@@ -1294,6 +1686,7 @@ impl LiveServeBackend {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let mut active_tokens = prompt_ids.to_vec();
 
+        let reusable_len = self.reusable_prompt_prefix_len(prompt_ids);
         let (turn_outcome, cached_tokens) = match &mut self.model {
             ServeModel::Qwen35 {
                 model,
@@ -1301,7 +1694,9 @@ impl LiveServeBackend {
                 draft_tokens,
             } => {
                 let usable_kv = model.kv_len().min(self.cached_token_ids.len());
+                let mtp_ready = !*use_mtp || self.live_has_mtp;
                 let (initial_logits, cached) = if usable_kv > 0
+                    && mtp_ready
                     && prompt_ids.len() > usable_kv
                     && prompt_ids[..usable_kv] == self.cached_token_ids[..usable_kv]
                 {
@@ -1310,14 +1705,142 @@ impl LiveServeBackend {
                         .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
                     (logits, usable_kv)
                 } else {
-                    model
-                        .reset()
-                        .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
-                    let logits = model
-                        .prefill(prompt_ids)
-                        .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
-                    (logits, 0)
+                    if usable_kv > 0
+                        && usable_kv == self.cached_token_ids.len()
+                        && model.kv_len() == self.cached_token_ids.len()
+                        && self.prefix_cache.enabled()
+                        && model.has_state_snapshot()
+                    {
+                        let save_mtp = *use_mtp && self.live_has_mtp;
+                        if let Ok((bytes, saved_kv, saved_mtp)) = model.state_save(save_mtp) {
+                            if saved_kv == self.cached_token_ids.len() {
+                                self.prefix_cache.insert_or_update(PrefixCacheEntry {
+                                    tokens: self.cached_token_ids.clone(),
+                                    bytes,
+                                    kv_len: saved_kv,
+                                    mtp_kv_len: saved_mtp,
+                                    has_mtp: save_mtp,
+                                    last_used: 0,
+                                });
+                            }
+                        }
+                    }
+                    if self.prefix_cache.enabled() && model.has_state_snapshot() {
+                        if let Some(entry) = self
+                            .prefix_cache
+                            .find_best_exact_prefix(prompt_ids, *use_mtp)
+                        {
+                            model
+                                .state_restore(
+                                    &entry.bytes,
+                                    entry.kv_len,
+                                    entry.has_mtp,
+                                    entry.mtp_kv_len,
+                                )
+                                .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                            self.live_has_mtp = entry.has_mtp;
+                            let logits = if reusable_len > entry.kv_len && reusable_len < prompt_ids.len() {
+                                let _ = model
+                                    .prefill_append(&prompt_ids[entry.kv_len..reusable_len])
+                                    .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                                if model.kv_len() == reusable_len {
+                                    if let Ok((bytes, saved_kv, saved_mtp)) = model.state_save(entry.has_mtp) {
+                                        if saved_kv == reusable_len {
+                                            self.prefix_cache.insert_or_update(PrefixCacheEntry {
+                                                tokens: prompt_ids[..reusable_len].to_vec(),
+                                                bytes,
+                                                kv_len: saved_kv,
+                                                mtp_kv_len: saved_mtp,
+                                                has_mtp: entry.has_mtp,
+                                                last_used: 0,
+                                            });
+                                        }
+                                    }
+                                }
+                                model
+                                    .prefill_append(&prompt_ids[reusable_len..])
+                                    .map_err(|error| (500, "Internal Server Error", error.to_string()))?
+                            } else {
+                                let next_logits = model
+                                    .prefill_append(&prompt_ids[entry.kv_len..])
+                                    .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                                if model.kv_len() == prompt_ids.len() {
+                                    if let Ok((bytes, saved_kv, saved_mtp)) = model.state_save(entry.has_mtp) {
+                                        if saved_kv == prompt_ids.len() {
+                                            self.prefix_cache.insert_or_update(PrefixCacheEntry {
+                                                tokens: prompt_ids.to_vec(),
+                                                bytes,
+                                                kv_len: saved_kv,
+                                                mtp_kv_len: saved_mtp,
+                                                has_mtp: entry.has_mtp,
+                                                last_used: 0,
+                                            });
+                                        }
+                                    }
+                                }
+                                next_logits
+                            };
+                            (logits, entry.kv_len)
+                        } else {
+                            model
+                                .reset()
+                                .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                            self.live_has_mtp = *use_mtp;
+                            let logits = if reusable_len > 0 && reusable_len < prompt_ids.len() {
+                                let _ = model
+                                    .prefill(&prompt_ids[..reusable_len])
+                                    .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                                if model.kv_len() == reusable_len {
+                                    if let Ok((bytes, saved_kv, saved_mtp)) = model.state_save(*use_mtp) {
+                                        if saved_kv == reusable_len {
+                                            self.prefix_cache.insert_or_update(PrefixCacheEntry {
+                                                tokens: prompt_ids[..reusable_len].to_vec(),
+                                                bytes,
+                                                kv_len: saved_kv,
+                                                mtp_kv_len: saved_mtp,
+                                                has_mtp: *use_mtp,
+                                                last_used: 0,
+                                            });
+                                        }
+                                    }
+                                }
+                                model
+                                    .prefill_append(&prompt_ids[reusable_len..])
+                                    .map_err(|error| (500, "Internal Server Error", error.to_string()))?
+                            } else {
+                                let next_logits = model
+                                    .prefill(prompt_ids)
+                                    .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                                if model.kv_len() == prompt_ids.len() {
+                                    if let Ok((bytes, saved_kv, saved_mtp)) = model.state_save(*use_mtp) {
+                                        if saved_kv == prompt_ids.len() {
+                                            self.prefix_cache.insert_or_update(PrefixCacheEntry {
+                                                tokens: prompt_ids.to_vec(),
+                                                bytes,
+                                                kv_len: saved_kv,
+                                                mtp_kv_len: saved_mtp,
+                                                has_mtp: *use_mtp,
+                                                last_used: 0,
+                                            });
+                                        }
+                                    }
+                                }
+                                next_logits
+                            };
+                            (logits, 0)
+                        }
+                    } else {
+                        model
+                            .reset()
+                            .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                        self.live_has_mtp = *use_mtp;
+                        let logits = model
+                            .prefill(prompt_ids)
+                            .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                        (logits, 0)
+                    }
                 };
+                self.live_has_mtp = *use_mtp;
                 let remaining = self.total_length.saturating_sub(model.kv_len());
                 let limit = requested_limit.min(remaining);
                 if limit == 0 {
@@ -1351,6 +1874,10 @@ impl LiveServeBackend {
             } => {
                 let usable_kv = decoder.kv_len().min(self.cached_token_ids.len());
                 let common = longest_common_prefix(&self.cached_token_ids[..usable_kv], prompt_ids);
+                let snapshot_safe = drafter
+                    .as_ref()
+                    .map(|active| !active.uses_target_taps() && active.mode_name() == "suffix")
+                    .unwrap_or(true);
                 let (initial_logits, cached) = if common == usable_kv
                     && common > 0
                     && common < prompt_ids.len()
@@ -1372,10 +1899,7 @@ impl LiveServeBackend {
                 } else if common > 0
                     && common < usable_kv
                     && common < prompt_ids.len()
-                    && drafter
-                        .as_ref()
-                        .map(|active| !active.uses_target_taps() && active.mode_name() == "suffix")
-                        .unwrap_or(true)
+                    && snapshot_safe
                 {
                     decoder
                         .kv_truncate(common)
@@ -1385,15 +1909,63 @@ impl LiveServeBackend {
                         .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
                     (logits, common)
                 } else {
-                    let logits = decoder
-                        .prefill(prompt_ids)
-                        .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
-                    if let Some(ref mut active_drafter) = drafter {
-                        active_drafter
+                    if usable_kv > 0
+                        && snapshot_safe
+                        && self.prefix_cache.enabled()
+                        && decoder.has_kv_snapshot()
+                    {
+                        if let Ok((bytes, saved_kv)) = decoder.kv_snapshot_save() {
+                            let snap_tokens = self.cached_token_ids[..usable_kv.min(saved_kv)].to_vec();
+                            self.prefix_cache.insert_or_update(PrefixCacheEntry {
+                                tokens: snap_tokens,
+                                bytes,
+                                kv_len: saved_kv,
+                                mtp_kv_len: 0,
+                                has_mtp: false,
+                                last_used: 0,
+                            });
+                        }
+                    }
+                    if snapshot_safe && self.prefix_cache.enabled() && decoder.has_kv_snapshot() {
+                        if let Some((entry, entry_common)) =
+                            self.prefix_cache.find_best_common_prefix(prompt_ids)
+                        {
+                            decoder
+                                .kv_snapshot_restore(&entry.bytes, entry.kv_len)
+                                .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                            if entry_common < entry.kv_len {
+                                decoder
+                                    .kv_truncate(entry_common)
+                                    .map_err(|error| {
+                                        (500, "Internal Server Error", error.to_string())
+                                    })?;
+                            }
+                            let logits = decoder
+                                .prefill_append(&prompt_ids[entry_common..])
+                                .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                            (logits, entry_common)
+                        } else {
+                            let logits = decoder
+                                .prefill(prompt_ids)
+                                .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                            if let Some(ref mut active_drafter) = drafter {
+                                active_drafter
+                                    .prefill(prompt_ids)
+                                    .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                            }
+                            (logits, 0)
+                        }
+                    } else {
+                        let logits = decoder
                             .prefill(prompt_ids)
                             .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                        if let Some(ref mut active_drafter) = drafter {
+                            active_drafter
+                                .prefill(prompt_ids)
+                                .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                        }
+                        (logits, 0)
                     }
-                    (logits, 0)
                 };
                 let remaining = self.total_length.saturating_sub(decoder.kv_len());
                 let limit = requested_limit.min(remaining);
@@ -1448,6 +2020,29 @@ impl ServeBackend for LiveServeBackend {
         }
     }
 
+    fn max_batch_size(&self) -> usize {
+        match &self.model {
+            ServeModel::Qwen35 { model, .. } if model.has_ragged_batch_decode() => {
+                self.max_batch_size.clamp(1, 8)
+            }
+            _ => 1,
+        }
+    }
+
+    fn batch_wait_ms(&self) -> u64 {
+        self.batch_wait_ms
+    }
+
+    fn live_stats(&self) -> ServeLiveStats {
+        ServeLiveStats {
+            prefix_cache_slots_used: self.prefix_cache.entries.len(),
+            prefix_cache_ram_bytes: self.prefix_cache.used_bytes,
+            prefix_cache_hits: self.prefix_cache.hits,
+            prefix_cache_saves: self.prefix_cache.saves,
+            batched_requests: self.batched_requests,
+        }
+    }
+
     fn health_details(&self) -> Value {
         json!({
             "status": "ok",
@@ -1459,7 +2054,632 @@ impl ServeBackend for LiveServeBackend {
             "structured_outputs": true,
             "context_length": self.total_length,
             "kv_len": self.kv_len(),
+            "prefix_cache_slots_max": self.prefix_cache.max_slots,
+            "prefix_cache_ram_budget_bytes": self.prefix_cache.max_bytes,
         })
+    }
+
+    fn complete_batch(&mut self, items: Vec<BatchRequest>) {
+        if !matches!(self.model, ServeModel::Qwen35 { .. }) || items.len() < 2 {
+            for item in items {
+                match item {
+                    BatchRequest::Chat {
+                        request,
+                        request_tag,
+                        event_tx,
+                    } => {
+                        let expect_think_open = self.expects_open_think(&request);
+                        let _ = event_tx.send(WorkerEvent::Started { expect_think_open });
+                        let result = self.complete(&request, &request_tag, &mut |delta| {
+                            Ok(event_tx.send(WorkerEvent::Delta(delta.to_string())).is_ok())
+                        });
+                        let kv_len = self.kv_len();
+                        let _ = event_tx.send(WorkerEvent::Done { result, kv_len });
+                    }
+                    BatchRequest::Text {
+                        request,
+                        request_tag,
+                        event_tx,
+                    } => {
+                        let _ = event_tx.send(WorkerEvent::Started {
+                            expect_think_open: false,
+                        });
+                        let result =
+                            self.complete_text(&request, &request_tag, &mut |delta| {
+                                Ok(event_tx.send(WorkerEvent::Delta(delta.to_string())).is_ok())
+                            });
+                        let kv_len = self.kv_len();
+                        let _ = event_tx.send(WorkerEvent::Done { result, kv_len });
+                    }
+                }
+            }
+            return;
+        }
+
+        struct PreparedSlot {
+            is_chat: bool,
+            request_tag: String,
+            event_tx: mpsc::SyncSender<WorkerEvent>,
+            prompt_ids: Vec<i32>,
+            cached_tokens: usize,
+            active_tokens: Vec<i32>,
+            generated: Vec<u32>,
+            emitted_text: String,
+            stop_reason: String,
+            stop_strings: Vec<String>,
+            sampling: SamplingParams,
+            rng: ChaCha8Rng,
+            limit: usize,
+            is_streaming: bool,
+            expect_think_open: bool,
+            constraint: Option<crate::structured::StructuredConstraint>,
+            done: bool,
+            decode_seconds: f64,
+            last_token: i32,
+        }
+
+        let mut slots: Vec<PreparedSlot> = Vec::with_capacity(items.len());
+        for item in items {
+            let (is_chat, request_tag, event_tx, prep) = match item {
+                BatchRequest::Chat {
+                    request,
+                    request_tag,
+                    event_tx,
+                } => {
+                    let expect_think_open = self.expects_open_think(&request);
+                    let _ = event_tx.send(WorkerEvent::Started { expect_think_open });
+                    let sampling = SamplingParams {
+                        temperature: request.temperature.unwrap_or(self.default_sampling.temperature),
+                        top_k: request.top_k.unwrap_or(self.default_sampling.top_k),
+                        top_p: request.top_p.unwrap_or(self.default_sampling.top_p),
+                        repeat_penalty: request
+                            .repetition_penalty
+                            .unwrap_or(self.default_sampling.repeat_penalty),
+                    };
+                    let prep = (|| -> std::result::Result<_, (u16, &'static str, String)> {
+                        sampling
+                            .validate()
+                            .map_err(|error| (400, "Bad Request", error.to_string()))?;
+                        let response_format =
+                            parse_response_format(request.response_format.as_ref())
+                                .map_err(|error| (400, "Bad Request", error.to_string()))?;
+                        let no_think = match request.resolved_enable_thinking() {
+                            Some(enabled) => !enabled,
+                            None if response_format.is_constrained() => true,
+                            None => self.default_no_think,
+                        };
+                        let (prompt_ids, think_open) = encode_openai_prompt_with_override(
+                            &request.messages,
+                            request.tools.as_deref(),
+                            request.tool_choice.as_ref(),
+                            self.tool_format,
+                            self.default_system.as_deref(),
+                            &self.template_name,
+                            &self.tokenizer,
+                            self.primary_eos,
+                            no_think,
+                            self.last_tool_turn.as_ref(),
+                        )
+                        .map_err(|error| (400, "Bad Request", error.to_string()))?;
+                        if prompt_ids.len() >= self.total_length {
+                            return Err((
+                                400,
+                                "Bad Request",
+                                format!(
+                                    "Prompt ({} tokens) exceeds context length {}",
+                                    prompt_ids.len(),
+                                    self.total_length
+                                ),
+                            ));
+                        }
+                        let constraint = self.ensure_constraint(&response_format, think_open)?;
+                        let requested_limit = request
+                            .max_completion_tokens
+                            .or(request.max_tokens)
+                            .unwrap_or(self.default_max_new_tokens);
+                        let limit = requested_limit
+                            .min(self.total_length.saturating_sub(prompt_ids.len()));
+                        if limit == 0 {
+                            return Err((
+                                400,
+                                "Bad Request",
+                                "Context window exhausted".to_string(),
+                            ));
+                        }
+                        Ok((
+                            prompt_ids,
+                            sampling,
+                            limit,
+                            request.stop.clone().map(|stop| stop.into_vec()).unwrap_or_default(),
+                            request.seed.unwrap_or(self.default_seed),
+                            request.stream.unwrap_or(false),
+                            think_open,
+                            constraint,
+                        ))
+                    })();
+                    (true, request_tag, event_tx, prep)
+                }
+                BatchRequest::Text {
+                    request,
+                    request_tag,
+                    event_tx,
+                } => {
+                    let _ = event_tx.send(WorkerEvent::Started {
+                        expect_think_open: false,
+                    });
+                    let sampling = SamplingParams {
+                        temperature: request.temperature.unwrap_or(self.default_sampling.temperature),
+                        top_k: request.top_k.unwrap_or(self.default_sampling.top_k),
+                        top_p: request.top_p.unwrap_or(self.default_sampling.top_p),
+                        repeat_penalty: request
+                            .repetition_penalty
+                            .unwrap_or(self.default_sampling.repeat_penalty),
+                    };
+                    let prep = (|| -> std::result::Result<_, (u16, &'static str, String)> {
+                        sampling
+                            .validate()
+                            .map_err(|error| (400, "Bad Request", error.to_string()))?;
+                        let encoded = self
+                            .tokenizer
+                            .encode(request.prompt.as_str(), false)
+                            .map_err(|error| {
+                                (400, "Bad Request", format!("Tokenize error: {error}"))
+                            })?;
+                        let prompt_ids: Vec<i32> =
+                            encoded.get_ids().iter().map(|id| *id as i32).collect();
+                        if prompt_ids.is_empty() {
+                            return Err((
+                                400,
+                                "Bad Request",
+                                "prompt tokenized to zero tokens".to_string(),
+                            ));
+                        }
+                        if prompt_ids.len() >= self.total_length {
+                            return Err((
+                                400,
+                                "Bad Request",
+                                format!(
+                                    "Prompt ({} tokens) exceeds context length {}",
+                                    prompt_ids.len(),
+                                    self.total_length
+                                ),
+                            ));
+                        }
+                        let response_format =
+                            parse_response_format(request.response_format.as_ref())
+                                .map_err(|error| (400, "Bad Request", error.to_string()))?;
+                        let constraint = self.ensure_constraint(&response_format, false)?;
+                        let requested_limit =
+                            request.max_tokens.unwrap_or(self.default_max_new_tokens);
+                        let limit = requested_limit
+                            .min(self.total_length.saturating_sub(prompt_ids.len()));
+                        if limit == 0 {
+                            return Err((
+                                400,
+                                "Bad Request",
+                                "Context window exhausted".to_string(),
+                            ));
+                        }
+                        Ok((
+                            prompt_ids,
+                            sampling,
+                            limit,
+                            request.stop.clone().map(|stop| stop.into_vec()).unwrap_or_default(),
+                            request.seed.unwrap_or(self.default_seed),
+                            request.stream.unwrap_or(false),
+                            false,
+                            constraint,
+                        ))
+                    })();
+                    (false, request_tag, event_tx, prep)
+                }
+            };
+
+            match prep {
+                Ok((
+                    prompt_ids,
+                    sampling,
+                    limit,
+                    stop_strings,
+                    seed,
+                    is_streaming,
+                    expect_think_open,
+                    constraint,
+                )) => {
+                    let active_tokens = prompt_ids.clone();
+                    slots.push(PreparedSlot {
+                        is_chat,
+                        request_tag,
+                        event_tx,
+                        prompt_ids,
+                        cached_tokens: 0,
+                        active_tokens,
+                        generated: Vec::new(),
+                        emitted_text: String::new(),
+                        stop_reason: "length".to_string(),
+                        stop_strings,
+                        sampling,
+                        rng: ChaCha8Rng::seed_from_u64(seed),
+                        limit,
+                        is_streaming,
+                        expect_think_open,
+                        constraint,
+                        done: false,
+                        decode_seconds: 0.0,
+                        last_token: 0,
+                    });
+                }
+                Err(error) => {
+                    let _ = event_tx.send(WorkerEvent::Done {
+                        result: Err(error),
+                        kv_len: self.kv_len(),
+                    });
+                }
+            }
+        }
+
+        if slots.is_empty() {
+            return;
+        }
+        let batch_size = slots.len();
+        let tokenizer = &self.tokenizer;
+        let stop_tokens = &self.stop_tokens;
+        let prefix_cache = &mut self.prefix_cache;
+        let cached_token_ids = &mut self.cached_token_ids;
+        let live_has_mtp = &mut self.live_has_mtp;
+        let ServeModel::Qwen35 { model, use_mtp, .. } = &mut self.model else {
+            return;
+        };
+
+        // Save the currently live GPU state before loading slot 0 (only when aligned with cached_token_ids).
+        let outgoing_kv = model.kv_len().min(cached_token_ids.len());
+        if outgoing_kv > 0
+            && outgoing_kv == cached_token_ids.len()
+            && model.kv_len() == cached_token_ids.len()
+            && prefix_cache.enabled()
+            && model.has_state_snapshot()
+        {
+            let save_mtp = *use_mtp && *live_has_mtp;
+            if let Ok((bytes, saved_kv, saved_mtp)) = model.state_save(save_mtp) {
+                if saved_kv == cached_token_ids.len() {
+                    prefix_cache.insert_or_update(PrefixCacheEntry {
+                        tokens: cached_token_ids.clone(),
+                        bytes,
+                        kv_len: saved_kv,
+                        mtp_kv_len: saved_mtp,
+                        has_mtp: save_mtp,
+                        last_used: 0,
+                    });
+                }
+            }
+        }
+
+        // Prefill each slot (reusing RAM prefix cache where possible), emit token 0, and load into batch slot.
+        let mut init_error: Option<String> = None;
+        for (slot_idx, slot) in slots.iter_mut().enumerate() {
+            let initial_logits_res = if prefix_cache.enabled() && model.has_state_snapshot() {
+                if let Some(entry) = prefix_cache.find_best_exact_prefix(&slot.prompt_ids, false) {
+                    model
+                        .state_restore(&entry.bytes, entry.kv_len, entry.has_mtp, entry.mtp_kv_len)
+                        .and_then(|_| {
+                            *live_has_mtp = entry.has_mtp;
+                            slot.cached_tokens = entry.kv_len;
+                            model.prefill_append(&slot.prompt_ids[entry.kv_len..])
+                        })
+                } else {
+                    model.reset().and_then(|_| {
+                        *live_has_mtp = false;
+                        slot.cached_tokens = 0;
+                        model.prefill(&slot.prompt_ids)
+                    })
+                }
+            } else {
+                model.reset().and_then(|_| {
+                    *live_has_mtp = false;
+                    slot.cached_tokens = 0;
+                    model.prefill(&slot.prompt_ids)
+                })
+            };
+
+            let initial_logits = match initial_logits_res {
+                Ok(logits) => logits,
+                Err(error) => {
+                    init_error = Some(error.to_string());
+                    slot.done = true;
+                    break;
+                }
+            };
+            if let Err(error) = model.batch_load_slot(slot_idx, batch_size) {
+                init_error = Some(error.to_string());
+                slot.done = true;
+                break;
+            }
+            let sample_res = if let Some(ref mut constraint) = slot.constraint {
+                constraint.sample_next(
+                    &initial_logits,
+                    &slot.active_tokens,
+                    stop_tokens,
+                    slot.sampling,
+                    &mut slot.rng,
+                )
+            } else {
+                sample_next_token_with_history(
+                    &initial_logits,
+                    &slot.active_tokens,
+                    slot.sampling,
+                    &mut slot.rng,
+                )
+                .map(Some)
+            };
+            match sample_res {
+                Ok(Some(token_id)) => {
+                    if stop_tokens.contains(&token_id)
+                        || slot
+                            .constraint
+                            .as_ref()
+                            .map(|constraint| constraint.is_eos_token(token_id))
+                            .unwrap_or(false)
+                    {
+                        slot.stop_reason = "eos".to_string();
+                        slot.done = true;
+                    } else {
+                        slot.last_token = token_id as i32;
+                        slot.active_tokens.push(token_id as i32);
+                        slot.generated.push(token_id as u32);
+                        if slot.is_streaming || !slot.stop_strings.is_empty() {
+                            let tx = &slot.event_tx;
+                            match emit_decoded_delta(
+                                tokenizer,
+                                &slot.generated,
+                                &mut slot.emitted_text,
+                                &slot.stop_strings,
+                                &mut slot.stop_reason,
+                                &mut |delta| {
+                                    Ok(tx.send(WorkerEvent::Delta(delta.to_string())).is_ok())
+                                },
+                            ) {
+                                Ok(stopped) if stopped => slot.done = true,
+                                Err(_) => slot.done = true,
+                                _ => {}
+                            }
+                        }
+                        if let Some(ref mut constraint) = slot.constraint {
+                            let decoded_think = if constraint.waiting_for_close_think() {
+                                tokenizer.decode(&slot.generated, true).unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            if let Ok(true) = constraint.commit_token(token_id, &decoded_think) {
+                                if !slot.done {
+                                    slot.stop_reason = "eos".to_string();
+                                }
+                                slot.done = true;
+                            }
+                        }
+                        if slot.generated.len() >= slot.limit
+                            || slot.active_tokens.len() >= self.total_length
+                        {
+                            slot.done = true;
+                        }
+                    }
+                }
+                Ok(None) => {
+                    slot.stop_reason = "eos".to_string();
+                    slot.done = true;
+                }
+                Err(error) => {
+                    init_error = Some(error.to_string());
+                    slot.done = true;
+                    break;
+                }
+            }
+        }
+
+        if let Some(err_message) = init_error {
+            for slot in slots {
+                let _ = slot.event_tx.send(WorkerEvent::Done {
+                    result: Err((500, "Internal Server Error", err_message.clone())),
+                    kv_len: model.kv_len(),
+                });
+            }
+            return;
+        }
+
+        // Lockstep ragged micro-batched decode loop.
+        let decode_started = std::time::Instant::now();
+        let vocab_size = model.vocab;
+        let mut step_tokens = vec![0i32; batch_size];
+        let mut slot_active = vec![0i32; batch_size];
+        loop {
+            let mut any_active = false;
+            for (slot_idx, slot) in slots.iter().enumerate() {
+                if !slot.done {
+                    step_tokens[slot_idx] = slot.last_token;
+                    slot_active[slot_idx] = 1;
+                    any_active = true;
+                } else {
+                    step_tokens[slot_idx] = 0;
+                    slot_active[slot_idx] = 0;
+                }
+            }
+            if !any_active {
+                break;
+            }
+            let batch_logits = match model.decode_batch_ragged(&step_tokens, &slot_active) {
+                Ok(logits) => logits,
+                Err(error) => {
+                    let message = error.to_string();
+                    for slot in &mut slots {
+                        if !slot.done {
+                            slot.done = true;
+                            slot.stop_reason = "error".to_string();
+                        }
+                    }
+                    eprintln!("[serve] ragged batch decode error: {message}");
+                    break;
+                }
+            };
+            for (slot_idx, slot) in slots.iter_mut().enumerate() {
+                if slot_active[slot_idx] == 0 {
+                    continue;
+                }
+                let logits_slice =
+                    &batch_logits[slot_idx * vocab_size..(slot_idx + 1) * vocab_size];
+                let sample_res = if let Some(ref mut constraint) = slot.constraint {
+                    constraint.sample_next(
+                        logits_slice,
+                        &slot.active_tokens,
+                        stop_tokens,
+                        slot.sampling,
+                        &mut slot.rng,
+                    )
+                } else {
+                    sample_next_token_with_history(
+                        logits_slice,
+                        &slot.active_tokens,
+                        slot.sampling,
+                        &mut slot.rng,
+                    )
+                    .map(Some)
+                };
+                match sample_res {
+                    Ok(Some(token_id)) => {
+                        if stop_tokens.contains(&token_id)
+                            || slot
+                                .constraint
+                                .as_ref()
+                                .map(|constraint| constraint.is_eos_token(token_id))
+                                .unwrap_or(false)
+                        {
+                            slot.stop_reason = "eos".to_string();
+                            slot.done = true;
+                        } else {
+                            slot.last_token = token_id as i32;
+                            slot.active_tokens.push(token_id as i32);
+                            slot.generated.push(token_id as u32);
+                            if slot.is_streaming || !slot.stop_strings.is_empty() {
+                                let tx = &slot.event_tx;
+                                match emit_decoded_delta(
+                                    tokenizer,
+                                    &slot.generated,
+                                    &mut slot.emitted_text,
+                                    &slot.stop_strings,
+                                    &mut slot.stop_reason,
+                                    &mut |delta| {
+                                        Ok(tx.send(WorkerEvent::Delta(delta.to_string())).is_ok())
+                                    },
+                                ) {
+                                    Ok(stopped) if stopped => slot.done = true,
+                                    Err(_) => slot.done = true,
+                                    _ => {}
+                                }
+                            }
+                            if let Some(ref mut constraint) = slot.constraint {
+                                let decoded_think = if constraint.waiting_for_close_think() {
+                                    tokenizer.decode(&slot.generated, true).unwrap_or_default()
+                                } else {
+                                    String::new()
+                                };
+                                if let Ok(true) =
+                                    constraint.commit_token(token_id, &decoded_think)
+                                {
+                                    if !slot.done {
+                                        slot.stop_reason = "eos".to_string();
+                                    }
+                                    slot.done = true;
+                                }
+                            }
+                            if slot.generated.len() >= slot.limit
+                                || slot.active_tokens.len() >= self.total_length
+                            {
+                                slot.done = true;
+                            }
+                        }
+                        if slot.done {
+                            slot.decode_seconds = decode_started.elapsed().as_secs_f64();
+                        }
+                    }
+                    Ok(None) => {
+                        slot.stop_reason = "eos".to_string();
+                        slot.done = true;
+                        slot.decode_seconds = decode_started.elapsed().as_secs_f64();
+                    }
+                    Err(_) => {
+                        slot.done = true;
+                        slot.stop_reason = "error".to_string();
+                        slot.decode_seconds = decode_started.elapsed().as_secs_f64();
+                    }
+                }
+            }
+        }
+
+        let total_decode = decode_started.elapsed().as_secs_f64();
+        let mut last_saved_tokens = Vec::new();
+        for (slot_idx, mut slot) in slots.into_iter().enumerate() {
+            if slot.decode_seconds == 0.0 {
+                slot.decode_seconds = total_decode;
+            }
+            if model.batch_save_slot(slot_idx).is_ok() {
+                let saved_len = model.kv_len().min(slot.active_tokens.len());
+                *live_has_mtp = false;
+                last_saved_tokens = slot.active_tokens[..saved_len].to_vec();
+                if slot_idx + 1 < batch_size
+                    && saved_len > 0
+                    && prefix_cache.enabled()
+                    && model.has_state_snapshot()
+                {
+                    if let Ok((bytes, snap_kv, _)) = model.state_save(false) {
+                        prefix_cache.insert_or_update(PrefixCacheEntry {
+                            tokens: last_saved_tokens[..snap_kv.min(last_saved_tokens.len())].to_vec(),
+                            bytes,
+                            kv_len: snap_kv,
+                            mtp_kv_len: 0,
+                            has_mtp: false,
+                            last_used: 0,
+                        });
+                    }
+                }
+            }
+            let raw_completion = if !slot.stop_strings.is_empty() {
+                slot.emitted_text.clone()
+            } else {
+                tokenizer
+                    .decode(&slot.generated, true)
+                    .unwrap_or_default()
+            };
+            if slot.is_chat {
+                let parsed = parse_assistant_output(
+                    &raw_completion,
+                    slot.expect_think_open,
+                    &slot.request_tag,
+                );
+                if !parsed.tool_calls.is_empty() {
+                    if let Some(raw_span) = extract_raw_tool_calls_span(&raw_completion) {
+                        let key = canonicalize_parsed_tool_calls_key(&parsed.tool_calls);
+                        if !key.is_empty() {
+                            self.last_tool_turn = Some((key, raw_span));
+                        }
+                    }
+                }
+            }
+            let result = CompletionResult {
+                prompt_tokens: slot.prompt_ids.len(),
+                cached_tokens: slot.cached_tokens,
+                completion_tokens: slot.generated.len(),
+                raw_completion,
+                stop_reason: slot.stop_reason,
+                expect_think_open: slot.expect_think_open,
+                decode_seconds: slot.decode_seconds,
+            };
+            let _ = slot.event_tx.send(WorkerEvent::Done {
+                result: Ok(result),
+                kv_len: model.kv_len(),
+            });
+            self.batched_requests = self.batched_requests.saturating_add(1);
+        }
+        if !last_saved_tokens.is_empty() {
+            *cached_token_ids = last_saved_tokens;
+        }
     }
 
     fn expects_open_think(&self, request: &ChatCompletionRequest) -> bool {
@@ -1671,6 +2891,14 @@ fn load_qwen35_backend(
         default_sampling,
         default_seed: args.seed,
         cached_token_ids: Vec::new(),
+        live_has_mtp: use_mtp,
+        prefix_cache: PrefixCachePool::new(
+            args.prefix_cache_slots,
+            resolve_prefix_cache_budget_bytes(args.prefix_cache_ram_mb),
+        ),
+        max_batch_size: args.max_batch_size.clamp(1, 8),
+        batch_wait_ms: args.batch_wait_ms,
+        batched_requests: 0,
         last_tool_turn: None,
         structured_engine: None,
     })
@@ -1896,9 +3124,32 @@ fn load_decoder_backend(
         default_sampling,
         default_seed: args.seed,
         cached_token_ids: Vec::new(),
+        live_has_mtp: false,
+        prefix_cache: PrefixCachePool::new(
+            args.prefix_cache_slots,
+            resolve_prefix_cache_budget_bytes(args.prefix_cache_ram_mb),
+        ),
+        max_batch_size: 1,
+        batch_wait_ms: 0,
+        batched_requests: 0,
         last_tool_turn: None,
         structured_engine: None,
     })
+}
+
+pub(crate) fn resolve_serve_quantize_lm_head(
+    nf4: bool,
+    has_adapter: bool,
+    no_quantize_lm_head: bool,
+    force_quantize_lm_head: bool,
+) -> bool {
+    if !nf4 || no_quantize_lm_head {
+        false
+    } else if force_quantize_lm_head {
+        true
+    } else {
+        !has_adapter
+    }
 }
 
 pub fn run_serve(args: ServeArgs) -> Result<()> {
@@ -1985,6 +3236,7 @@ pub fn run_serve(args: ServeArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::io::Read;
     use std::thread;
 
@@ -2566,5 +3818,270 @@ mod tests {
         );
         assert!(valid_response.starts_with("HTTP/1.1 200 OK"));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn prefix_cache_pool_lru_and_ram_budget_eviction() {
+        let mut pool = PrefixCachePool::new(2, 16);
+        pool.insert_or_update(PrefixCacheEntry {
+            tokens: vec![1, 2, 3],
+            bytes: vec![0u8; 8],
+            kv_len: 3,
+            mtp_kv_len: 0,
+            has_mtp: false,
+            last_used: 0,
+        });
+        pool.insert_or_update(PrefixCacheEntry {
+            tokens: vec![4, 5],
+            bytes: vec![0u8; 8],
+            kv_len: 2,
+            mtp_kv_len: 0,
+            has_mtp: false,
+            last_used: 0,
+        });
+        assert_eq!(pool.entries.len(), 2);
+        assert_eq!(pool.used_bytes, 16);
+
+        // Touch [1, 2, 3] so [4, 5] becomes least recently used.
+        assert!(pool.find_best_exact_prefix(&[1, 2, 3, 9], false).is_some());
+        assert_eq!(pool.hits, 1);
+
+        // Inserting [7, 8] must evict [4, 5], keeping [1, 2, 3].
+        pool.insert_or_update(PrefixCacheEntry {
+            tokens: vec![7, 8],
+            bytes: vec![0u8; 8],
+            kv_len: 2,
+            mtp_kv_len: 0,
+            has_mtp: false,
+            last_used: 0,
+        });
+        assert!(pool.find_best_exact_prefix(&[1, 2, 3, 9], false).is_some());
+        assert!(pool.find_best_exact_prefix(&[4, 5, 9], false).is_none());
+
+        // Entry larger than max_bytes is skipped without evicting existing entries.
+        pool.insert_or_update(PrefixCacheEntry {
+            tokens: vec![9, 9],
+            bytes: vec![0u8; 32],
+            kv_len: 2,
+            mtp_kv_len: 0,
+            has_mtp: false,
+            last_used: 0,
+        });
+        assert_eq!(pool.entries.len(), 2);
+    }
+
+    #[test]
+    fn serve_interleaved_root_and_subcalls_reuses_host_ram_prefix_cache() {
+        let root = std::env::temp_dir().join(format!("swage-serve-rlm-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let model_dir = root.join("model");
+        fs::create_dir_all(&model_dir).unwrap();
+        let config = crate::qwen35::tests::write_tiny_qwen35_dir_pub(&model_dir, false);
+        crate::qwen35::tests::write_tiny_wordlevel_tokenizer_pub(&model_dir, config.vocab_size);
+        let raw_config = read_config_value(&model_dir).unwrap();
+        let serve_args = ServeArgs {
+            base: model_dir.to_string_lossy().to_string(),
+            host: "127.0.0.1".into(),
+            port: 0,
+            max_queue: 8,
+            api_key: None,
+            model_name: Some("tiny-q35".into()),
+            adapter: None,
+            revision: None,
+            cache_dir: None,
+            length: 64,
+            max_new_tokens: 4,
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            repeat_penalty: 1.0,
+            seed: 7,
+            nf4: false,
+            quantize_lm_head: false,
+            speculative: "none".into(),
+            draft_model: None,
+            draft_adapter: None,
+            draft_tokens: None,
+            system: None,
+            no_think: true,
+            chat_template: "plain".into(),
+            backend: "native".into(),
+            no_ui: true,
+            runs_dir: None,
+            prefix_cache_slots: 4,
+            prefix_cache_ram_mb: 64,
+            max_batch_size: 1,
+            batch_wait_ms: 0,
+            lib_override: None,
+        };
+        let mut backend = load_qwen35_backend(
+            &serve_args,
+            &model_dir,
+            raw_config,
+            "tiny-q35".into(),
+            SamplingParams {
+                temperature: 0.0,
+                top_k: 0,
+                top_p: 1.0,
+                repeat_penalty: 1.0,
+            },
+        )
+        .unwrap();
+
+        let noop_delta = &mut |_delta: &str| Ok(true);
+        let root_req_1: TextCompletionRequest = serde_json::from_value(json!({
+            "prompt": "t1 t2 t3 t4",
+            "max_tokens": 2,
+            "temperature": 0.0
+        }))
+        .unwrap();
+        let sub_req: TextCompletionRequest = serde_json::from_value(json!({
+            "prompt": "t9 t10 t11",
+            "max_tokens": 2,
+            "temperature": 0.0
+        }))
+        .unwrap();
+
+        let res_1 = backend.complete_text(&root_req_1, "r1", noop_delta).unwrap();
+        let _ = backend.complete_text(&sub_req, "sub", noop_delta).unwrap();
+        // Turn 2 extends Turn 1 prompt + Turn 1 completion (real multi-turn RLM pattern).
+        let root_prompt_2 = format!("t1 t2 t3 t4 {} t5 t6", res_1.raw_completion.trim());
+        let root_req_2: TextCompletionRequest = serde_json::from_value(json!({
+            "prompt": root_prompt_2,
+            "max_tokens": 2,
+            "temperature": 0.0
+        }))
+        .unwrap();
+        let res_2 = backend.complete_text(&root_req_2, "r2", noop_delta).unwrap();
+        assert!(
+            res_2.cached_tokens >= 4,
+            "expected root turn 2 to hit host-RAM prefix cache, got cached_tokens={}",
+            res_2.cached_tokens
+        );
+        let stats = backend.live_stats();
+        assert!(stats.prefix_cache_hits >= 1);
+        assert!(stats.prefix_cache_saves >= 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn serve_concurrent_requests_trigger_micro_batching() {
+        struct BatchCountingBackend {
+            batched: usize,
+        }
+        impl ServeBackend for BatchCountingBackend {
+            fn model_id(&self) -> &str {
+                "mock-batch"
+            }
+            fn kv_len(&self) -> usize {
+                0
+            }
+            fn max_batch_size(&self) -> usize {
+                4
+            }
+            fn batch_wait_ms(&self) -> u64 {
+                120
+            }
+            fn live_stats(&self) -> ServeLiveStats {
+                ServeLiveStats {
+                    prefix_cache_slots_used: 0,
+                    prefix_cache_ram_bytes: 0,
+                    prefix_cache_hits: 0,
+                    prefix_cache_saves: 0,
+                    batched_requests: self.batched as u64,
+                }
+            }
+            fn health_details(&self) -> Value {
+                json!({"status": "ok", "model": "mock-batch"})
+            }
+            fn complete(
+                &mut self,
+                _request: &ChatCompletionRequest,
+                _request_tag: &str,
+                _on_delta: &mut dyn FnMut(&str) -> Result<bool>,
+            ) -> std::result::Result<CompletionResult, (u16, &'static str, String)> {
+                Ok(CompletionResult {
+                    prompt_tokens: 4,
+                    cached_tokens: 0,
+                    completion_tokens: 2,
+                    raw_completion: "single".into(),
+                    stop_reason: "eos".into(),
+                    expect_think_open: false,
+                    decode_seconds: 0.01,
+                })
+            }
+            fn complete_batch(&mut self, items: Vec<BatchRequest>) {
+                self.batched += items.len();
+                for item in items {
+                    if let BatchRequest::Chat { event_tx, .. } = item {
+                        let _ = event_tx.send(WorkerEvent::Started {
+                            expect_think_open: false,
+                        });
+                        let _ = event_tx.send(WorkerEvent::Done {
+                            result: Ok(CompletionResult {
+                                prompt_tokens: 4,
+                                cached_tokens: 0,
+                                completion_tokens: 2,
+                                raw_completion: "batched".into(),
+                                stop_reason: "eos".into(),
+                                expect_think_open: false,
+                                decode_seconds: 0.01,
+                            }),
+                            kv_len: 6,
+                        });
+                    }
+                }
+            }
+        }
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            serve_listener(
+                listener,
+                BatchCountingBackend { batched: 0 },
+                None,
+                8,
+                Some(4),
+            )
+            .unwrap();
+        });
+        thread::sleep(Duration::from_millis(30));
+
+        let body = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": false
+        })
+        .to_string();
+        let raw_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let client_a = thread::spawn({
+            let payload = raw_req.clone();
+            move || send_raw_http(port, &payload)
+        });
+        let client_b = thread::spawn({
+            let payload = raw_req.clone();
+            move || send_raw_http(port, &payload)
+        });
+        let client_c = thread::spawn(move || send_raw_http(port, &raw_req));
+        for handle in [client_a, client_b, client_c] {
+            let reply = handle.join().unwrap();
+            assert!(reply.contains("batched"), "expected batched response, got {reply}");
+        }
+        let health = send_raw_http(port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(health.contains("\"batched_requests\":3") || health.contains("\"batched_requests\":2"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn resolve_serve_quantize_lm_head_keeps_bf16_for_adapters_by_default() {
+        assert!(resolve_serve_quantize_lm_head(true, false, false, false));
+        assert!(!resolve_serve_quantize_lm_head(false, false, false, false));
+        assert!(!resolve_serve_quantize_lm_head(true, false, true, false));
+        assert!(!resolve_serve_quantize_lm_head(true, true, false, false));
+        assert!(resolve_serve_quantize_lm_head(true, true, false, true));
+        assert!(!resolve_serve_quantize_lm_head(false, true, false, true));
     }
 }

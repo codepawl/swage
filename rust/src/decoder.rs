@@ -2263,6 +2263,58 @@ impl Decoder {
         Ok(())
     }
 
+    pub fn has_kv_snapshot(&self) -> bool {
+        self.library.lm_kv_snapshot_bytes.is_some()
+            && self.library.lm_kv_snapshot_save.is_some()
+            && self.library.lm_kv_snapshot_restore.is_some()
+    }
+
+    pub fn kv_snapshot_save(&self) -> Result<(Vec<u8>, usize)> {
+        let bytes_fn = self
+            .library
+            .lm_kv_snapshot_bytes
+            .context("Rebuild the native library for KV snapshots")?;
+        let save_fn = self
+            .library
+            .lm_kv_snapshot_save
+            .context("Rebuild the native library for KV snapshots")?;
+        let cur_len = self.kv_len();
+        if cur_len == 0 {
+            bail!("Cannot save empty Decoder KV snapshot");
+        }
+        let mut needed: usize = 0;
+        unsafe {
+            check_status(bytes_fn(self.handle, cur_len as i32, &mut needed))?;
+        }
+        let mut snapshot_bytes = vec![0u8; needed];
+        let mut saved_len: i32 = 0;
+        unsafe {
+            check_status(save_fn(
+                self.handle,
+                snapshot_bytes.as_mut_ptr() as *mut c_void,
+                snapshot_bytes.len(),
+                &mut saved_len,
+            ))?;
+        }
+        Ok((snapshot_bytes, saved_len.max(0) as usize))
+    }
+
+    pub fn kv_snapshot_restore(&self, bytes: &[u8], new_kv_len: usize) -> Result<()> {
+        let restore_fn = self
+            .library
+            .lm_kv_snapshot_restore
+            .context("Rebuild the native library for KV snapshots")?;
+        unsafe {
+            check_status(restore_fn(
+                self.handle,
+                bytes.as_ptr() as *const c_void,
+                bytes.len(),
+                new_kv_len as i32,
+            ))?;
+        }
+        Ok(())
+    }
+
     pub fn set_tap_layers(&self, layers: &[i32]) -> Result<()> {
         let tap_fn = self
             .library
@@ -4129,5 +4181,69 @@ mod tests {
             "expected positive clip_fraction, got {}",
             clipped_metrics.clip_fraction
         );
+    }
+
+    #[test]
+    fn decoder_kv_snapshot_roundtrip_exact_parity() {
+        let config = parse_config(serde_json::json!({
+            "model_type": "qwen3",
+            "tie_word_embeddings": true,
+            "hidden_act": "silu",
+            "hidden_size": 128,
+            "head_dim": 64,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "intermediate_size": 192,
+            "num_hidden_layers": 2,
+            "vocab_size": 64,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 32
+        }))
+        .unwrap();
+        let targets = vec!["q_proj".to_string(), "v_proj".to_string()];
+        let engine = Decoder::new(
+            &config,
+            1,
+            24,
+            DecoderOptions {
+                rank: 2,
+                alpha: Some(4.0),
+                targets: Some(&targets),
+                bf16: false,
+                flash: false,
+                nf4: false,
+                checkpoint_blocks: false,
+                activation_storage: "gpu",
+                backend: "native",
+                graph: false,
+                seed: 55,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let prompt_a = [1i32, 4, 7, 9, 12];
+        let suffix_a = [15i32, 3];
+        let prompt_b = [2i32, 6, 8, 10, 14, 18, 20];
+
+        let _ = engine.prefill(&prompt_a).unwrap();
+        let (snap_bytes, saved_len) = engine.kv_snapshot_save().unwrap();
+        assert_eq!(saved_len, prompt_a.len());
+        let expected_logits = engine.prefill_append(&suffix_a).unwrap();
+
+        // Overwrite GPU KV cache with an unrelated sequence.
+        let _ = engine.prefill(&prompt_b).unwrap();
+        assert_eq!(engine.kv_len(), prompt_b.len());
+
+        // Restore prompt A and verify identical logits after prefill_append.
+        engine.kv_snapshot_restore(&snap_bytes, saved_len).unwrap();
+        assert_eq!(engine.kv_len(), prompt_a.len());
+        let restored_logits = engine.prefill_append(&suffix_a).unwrap();
+        let max_diff = expected_logits
+            .iter()
+            .zip(restored_logits.iter())
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "decoder snapshot max_diff={max_diff}");
     }
 }

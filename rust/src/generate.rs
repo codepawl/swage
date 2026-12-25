@@ -148,7 +148,7 @@ pub fn sample_next_token_with_history(
     }
 }
 
-fn emit_decoded_delta<F>(
+pub(crate) fn emit_decoded_delta<F>(
     tokenizer: &Tokenizer,
     generated: &[u32],
     emitted_text: &mut String,

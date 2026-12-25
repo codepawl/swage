@@ -492,6 +492,157 @@ impl Qwen35Model {
         self.library.qwen35_batch_fork.is_some() && self.library.qwen35_decode_batch.is_some()
     }
 
+    pub fn has_ragged_batch_decode(&self) -> bool {
+        self.library.qwen35_batch_load_slot.is_some()
+            && self.library.qwen35_batch_save_slot.is_some()
+            && self.library.qwen35_decode_batch_ragged.is_some()
+    }
+
+    pub fn has_state_snapshot(&self) -> bool {
+        self.library.qwen35_state_bytes.is_some()
+            && self.library.qwen35_state_save.is_some()
+            && self.library.qwen35_state_restore.is_some()
+    }
+
+    pub fn state_save(&self, include_mtp: bool) -> Result<(Vec<u8>, usize, usize)> {
+        let bytes_fn = self
+            .library
+            .qwen35_state_bytes
+            .context("Rebuild the native library for Qwen 3.5 state snapshots")?;
+        let save_fn = self
+            .library
+            .qwen35_state_save
+            .context("Rebuild the native library for Qwen 3.5 state snapshots")?;
+        let cur_len = self.kv_len();
+        if cur_len == 0 {
+            bail!("Cannot save empty Qwen 3.5 state snapshot");
+        }
+        // Pass max_time as upper bound for mtp_len when querying exact byte size, or use cur_len
+        // (mtp_len is always <= cur_len).
+        let mut needed: usize = 0;
+        unsafe {
+            check_status(bytes_fn(
+                self.handle,
+                cur_len as i32,
+                cur_len as i32,
+                i32::from(include_mtp),
+                &mut needed,
+            ))?;
+        }
+        let mut snapshot_bytes = vec![0u8; needed];
+        let mut saved_kv_len: i32 = 0;
+        let mut saved_mtp_len: i32 = 0;
+        unsafe {
+            check_status(save_fn(
+                self.handle,
+                snapshot_bytes.as_mut_ptr() as *mut c_void,
+                snapshot_bytes.len(),
+                i32::from(include_mtp),
+                &mut saved_kv_len,
+                &mut saved_mtp_len,
+            ))?;
+        }
+        let mut exact_bytes: usize = 0;
+        unsafe {
+            check_status(bytes_fn(
+                self.handle,
+                saved_kv_len,
+                saved_mtp_len,
+                i32::from(include_mtp),
+                &mut exact_bytes,
+            ))?;
+        }
+        snapshot_bytes.truncate(exact_bytes);
+        Ok((
+            snapshot_bytes,
+            saved_kv_len.max(0) as usize,
+            saved_mtp_len.max(0) as usize,
+        ))
+    }
+
+    pub fn state_restore(
+        &self,
+        bytes: &[u8],
+        new_kv_len: usize,
+        include_mtp: bool,
+        new_mtp_kv_len: usize,
+    ) -> Result<()> {
+        let restore_fn = self
+            .library
+            .qwen35_state_restore
+            .context("Rebuild the native library for Qwen 3.5 state snapshots")?;
+        unsafe {
+            check_status(restore_fn(
+                self.handle,
+                bytes.as_ptr() as *const c_void,
+                bytes.len(),
+                new_kv_len as i32,
+                i32::from(include_mtp),
+                new_mtp_kv_len as i32,
+            ))?;
+        }
+        Ok(())
+    }
+
+    pub fn batch_load_slot(&self, slot: usize, batch_size: usize) -> Result<()> {
+        let load_fn = self
+            .library
+            .qwen35_batch_load_slot
+            .context("Rebuild the native library for Qwen 3.5 ragged batched decode")?;
+        if !(1..=16).contains(&batch_size) || slot >= batch_size {
+            bail!("Invalid Qwen 3.5 batch_load_slot args slot={slot} batch_size={batch_size}");
+        }
+        unsafe {
+            check_status(load_fn(self.handle, slot as i32, batch_size as i32))?;
+        }
+        Ok(())
+    }
+
+    pub fn batch_save_slot(&self, slot: usize) -> Result<()> {
+        let save_fn = self
+            .library
+            .qwen35_batch_save_slot
+            .context("Rebuild the native library for Qwen 3.5 ragged batched decode")?;
+        unsafe {
+            check_status(save_fn(self.handle, slot as i32))?;
+        }
+        Ok(())
+    }
+
+    pub fn decode_batch_ragged(&self, token_ids: &[i32], slot_active: &[i32]) -> Result<Vec<f32>> {
+        let decode_fn = self
+            .library
+            .qwen35_decode_batch_ragged
+            .context("Rebuild the native library for Qwen 3.5 ragged batched decode")?;
+        let batch_size = token_ids.len();
+        if !(1..=16).contains(&batch_size) || slot_active.len() != batch_size {
+            bail!(
+                "Invalid Qwen 3.5 decode_batch_ragged args len={} active_len={}",
+                batch_size,
+                slot_active.len()
+            );
+        }
+        let mut output = vec![0.0f32; batch_size * self.vocab];
+        unsafe {
+            check_status(decode_fn(
+                self.handle,
+                token_ids.as_ptr(),
+                slot_active.as_ptr(),
+                batch_size as i32,
+                output.as_mut_ptr(),
+            ))?;
+        }
+        for (slot, &active) in slot_active.iter().enumerate() {
+            if active != 0 {
+                let slice = &output[slot * self.vocab..(slot + 1) * self.vocab];
+                if slice.iter().any(|entry| !entry.is_finite()) {
+                    bail!("Nonfinite Qwen 3.5 ragged batched decode logits in slot {slot}");
+                }
+            }
+        }
+        Ok(output)
+    }
+
     pub fn batch_fork(&self, batch_size: usize) -> Result<()> {
         let fork_fn = self
             .library
@@ -1114,7 +1265,7 @@ impl Qwen35Model {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::parse_qwen35_config;
     use safetensors::tensor::TensorView;
@@ -2413,6 +2564,11 @@ mod tests {
             verifier_cmd: None,
             verifier_url: None,
             verifier_timeout_ms: 10_000,
+            env_cmd: None,
+            env_url: None,
+            env_timeout_ms: 15_000,
+            max_turns: None,
+            max_turn_tokens: None,
             format_bonus: 0.0,
             steps: 4,
             prompts_per_step: 2,
@@ -2845,5 +3001,142 @@ mod tests {
         assert!(sum_a["diloco"]["syncs"].as_u64().unwrap_or(0) >= 1);
         assert!(sum_b["diloco"]["syncs"].as_u64().unwrap_or(0) >= 1);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn qwen35_state_snapshot_roundtrip_with_and_without_mtp_parity() {
+        let root = std::env::temp_dir().join(format!("swage-qwen35-snap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let model_dir = root.join("model");
+        let config = write_tiny_qwen35_dir(&model_dir, true);
+
+        let prompt_a = [1i32, 3, 5, 7, 9];
+        let suffix_a = [11i32, 13];
+        let prompt_b = [2i32, 4, 6, 8, 10, 12];
+
+        for include_mtp in [false, true] {
+            let model = Qwen35Model::load(
+                &model_dir,
+                &config,
+                32,
+                false,
+                false,
+                false,
+                include_mtp,
+                None,
+            )
+            .unwrap();
+            let _ = model.prefill(&prompt_a).unwrap();
+            let (snap_bytes, saved_kv, saved_mtp) = model.state_save(include_mtp).unwrap();
+            assert_eq!(saved_kv, prompt_a.len());
+            if include_mtp {
+                assert!(saved_mtp > 0);
+            } else {
+                assert_eq!(saved_mtp, 0);
+            }
+            let expected_logits = model.prefill_append(&suffix_a).unwrap();
+            let expected_decode = model.decode_step(4).unwrap();
+
+            // Clobber GPU KV + DeltaNet + MTP state with unrelated prompt.
+            let _ = model.prefill(&prompt_b).unwrap();
+
+            model
+                .state_restore(&snap_bytes, saved_kv, include_mtp, saved_mtp)
+                .unwrap();
+            assert_eq!(model.kv_len(), prompt_a.len());
+            let restored_logits = model.prefill_append(&suffix_a).unwrap();
+            let restored_decode = model.decode_step(4).unwrap();
+
+            let max_append_diff = expected_logits
+                .iter()
+                .zip(restored_logits.iter())
+                .map(|(left, right)| (left - right).abs())
+                .fold(0.0f32, f32::max);
+            let max_decode_diff = expected_decode
+                .iter()
+                .zip(restored_decode.iter())
+                .map(|(left, right)| (left - right).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_append_diff < 1e-4 && max_decode_diff < 1e-4,
+                "include_mtp={include_mtp} append_diff={max_append_diff} decode_diff={max_decode_diff}"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn qwen35_decode_batch_ragged_variable_lengths_and_early_stop_parity() {
+        let root = std::env::temp_dir().join(format!("swage-qwen35-ragged-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let model_dir = root.join("model");
+        let config = write_tiny_qwen35_dir(&model_dir, false);
+        let model = Qwen35Model::load(&model_dir, &config, 32, false, false, false, false, None)
+            .unwrap();
+        assert!(model.has_ragged_batch_decode());
+
+        let prompt_0 = [1i32, 2, 3];
+        let prompt_1 = [4i32, 5, 6, 7, 8, 9];
+        let prompt_2 = [2i32, 5, 8, 11];
+        let step1_tokens = [10i32, 12, 14];
+        let step2_tokens = [15i32, 0, 17]; // slot 1 stopped early
+
+        // Reference single-stream logits.
+        let _ = model.prefill(&prompt_0).unwrap();
+        let ref_s0_t1 = model.decode_step(step1_tokens[0]).unwrap();
+        let ref_s0_t2 = model.decode_step(step2_tokens[0]).unwrap();
+
+        let _ = model.prefill(&prompt_1).unwrap();
+        let ref_s1_t1 = model.decode_step(step1_tokens[1]).unwrap();
+
+        let _ = model.prefill(&prompt_2).unwrap();
+        let ref_s2_t1 = model.decode_step(step1_tokens[2]).unwrap();
+        let ref_s2_t2 = model.decode_step(step2_tokens[2]).unwrap();
+
+        // Load variable-length prompts into batch slots.
+        let _ = model.prefill(&prompt_0).unwrap();
+        model.batch_load_slot(0, 3).unwrap();
+        let _ = model.prefill(&prompt_1).unwrap();
+        model.batch_load_slot(1, 3).unwrap();
+        let _ = model.prefill(&prompt_2).unwrap();
+        model.batch_load_slot(2, 3).unwrap();
+
+        let vocab = model.vocab;
+        let step1_logits = model.decode_batch_ragged(&step1_tokens, &[1, 1, 1]).unwrap();
+        let step2_logits = model.decode_batch_ragged(&step2_tokens, &[1, 0, 1]).unwrap();
+
+        let max_diff = |left: &[f32], right: &[f32]| -> f32 {
+            left.iter()
+                .zip(right.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max)
+        };
+        assert!(max_diff(&step1_logits[0..vocab], &ref_s0_t1) < 1e-4);
+        assert!(max_diff(&step1_logits[vocab..2 * vocab], &ref_s1_t1) < 1e-4);
+        assert!(max_diff(&step1_logits[2 * vocab..3 * vocab], &ref_s2_t1) < 1e-4);
+        assert!(max_diff(&step2_logits[0..vocab], &ref_s0_t2) < 1e-4);
+        assert!(max_diff(&step2_logits[2 * vocab..3 * vocab], &ref_s2_t2) < 1e-4);
+
+        // Saving slot 1 back must preserve its exact early-stopped kv_len (6 + 1 = 7) and state.
+        model.batch_save_slot(1).unwrap();
+        assert_eq!(model.kv_len(), prompt_1.len() + 1);
+        let ref_s1_next = {
+            let _ = model.prefill(&prompt_1).unwrap();
+            let _ = model.decode_step(step1_tokens[1]).unwrap();
+            model.decode_step(19).unwrap()
+        };
+        model.batch_save_slot(1).unwrap();
+        let saved_s1_next = model.decode_step(19).unwrap();
+        assert!(max_diff(&ref_s1_next, &saved_s1_next) < 1e-4);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    pub(crate) fn write_tiny_qwen35_dir_pub(root: &Path, include_mtp: bool) -> Qwen35Config {
+        write_tiny_qwen35_dir(root, include_mtp)
+    }
+
+    pub(crate) fn write_tiny_wordlevel_tokenizer_pub(dir: &Path, vocab_size: usize) {
+        write_tiny_wordlevel_tokenizer(dir, vocab_size);
     }
 }
