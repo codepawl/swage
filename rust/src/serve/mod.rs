@@ -159,6 +159,18 @@ pub trait ServeBackend {
     fn model_id(&self) -> &str;
     fn kv_len(&self) -> usize;
     fn health_details(&self) -> Value;
+    fn list_models_json(&self, created_at: u64) -> Value {
+        json!({
+            "object": "list",
+            "data": [{
+                "id": self.model_id(),
+                "object": "model",
+                "created": created_at,
+                "owned_by": "swage",
+            }]
+        })
+    }
+    fn on_idle_tick(&mut self) {}
     fn max_batch_size(&self) -> usize {
         1
     }
@@ -488,6 +500,9 @@ enum WorkerJob {
     Embed {
         text: String,
         reply_tx: mpsc::SyncSender<std::result::Result<(Vec<f32>, usize), (u16, &'static str, String)>>,
+    },
+    ListModels {
+        reply_tx: mpsc::SyncSender<Value>,
     },
     Shutdown,
 }
@@ -1551,6 +1566,12 @@ fn handle_request(
     }
 
     if request.method == "GET" && request.path == "/v1/models" {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if state.job_tx.send(WorkerJob::ListModels { reply_tx }).is_ok() {
+            if let Ok(payload) = reply_rx.recv_timeout(Duration::from_secs(5)) {
+                return write_json_response(stream, 200, "OK", &payload);
+            }
+        }
         let payload = json!({
             "object": "list",
             "data": [{
@@ -2503,12 +2524,20 @@ where
         }
         let mut shutdown_pending = false;
         while !shutdown_pending {
-            let first_job = match job_rx.recv() {
+            let first_job = match job_rx.recv_timeout(Duration::from_secs(1)) {
                 Ok(job) => job,
-                Err(_) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    backend.on_idle_tick();
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
             let first_item = match first_job {
                 WorkerJob::Shutdown => break,
+                WorkerJob::ListModels { reply_tx } => {
+                    let _ = reply_tx.send(backend.list_models_json(unix_timestamp_seconds()));
+                    continue;
+                }
                 WorkerJob::Tokenize {
                     text,
                     add_special_tokens,
@@ -2557,6 +2586,10 @@ where
                         Ok(WorkerJob::Shutdown) => {
                             shutdown_pending = true;
                             break;
+                        }
+                        Ok(WorkerJob::ListModels { reply_tx }) => {
+                            let _ = reply_tx.send(backend.list_models_json(unix_timestamp_seconds()));
+                            continue;
                         }
                         Ok(WorkerJob::Tokenize {
                             text,
@@ -2612,6 +2645,10 @@ where
                             Ok(WorkerJob::Shutdown) => {
                                 shutdown_pending = true;
                                 break;
+                            }
+                            Ok(WorkerJob::ListModels { reply_tx }) => {
+                                let _ = reply_tx.send(backend.list_models_json(unix_timestamp_seconds()));
+                                continue;
                             }
                             Ok(WorkerJob::Tokenize {
                                 text,
@@ -2775,8 +2812,10 @@ where
 }
 
 enum ServeModel {
+    Unloaded,
     Qwen35 {
         model: Qwen35Model,
+        config: Box<crate::config::Qwen35Config>,
         use_mtp: bool,
         draft_tokens: usize,
     },
@@ -2817,6 +2856,7 @@ struct PrefixCachePool {
     hits: u64,
     saves: u64,
     entries: Vec<PrefixCacheEntry>,
+    adapter_buckets: std::collections::BTreeMap<String, Vec<PrefixCacheEntry>>,
     disk_cache: Option<phase6::DiskPrefixCache>,
     adapter_tag: String,
 }
@@ -2831,9 +2871,29 @@ impl PrefixCachePool {
             hits: 0,
             saves: 0,
             entries: Vec::new(),
+            adapter_buckets: std::collections::BTreeMap::new(),
             disk_cache: None,
             adapter_tag: "base".to_string(),
         }
+    }
+
+    fn switch_adapter_tag(&mut self, new_tag: &str) {
+        if self.adapter_tag == new_tag {
+            return;
+        }
+        let previous = std::mem::take(&mut self.entries);
+        if !previous.is_empty() {
+            self.adapter_buckets.insert(self.adapter_tag.clone(), previous);
+        }
+        self.adapter_tag = new_tag.to_string();
+        self.entries = self.adapter_buckets.remove(new_tag).unwrap_or_default();
+        self.used_bytes = self.entries.iter().map(|entry| entry.bytes.len()).sum();
+    }
+
+    fn clear_all(&mut self) {
+        self.entries.clear();
+        self.adapter_buckets.clear();
+        self.used_bytes = 0;
     }
 
     fn with_disk_cache(mut self, disk_cache: Option<phase6::DiskPrefixCache>, adapter_tag: String) -> Self {
@@ -3010,6 +3070,15 @@ pub(crate) struct GpuRadixPageAllocator {
 }
 
 impl GpuRadixPageAllocator {
+    pub fn reset(&mut self) {
+        self.block_map.clear();
+        self.page_key.fill(None);
+        self.page_children.fill(0);
+        self.page_last_used.fill(0);
+        self.page_allocated.fill(false);
+        self.clock = 0;
+    }
+
     pub fn new(max_pages: usize, page_size: usize) -> Self {
         Self {
             max_pages,
@@ -3163,10 +3232,12 @@ struct LiveServeBackend {
     batched_requests: u64,
     last_tool_turn: Option<(Vec<(String, String)>, String)>,
     structured_engine: Option<StructuredEngine>,
-    #[allow(dead_code)]
     multi_lora: phase6::MultiLoraRegistry,
-    #[allow(dead_code)]
     model_router: phase6::ModelRouterState,
+    active_adapter_tag: String,
+    active_model_name: String,
+    lora_loaded_tag: Option<String>,
+    serve_args: Option<ServeArgs>,
     #[allow(dead_code)]
     vision_projector: Option<crate::vision::VisionProjector>,
 }
@@ -3174,9 +3245,172 @@ struct LiveServeBackend {
 impl LiveServeBackend {
     fn model_vocab_size(&self) -> usize {
         match &self.model {
+            ServeModel::Unloaded => 0,
             ServeModel::Qwen35 { model, .. } => model.vocab,
             ServeModel::Decoder { decoder, .. } => decoder.vocab,
         }
+    }
+
+    fn ensure_model_and_adapter(
+        &mut self,
+        requested_model: Option<&str>,
+        requested_lora: Option<&str>,
+    ) -> std::result::Result<(), (u16, &'static str, String)> {
+        let now_epoch = unix_timestamp_seconds();
+        // Step 1: JIT multi-model routing when --models-dir is configured.
+        let requested_base = requested_model
+            .map(|name| name.split_once(':').map(|(base, _)| base).unwrap_or(name));
+        let target_model_name = if let Some(name) = requested_base {
+            if self.model_router.models.contains_key(name) {
+                Some(name.to_string())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let needs_model_reload = matches!(self.model, ServeModel::Unloaded)
+            || target_model_name
+                .as_deref()
+                .is_some_and(|name| name != self.active_model_name);
+        if needs_model_reload {
+            let reload_name = target_model_name
+                .unwrap_or_else(|| self.active_model_name.clone());
+            let reload_path = self
+                .model_router
+                .models
+                .get(&reload_name)
+                .cloned()
+                .or_else(|| self.serve_args.as_ref().map(|args| PathBuf::from(&args.base)))
+                .ok_or_else(|| {
+                    (
+                        404,
+                        "Not Found",
+                        format!("Model `{reload_name}` is not available for JIT loading"),
+                    )
+                })?;
+            let Some(mut reload_args) = self.serve_args.clone() else {
+                return Err((
+                    503,
+                    "Service Unavailable",
+                    "Model is unloaded and no reload config is present".to_string(),
+                ));
+            };
+            self.model = ServeModel::Unloaded;
+            self.cached_token_ids.clear();
+            self.prefix_cache.clear_all();
+            self.gpu_radix_pages = None;
+            reload_args.base = reload_path.display().to_string();
+            let raw_config = read_config_value(&reload_path)
+                .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+            let default_sampling = self.default_sampling;
+            let reloaded = if is_qwen35_raw_config(&raw_config) {
+                load_qwen35_backend(
+                    &reload_args,
+                    &reload_path,
+                    raw_config,
+                    reload_name.clone(),
+                    default_sampling,
+                )
+            } else {
+                load_decoder_backend(&reload_args, &reload_path, reload_name.clone(), default_sampling)
+            }
+            .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+            self.model = reloaded.model;
+            self.tokenizer = reloaded.tokenizer;
+            self.hidden_size = reloaded.hidden_size;
+            self.template_name = reloaded.template_name;
+            self.tool_format = reloaded.tool_format;
+            self.backend_name = reloaded.backend_name;
+            self.total_length = reloaded.total_length;
+            self.primary_eos = reloaded.primary_eos;
+            self.stop_tokens = reloaded.stop_tokens;
+            self.gpu_radix_pages = reloaded.gpu_radix_pages;
+            self.active_model_name = reload_name.clone();
+            self.active_adapter_tag = reloaded.active_adapter_tag;
+            self.lora_loaded_tag = reloaded.lora_loaded_tag;
+            self.prefix_cache.switch_adapter_tag(&self.active_adapter_tag);
+            eprintln!("[serve] JIT loaded model `{reload_name}`");
+        }
+        if !self.model_router.models.is_empty() {
+            self.model_router.touch(&self.active_model_name, now_epoch);
+        }
+
+        // Step 2: Live per-request Multi-LoRA swapping.
+        let resolved_lora = self
+            .multi_lora
+            .resolve(requested_model, requested_lora)
+            .map(|(name, path)| (name.to_string(), path.to_path_buf()));
+        let target_adapter_tag = resolved_lora
+            .as_ref()
+            .map(|(name, _)| name.clone())
+            .unwrap_or_else(|| "base".to_string());
+        if target_adapter_tag != self.active_adapter_tag {
+            if let Some((ref name, ref path)) = resolved_lora {
+                match &mut self.model {
+                    ServeModel::Qwen35 { model, config, .. } => {
+                        if self.lora_loaded_tag.as_deref() != Some(name.as_str()) {
+                            model
+                                .load_lora_adapter(path, config)
+                                .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                            self.lora_loaded_tag = Some(name.clone());
+                        }
+                        model
+                            .set_lora_enabled(true)
+                            .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                    }
+                    ServeModel::Decoder { .. } => {
+                        let Some(mut reload_args) = self.serve_args.clone() else {
+                            return Err((
+                                500,
+                                "Internal Server Error",
+                                "Decoder adapter swap requires serve_args".to_string(),
+                            ));
+                        };
+                        reload_args.adapter = Some(path.clone());
+                        let base_path = PathBuf::from(&reload_args.base);
+                        let reloaded = load_decoder_backend(
+                            &reload_args,
+                            &base_path,
+                            self.model_id.clone(),
+                            self.default_sampling,
+                        )
+                        .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                        self.model = reloaded.model;
+                        self.gpu_radix_pages = reloaded.gpu_radix_pages;
+                        self.lora_loaded_tag = Some(name.clone());
+                    }
+                    ServeModel::Unloaded => {}
+                }
+                eprintln!("[serve] Active LoRA switched -> `{name}`");
+            } else {
+                match &mut self.model {
+                    ServeModel::Qwen35 { model, .. } => {
+                        if self.lora_loaded_tag.is_some() {
+                            model
+                                .set_lora_enabled(false)
+                                .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                        }
+                    }
+                    ServeModel::Decoder { decoder, .. } => {
+                        if self.lora_loaded_tag.is_some() {
+                            decoder
+                                .set_lora_enabled(false)
+                                .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                        }
+                    }
+                    ServeModel::Unloaded => {}
+                }
+                eprintln!("[serve] Active LoRA switched -> `base`");
+            }
+            self.active_adapter_tag = target_adapter_tag.clone();
+            self.prefix_cache.switch_adapter_tag(&target_adapter_tag);
+            self.cached_token_ids.clear();
+            if let Some(ref mut pages) = self.gpu_radix_pages {
+                pages.reset();
+            }
+        }
+        Ok(())
     }
 
     fn live_prefix_is_stale_chatml_think(&self, prompt_ids: &[i32]) -> bool {
@@ -3308,8 +3542,12 @@ impl LiveServeBackend {
         let reusable_len = self.reusable_prompt_prefix_len(prompt_ids);
         let stale_chatml_think = self.live_prefix_is_stale_chatml_think(prompt_ids);
         let (turn_outcome, cached_tokens) = match &mut self.model {
+            ServeModel::Unloaded => {
+                return Err((503, "Service Unavailable", "No model is currently loaded".to_string()));
+            }
             ServeModel::Qwen35 {
                 model,
+                config: _,
                 use_mtp,
                 draft_tokens,
             } => {
@@ -3710,8 +3948,49 @@ impl ServeBackend for LiveServeBackend {
 
     fn kv_len(&self) -> usize {
         match &self.model {
+            ServeModel::Unloaded => 0,
             ServeModel::Qwen35 { model, .. } => model.kv_len(),
             ServeModel::Decoder { decoder, .. } => decoder.kv_len(),
+        }
+    }
+
+    fn list_models_json(&self, created_at: u64) -> Value {
+        if !self.model_router.models.is_empty() {
+            return self.model_router.models_json();
+        }
+        let mut data = vec![json!({
+            "id": self.model_id,
+            "object": "model",
+            "created": created_at,
+            "owned_by": "swage",
+            "loaded": !matches!(self.model, ServeModel::Unloaded),
+            "active_adapter": self.active_adapter_tag,
+        })];
+        for adapter_name in self.multi_lora.adapters.keys() {
+            data.push(json!({
+                "id": format!("{}:{adapter_name}", self.model_id),
+                "object": "model",
+                "created": created_at,
+                "owned_by": "swage",
+                "adapter": adapter_name,
+            }));
+        }
+        json!({ "object": "list", "data": data })
+    }
+
+    fn on_idle_tick(&mut self) {
+        if !self.model_router.models.is_empty()
+            && !matches!(self.model, ServeModel::Unloaded)
+            && self.model_router.should_evict(unix_timestamp_seconds(), None)
+        {
+            self.model = ServeModel::Unloaded;
+            self.cached_token_ids.clear();
+            self.prefix_cache.clear_all();
+            self.gpu_radix_pages = None;
+            eprintln!(
+                "[serve] Evicted idle model `{}` (keep_alive expired)",
+                self.active_model_name
+            );
         }
     }
 
@@ -4441,6 +4720,7 @@ impl ServeBackend for LiveServeBackend {
         &mut self,
         text: &str,
     ) -> std::result::Result<(Vec<f32>, usize), (u16, &'static str, String)> {
+        self.ensure_model_and_adapter(None, None)?;
         let encoded = self
             .tokenizer
             .encode(text, true)
@@ -4455,6 +4735,9 @@ impl ServeBackend for LiveServeBackend {
             return Err((400, "Bad Request", "Input tokenized to 0 tokens".to_string()));
         }
         let hidden = match &mut self.model {
+            ServeModel::Unloaded => {
+                return Err((503, "Service Unavailable", "No model loaded".to_string()));
+            }
             ServeModel::Qwen35 { model, .. } => model
                 .hidden_state(&token_ids, self.hidden_size)
                 .map_err(|error| (500, "Internal Server Error", error.to_string()))?,
@@ -4473,6 +4756,7 @@ impl ServeBackend for LiveServeBackend {
         request_tag: &str,
         on_delta: &mut dyn FnMut(&str) -> Result<bool>,
     ) -> std::result::Result<CompletionResult, (u16, &'static str, String)> {
+        self.ensure_model_and_adapter(request.model.as_deref(), request.lora.as_deref())?;
         let sampling = SamplingParams {
             temperature: request.temperature.unwrap_or(self.default_sampling.temperature),
             top_k: request.top_k.unwrap_or(self.default_sampling.top_k),
@@ -4568,6 +4852,7 @@ impl ServeBackend for LiveServeBackend {
         _request_tag: &str,
         on_delta: &mut dyn FnMut(&str) -> Result<bool>,
     ) -> std::result::Result<CompletionResult, (u16, &'static str, String)> {
+        self.ensure_model_and_adapter(request.model.as_deref(), request.lora.as_deref())?;
         let sampling = SamplingParams {
             temperature: request.temperature.unwrap_or(self.default_sampling.temperature),
             top_k: request.top_k.unwrap_or(self.default_sampling.top_k),
@@ -4766,20 +5051,29 @@ fn load_qwen35_backend(
         None
     };
     let multi_lora = phase6::MultiLoraRegistry::from_cli(&args.adapter_specs, args.adapters_dir.as_deref())?;
-    let model_router = phase6::ModelRouterState::scan_models_dir(args.models_dir.as_deref(), args.keep_alive)?;
+    let lora_loaded_tag = args
+        .adapter
+        .as_ref()
+        .and_then(|path| path.file_name().and_then(|os_str| os_str.to_str()))
+        .map(String::from);
+    let mut model_router = phase6::ModelRouterState::scan_models_dir(args.models_dir.as_deref(), args.keep_alive)?;
+    let active_model_name = resolved_base
+        .file_name()
+        .and_then(|os_str| os_str.to_str())
+        .unwrap_or(&model_id)
+        .to_string();
+    if !model_router.models.is_empty() {
+        model_router.touch(&active_model_name, unix_timestamp_seconds());
+    }
     let vision_projector = match args.mmproj.as_ref() {
         Some(path) => Some(crate::vision::VisionProjector::load_mmproj_gguf(path, config.hidden_size)?),
         None => None,
     };
-    let adapter_tag = args
-        .adapter
-        .as_ref()
-        .and_then(|path| path.file_name().and_then(|os_str| os_str.to_str()))
-        .unwrap_or("base")
-        .to_string();
+    let adapter_tag = lora_loaded_tag.clone().unwrap_or_else(|| "base".to_string());
     Ok(LiveServeBackend {
         model: ServeModel::Qwen35 {
             model,
+            config: Box::new(config.clone()),
             use_mtp,
             draft_tokens: effective_draft_tokens,
         },
@@ -4805,7 +5099,7 @@ fn load_qwen35_backend(
             args.prefix_cache_slots,
             resolve_prefix_cache_budget_bytes(args.prefix_cache_ram_mb),
         )
-        .with_disk_cache(disk_cache, adapter_tag),
+        .with_disk_cache(disk_cache, adapter_tag.clone()),
         gpu_radix_pages: None,
         prefill_chunk_tokens: args.prefill_chunk_tokens.max(64),
         max_batch_size: if config.is_moe() {
@@ -4819,6 +5113,10 @@ fn load_qwen35_backend(
         structured_engine: None,
         multi_lora,
         model_router,
+        active_adapter_tag: adapter_tag,
+        active_model_name,
+        lora_loaded_tag,
+        serve_args: Some(args.clone()),
         vision_projector,
     })
 }
@@ -5042,17 +5340,25 @@ fn load_decoder_backend(
         None
     };
     let multi_lora = phase6::MultiLoraRegistry::from_cli(&args.adapter_specs, args.adapters_dir.as_deref())?;
-    let model_router = phase6::ModelRouterState::scan_models_dir(args.models_dir.as_deref(), args.keep_alive)?;
+    let lora_loaded_tag = args
+        .adapter
+        .as_ref()
+        .and_then(|path| path.file_name().and_then(|os_str| os_str.to_str()))
+        .map(String::from);
+    let mut model_router = phase6::ModelRouterState::scan_models_dir(args.models_dir.as_deref(), args.keep_alive)?;
+    let active_model_name = resolved_base
+        .file_name()
+        .and_then(|os_str| os_str.to_str())
+        .unwrap_or(&model_id)
+        .to_string();
+    if !model_router.models.is_empty() {
+        model_router.touch(&active_model_name, unix_timestamp_seconds());
+    }
     let vision_projector = match args.mmproj.as_ref() {
         Some(path) => Some(crate::vision::VisionProjector::load_mmproj_gguf(path, config.hidden_size)?),
         None => None,
     };
-    let adapter_tag = args
-        .adapter
-        .as_ref()
-        .and_then(|path| path.file_name().and_then(|os_str| os_str.to_str()))
-        .unwrap_or("base")
-        .to_string();
+    let adapter_tag = lora_loaded_tag.clone().unwrap_or_else(|| "base".to_string());
     Ok(LiveServeBackend {
         model: ServeModel::Decoder {
             decoder,
@@ -5081,7 +5387,7 @@ fn load_decoder_backend(
             args.prefix_cache_slots,
             resolve_prefix_cache_budget_bytes(args.prefix_cache_ram_mb),
         )
-        .with_disk_cache(disk_cache, adapter_tag),
+        .with_disk_cache(disk_cache, adapter_tag.clone()),
         gpu_radix_pages,
         prefill_chunk_tokens: args.prefill_chunk_tokens.max(64),
         max_batch_size: 1,
@@ -5091,6 +5397,10 @@ fn load_decoder_backend(
         structured_engine: None,
         multi_lora,
         model_router,
+        active_adapter_tag: adapter_tag,
+        active_model_name,
+        lora_loaded_tag,
+        serve_args: Some(args.clone()),
         vision_projector,
     })
 }
@@ -5831,6 +6141,38 @@ mod tests {
             last_used: 0,
         });
         assert_eq!(pool.entries.len(), 2);
+    }
+
+    #[test]
+    fn phase8_prefix_cache_adapter_buckets_isolate_and_preserve_hits() {
+        let mut pool = PrefixCachePool::new(4, 1024);
+        pool.insert_or_update(PrefixCacheEntry {
+            tokens: vec![1, 2, 3],
+            bytes: vec![10u8; 8],
+            kv_len: 3,
+            mtp_kv_len: 0,
+            has_mtp: false,
+            last_used: 0,
+        });
+        pool.switch_adapter_tag("coder");
+        assert!(pool.find_best_exact_prefix(&[1, 2, 3, 4], false).is_none());
+        pool.insert_or_update(PrefixCacheEntry {
+            tokens: vec![1, 2, 3],
+            bytes: vec![20u8; 8],
+            kv_len: 3,
+            mtp_kv_len: 0,
+            has_mtp: false,
+            last_used: 0,
+        });
+        pool.switch_adapter_tag("base");
+        let base_hit = pool.find_best_exact_prefix(&[1, 2, 3, 4], false).unwrap();
+        assert_eq!(base_hit.bytes[0], 10);
+        pool.switch_adapter_tag("coder");
+        let coder_hit = pool.find_best_exact_prefix(&[1, 2, 3, 4], false).unwrap();
+        assert_eq!(coder_hit.bytes[0], 20);
+        pool.clear_all();
+        assert_eq!(pool.used_bytes, 0);
+        assert!(pool.entries.is_empty());
     }
 
     #[test]

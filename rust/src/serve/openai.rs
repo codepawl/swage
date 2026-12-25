@@ -108,6 +108,8 @@ pub struct OpenAiMessage {
 pub struct ChatCompletionRequest {
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub lora: Option<String>,
     pub messages: Vec<OpenAiMessage>,
     #[serde(default)]
     pub tools: Option<Vec<Value>>,
@@ -168,6 +170,8 @@ impl ChatCompletionRequest {
 pub struct TextCompletionRequest {
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub lora: Option<String>,
     pub prompt: String,
     #[serde(default)]
     pub max_tokens: Option<usize>,

@@ -296,6 +296,7 @@ pub fn anthropic_to_chat_request(request: &AnthropicMessagesRequest) -> ChatComp
         .map(|items| StopParam::Multiple(items.clone()));
     ChatCompletionRequest {
         model: request.model.clone(),
+        lora: None,
         messages,
         tools: translate_anthropic_tools(request.tools.as_deref()),
         tool_choice: translate_anthropic_tool_choice(request.tool_choice.as_ref()),
@@ -467,6 +468,7 @@ pub fn responses_to_chat_request(request: &OpenAiResponsesRequest) -> ChatComple
         .cloned();
     ChatCompletionRequest {
         model: request.model.clone(),
+        lora: None,
         messages,
         tools: request.tools.clone(),
         tool_choice: request.tool_choice.clone(),
