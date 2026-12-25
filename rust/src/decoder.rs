@@ -2078,7 +2078,7 @@ impl Decoder {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub fn grpo_group(
         &mut self,
         sequences: &[(Vec<i32>, Vec<i32>)],

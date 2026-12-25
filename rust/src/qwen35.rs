@@ -1726,7 +1726,7 @@ impl Qwen35Model {
         Ok((loss, kl, clipped))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub fn train_grpo_seq(
         &self,
         inputs: &[i32],
@@ -1782,6 +1782,7 @@ impl Qwen35Model {
         Ok(grad_norm)
     }
 
+    #[allow(dead_code)]
     pub fn save_lora_adapter(
         &self,
         adapter_dir: &Path,

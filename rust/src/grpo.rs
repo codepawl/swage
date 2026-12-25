@@ -965,6 +965,7 @@ fn mean_valid_log_ratio(cur_logp: &[f32], old_logp: &[f32], labels: &[i32]) -> f
     }
 }
 
+#[allow(dead_code)]
 pub fn compute_group_advantages(rewards: &[f32]) -> (Vec<f32>, bool) {
     compute_group_advantages_with_mode(rewards, true)
 }

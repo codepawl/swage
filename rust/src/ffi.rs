@@ -1066,6 +1066,7 @@ pub struct NativeLib {
     pub qwen35_train_sft_step_packed: Option<FnQwen35TrainSftStepPacked>,
     pub qwen35_optim_state: Option<FnQwen35OptimState>,
     pub qwen35_token_logprobs: Option<FnQwen35TokenLogprobs>,
+    #[allow(dead_code)]
     pub qwen35_train_grpo_seq: Option<FnQwen35TrainGrpoSeq>,
     pub qwen35_train_grpo_seq_v2: Option<FnQwen35TrainGrpoSeqV2>,
     pub qwen35_optimizer_step: Option<FnQwen35OptimizerStep>,
@@ -1073,6 +1074,7 @@ pub struct NativeLib {
     pub lm_logprob: Option<FnLmLogprob>,
     pub lm_token_logprobs: Option<FnLmTokenLogprobs>,
     pub lm_dpo_group: Option<FnLmDpoGroup>,
+    #[allow(dead_code)]
     pub lm_grpo_group: Option<FnLmGrpoGroup>,
     pub lm_grpo_group_v2: Option<FnLmGrpoGroupV2>,
     pub lm_trainable_slice: Option<FnLmTrainableSlice>,
