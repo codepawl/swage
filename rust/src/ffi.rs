@@ -394,6 +394,15 @@ pub type FnQwen35Prefill =
     unsafe extern "C" fn(*mut c_void, *const i32, i32, *mut f32) -> *const c_char;
 pub type FnQwen35PrefillAppend =
     unsafe extern "C" fn(*mut c_void, *const i32, i32, *mut f32) -> *const c_char;
+pub type FnQwen35PrefillSnap = unsafe extern "C" fn(
+    *mut c_void,
+    *const i32,
+    i32,
+    i32,
+    *mut c_void,
+    usize,
+    *mut f32,
+) -> *const c_char;
 pub type FnQwen35DecodeStep =
     unsafe extern "C" fn(*mut c_void, i32, *mut f32) -> *const c_char;
 pub type FnQwen35BatchFork = unsafe extern "C" fn(*mut c_void, i32) -> *const c_char;
@@ -948,6 +957,8 @@ pub struct NativeLib {
     pub qwen35_load_tensor: Option<FnQwen35LoadTensor>,
     pub qwen35_prefill: Option<FnQwen35Prefill>,
     pub qwen35_prefill_append: Option<FnQwen35PrefillAppend>,
+    pub qwen35_prefill_snap: Option<FnQwen35PrefillSnap>,
+    pub qwen35_prefill_append_snap: Option<FnQwen35PrefillSnap>,
     pub qwen35_decode_step: Option<FnQwen35DecodeStep>,
     pub qwen35_batch_fork: Option<FnQwen35BatchFork>,
     pub qwen35_decode_batch: Option<FnQwen35DecodeBatch>,
@@ -1120,6 +1131,16 @@ impl NativeLib {
                     library,
                     "qwen35_prefill_append",
                     FnQwen35PrefillAppend
+                ),
+                qwen35_prefill_snap: load_opt!(
+                    library,
+                    "qwen35_prefill_snap",
+                    FnQwen35PrefillSnap
+                ),
+                qwen35_prefill_append_snap: load_opt!(
+                    library,
+                    "qwen35_prefill_append_snap",
+                    FnQwen35PrefillSnap
                 ),
                 qwen35_decode_step: load_opt!(library, "qwen35_decode_step", FnQwen35DecodeStep),
                 qwen35_batch_fork: load_opt!(library, "qwen35_batch_fork", FnQwen35BatchFork),

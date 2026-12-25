@@ -270,9 +270,10 @@ __global__ void repack_to_marlin(const unsigned char* src, uint4* dst,
 }
 
 // Expands Marlin-interleaved 8x128 NF4 tiles back into row-major BF16 weights for prefill.
-// Grid: (cols >> 7, rows >> 3), Block: 32 threads.
+// Grid: (cols >> 7, rows >> 3), Block: 32 threads (1 warp per 8x128 tile).
 __global__ void expand_marlin(const uint4* codes4, const B* scales, __nv_bfloat162* dst,
                               int rows, int cols) {
+    __shared__ __nv_bfloat162 tile[8][64];
     const int lane = threadIdx.x;
     const int group_id = lane >> 2;
     const int t_ig = lane & 3;
@@ -285,7 +286,6 @@ __global__ void expand_marlin(const uint4* codes4, const B* scales, __nv_bfloat1
     const float scale0 = __bfloat162float(scales[size_t(row) * groups + kt * 2]);
     const float scale1 = __bfloat162float(scales[size_t(row) * groups + kt * 2 + 1]);
     const float level = levels[lane & 15];
-    __nv_bfloat162* row_dst = dst + size_t(row) * (cols >> 1) + size_t(kt) * 64 + t_ig;
     #pragma unroll
     for (int word = 0; word < 4; ++word) {
         const unsigned packed_word = (word == 0) ? packed.x : ((word == 1) ? packed.y : ((word == 2) ? packed.z : packed.w));
@@ -295,8 +295,19 @@ __global__ void expand_marlin(const uint4* codes4, const B* scales, __nv_bfloat1
             const unsigned byte = (packed_word >> (byte_idx * 8)) & 0xffu;
             const float x0 = __shfl_sync(0xffffffff, level, (byte >> 4) & 15u);
             const float x1 = __shfl_sync(0xffffffff, level, byte & 15u);
-            row_dst[word * 16 + byte_idx * 4] = __floats2bfloat162_rn(x0 * scale, x1 * scale);
+            tile[group_id][word * 16 + byte_idx * 4 + t_ig] =
+                __floats2bfloat162_rn(x0 * scale, x1 * scale);
         }
+    }
+    __syncwarp();
+    const int vec_idx = lane & 15;
+    const int row_half = lane >> 4;
+    #pragma unroll
+    for (int iter = 0; iter < 4; ++iter) {
+        const int r_local = iter * 2 + row_half;
+        uint4* row_dst = reinterpret_cast<uint4*>(
+            dst + size_t(rt * 8 + r_local) * (cols >> 1) + size_t(kt) * 64);
+        row_dst[vec_idx] = reinterpret_cast<const uint4*>(tile[r_local])[vec_idx];
     }
 }
 

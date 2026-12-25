@@ -1623,6 +1623,31 @@ impl LiveServeBackend {
         }
     }
 
+    fn live_prefix_is_stale_chatml_think(&self, prompt_ids: &[i32]) -> bool {
+        if self.template_name != "chatml" {
+            return false;
+        }
+        let common = self
+            .cached_token_ids
+            .iter()
+            .zip(prompt_ids.iter())
+            .take_while(|(left, right)| left == right)
+            .count();
+        if common == 0 || common >= self.cached_token_ids.len() {
+            return false;
+        }
+        let cached_tail = &self.cached_token_ids[common..];
+        for marker in ["<think>\n\n</think>\n\n", "<think>\n"] {
+            if let Ok(encoded) = self.tokenizer.encode(marker, false) {
+                let marker_ids: Vec<i32> = encoded.get_ids().iter().map(|id| *id as i32).collect();
+                if !marker_ids.is_empty() && cached_tail.starts_with(&marker_ids) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn reusable_prompt_prefix_len(&self, prompt_ids: &[i32]) -> usize {
         if self.template_name == "chatml" {
             for marker in ["<think>\n\n</think>\n\n", "<think>\n"] {
@@ -1689,6 +1714,7 @@ impl LiveServeBackend {
         let mut active_tokens = prompt_ids.to_vec();
 
         let reusable_len = self.reusable_prompt_prefix_len(prompt_ids);
+        let stale_chatml_think = self.live_prefix_is_stale_chatml_think(prompt_ids);
         let (turn_outcome, cached_tokens) = match &mut self.model {
             ServeModel::Qwen35 {
                 model,
@@ -1712,6 +1738,7 @@ impl LiveServeBackend {
                         && model.kv_len() == self.cached_token_ids.len()
                         && self.prefix_cache.enabled()
                         && model.has_state_snapshot()
+                        && !stale_chatml_think
                     {
                         let save_mtp = *use_mtp && self.live_has_mtp;
                         if let Ok((bytes, saved_kv, saved_mtp)) = model.state_save(save_mtp) {
@@ -1742,26 +1769,44 @@ impl LiveServeBackend {
                                 .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
                             self.live_has_mtp = entry.has_mtp;
                             let logits = if reusable_len > entry.kv_len && reusable_len < prompt_ids.len() {
-                                let _ = model
-                                    .prefill_append(&prompt_ids[entry.kv_len..reusable_len])
-                                    .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
-                                if model.kv_len() == reusable_len {
-                                    if let Ok((bytes, saved_kv, saved_mtp)) = model.state_save(entry.has_mtp) {
-                                        if saved_kv == reusable_len {
-                                            self.prefix_cache.insert_or_update(PrefixCacheEntry {
-                                                tokens: prompt_ids[..reusable_len].to_vec(),
-                                                bytes,
-                                                kv_len: saved_kv,
-                                                mtp_kv_len: saved_mtp,
-                                                has_mtp: entry.has_mtp,
-                                                last_used: 0,
-                                            });
+                                if !entry.has_mtp && model.has_single_pass_snapshot() {
+                                    let (next_logits, bytes, saved_kv) = model
+                                        .prefill_append_with_snapshot(
+                                            &prompt_ids[entry.kv_len..],
+                                            reusable_len - entry.kv_len,
+                                        )
+                                        .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                                    self.prefix_cache.insert_or_update(PrefixCacheEntry {
+                                        tokens: prompt_ids[..reusable_len].to_vec(),
+                                        bytes,
+                                        kv_len: saved_kv,
+                                        mtp_kv_len: 0,
+                                        has_mtp: false,
+                                        last_used: 0,
+                                    });
+                                    next_logits
+                                } else {
+                                    let _ = model
+                                        .prefill_append(&prompt_ids[entry.kv_len..reusable_len])
+                                        .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                                    if model.kv_len() == reusable_len {
+                                        if let Ok((bytes, saved_kv, saved_mtp)) = model.state_save(entry.has_mtp) {
+                                            if saved_kv == reusable_len {
+                                                self.prefix_cache.insert_or_update(PrefixCacheEntry {
+                                                    tokens: prompt_ids[..reusable_len].to_vec(),
+                                                    bytes,
+                                                    kv_len: saved_kv,
+                                                    mtp_kv_len: saved_mtp,
+                                                    has_mtp: entry.has_mtp,
+                                                    last_used: 0,
+                                                });
+                                            }
                                         }
                                     }
+                                    model
+                                        .prefill_append(&prompt_ids[reusable_len..])
+                                        .map_err(|error| (500, "Internal Server Error", error.to_string()))?
                                 }
-                                model
-                                    .prefill_append(&prompt_ids[reusable_len..])
-                                    .map_err(|error| (500, "Internal Server Error", error.to_string()))?
                             } else {
                                 let next_logits = model
                                     .prefill_append(&prompt_ids[entry.kv_len..])
@@ -1789,26 +1834,41 @@ impl LiveServeBackend {
                                 .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
                             self.live_has_mtp = *use_mtp;
                             let logits = if reusable_len > 0 && reusable_len < prompt_ids.len() {
-                                let _ = model
-                                    .prefill(&prompt_ids[..reusable_len])
-                                    .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
-                                if model.kv_len() == reusable_len {
-                                    if let Ok((bytes, saved_kv, saved_mtp)) = model.state_save(*use_mtp) {
-                                        if saved_kv == reusable_len {
-                                            self.prefix_cache.insert_or_update(PrefixCacheEntry {
-                                                tokens: prompt_ids[..reusable_len].to_vec(),
-                                                bytes,
-                                                kv_len: saved_kv,
-                                                mtp_kv_len: saved_mtp,
-                                                has_mtp: *use_mtp,
-                                                last_used: 0,
-                                            });
+                                if !*use_mtp && model.has_single_pass_snapshot() {
+                                    let (next_logits, bytes, saved_kv) = model
+                                        .prefill_with_snapshot(prompt_ids, reusable_len)
+                                        .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                                    self.prefix_cache.insert_or_update(PrefixCacheEntry {
+                                        tokens: prompt_ids[..reusable_len].to_vec(),
+                                        bytes,
+                                        kv_len: saved_kv,
+                                        mtp_kv_len: 0,
+                                        has_mtp: false,
+                                        last_used: 0,
+                                    });
+                                    next_logits
+                                } else {
+                                    let _ = model
+                                        .prefill(&prompt_ids[..reusable_len])
+                                        .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                                    if model.kv_len() == reusable_len {
+                                        if let Ok((bytes, saved_kv, saved_mtp)) = model.state_save(*use_mtp) {
+                                            if saved_kv == reusable_len {
+                                                self.prefix_cache.insert_or_update(PrefixCacheEntry {
+                                                    tokens: prompt_ids[..reusable_len].to_vec(),
+                                                    bytes,
+                                                    kv_len: saved_kv,
+                                                    mtp_kv_len: saved_mtp,
+                                                    has_mtp: *use_mtp,
+                                                    last_used: 0,
+                                                });
+                                            }
                                         }
                                     }
+                                    model
+                                        .prefill_append(&prompt_ids[reusable_len..])
+                                        .map_err(|error| (500, "Internal Server Error", error.to_string()))?
                                 }
-                                model
-                                    .prefill_append(&prompt_ids[reusable_len..])
-                                    .map_err(|error| (500, "Internal Server Error", error.to_string()))?
                             } else {
                                 let next_logits = model
                                     .prefill(prompt_ids)

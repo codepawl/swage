@@ -3790,6 +3790,20 @@ API const char* qwen35_prefill_append(void* handle,const int* ids,int count,floa
         static_cast<Qwen35Engine*>(handle)->prefill_append(ids,count,out_logits);
     });
 }
+API const char* qwen35_prefill_snap(void* handle,const int* ids,int count,int snap_rel_len,
+                                    void* host_snap_dst,size_t snap_bytes,float* out_logits) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->prefill_snap(
+            ids,count,snap_rel_len,host_snap_dst,snap_bytes,out_logits);
+    });
+}
+API const char* qwen35_prefill_append_snap(void* handle,const int* ids,int count,int snap_rel_len,
+                                           void* host_snap_dst,size_t snap_bytes,float* out_logits) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->prefill_append_snap(
+            ids,count,snap_rel_len,host_snap_dst,snap_bytes,out_logits);
+    });
+}
 API const char* qwen35_decode_step(void* handle,int token_id,float* out_logits) {
     return guarded([&] {
         static_cast<Qwen35Engine*>(handle)->decode_step(token_id,out_logits);

@@ -635,6 +635,91 @@ impl Qwen35Model {
         ))
     }
 
+    pub fn has_single_pass_snapshot(&self) -> bool {
+        self.library.qwen35_state_bytes.is_some()
+            && self.library.qwen35_prefill_snap.is_some()
+            && self.library.qwen35_prefill_append_snap.is_some()
+    }
+
+    pub fn prefill_with_snapshot(
+        &self,
+        ids: &[i32],
+        snap_rel_len: usize,
+    ) -> Result<(Vec<f32>, Vec<u8>, usize)> {
+        let bytes_fn = self
+            .library
+            .qwen35_state_bytes
+            .context("Rebuild the native library for Qwen 3.5 state snapshots")?;
+        let prefill_fn = self
+            .library
+            .qwen35_prefill_snap
+            .context("Rebuild the native library for Qwen 3.5 single-pass prefill snapshot")?;
+        if ids.is_empty() || snap_rel_len == 0 || snap_rel_len >= ids.len() {
+            bail!("Invalid Qwen 3.5 prefill_with_snapshot args len={} snap_rel_len={snap_rel_len}", ids.len());
+        }
+        let mut needed: usize = 0;
+        unsafe {
+            check_status(bytes_fn(self.handle, snap_rel_len as i32, 0, 0, &mut needed))?;
+        }
+        let mut snapshot = vec![0u8; needed];
+        let mut logits = vec![0.0f32; self.vocab];
+        unsafe {
+            check_status(prefill_fn(
+                self.handle,
+                ids.as_ptr(),
+                ids.len() as i32,
+                snap_rel_len as i32,
+                snapshot.as_mut_ptr() as *mut c_void,
+                snapshot.len(),
+                logits.as_mut_ptr(),
+            ))?;
+        }
+        if logits.iter().any(|entry| !entry.is_finite()) {
+            bail!("Nonfinite Qwen 3.5 prefill_with_snapshot logits");
+        }
+        Ok((logits, snapshot, snap_rel_len))
+    }
+
+    pub fn prefill_append_with_snapshot(
+        &self,
+        ids: &[i32],
+        snap_rel_len: usize,
+    ) -> Result<(Vec<f32>, Vec<u8>, usize)> {
+        let bytes_fn = self
+            .library
+            .qwen35_state_bytes
+            .context("Rebuild the native library for Qwen 3.5 state snapshots")?;
+        let append_fn = self
+            .library
+            .qwen35_prefill_append_snap
+            .context("Rebuild the native library for Qwen 3.5 single-pass append snapshot")?;
+        if ids.is_empty() || snap_rel_len == 0 || snap_rel_len >= ids.len() {
+            bail!("Invalid Qwen 3.5 prefill_append_with_snapshot args len={} snap_rel_len={snap_rel_len}", ids.len());
+        }
+        let snap_kv_len = self.kv_len() + snap_rel_len;
+        let mut needed: usize = 0;
+        unsafe {
+            check_status(bytes_fn(self.handle, snap_kv_len as i32, 0, 0, &mut needed))?;
+        }
+        let mut snapshot = vec![0u8; needed];
+        let mut logits = vec![0.0f32; self.vocab];
+        unsafe {
+            check_status(append_fn(
+                self.handle,
+                ids.as_ptr(),
+                ids.len() as i32,
+                snap_rel_len as i32,
+                snapshot.as_mut_ptr() as *mut c_void,
+                snapshot.len(),
+                logits.as_mut_ptr(),
+            ))?;
+        }
+        if logits.iter().any(|entry| !entry.is_finite()) {
+            bail!("Nonfinite Qwen 3.5 prefill_append_with_snapshot logits");
+        }
+        Ok((logits, snapshot, snap_kv_len))
+    }
+
     pub fn state_restore(
         &self,
         bytes: &[u8],
@@ -3269,6 +3354,84 @@ pub(crate) mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(grad_diff < 1e-4, "train grad diff too high: {grad_diff}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn qwen35_single_pass_prefill_snapshot_matches_two_pass_parity() {
+        let root = std::env::temp_dir().join(format!(
+            "swage-qwen35-single-snap-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let config = write_tiny_qwen35_dir(&root, false);
+        let model =
+            Qwen35Model::load(&root, &config, 64, false, false, false, false, None).unwrap();
+        assert!(model.has_single_pass_snapshot());
+
+        let prompt = [1i32, 3, 5, 7, 9, 11, 13, 15, 17];
+        let split_len = 5usize;
+        let suffix = [2i32, 4, 6];
+
+        // Two-pass reference: prefill -> state_save -> prefill_append.
+        let _ = model.prefill(&prompt[..split_len]).unwrap();
+        let (ref_snap, ref_kv, _) = model.state_save(false).unwrap();
+        assert_eq!(ref_kv, split_len);
+        let ref_logits = model.prefill_append(&prompt[split_len..]).unwrap();
+        model.state_restore(&ref_snap, ref_kv, false, 0).unwrap();
+        let ref_after_restore = model.prefill_append(&suffix).unwrap();
+
+        // Single-pass cold prefill_with_snapshot.
+        let (single_logits, single_snap, single_kv) =
+            model.prefill_with_snapshot(&prompt, split_len).unwrap();
+        assert_eq!(single_kv, split_len);
+        assert_eq!(model.kv_len(), prompt.len());
+        let logit_diff = ref_logits
+            .iter()
+            .zip(single_logits.iter())
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        assert!(logit_diff < 1e-4, "single-pass prefill logits diff={logit_diff}");
+
+        model.state_restore(&single_snap, single_kv, false, 0).unwrap();
+        let single_after_restore = model.prefill_append(&suffix).unwrap();
+        let restore_diff = ref_after_restore
+            .iter()
+            .zip(single_after_restore.iter())
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        assert!(restore_diff < 1e-4, "single-pass restore diff={restore_diff}");
+
+        // Single-pass append_with_snapshot starting from split_len.
+        let extra = [19i32, 21, 23, 25, 27, 29];
+        let extra_split = 3usize;
+        model.state_restore(&ref_snap, ref_kv, false, 0).unwrap();
+        let _ = model.prefill_append(&extra[..extra_split]).unwrap();
+        let (ref_app_snap, ref_app_kv, _) = model.state_save(false).unwrap();
+        let ref_app_logits = model.prefill_append(&extra[extra_split..]).unwrap();
+        model.state_restore(&ref_app_snap, ref_app_kv, false, 0).unwrap();
+        let ref_app_after = model.prefill_append(&suffix).unwrap();
+
+        model.state_restore(&ref_snap, ref_kv, false, 0).unwrap();
+        let (single_app_logits, single_app_snap, single_app_kv) =
+            model.prefill_append_with_snapshot(&extra, extra_split).unwrap();
+        assert_eq!(single_app_kv, split_len + extra_split);
+        let app_diff = ref_app_logits
+            .iter()
+            .zip(single_app_logits.iter())
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        assert!(app_diff < 1e-4, "single-pass append logits diff={app_diff}");
+
+        model.state_restore(&single_app_snap, single_app_kv, false, 0).unwrap();
+        let single_app_after = model.prefill_append(&suffix).unwrap();
+        let app_restore_diff = ref_app_after
+            .iter()
+            .zip(single_app_after.iter())
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        assert!(app_restore_diff < 1e-4, "single-pass append restore diff={app_restore_diff}");
 
         let _ = fs::remove_dir_all(&root);
     }

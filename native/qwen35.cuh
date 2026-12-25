@@ -184,11 +184,12 @@ __global__ void qwen35_kv_attention_gated(const float* q, const T* k_cache, cons
 }
 
 // Causal depthwise conv1d (kernel_size=4) + SiLU reading/updating conv_state [conv_dim, 3].
-// When state_snap is non-null, writes post-token-t state for t in [0, m - 2] into snapshot slots.
+// When single_snap_t >= 0, writes only post-token-single_snap_t state into state_snap at offset 0.
+// Otherwise when state_snap is non-null, writes post-token-t state for t in [0, m - 2] into snapshot slots.
 __global__ void qwen35_causal_conv1d_silu(const float* in, const float* weight, float* state,
                                           float* out, int m, int conv_dim,
                                           float* state_snap = nullptr, size_t snap_stride = 0,
-                                          const int* seg_ids = nullptr) {
+                                          const int* seg_ids = nullptr, int single_snap_t = -1) {
     int ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= conv_dim) return;
     float s0 = state[size_t(ch) * 3 + 0];
@@ -212,11 +213,20 @@ __global__ void qwen35_causal_conv1d_silu(const float* in, const float* weight, 
         s0 = s1;
         s1 = s2;
         s2 = cur;
-        if (state_snap && t < m - 1) {
-            float* snap = state_snap + size_t(t) * snap_stride + size_t(ch) * 3;
-            snap[0] = s0;
-            snap[1] = s1;
-            snap[2] = s2;
+        if (state_snap) {
+            if (single_snap_t >= 0) {
+                if (t == single_snap_t) {
+                    float* snap = state_snap + size_t(ch) * 3;
+                    snap[0] = s0;
+                    snap[1] = s1;
+                    snap[2] = s2;
+                }
+            } else if (t < m - 1) {
+                float* snap = state_snap + size_t(t) * snap_stride + size_t(ch) * 3;
+                snap[0] = s0;
+                snap[1] = s1;
+                snap[2] = s2;
+            }
         }
     }
     state[size_t(ch) * 3 + 0] = s0;
@@ -227,13 +237,14 @@ __global__ void qwen35_causal_conv1d_silu(const float* in, const float* weight, 
 // Exact FP32 recurrent gated delta rule matching torch_recurrent_gated_delta_rule.
 // Grid: (num_v_heads), Block: (head_v_dim) (128 threads for Qwen 3.5).
 // State layout: [num_v_heads, head_k_dim, head_v_dim] so threads along j coalesce reads/writes.
-// When state_snap is non-null, writes post-token-t state for t in [0, m - 2] into snapshot slots.
+// When single_snap_t >= 0, writes only post-token-single_snap_t state into state_snap at offset 0.
+// Otherwise when state_snap is non-null, writes post-token-t state for t in [0, m - 2] into snapshot slots.
 __global__ void qwen35_gated_delta_net(const float* qkv_act, const float* a_in, const float* b_in,
                                        const float* a_log, const float* dt_bias, float* state,
                                        float* out, int m, int num_k_heads, int num_v_heads,
                                        int head_k_dim, int head_v_dim,
                                        float* state_snap = nullptr, size_t snap_stride = 0,
-                                       const int* seg_ids = nullptr) {
+                                       const int* seg_ids = nullptr, int single_snap_t = -1) {
     extern __shared__ float smem[];
     float* s_q = smem;
     float* s_k = smem + head_k_dim;
@@ -255,7 +266,8 @@ __global__ void qwen35_gated_delta_net(const float* qkv_act, const float* a_in, 
     const float q_dim_scale = rsqrtf(float(head_k_dim));
     const float neg_exp_a = -expf(a_log[hv]);
     const float bias_h = dt_bias[hv];
-    float* state_h = state + size_t(hv) * size_t(head_k_dim) * size_t(head_v_dim) + j;
+    const size_t snap_base = size_t(hv) * size_t(head_k_dim) * size_t(head_v_dim) + j;
+    float* state_h = state + snap_base;
 
     for (int t = 0; t < m; ++t) {
         if (t > 0 && seg_ids && seg_ids[t] != seg_ids[t - 1]) {
@@ -314,17 +326,155 @@ __global__ void qwen35_gated_delta_net(const float* qkv_act, const float* a_in, 
         }
         float delta = (v_val - kv_mem) * beta;
         float acc = 0.f;
-        const size_t snap_base = size_t(hv) * size_t(head_k_dim) * size_t(head_v_dim) + j;
+        const bool write_snap = state_snap && (single_snap_t >= 0 ? (t == single_snap_t) : (t < m - 1));
+        float* snap_h = write_snap
+            ? (single_snap_t >= 0 ? (state_snap + snap_base) : (state_snap + size_t(t) * snap_stride + snap_base))
+            : nullptr;
         for (int i = 0; i < head_k_dim; ++i) {
             float sval = fmaf(s_k[i], delta, state_h[size_t(i) * head_v_dim]);
             state_h[size_t(i) * head_v_dim] = sval;
-            if (state_snap && t < m - 1) {
-                state_snap[size_t(t) * snap_stride + snap_base + size_t(i) * head_v_dim] = sval;
+            if (snap_h) {
+                snap_h[size_t(i) * head_v_dim] = sval;
             }
             acc = fmaf(sval, s_q[i], acc);
         }
         out[(size_t(t) * num_v_heads + hv) * head_v_dim + j] = acc;
         __syncthreads();
+    }
+}
+
+// Zero-spill 2-half register-resident gated delta rule for head_k_dim == head_v_dim == 128.
+// Grid: (num_v_heads), Block: 256 threads (half_k=0 owns i in [0..63], half_k=1 owns i in [64..127]).
+// Each thread keeps 64 state floats in registers so prefill runs with zero local stack spills.
+__global__ void __launch_bounds__(256, 2) qwen35_gated_delta_net_kd128_split(
+    const float* qkv_act, const float* a_in, const float* b_in,
+    const float* a_log, const float* dt_bias, float* state,
+    float* out, int m, int num_k_heads, int num_v_heads,
+    float* state_snap = nullptr, size_t snap_stride = 0,
+    const int* seg_ids = nullptr, int single_snap_t = -1) {
+    constexpr int KD = 128;
+    constexpr int HALF_K = 64;
+    extern __shared__ float smem[];
+    float* s_q = smem;
+    float* s_k = smem + KD;
+    float* s_red_q = smem + 2 * KD;
+    float* s_red_k = s_red_q + 8;
+    float* s_half = s_red_k + 8;
+
+    const int hv = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int j = tid & 127;
+    const int half_k = tid >> 7;
+    const int i_base = half_k * HALF_K;
+    if (hv >= num_v_heads) return;
+
+    const int group = num_v_heads / num_k_heads;
+    const int hk = hv / group;
+    const int key_dim = num_k_heads * KD;
+    const int value_dim = num_v_heads * KD;
+    const int conv_dim = 2 * key_dim + value_dim;
+    const int lane = j & 31;
+    const int warp = j >> 5;
+    const float q_dim_scale = rsqrtf(float(KD));
+    const float neg_exp_a = -expf(a_log[hv]);
+    const float bias_h = dt_bias[hv];
+    const size_t snap_base = size_t(hv) * size_t(KD) * size_t(KD) + j;
+    float* state_h = state + snap_base;
+
+    float r_state[HALF_K];
+    #pragma unroll
+    for (int i = 0; i < HALF_K; ++i) {
+        r_state[i] = state_h[size_t(i_base + i) * KD];
+    }
+
+    for (int t = 0; t < m; ++t) {
+        if (t > 0 && seg_ids && seg_ids[t] != seg_ids[t - 1]) {
+            #pragma unroll
+            for (int i = 0; i < HALF_K; ++i) r_state[i] = 0.f;
+        }
+        const float* row = qkv_act + size_t(t) * conv_dim;
+        float qv = 0.f;
+        float kv = 0.f;
+        float v_val = 0.f;
+        if (half_k == 0) {
+            qv = row[size_t(hk) * KD + j];
+            kv = row[key_dim + size_t(hk) * KD + j];
+            v_val = row[2 * key_dim + size_t(hv) * KD + j];
+            float q_sq = qv * qv;
+            float k_sq = kv * kv;
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                q_sq += __shfl_xor_sync(0xffffffff, q_sq, offset);
+                k_sq += __shfl_xor_sync(0xffffffff, k_sq, offset);
+            }
+            if (lane == 0) {
+                s_red_q[warp] = q_sq;
+                s_red_k[warp] = k_sq;
+            }
+        }
+        __syncthreads();
+        if (half_k == 0) {
+            float total_q = s_red_q[0] + s_red_q[1] + s_red_q[2] + s_red_q[3];
+            float total_k = s_red_k[0] + s_red_k[1] + s_red_k[2] + s_red_k[3];
+            s_q[j] = qv * (rsqrtf(total_q + 1e-6f) * q_dim_scale);
+            s_k[j] = kv * rsqrtf(total_k + 1e-6f);
+        }
+        __syncthreads();
+
+        float a_val = a_in[size_t(t) * num_v_heads + hv] + bias_h;
+        float sp = (a_val > 20.f) ? a_val : log1pf(expf(a_val));
+        float decay = expf(neg_exp_a * sp);
+        float b_val = b_in[size_t(t) * num_v_heads + hv];
+        float beta = 1.f / (1.f + expf(-b_val));
+
+        float kv_mem_half = 0.f;
+        #pragma unroll
+        for (int i = 0; i < HALF_K; ++i) {
+            float sval = r_state[i] * decay;
+            r_state[i] = sval;
+            kv_mem_half = fmaf(sval, s_k[i_base + i], kv_mem_half);
+        }
+        if (half_k == 1) {
+            s_half[j] = kv_mem_half;
+        }
+        __syncthreads();
+        if (half_k == 0) {
+            float kv_mem = kv_mem_half + s_half[j];
+            s_half[j] = (v_val - kv_mem) * beta;
+        }
+        __syncthreads();
+        const float delta = s_half[j];
+
+        float acc_half = 0.f;
+        #pragma unroll
+        for (int i = 0; i < HALF_K; ++i) {
+            float sval = fmaf(s_k[i_base + i], delta, r_state[i]);
+            r_state[i] = sval;
+            acc_half = fmaf(sval, s_q[i_base + i], acc_half);
+        }
+        const bool write_snap = state_snap && (single_snap_t >= 0 ? (t == single_snap_t) : (t < m - 1));
+        if (write_snap) {
+            float* snap_h = single_snap_t >= 0
+                ? (state_snap + snap_base)
+                : (state_snap + size_t(t) * snap_stride + snap_base);
+            #pragma unroll
+            for (int i = 0; i < HALF_K; ++i) {
+                snap_h[size_t(i_base + i) * KD] = r_state[i];
+            }
+        }
+        if (half_k == 1) {
+            s_half[j] = acc_half;
+        }
+        __syncthreads();
+        if (half_k == 0) {
+            out[(size_t(t) * num_v_heads + hv) * KD + j] = acc_half + s_half[j];
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int i = 0; i < HALF_K; ++i) {
+        state_h[size_t(i_base + i) * KD] = r_state[i];
     }
 }
 
@@ -1698,9 +1848,25 @@ struct Qwen35Engine {
     size_t total_host_code_bytes = 0;
     unsigned char* host_layer_codes = nullptr;
     Buffer<unsigned char> host_layer_slots;
+    uint8_t* state_stage_host = nullptr;
+    size_t state_stage_bytes = 0;
+    Buffer<float> snap_conv_layer_dev;
+    Buffer<float> snap_ssm_layer_dev;
+
+    void ensure_state_stage(size_t needed) {
+        if (state_stage_bytes >= needed && state_stage_host != nullptr) return;
+        if (state_stage_host) {
+            cudaFreeHost(state_stage_host);
+            state_stage_host = nullptr;
+            state_stage_bytes = 0;
+        }
+        check(cudaMallocHost(&state_stage_host, needed));
+        state_stage_bytes = needed;
+    }
 
     ~Qwen35Engine() {
         invalidate_decode_graph();
+        if (state_stage_host) cudaFreeHost(state_stage_host);
         if (host_layer_codes) cudaFreeHost(host_layer_codes);
         if (logits_host) cudaFreeHost(logits_host);
         if (batch_logits_host) cudaFreeHost(batch_logits_host);
@@ -2596,12 +2762,19 @@ struct Qwen35Engine {
     }
 
     void launch_compute(int m, int base_pos, const int* pdev, bool emit_last_logits,
-                        bool save_snaps = false) {
+                        bool save_snaps = false, int single_snap_t = -1,
+                        uint8_t* conv_stage_base = nullptr, uint8_t* ssm_stage_base = nullptr) {
         const size_t ssm_smem = size_t(2 * lin_kd + 16) * sizeof(float);
-        float* conv_snap_base = (save_snaps && num_linear > 0) ? mtp.all_conv_snap.p : nullptr;
-        float* ssm_snap_base = (save_snaps && num_linear > 0) ? mtp.all_ssm_snap.p : nullptr;
+        const bool use_single_snap = (single_snap_t >= 0) && conv_stage_base != nullptr &&
+                                     ssm_stage_base != nullptr && num_linear > 0;
+        float* conv_snap_base = use_single_snap ? snap_conv_layer_dev.p
+                              : ((save_snaps && num_linear > 0) ? mtp.all_conv_snap.p : nullptr);
+        float* ssm_snap_base = use_single_snap ? snap_ssm_layer_dev.p
+                             : ((save_snaps && num_linear > 0) ? mtp.all_ssm_snap.p : nullptr);
         const size_t conv_snap_stride = all_conv_state.capacity;
         const size_t ssm_snap_stride = all_ssm_state.capacity;
+        const size_t conv_layer_bytes = conv_layer_elems * sizeof(float);
+        const size_t ssm_layer_bytes = ssm_layer_elems * sizeof(float);
         for (int l = 0; l < depth; ++l) {
             enter_host_layer(l, +1);
             auto& layer = *layers[l];
@@ -2614,15 +2787,35 @@ struct Qwen35Engine {
                 linear(norm_buf.p, m, layer.in_proj_b, lin_b.p);
                 float* conv_state = layer_conv_state(layer.linear_idx);
                 float* ssm_state = layer_ssm_state(layer.linear_idx);
-                float* c_snap = conv_snap_base ? (conv_snap_base + size_t(layer.linear_idx) * conv_layer_elems) : nullptr;
-                float* s_snap = ssm_snap_base ? (ssm_snap_base + size_t(layer.linear_idx) * ssm_layer_elems) : nullptr;
+                float* c_snap = use_single_snap ? snap_conv_layer_dev.p
+                              : (conv_snap_base ? (conv_snap_base + size_t(layer.linear_idx) * conv_layer_elems) : nullptr);
+                float* s_snap = use_single_snap ? snap_ssm_layer_dev.p
+                              : (ssm_snap_base ? (ssm_snap_base + size_t(layer.linear_idx) * ssm_layer_elems) : nullptr);
                 qwen35_causal_conv1d_silu<<<blocks(conv_dim), threads, 0, stream>>>(
                     lin_qkv.p, layer.conv_w.p, conv_state, lin_qkv_act.p, m, conv_dim,
-                    c_snap, conv_snap_stride);
-                qwen35_gated_delta_net<<<lin_v_heads, lin_vd, ssm_smem, stream>>>(
-                    lin_qkv_act.p, lin_a.p, lin_b.p, layer.a_log.p, layer.dt_bias.p,
-                    ssm_state, lin_out.p, m, lin_k_heads, lin_v_heads, lin_kd, lin_vd,
-                    s_snap, ssm_snap_stride);
+                    c_snap, conv_snap_stride, nullptr, use_single_snap ? single_snap_t : -1);
+                if (m >= 8 && lin_kd == 128 && lin_vd == 128) {
+                    const size_t ssm_split_smem = size_t(2 * 128 + 16 + 128) * sizeof(float);
+                    qwen35_gated_delta_net_kd128_split<<<lin_v_heads, 256, ssm_split_smem, stream>>>(
+                        lin_qkv_act.p, lin_a.p, lin_b.p, layer.a_log.p, layer.dt_bias.p,
+                        ssm_state, lin_out.p, m, lin_k_heads, lin_v_heads,
+                        s_snap, ssm_snap_stride, nullptr, use_single_snap ? single_snap_t : -1);
+                } else {
+                    qwen35_gated_delta_net<<<lin_v_heads, lin_vd, ssm_smem, stream>>>(
+                        lin_qkv_act.p, lin_a.p, lin_b.p, layer.a_log.p, layer.dt_bias.p,
+                        ssm_state, lin_out.p, m, lin_k_heads, lin_v_heads, lin_kd, lin_vd,
+                        s_snap, ssm_snap_stride, nullptr, use_single_snap ? single_snap_t : -1);
+                }
+                if (use_single_snap) {
+                    check(cudaMemcpyAsync(
+                        conv_stage_base + size_t(layer.linear_idx) * conv_layer_bytes,
+                        snap_conv_layer_dev.p, conv_layer_bytes,
+                        cudaMemcpyDeviceToHost, stream));
+                    check(cudaMemcpyAsync(
+                        ssm_stage_base + size_t(layer.linear_idx) * ssm_layer_bytes,
+                        snap_ssm_layer_dev.p, ssm_layer_bytes,
+                        cudaMemcpyDeviceToHost, stream));
+                }
                 qwen35_rms_norm_gated<<<dim3(m, lin_v_heads), lin_vd, 0, stream>>>(
                     lin_out.p, lin_z.p, layer.lin_norm.p, lin_norm_out.p, lin_v_heads, lin_vd, eps);
                 linear_maybe_lora(lin_norm_out.p, m, layer.out_proj, layer.lora_out, delta_buf.p);
@@ -2696,6 +2889,84 @@ struct Qwen35Engine {
         check(cudaGetLastError());
         check(cudaStreamSynchronize(stream));
         std::memcpy(out_logits, logits_host, size_t(vocab) * sizeof(float));
+    }
+
+    void prefill_impl_with_snap(const int* ids, int count, int start_pos, int snap_rel_len,
+                                void* host_snap_dst, size_t snap_bytes, float* out_logits) {
+        check_all_loaded();
+        require(!has_mtp(), "Single-pass prefill_snap is only supported when MTP is disabled");
+        require(ids && out_logits && host_snap_dst && count > 0 && start_pos + count <= max_time,
+                "Invalid Qwen 3.5 prefill_snap arguments");
+        require(snap_rel_len > 0 && snap_rel_len < count,
+                "snap_rel_len must be strictly between 0 and count");
+        for (int i = 0; i < count; ++i) require(ids[i] >= 0 && ids[i] < vocab, "Invalid token id");
+        const int snap_kv_len = start_pos + snap_rel_len;
+        const size_t needed = state_bytes(snap_kv_len, 0, false);
+        require(snap_bytes >= needed, "Qwen 3.5 prefill_snap buffer too small");
+        ensure_state_stage(needed);
+        if (num_linear > 0) {
+            snap_conv_layer_dev.reserve(conv_layer_elems);
+            snap_ssm_layer_dev.reserve(ssm_layer_elems);
+        }
+        const size_t elem_bytes = use_nf4 ? sizeof(BF) : sizeof(float);
+        int num_attn = 0;
+        for (int l = 0; l < depth; ++l) {
+            if (!layers[l]->is_linear) ++num_attn;
+        }
+        const size_t kv_section_bytes =
+            size_t(2) * size_t(num_attn) * size_t(kv_heads) * size_t(snap_kv_len) * size_t(d) * elem_bytes;
+        uint8_t* conv_stage_base = state_stage_host + kv_section_bytes;
+        uint8_t* ssm_stage_base = conv_stage_base + all_conv_state.capacity * sizeof(float);
+        const int snap_target_pos = snap_rel_len - 1;
+        for (int pos = 0; pos < count; pos += kPrefillChunk) {
+            int m = std::min(kPrefillChunk, count - pos);
+            bool last = (pos + m) == count;
+            int single_snap_t = -1;
+            if (snap_target_pos >= pos && snap_target_pos < pos + m) {
+                single_snap_t = snap_target_pos - pos;
+            }
+            stage_inputs(ids + pos, m);
+            launch_compute(m, start_pos + pos, nullptr, last, false,
+                           single_snap_t, conv_stage_base, ssm_stage_base);
+        }
+        check(cudaMemcpyAsync(logits_host, logits_dev.p, size_t(vocab) * sizeof(float),
+                              cudaMemcpyDeviceToHost, stream));
+        const size_t pitch_bytes = size_t(max_time) * size_t(d) * elem_bytes;
+        const size_t width_bytes = size_t(snap_kv_len) * size_t(d) * elem_bytes;
+        const size_t layer_bytes = width_bytes * size_t(kv_heads);
+        uint8_t* cursor = state_stage_host;
+        for (int l = 0; l < depth; ++l) {
+            auto& layer = *layers[l];
+            if (layer.is_linear) continue;
+            const void* k_src = use_nf4 ? static_cast<const void*>(layer.kv_k16.p)
+                                        : static_cast<const void*>(layer.kv_k32.p);
+            const void* v_src = use_nf4 ? static_cast<const void*>(layer.kv_v16.p)
+                                        : static_cast<const void*>(layer.kv_v32.p);
+            check(cudaMemcpy2DAsync(cursor, width_bytes, k_src, pitch_bytes,
+                                    width_bytes, size_t(kv_heads),
+                                    cudaMemcpyDeviceToHost, stream));
+            cursor += layer_bytes;
+            check(cudaMemcpy2DAsync(cursor, width_bytes, v_src, pitch_bytes,
+                                    width_bytes, size_t(kv_heads),
+                                    cudaMemcpyDeviceToHost, stream));
+            cursor += layer_bytes;
+        }
+        kv_len = start_pos + count;
+        check(cudaGetLastError());
+        check(cudaStreamSynchronize(stream));
+        std::memcpy(out_logits, logits_host, size_t(vocab) * sizeof(float));
+        std::memcpy(host_snap_dst, state_stage_host, needed);
+    }
+
+    void prefill_snap(const int* ids, int count, int snap_rel_len,
+                      void* host_snap_dst, size_t snap_bytes, float* out_logits) {
+        reset();
+        prefill_impl_with_snap(ids, count, 0, snap_rel_len, host_snap_dst, snap_bytes, out_logits);
+    }
+
+    void prefill_append_snap(const int* ids, int count, int snap_rel_len,
+                             void* host_snap_dst, size_t snap_bytes, float* out_logits) {
+        prefill_impl_with_snap(ids, count, kv_len, snap_rel_len, host_snap_dst, snap_bytes, out_logits);
     }
 
     void prefill(const int* ids, int count, float* out_logits) {
@@ -2823,11 +3094,12 @@ struct Qwen35Engine {
         const int mtp_len = save_mtp ? mtp.kv_len : 0;
         const size_t needed = state_bytes(kv_len, mtp_len, save_mtp);
         require(dst_bytes >= needed, "Qwen 3.5 state_save buffer too small");
+        ensure_state_stage(needed);
         const size_t elem_bytes = use_nf4 ? sizeof(BF) : sizeof(float);
         const size_t pitch_bytes = size_t(max_time) * size_t(d) * elem_bytes;
         const size_t width_bytes = size_t(kv_len) * size_t(d) * elem_bytes;
         const size_t layer_bytes = width_bytes * size_t(kv_heads);
-        uint8_t* cursor = static_cast<uint8_t*>(host_dst);
+        uint8_t* cursor = state_stage_host;
         for (int l = 0; l < depth; ++l) {
             auto& layer = *layers[l];
             if (layer.is_linear) continue;
@@ -2880,6 +3152,7 @@ struct Qwen35Engine {
         *out_mtp_kv_len = mtp_len;
         check(cudaGetLastError());
         check(cudaStreamSynchronize(stream));
+        std::memcpy(host_dst, state_stage_host, needed);
     }
 
     void state_restore(const void* host_src, size_t src_bytes, int new_kv_len,
@@ -2893,11 +3166,13 @@ struct Qwen35Engine {
                 "Invalid Qwen 3.5 restore mtp_kv_len");
         const size_t needed = state_bytes(new_kv_len, mtp_len, restore_mtp);
         require(src_bytes >= needed, "Qwen 3.5 state_restore buffer too small");
+        ensure_state_stage(needed);
+        std::memcpy(state_stage_host, host_src, needed);
         const size_t elem_bytes = use_nf4 ? sizeof(BF) : sizeof(float);
         const size_t pitch_bytes = size_t(max_time) * size_t(d) * elem_bytes;
         const size_t width_bytes = size_t(new_kv_len) * size_t(d) * elem_bytes;
         const size_t layer_bytes = width_bytes * size_t(kv_heads);
-        const uint8_t* cursor = static_cast<const uint8_t*>(host_src);
+        const uint8_t* cursor = state_stage_host;
         for (int l = 0; l < depth; ++l) {
             auto& layer = *layers[l];
             if (layer.is_linear) continue;
