@@ -502,6 +502,7 @@ pub fn parse_gguf_repo_spec(reference: &str) -> Option<(&str, &str)> {
     Some((repo_id, selector))
 }
 
+#[allow(dead_code)]
 fn is_split_gguf_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     let bytes = lower.as_bytes();
@@ -528,15 +529,38 @@ fn strip_gguf_ext(name: &str) -> &str {
     }
 }
 
-fn finalize_gguf_match(matches: &[String], selector: &str, repo_desc: &str) -> Result<String> {
+fn finalize_gguf_match(
+    matches: &[String],
+    all_ggufs: &[String],
+    selector: &str,
+    repo_desc: &str,
+) -> Result<Vec<String>> {
     if matches.len() == 1 {
         let chosen = &matches[0];
-        if is_split_gguf_name(chosen) {
-            bail!(
-                "Split multi-part GGUF shard `{chosen}` in {repo_desc} is not supported yet. Choose a single-file .gguf quant."
-            );
+        if let Some((prefix, _shard_num, total)) = crate::gguf::parse_split_gguf_filename(chosen) {
+            return expand_split_gguf_set(&prefix, total, all_ggufs, repo_desc);
         }
-        return Ok(chosen.clone());
+        return Ok(vec![chosen.clone()]);
+    }
+    let mut split_groups: std::collections::BTreeMap<(String, usize), Vec<String>> =
+        std::collections::BTreeMap::new();
+    let mut all_split = true;
+    for candidate in matches {
+        if let Some((prefix, _shard_num, total)) =
+            crate::gguf::parse_split_gguf_filename(candidate)
+        {
+            split_groups
+                .entry((prefix, total))
+                .or_default()
+                .push(candidate.clone());
+        } else {
+            all_split = false;
+            break;
+        }
+    }
+    if all_split && split_groups.len() == 1 {
+        let ((prefix, total), _) = split_groups.into_iter().next().unwrap();
+        return expand_split_gguf_set(&prefix, total, all_ggufs, repo_desc);
     }
     bail!(
         "Selector `{selector}` is ambiguous in {repo_desc}. Matching files: {}",
@@ -544,10 +568,46 @@ fn finalize_gguf_match(matches: &[String], selector: &str, repo_desc: &str) -> R
     );
 }
 
+fn expand_split_gguf_set(
+    prefix: &str,
+    total: usize,
+    all_ggufs: &[String],
+    repo_desc: &str,
+) -> Result<Vec<String>> {
+    let mut found: Vec<(usize, String)> = all_ggufs
+        .iter()
+        .filter_map(|name| {
+            let (cand_prefix, shard_num, cand_total) =
+                crate::gguf::parse_split_gguf_filename(name)?;
+            if cand_prefix.eq_ignore_ascii_case(prefix) && cand_total == total {
+                Some((shard_num, name.clone()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    found.sort_by_key(|(num, _)| *num);
+    if found.len() != total {
+        bail!(
+            "Incomplete split GGUF set `{prefix}` in {repo_desc}: found {} of {total} shards",
+            found.len()
+        );
+    }
+    Ok(found.into_iter().map(|(_, name)| name).collect())
+}
+
 pub fn select_gguf_file<'a>(
     filenames: impl Iterator<Item = &'a str>,
     selector: &str,
 ) -> Result<String> {
+    let mut files = select_gguf_files(filenames, selector)?;
+    Ok(files.remove(0))
+}
+
+pub fn select_gguf_files<'a>(
+    filenames: impl Iterator<Item = &'a str>,
+    selector: &str,
+) -> Result<Vec<String>> {
     let mut ggufs: Vec<String> = filenames
         .filter(|name| name.len() >= 5 && name[name.len() - 5..].eq_ignore_ascii_case(".gguf"))
         .map(String::from)
@@ -562,12 +622,10 @@ pub fn select_gguf_file<'a>(
         name.eq_ignore_ascii_case(selector)
             || strip_gguf_ext(name).eq_ignore_ascii_case(sel_no_ext)
     }) {
-        if is_split_gguf_name(exact) {
-            bail!(
-                "Split multi-part GGUF shard `{exact}` is not supported yet. Choose a single-file .gguf quant."
-            );
+        if let Some((prefix, _shard_num, total)) = crate::gguf::parse_split_gguf_filename(exact) {
+            return expand_split_gguf_set(&prefix, total, &ggufs, "repository");
         }
-        return Ok(exact.clone());
+        return Ok(vec![exact.clone()]);
     }
 
     let candidates: Vec<&String> = ggufs
@@ -580,9 +638,16 @@ pub fn select_gguf_file<'a>(
         .iter()
         .filter(|name| {
             let stem = strip_gguf_ext(name).to_ascii_lowercase();
-            stem.ends_with(&format!("-{sel_lower}"))
-                || stem.ends_with(&format!(".{sel_lower}"))
-                || stem.ends_with(&format!("_{sel_lower}"))
+            let base_stem = if let Some((prefix, _, _)) =
+                crate::gguf::parse_split_gguf_filename(name)
+            {
+                prefix.to_ascii_lowercase()
+            } else {
+                stem
+            };
+            base_stem.ends_with(&format!("-{sel_lower}"))
+                || base_stem.ends_with(&format!(".{sel_lower}"))
+                || base_stem.ends_with(&format!("_{sel_lower}"))
         })
         .map(|name| (*name).clone())
         .collect();
@@ -590,18 +655,19 @@ pub fn select_gguf_file<'a>(
         let non_ud: Vec<String> = suffix_matches
             .iter()
             .filter(|name| {
-                !strip_gguf_ext(name)
-                    .to_ascii_lowercase()
-                    .ends_with(&format!("-ud-{sel_lower}"))
+                let target = crate::gguf::parse_split_gguf_filename(name)
+                    .map(|(prefix, _, _)| prefix.to_ascii_lowercase())
+                    .unwrap_or_else(|| strip_gguf_ext(name).to_ascii_lowercase());
+                !target.ends_with(&format!("-ud-{sel_lower}"))
             })
             .cloned()
             .collect();
-        if non_ud.len() == 1 {
+        if !non_ud.is_empty() {
             suffix_matches = non_ud;
         }
     }
     if !suffix_matches.is_empty() {
-        return finalize_gguf_match(&suffix_matches, selector, "repository");
+        return finalize_gguf_match(&suffix_matches, &ggufs, selector, "repository");
     }
 
     let substr_matches: Vec<String> = candidates
@@ -610,7 +676,7 @@ pub fn select_gguf_file<'a>(
         .map(|name| (*name).clone())
         .collect();
     if !substr_matches.is_empty() {
-        return finalize_gguf_match(&substr_matches, selector, "repository");
+        return finalize_gguf_match(&substr_matches, &ggufs, selector, "repository");
     }
 
     let preview: Vec<&str> = ggufs.iter().take(25).map(String::as_str).collect();
@@ -717,37 +783,54 @@ fn download_gguf_model(
         });
     }
     let (commit, siblings) = fetch_metadata(repo_id, requested, token)?;
-    let chosen = select_gguf_file(siblings.keys().map(String::as_str), selector)?;
-    let info = &siblings[&chosen];
-    let dest = match output {
-        Some(out)
-            if out
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf")) =>
-        {
-            out.to_path_buf()
+    let chosen_files = select_gguf_files(siblings.keys().map(String::as_str), selector)?;
+    if chosen_files.len() > 1
+        && output.is_some_and(|out| {
+            out.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+        })
+    {
+        bail!("--output must be a directory when downloading a split multi-part GGUF model");
+    }
+    let mut any_changed = false;
+    let mut first_dest: Option<PathBuf> = None;
+    for chosen in &chosen_files {
+        let info = &siblings[chosen];
+        let dest = match output {
+            Some(out)
+                if out
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf")) =>
+            {
+                out.to_path_buf()
+            }
+            Some(out) => out.join(chosen),
+            None => repo_root.join(&commit).join(chosen),
+        };
+        if download_file(
+            repo_id,
+            &commit,
+            chosen,
+            &dest,
+            info.size,
+            info.sha256.as_deref(),
+            token,
+        )? {
+            any_changed = true;
         }
-        Some(out) => out.join(&chosen),
-        None => repo_root.join(&commit).join(&chosen),
-    };
-    let changed = download_file(
-        repo_id,
-        &commit,
-        &chosen,
-        &dest,
-        info.size,
-        info.sha256.as_deref(),
-        token,
-    )?;
+        if first_dest.is_none() {
+            first_dest = Some(dest);
+        }
+    }
     if output.is_none() {
         write_ref(&repo_root, requested, &commit)?;
     }
     Ok(DownloadResult {
         repo_id: format!("{repo_id}:{selector}"),
         revision: commit,
-        path: dest.display().to_string(),
-        files: vec![chosen],
-        cached: !changed,
+        path: first_dest.unwrap().display().to_string(),
+        files: chosen_files,
+        cached: !any_changed,
     })
 }
 
@@ -1231,7 +1314,7 @@ mod tests {
             "Qwen3.5-0.8B-UD-Q4_K_XL.gguf",
             "Qwen3.5-0.8B-BF16.gguf",
             "mmproj-F16.gguf",
-            "Qwen3.5-27B-Q4_K_M-00001-of-00002.gguf",
+            "Qwen3.5-27B-Q8_0-00001-of-00002.gguf",
         ];
         assert_eq!(
             select_gguf_file(files.iter().copied(), "Q4_K_M").unwrap(),
@@ -1251,10 +1334,24 @@ mod tests {
         );
         let ambig = select_gguf_file(files.iter().copied(), "Q4_K").unwrap_err().to_string();
         assert!(ambig.contains("ambiguous"), "unexpected error: {ambig}");
-        let split_err = select_gguf_file(files.iter().copied(), "00001-of-00002")
+        let split_incomplete = select_gguf_files(files.iter().copied(), "00001-of-00002")
             .unwrap_err()
             .to_string();
-        assert!(split_err.contains("Split"), "unexpected error: {split_err}");
+        assert!(
+            split_incomplete.contains("Incomplete split GGUF"),
+            "unexpected error: {split_incomplete}"
+        );
+        let full_split_files = [
+            "Qwen3.5-27B-Q4_K_M-00001-of-00002.gguf",
+            "Qwen3.5-27B-Q4_K_M-00002-of-00002.gguf",
+        ];
+        assert_eq!(
+            select_gguf_files(full_split_files.iter().copied(), "Q4_K_M").unwrap(),
+            vec![
+                "Qwen3.5-27B-Q4_K_M-00001-of-00002.gguf",
+                "Qwen3.5-27B-Q4_K_M-00002-of-00002.gguf"
+            ]
+        );
         let missing_err = select_gguf_file(files.iter().copied(), "Q9_K")
             .unwrap_err()
             .to_string();

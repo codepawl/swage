@@ -21,7 +21,7 @@ use crate::cache::{weight_files, KernelCache, PackedCache, WeightSource};
 use crate::config::{
     attention_budget, backend_index, has_mlp_lora, lora_target_mask, read_config_value,
     resolve_lora_alpha, resolve_lora_targets_slice, shape, specs, storage_index, validate_storage,
-    Dims, ModelConfig, ParamSpec, BACKENDS,
+    Dims, ModelConfig, ParamSpec, RopeScaling, BACKENDS,
 };
 use crate::ffi::{check_status, cstr_non_empty, NativeLib};
 
@@ -282,16 +282,91 @@ fn initial_tensor(
         .collect()
 }
 
-fn compute_rope(length: usize, head_dim: usize, theta: f64) -> Vec<f32> {
+fn compute_rope(
+    length: usize,
+    head_dim: usize,
+    theta: f64,
+    scaling: &RopeScaling,
+) -> Vec<f32> {
     let half_dim = head_dim / 2;
+    let mut inv_freqs = Vec::with_capacity(half_dim);
+    let mut attention_factor = 1.0f64;
+    match *scaling {
+        RopeScaling::None => {
+            for pair in 0..half_dim {
+                let exponent = -((pair * 2) as f64) / (head_dim as f64);
+                inv_freqs.push(theta.powf(exponent));
+            }
+        }
+        RopeScaling::Linear { factor } => {
+            for pair in 0..half_dim {
+                let exponent = -((pair * 2) as f64) / (head_dim as f64);
+                inv_freqs.push(theta.powf(exponent) / factor);
+            }
+        }
+        RopeScaling::Llama3 {
+            factor,
+            low_freq_factor,
+            high_freq_factor,
+            original_max_position_embeddings,
+        } => {
+            let orig_ctx = original_max_position_embeddings as f64;
+            let low_freq_wavelen = orig_ctx / low_freq_factor;
+            let high_freq_wavelen = orig_ctx / high_freq_factor;
+            for pair in 0..half_dim {
+                let exponent = -((pair * 2) as f64) / (head_dim as f64);
+                let base_freq = theta.powf(exponent);
+                let wavelen = 2.0 * std::f64::consts::PI / base_freq;
+                let adjusted = if wavelen < high_freq_wavelen {
+                    base_freq
+                } else if wavelen > low_freq_wavelen {
+                    base_freq / factor
+                } else {
+                    let smooth = (orig_ctx / wavelen - low_freq_factor)
+                        / (high_freq_factor - low_freq_factor);
+                    (1.0 - smooth) * (base_freq / factor) + smooth * base_freq
+                };
+                inv_freqs.push(adjusted);
+            }
+        }
+        RopeScaling::Yarn {
+            factor,
+            original_max_position_embeddings,
+            beta_fast,
+            beta_slow,
+            attention_factor: attn_scale,
+        } => {
+            attention_factor = attn_scale;
+            let dim_f = head_dim as f64;
+            let max_pos = original_max_position_embeddings as f64;
+            let find_correction = |num_rotations: f64| -> f64 {
+                (dim_f * (max_pos / (num_rotations * 2.0 * std::f64::consts::PI)).ln())
+                    / (2.0 * theta.ln())
+            };
+            let low = find_correction(beta_fast).floor().max(0.0);
+            let high = find_correction(beta_slow).ceil().min((half_dim - 1) as f64);
+            let span = if (low - high).abs() < 1e-12 {
+                high + 0.001 - low
+            } else {
+                high - low
+            };
+            for pair in 0..half_dim {
+                let exponent = -((pair * 2) as f64) / dim_f;
+                let pos_freq = theta.powf(exponent);
+                let inter = pos_freq / factor;
+                let ramp = (((pair as f64) - low) / span).clamp(0.0, 1.0);
+                let extrapolation = 1.0 - ramp;
+                inv_freqs.push(inter * (1.0 - extrapolation) + pos_freq * extrapolation);
+            }
+        }
+    }
     let mut rope = vec![0.0f32; length * head_dim];
     for pos in 0..length {
         let row = &mut rope[pos * head_dim..(pos + 1) * head_dim];
         for pair in 0..half_dim {
-            let exponent = -((pair * 2) as f64) / (head_dim as f64);
-            let angle = (pos as f64) * theta.powf(exponent);
-            row[pair] = angle.cos() as f32;
-            row[pair + half_dim] = angle.sin() as f32;
+            let angle = (pos as f64) * inv_freqs[pair];
+            row[pair] = (angle.cos() * attention_factor) as f32;
+            row[pair + half_dim] = (angle.sin() * attention_factor) as f32;
         }
     }
     rope
@@ -458,7 +533,7 @@ impl Decoder {
         if !config.rope_theta.is_finite() || config.rope_theta <= 0.0 {
             bail!("Invalid rope_theta");
         }
-        let rope = compute_rope(dims.length, head_dim, config.rope_theta);
+        let rope = compute_rope(dims.length, head_dim, config.rope_theta, &config.rope_scaling);
         let storage_idx = storage_index(options.activation_storage)? as i32;
         let mut layout = vec![
             dims.batch as i32,
@@ -2866,7 +2941,12 @@ impl DFlashModel {
         let depth = draft_config.num_hidden_layers;
         let num_tap = dflash_cfg.target_layer_ids.len();
         let cache_time = max_time + 16;
-        let rope = compute_rope(cache_time, head_dim, draft_config.rope_theta);
+        let rope = compute_rope(
+            cache_time,
+            head_dim,
+            draft_config.rope_theta,
+            &draft_config.rope_scaling,
+        );
         let shape_arr: [i32; 8] = [
             max_time as i32,
             draft_config.hidden_size as i32,

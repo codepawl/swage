@@ -10,11 +10,13 @@ The current preview runs on one NVIDIA GPU per worker process.
 
 - Windows x64: verified on an RTX 3060 12 GB with CUDA 13.5 and Python 3.13.
 - Linux x64: verified on Ubuntu 24.04.1 with CUDA 12.8 and an NVIDIA L4 (`sm_89`). All `58/58` Rust GPU tests passed.
-- Supported models: Llama, Mistral (when `--length <= sliding_window`), Qwen2 (Q/K/V biases), Qwen3 (per-head RMSNorm and decoupled `head_dim`), `Qwen 3.5` Dense (`0.8B` to `27B`, Gated DeltaNet, `head_dim=256`, built-in `mtp.*`), `Qwen 3.5` MoE inference (`Qwen3.5-35B-A3B`, `Qwen3.6-35B-A3B`), and `DFlash` drafts.
-- Weight formats: local `model.safetensors`, sharded `model.safetensors.index.json`, HF repo IDs, `swage_nf4_v1` dirs (`swage pack`), local `.gguf`, or `org/repo:quant`.
-- CUDA runtime: `swage` fetches missing `cublas` and `cublasLt` wheels from PyPI automatically on first run. Set `SWAGE_NO_AUTO_CUDA=1` or `HF_HUB_OFFLINE=1` to disable it.
+- Supported models: Llama, Mistral (when `--length <= sliding_window`), Qwen2 (Q/K/V biases), Qwen3 (per-head RMSNorm and decoupled `head_dim`), `Qwen 3.5` Dense (`0.8B` to `27B`, Gated DeltaNet, `head_dim=256`, built-in `mtp.*`), `Qwen 3.5` MoE inference (`Qwen3.5-35B-A3B`, `Qwen3.6-35B-A3B`), and `DFlash` drafts. RoPE scaling supports `linear`, `llama3`, and `yarn`.
+- Weight formats: local `model.safetensors`, sharded `model.safetensors.index.json`, HF repo IDs, `swage_nf4_v1` dirs (`swage pack`), local `.gguf` (including split multi-part `*-00001-of-0000N.gguf` shards), or `org/repo:quant`.
+- Native CLI exports & agent APIs: `swage merge` folds PEFT/rsLoRA adapters into standalone BF16/FP16/FP32 safetensors. `swage serve` supports `/v1/chat/completions`, `/v1/completions`, Anthropic `/v1/messages`, OpenAI `/v1/responses`, `/tokenize`, `/detokenize`, Prometheus `/metrics`, `logprobs`/`top_logprobs`, `n` (`1..=16`), `min_p`, `presence_penalty`, `frequency_penalty`, and `llguidance` `json_object`/`json_schema`/`regex`/`grammar` (Lark).
+- Native GRPO v2 C ABI: `lm_grpo_group_v2` and `qwen35_train_grpo_seq_v2` add DAPO asymmetric Clip-Higher (`--clip-eps-low`/`--clip-eps-high`), Dr. GRPO (`--loss-type dr_grpo`), CISPO (`--loss-type cispo`), GSPO sequence-level importance sampling (`--is-level sequence`), concurrent external verifier scoring, Cosine/WSD LR schedules, and `--rslora`.
+- CUDA runtime: `swage` fetches missing `cublas` and `cublasLt` wheels from PyPI automatically on first run. Set `SWAGE_NO_AUTO_CUDA=1` or `HF_HUB_OFFLINE=1` to disable it. Release workflows target `sm_80,sm_86,sm_89,sm_90,sm_100,sm_120,compute_120` when CUDA >= 12.8.
 
-Sliding-window overflow beyond `sliding_window`, MoE training, split multi-part GGUF shards (`-00001-of-00002.gguf`), and third-party prequantized safetensors formats (AWQ/GPTQ) are outside this preview.
+Sliding-window overflow beyond `sliding_window`, MoE training, and third-party prequantized safetensors formats (AWQ/GPTQ) are outside this preview.
 
 ## Install `swage` and `swage-cuda`
 
@@ -112,7 +114,7 @@ swage download unsloth/Qwen3.5-4B-GGUF:Q4_K_M
 
 - Supported GGUF architectures: `llama`, `mistral`, `qwen2`, `qwen3`, `qwen35` (Gated DeltaNet hybrid), and `qwen35moe` (inference only in Phase 1).
 - Supported GGML quantization types: `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, and `IQ4_XS`.
-- Selector matching checks exact filenames first and skips `mmproj*` during fuzzy search. It prefers non-`UD` suffix matches and rejects split multi-part shards.
+- Selector matching checks exact filenames first and skips `mmproj*` during fuzzy search. It prefers non-`UD` suffix matches and expands complete split multi-part GGUF shard sets (`*-00001-of-0000N.gguf`) automatically.
 - `swage` un-permutes interleaved RoPE rows for Llama and Mistral automatically. For `qwen35`, it subtracts the pre-added `+1.0` offset from the five zero-centered RMSNorms (leaving `ssm_norm.weight` untouched) and converts `ssm_a` back to `A_log = ln(-ssm_a)`.
 - Downloads support HTTP `Range` resume, LFS SHA-256 verification, and `HF_HUB_OFFLINE=1` cache hits. Do not pass `--stream-embeddings` with a GGUF file because tensors dequantize to BF16/NF4-64 at load time.
 

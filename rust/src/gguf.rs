@@ -183,6 +183,7 @@ pub struct GgufTensorInfo {
     pub dims: Vec<u64>,
     pub ggml_type: u32,
     pub offset: u64,
+    pub shard_index: usize,
 }
 
 impl GgufTensorInfo {
@@ -379,17 +380,55 @@ impl<'a> ByteCursor<'a> {
     }
 }
 
-pub struct GgufFile {
+struct GgufShard {
     mmap: Mmap,
+    data_offset: u64,
+}
+
+/// Parse `<prefix>-00001-of-0000N.gguf` into `(prefix, shard_1based, total_shards)`.
+pub fn parse_split_gguf_filename(name: &str) -> Option<(String, usize, usize)> {
+    let stem = if name.len() >= 5 && name[name.len() - 5..].eq_ignore_ascii_case(".gguf") {
+        &name[..name.len() - 5]
+    } else {
+        return None;
+    };
+    let of_pos = stem.rfind("-of-")?;
+    let total_str = &stem[of_pos + 4..];
+    if total_str.is_empty() || !total_str.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let before_of = &stem[..of_pos];
+    let dash_pos = before_of.rfind('-')?;
+    let shard_str = &before_of[dash_pos + 1..];
+    if shard_str.len() != total_str.len()
+        || !shard_str.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let shard_num: usize = shard_str.parse().ok()?;
+    let total: usize = total_str.parse().ok()?;
+    if total < 2 || shard_num == 0 || shard_num > total {
+        return None;
+    }
+    Some((before_of[..dash_pos].to_string(), shard_num, total))
+}
+
+pub struct GgufFile {
+    shards: Vec<GgufShard>,
     #[allow(dead_code)]
     pub version: u32,
     pub metadata: BTreeMap<String, GgufValue>,
     pub tensors: BTreeMap<String, GgufTensorInfo>,
+    #[allow(dead_code)]
     pub data_offset: u64,
 }
 
 impl GgufFile {
-    pub fn open(path: &Path) -> Result<Self> {
+    fn open_single_shard(
+        path: &Path,
+        shard_index: usize,
+        parse_metadata: bool,
+    ) -> Result<(GgufShard, u32, BTreeMap<String, GgufValue>, BTreeMap<String, GgufTensorInfo>)> {
         let file = File::open(path)
             .with_context(|| format!("Failed to open GGUF file {}", path.display()))?;
         let mmap = unsafe { Mmap::map(&file)? };
@@ -411,7 +450,9 @@ impl GgufFile {
             let key = cursor.read_string()?;
             let value_type = cursor.read_u32()?;
             let value = cursor.read_scalar_value(value_type)?;
-            metadata.insert(key, value);
+            if parse_metadata || key == "general.alignment" {
+                metadata.insert(key, value);
+            }
         }
 
         let mut tensors = BTreeMap::new();
@@ -434,6 +475,7 @@ impl GgufFile {
                     dims,
                     ggml_type,
                     offset,
+                    shard_index,
                 },
             );
         }
@@ -455,8 +497,58 @@ impl GgufFile {
             bail!("GGUF data section starts past end of file");
         }
 
+        Ok((GgufShard { mmap, data_offset }, version, metadata, tensors))
+    }
+
+    pub fn open(path: &Path) -> Result<Self> {
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        if let Some((prefix, _shard_num, total)) = parse_split_gguf_filename(file_name) {
+            let parent = path.parent().unwrap_or_else(|| Path::new("."));
+            let width = {
+                let stem = &file_name[..file_name.len() - 5];
+                let of_pos = stem.rfind("-of-").unwrap();
+                stem.len() - (of_pos + 4)
+            };
+            let mut shard_paths = Vec::with_capacity(total);
+            for shard_id in 1..=total {
+                let candidate =
+                    parent.join(format!("{prefix}-{shard_id:0width$}-of-{total:0width$}.gguf"));
+                if !candidate.is_file() {
+                    bail!(
+                        "Missing split GGUF shard {shard_id}/{total}: {}",
+                        candidate.display()
+                    );
+                }
+                shard_paths.push(candidate);
+            }
+            let (first_shard, version, metadata, mut tensors) =
+                Self::open_single_shard(&shard_paths[0], 0, true)?;
+            let first_offset = first_shard.data_offset;
+            let mut shards = Vec::with_capacity(total);
+            shards.push(first_shard);
+            for (index, shard_path) in shard_paths.iter().enumerate().skip(1) {
+                let (shard, _, _, shard_tensors) =
+                    Self::open_single_shard(shard_path, index, false)?;
+                shards.push(shard);
+                for (name, info) in shard_tensors {
+                    tensors.insert(name, info);
+                }
+            }
+            return Ok(Self {
+                shards,
+                version,
+                metadata,
+                tensors,
+                data_offset: first_offset,
+            });
+        }
+        let (shard, version, metadata, tensors) = Self::open_single_shard(path, 0, true)?;
+        let data_offset = shard.data_offset;
         Ok(Self {
-            mmap,
+            shards: vec![shard],
             version,
             metadata,
             tensors,
@@ -484,8 +576,12 @@ impl GgufFile {
     }
 
     pub fn tensor_bytes(&self, info: &GgufTensorInfo) -> Result<&[u8]> {
+        let shard = self
+            .shards
+            .get(info.shard_index)
+            .with_context(|| format!("Invalid shard index {} for `{}`", info.shard_index, info.name))?;
         let len = info.byte_len()?;
-        let start = self
+        let start = shard
             .data_offset
             .checked_add(info.offset)
             .and_then(|value| usize::try_from(value).ok())
@@ -493,10 +589,10 @@ impl GgufFile {
         let end = start
             .checked_add(len)
             .with_context(|| format!("Tensor `{}` end offset overflow", info.name))?;
-        if end > self.mmap.len() {
+        if end > shard.mmap.len() {
             bail!("Tensor `{}` extends past end of GGUF file", info.name);
         }
-        Ok(&self.mmap[start..end])
+        Ok(&shard.mmap[start..end])
     }
 
     pub fn dequantize_to_f32(&self, info: &GgufTensorInfo) -> Result<Vec<f32>> {
@@ -1783,6 +1879,17 @@ pub fn read_config_value_from_file(file: &GgufFile) -> Result<Value> {
     object.insert("head_dim".into(), json!(head_dim));
     object.insert("rms_norm_eps".into(), json!(rms_norm_eps));
     object.insert("rope_theta".into(), json!(rope_theta));
+    if let Some(scaling_type) = file.get_meta_str(&format!("{arch}.rope.scaling.type")) {
+        let mut scaling_obj = Map::new();
+        scaling_obj.insert("rope_type".into(), json!(scaling_type));
+        if let Some(factor) = file.get_meta_f64(&format!("{arch}.rope.scaling.factor")) {
+            scaling_obj.insert("factor".into(), json!(factor));
+        }
+        if let Some(orig) = file.get_meta_usize(&format!("{arch}.rope.scaling.original_context_length")) {
+            scaling_obj.insert("original_max_position_embeddings".into(), json!(orig));
+        }
+        object.insert("rope_scaling".into(), Value::Object(scaling_obj));
+    }
     object.insert(
         "max_position_embeddings".into(),
         json!(max_position_embeddings),
@@ -3152,6 +3259,73 @@ mod tests {
             let o_dec = off_model.decode_step(5).unwrap();
             let d_diff = r_dec.iter().zip(o_dec.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
             assert!(d_diff < 1e-4, "synthetic qwen35moe GGUF decode diff={d_diff}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn split_multipart_gguf_loads_metadata_and_tensors_across_shards() {
+        let root = std::env::temp_dir().join(format!("swage-split-gguf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let shard1 = root.join("tiny-00001-of-00002.gguf");
+        let shard2 = root.join("tiny-00002-of-00002.gguf");
+
+        let write_shard = |path: &Path, meta: &[(&str, &str)], tensor_name: &str, vals: &[f32]| {
+            let mut header = Vec::new();
+            header.extend_from_slice(b"GGUF");
+            header.extend_from_slice(&3u32.to_le_bytes());
+            header.extend_from_slice(&1u64.to_le_bytes());
+            header.extend_from_slice(&(meta.len() as u64).to_le_bytes());
+            for &(key, val) in meta {
+                header.extend_from_slice(&(key.len() as u64).to_le_bytes());
+                header.extend_from_slice(key.as_bytes());
+                header.extend_from_slice(&8u32.to_le_bytes());
+                header.extend_from_slice(&(val.len() as u64).to_le_bytes());
+                header.extend_from_slice(val.as_bytes());
+            }
+            header.extend_from_slice(&(tensor_name.len() as u64).to_le_bytes());
+            header.extend_from_slice(tensor_name.as_bytes());
+            header.extend_from_slice(&1u32.to_le_bytes());
+            header.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+            header.extend_from_slice(&0u32.to_le_bytes()); // F32
+            header.extend_from_slice(&0u64.to_le_bytes());
+            let pad = (32 - (header.len() % 32)) % 32;
+            header.resize(header.len() + pad, 0);
+            let mut data = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+            let mut out = File::create(path).unwrap();
+            out.write_all(&header).unwrap();
+            out.write_all(&data).unwrap();
+        };
+
+        write_shard(
+            &shard1,
+            &[("general.architecture", "llama")],
+            "t_first",
+            &[1.0, 2.0, 3.0, 4.0],
+        );
+        write_shard(&shard2, &[], "t_second", &[5.0, 6.0, 7.0, 8.0]);
+
+        assert_eq!(
+            parse_split_gguf_filename("tiny-00001-of-00002.gguf"),
+            Some(("tiny".to_string(), 1, 2))
+        );
+        assert!(parse_split_gguf_filename("tiny-Q4_K_M.gguf").is_none());
+
+        for entry_path in [&shard1, &shard2] {
+            let file = GgufFile::open(entry_path).unwrap();
+            assert_eq!(file.architecture().unwrap(), "llama");
+            assert_eq!(
+                file.dequantize_to_f32(&file.tensors["t_first"]).unwrap(),
+                vec![1.0, 2.0, 3.0, 4.0]
+            );
+            assert_eq!(
+                file.dequantize_to_f32(&file.tensors["t_second"]).unwrap(),
+                vec![5.0, 6.0, 7.0, 8.0]
+            );
         }
         let _ = fs::remove_dir_all(&root);
     }

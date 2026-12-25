@@ -1459,7 +1459,10 @@ fn handle_request(
                 }
             }
             let result = match done_result {
-                Some(Ok(done)) => done,
+                Some(Ok(done)) => {
+                    state.meta.record_completion(&done);
+                    done
+                }
                 Some(Err((_, _, message))) => {
                     let error_payload = json!({
                         "error": {"message": message, "type": "server_error"}
@@ -1833,7 +1836,10 @@ fn handle_request(
                 }
             }
             let result = match done_result {
-                Some(Ok(done)) => done,
+                Some(Ok(done)) => {
+                    state.meta.record_completion(&done);
+                    done
+                }
                 Some(Err((_, _, message))) => {
                     let error_payload = json!({
                         "error": {"message": message, "type": "server_error"}

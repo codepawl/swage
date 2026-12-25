@@ -21,6 +21,33 @@ pub const MLP_LORA_TARGETS: [&str; 3] = ["gate_proj", "up_proj", "down_proj"];
 pub const BACKENDS: [&str; 4] = ["native", "cudnn", "cutlass", "auto"];
 pub const ACTIVATION_STORAGE: [&str; 4] = ["gpu", "host", "bf16", "bf16-host"];
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum RopeScaling {
+    None,
+    Linear {
+        factor: f64,
+    },
+    Llama3 {
+        factor: f64,
+        low_freq_factor: f64,
+        high_freq_factor: f64,
+        original_max_position_embeddings: usize,
+    },
+    Yarn {
+        factor: f64,
+        original_max_position_embeddings: usize,
+        beta_fast: f64,
+        beta_slow: f64,
+        attention_factor: f64,
+    },
+}
+
+impl Default for RopeScaling {
+    fn default() -> Self {
+        Self::None
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelConfig {
     pub raw: Value,
@@ -36,6 +63,7 @@ pub struct ModelConfig {
     pub max_position_embeddings: usize,
     pub rms_norm_eps: f32,
     pub rope_theta: f64,
+    pub rope_scaling: RopeScaling,
     pub initializer_range: f32,
     pub eos_token_id: Option<usize>,
     pub eos_token_ids: Vec<usize>,
@@ -339,6 +367,128 @@ pub fn read_config_value(folder: &Path) -> Result<Value> {
     Ok(value)
 }
 
+pub fn parse_rope_scaling(
+    raw: &Value,
+    default_max_position_embeddings: usize,
+) -> Result<RopeScaling> {
+    let field = match raw.get("rope_scaling") {
+        Some(value) if !value.is_null() => Some(value),
+        _ => match raw.get("rope_parameters") {
+            Some(value) if !value.is_null() => Some(value),
+            _ => None,
+        },
+    };
+    let Some(spec) = field else {
+        return Ok(RopeScaling::None);
+    };
+    let object = spec
+        .as_object()
+        .context("Config field `rope_scaling` must be a JSON object")?;
+    let rope_type = object
+        .get("rope_type")
+        .or_else(|| object.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("default")
+        .to_ascii_lowercase();
+    if rope_type == "default" || rope_type == "none" {
+        return Ok(RopeScaling::None);
+    }
+    let factor = object
+        .get("factor")
+        .and_then(Value::as_f64)
+        .context("rope_scaling requires numeric `factor`")?;
+    if !(factor.is_finite() && factor >= 1.0) {
+        bail!("rope_scaling `factor` must be finite and >= 1.0, got {factor}");
+    }
+    match rope_type.as_str() {
+        "linear" => Ok(RopeScaling::Linear { factor }),
+        "llama3" => {
+            let low_freq_factor = object
+                .get("low_freq_factor")
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0);
+            let high_freq_factor = object
+                .get("high_freq_factor")
+                .and_then(Value::as_f64)
+                .unwrap_or(4.0);
+            let original_max_position_embeddings = object
+                .get("original_max_position_embeddings")
+                .and_then(Value::as_u64)
+                .map(|value| value as usize)
+                .unwrap_or(8192);
+            if !(low_freq_factor.is_finite()
+                && low_freq_factor > 0.0
+                && high_freq_factor.is_finite()
+                && high_freq_factor > low_freq_factor
+                && original_max_position_embeddings > 0)
+            {
+                bail!("Invalid llama3 rope_scaling parameters");
+            }
+            Ok(RopeScaling::Llama3 {
+                factor,
+                low_freq_factor,
+                high_freq_factor,
+                original_max_position_embeddings,
+            })
+        }
+        "yarn" => {
+            let original_max_position_embeddings = object
+                .get("original_max_position_embeddings")
+                .and_then(Value::as_u64)
+                .map(|value| value as usize)
+                .unwrap_or(default_max_position_embeddings);
+            let beta_fast = object
+                .get("beta_fast")
+                .and_then(Value::as_f64)
+                .unwrap_or(32.0);
+            let beta_slow = object
+                .get("beta_slow")
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0);
+            let get_mscale = |scale: f64, mscale: f64| -> f64 {
+                if scale <= 1.0 {
+                    1.0
+                } else {
+                    0.1 * mscale * scale.ln() + 1.0
+                }
+            };
+            let attention_factor = match object.get("attention_factor").and_then(Value::as_f64) {
+                Some(explicit) => explicit,
+                None => {
+                    let mscale = object.get("mscale").and_then(Value::as_f64);
+                    let mscale_all_dim = object.get("mscale_all_dim").and_then(Value::as_f64);
+                    match (mscale, mscale_all_dim) {
+                        (Some(ms), Some(mad)) if ms > 0.0 && mad > 0.0 => {
+                            get_mscale(factor, ms) / get_mscale(factor, mad)
+                        }
+                        (Some(ms), None) if ms > 0.0 => get_mscale(factor, ms),
+                        _ => get_mscale(factor, 1.0),
+                    }
+                }
+            };
+            if !(original_max_position_embeddings > 0
+                && beta_fast.is_finite()
+                && beta_slow.is_finite()
+                && beta_fast > beta_slow
+                && attention_factor.is_finite()
+                && attention_factor > 0.0)
+            {
+                bail!("Invalid yarn rope_scaling parameters");
+            }
+            Ok(RopeScaling::Yarn {
+                factor,
+                original_max_position_embeddings,
+                beta_fast,
+                beta_slow,
+                attention_factor,
+            })
+        }
+        other => bail!(
+            "Unsupported rope_scaling type `{other}` (supported: linear, llama3, yarn)"
+        ),
+    }
+}
+
 pub fn parse_config(raw: Value) -> Result<ModelConfig> {
     let model_type = raw
         .get("model_type")
@@ -370,10 +520,8 @@ pub fn parse_config(raw: Value) -> Result<ModelConfig> {
         || hidden_act != Some("silu")
         || is_truthy(raw.get("attention_bias"))
         || is_truthy(raw.get("mlp_bias"))
-        || is_truthy(raw.get("rope_scaling"))
         || is_truthy(raw.get("rope_interleaved"))
         || is_truthy(raw.get("attention_dropout"))
-        || is_truthy(raw.get("rope_parameters"))
         || is_truthy(raw.get("use_sliding_window"))
         || is_truthy(raw.get("use_mrope"))
         || sliding_window_bad
@@ -396,6 +544,7 @@ pub fn parse_config(raw: Value) -> Result<ModelConfig> {
     let vocab_size = req_usize(&raw, "vocab_size")?;
     let num_hidden_layers = req_usize(&raw, "num_hidden_layers")?;
     let max_position_embeddings = req_usize(&raw, "max_position_embeddings")?;
+    let rope_scaling = parse_rope_scaling(&raw, max_position_embeddings)?;
     let rms_norm_eps = raw
         .get("rms_norm_eps")
         .and_then(Value::as_f64)
@@ -403,6 +552,11 @@ pub fn parse_config(raw: Value) -> Result<ModelConfig> {
     let rope_theta = raw
         .get("rope_theta")
         .and_then(Value::as_f64)
+        .or_else(|| {
+            raw.get("rope_parameters")
+                .and_then(|params| params.get("rope_theta"))
+                .and_then(Value::as_f64)
+        })
         .unwrap_or(10000.0);
     let initializer_range = raw
         .get("initializer_range")
@@ -443,6 +597,7 @@ pub fn parse_config(raw: Value) -> Result<ModelConfig> {
         max_position_embeddings,
         rms_norm_eps,
         rope_theta,
+        rope_scaling,
         initializer_range,
         eos_token_id,
         eos_token_ids,
@@ -1167,5 +1322,90 @@ mod tests {
         assert!(shape(&mistral_config, 1, 32768, 8).is_ok());
         let error = shape(&mistral_config, 1, 40960, 8).unwrap_err().to_string();
         assert!(error.contains("sliding_window (32768)"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn parses_llama3_yarn_linear_rope_scaling_and_rejects_unknown() {
+        let llama3 = parse_config(serde_json::json!({
+            "model_type": "llama",
+            "tie_word_embeddings": false,
+            "hidden_act": "silu",
+            "hidden_size": 4096,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "intermediate_size": 14336,
+            "num_hidden_layers": 32,
+            "vocab_size": 128256,
+            "max_position_embeddings": 131072,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 500000.0,
+            "rope_scaling": {
+                "rope_type": "llama3",
+                "factor": 8.0,
+                "low_freq_factor": 1.0,
+                "high_freq_factor": 4.0,
+                "original_max_position_embeddings": 8192
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            llama3.rope_scaling,
+            RopeScaling::Llama3 {
+                factor,
+                original_max_position_embeddings: 8192,
+                ..
+            } if (factor - 8.0).abs() < 1e-9
+        ));
+
+        let yarn = parse_config(serde_json::json!({
+            "model_type": "qwen2",
+            "tie_word_embeddings": false,
+            "hidden_act": "silu",
+            "hidden_size": 3584,
+            "num_attention_heads": 28,
+            "num_key_value_heads": 4,
+            "intermediate_size": 18944,
+            "num_hidden_layers": 28,
+            "vocab_size": 152064,
+            "max_position_embeddings": 131072,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 1000000.0,
+            "rope_scaling": {
+                "type": "yarn",
+                "factor": 4.0,
+                "original_max_position_embeddings": 32768
+            }
+        }))
+        .unwrap();
+        match yarn.rope_scaling {
+            RopeScaling::Yarn {
+                factor,
+                attention_factor,
+                ..
+            } => {
+                assert!((factor - 4.0).abs() < 1e-9);
+                let expected = 0.1 * 4.0f64.ln() + 1.0;
+                assert!((attention_factor - expected).abs() < 1e-9);
+            }
+            other => panic!("expected Yarn scaling, got {other:?}"),
+        }
+
+        let bad = parse_config(serde_json::json!({
+            "model_type": "llama",
+            "tie_word_embeddings": false,
+            "hidden_act": "silu",
+            "hidden_size": 128,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "intermediate_size": 256,
+            "num_hidden_layers": 2,
+            "vocab_size": 64,
+            "max_position_embeddings": 1024,
+            "rms_norm_eps": 1e-5,
+            "rope_scaling": { "rope_type": "longrope", "factor": 4.0 }
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(bad.contains("longrope"), "unexpected error: {bad}");
     }
 }
