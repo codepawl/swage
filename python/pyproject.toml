@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "swage-ai"
-version = "0.8.0"
+version = "0.9.0"
 description = "Zero-PyTorch, zero-nvcc Python wrapper and CLI for swage native CUDA training, GRPO, and serving."
 readme = "README.md"
 requires-python = ">=3.9"
