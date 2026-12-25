@@ -1083,6 +1083,238 @@ pub fn transform_qwen35_gguf_f32(arch: &str, hf_name: &str, values: &mut [f32]) 
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Qwen35HeadLayout {
+    pub num_k_heads: usize,
+    pub num_v_heads: usize,
+    pub key_head_dim: usize,
+    pub val_head_dim: usize,
+    pub conv_kernel: usize,
+}
+
+impl Qwen35HeadLayout {
+    fn group_ratio(&self) -> Option<usize> {
+        if self.num_k_heads > 0
+            && self.num_v_heads > self.num_k_heads
+            && self.num_v_heads % self.num_k_heads == 0
+        {
+            Some(self.num_v_heads / self.num_k_heads)
+        } else {
+            None
+        }
+    }
+
+    fn map_gguf_to_hf_head(&self, gg_head: usize, ratio: usize) -> usize {
+        (gg_head % self.num_k_heads) * ratio + (gg_head / self.num_k_heads)
+    }
+}
+
+pub fn qwen35_head_layout_from_file(file: &GgufFile) -> Result<Option<Qwen35HeadLayout>> {
+    if file.architecture()? != "qwen35" {
+        return Ok(None);
+    }
+    let num_k_heads = file
+        .get_meta_usize("qwen35.ssm.group_count")
+        .context("GGUF missing `qwen35.ssm.group_count`")?;
+    let num_v_heads = file
+        .get_meta_usize("qwen35.ssm.time_step_rank")
+        .context("GGUF missing `qwen35.ssm.time_step_rank`")?;
+    let key_head_dim = file
+        .get_meta_usize("qwen35.ssm.state_size")
+        .context("GGUF missing `qwen35.ssm.state_size`")?;
+    let inner_size = file
+        .get_meta_usize("qwen35.ssm.inner_size")
+        .context("GGUF missing `qwen35.ssm.inner_size`")?;
+    if num_v_heads == 0 || inner_size % num_v_heads != 0 {
+        bail!(
+            "Invalid Qwen 3.5 GGUF ssm dimensions: inner_size={inner_size}, time_step_rank={num_v_heads}"
+        );
+    }
+    let val_head_dim = inner_size / num_v_heads;
+    let conv_kernel = file.get_meta_usize("qwen35.ssm.conv_kernel").unwrap_or(4);
+    Ok(Some(Qwen35HeadLayout {
+        num_k_heads,
+        num_v_heads,
+        key_head_dim,
+        val_head_dim,
+        conv_kernel,
+    }))
+}
+
+fn unpermute_v_head_blocks<T: Copy>(
+    slice: &mut [T],
+    block_len: usize,
+    layout: &Qwen35HeadLayout,
+    ratio: usize,
+    label: &str,
+) -> Result<()> {
+    let expected = layout.num_v_heads * block_len;
+    if slice.len() != expected {
+        bail!("Unexpected Qwen 3.5 tensor length for `{label}`: got {}, expected {expected}", slice.len());
+    }
+    let src = slice.to_vec();
+    for gg_head in 0..layout.num_v_heads {
+        let hf_head = layout.map_gguf_to_hf_head(gg_head, ratio);
+        let src_off = gg_head * block_len;
+        let dst_off = hf_head * block_len;
+        slice[dst_off..dst_off + block_len].copy_from_slice(&src[src_off..src_off + block_len]);
+    }
+    Ok(())
+}
+
+fn unpermute_v_head_cols<T: Copy>(
+    matrix: &mut [T],
+    rows: usize,
+    cols: usize,
+    layout: &Qwen35HeadLayout,
+    ratio: usize,
+    label: &str,
+) -> Result<()> {
+    let val_dim = layout.num_v_heads * layout.val_head_dim;
+    if cols != val_dim || matrix.len() != rows * cols {
+        bail!(
+            "Unexpected Qwen 3.5 out_proj shape for `{label}`: rows={rows} cols={cols} len={} (expected val_dim={val_dim})",
+            matrix.len()
+        );
+    }
+    let mut row_src = vec![matrix[0]; cols];
+    for row in 0..rows {
+        let row_off = row * cols;
+        row_src.copy_from_slice(&matrix[row_off..row_off + cols]);
+        for gg_head in 0..layout.num_v_heads {
+            let hf_head = layout.map_gguf_to_hf_head(gg_head, ratio);
+            let src_col = gg_head * layout.val_head_dim;
+            let dst_col = hf_head * layout.val_head_dim;
+            matrix[row_off + dst_col..row_off + dst_col + layout.val_head_dim]
+                .copy_from_slice(&row_src[src_col..src_col + layout.val_head_dim]);
+        }
+    }
+    Ok(())
+}
+
+fn unpermute_qwen35_v_heads_typed<T: Copy>(
+    hf_name: &str,
+    data: &mut [T],
+    rows: usize,
+    cols: usize,
+    layout: &Qwen35HeadLayout,
+    elem_per_val: usize,
+) -> Result<()> {
+    let Some(ratio) = layout.group_ratio() else {
+        return Ok(());
+    };
+    let key_dim = layout.num_k_heads * layout.key_head_dim;
+    let val_dim = layout.num_v_heads * layout.val_head_dim;
+    let conv_dim = 2 * key_dim + val_dim;
+
+    if hf_name.ends_with(".linear_attn.A_log") || hf_name.ends_with(".linear_attn.dt_bias") {
+        return unpermute_v_head_blocks(data, elem_per_val, layout, ratio, hf_name);
+    }
+    if hf_name.ends_with(".linear_attn.conv1d.weight") {
+        if rows != conv_dim || cols != layout.conv_kernel {
+            bail!(
+                "Unexpected Qwen 3.5 conv1d shape for `{hf_name}`: [{rows}, {cols}] vs conv_dim={conv_dim} conv_kernel={}",
+                layout.conv_kernel
+            );
+        }
+        let v_start = 2 * key_dim * cols * elem_per_val;
+        return unpermute_v_head_blocks(
+            &mut data[v_start..],
+            layout.val_head_dim * cols * elem_per_val,
+            layout,
+            ratio,
+            hf_name,
+        );
+    }
+    if hf_name.ends_with(".linear_attn.in_proj_a.weight")
+        || hf_name.ends_with(".linear_attn.in_proj_b.weight")
+    {
+        if rows != layout.num_v_heads {
+            bail!(
+                "Unexpected Qwen 3.5 gate proj rows for `{hf_name}`: {rows} vs {}",
+                layout.num_v_heads
+            );
+        }
+        return unpermute_v_head_blocks(data, cols * elem_per_val, layout, ratio, hf_name);
+    }
+    if hf_name.ends_with(".linear_attn.in_proj_z.weight") {
+        if rows != val_dim {
+            bail!("Unexpected Qwen 3.5 in_proj_z rows for `{hf_name}`: {rows} vs {val_dim}");
+        }
+        return unpermute_v_head_blocks(
+            data,
+            layout.val_head_dim * cols * elem_per_val,
+            layout,
+            ratio,
+            hf_name,
+        );
+    }
+    if hf_name.ends_with(".linear_attn.in_proj_qkv.weight") {
+        if rows != conv_dim {
+            bail!("Unexpected Qwen 3.5 in_proj_qkv rows for `{hf_name}`: {rows} vs {conv_dim}");
+        }
+        let v_start = 2 * key_dim * cols * elem_per_val;
+        return unpermute_v_head_blocks(
+            &mut data[v_start..],
+            layout.val_head_dim * cols * elem_per_val,
+            layout,
+            ratio,
+            hf_name,
+        );
+    }
+    if hf_name.ends_with(".linear_attn.out_proj.weight") {
+        if elem_per_val == 1 {
+            return unpermute_v_head_cols(data, rows, cols, layout, ratio, hf_name);
+        }
+        if cols != val_dim || data.len() != rows * cols * elem_per_val {
+            bail!(
+                "Unexpected Qwen 3.5 out_proj byte shape for `{hf_name}`: rows={rows} cols={cols} len={}",
+                data.len()
+            );
+        }
+        let row_elems = cols * elem_per_val;
+        let block_elems = layout.val_head_dim * elem_per_val;
+        let mut row_src = vec![data[0]; row_elems];
+        for row in 0..rows {
+            let row_off = row * row_elems;
+            row_src.copy_from_slice(&data[row_off..row_off + row_elems]);
+            for gg_head in 0..layout.num_v_heads {
+                let hf_head = layout.map_gguf_to_hf_head(gg_head, ratio);
+                let src_off = gg_head * block_elems;
+                let dst_off = hf_head * block_elems;
+                data[row_off + dst_off..row_off + dst_off + block_elems]
+                    .copy_from_slice(&row_src[src_off..src_off + block_elems]);
+            }
+        }
+        return Ok(());
+    }
+    Ok(())
+}
+
+/// Un-permute llama.cpp Gated DeltaNet V-heads (`[ratio, num_k_heads, ...]`)
+/// back to HuggingFace order (`[num_k_heads, ratio, ...]`) for F32 tensors.
+pub fn unpermute_qwen35_v_heads_f32(
+    hf_name: &str,
+    values: &mut [f32],
+    rows: usize,
+    cols: usize,
+    layout: &Qwen35HeadLayout,
+) -> Result<()> {
+    unpermute_qwen35_v_heads_typed(hf_name, values, rows, cols, layout, 1)
+}
+
+/// Un-permute llama.cpp Gated DeltaNet V-heads (`[ratio, num_k_heads, ...]`)
+/// back to HuggingFace order (`[num_k_heads, ratio, ...]`) for raw BF16 matrices.
+pub fn unpermute_qwen35_v_heads_bf16(
+    hf_name: &str,
+    raw_bf16: &mut [u8],
+    rows: usize,
+    cols: usize,
+    layout: &Qwen35HeadLayout,
+) -> Result<()> {
+    unpermute_qwen35_v_heads_typed(hf_name, raw_bf16, rows, cols, layout, 2)
+}
+
 pub fn read_config_value_from_file(file: &GgufFile) -> Result<Value> {
     let arch = file.architecture()?;
     if !matches!(arch, "llama" | "qwen2" | "qwen3" | "qwen35") {
@@ -2292,5 +2524,152 @@ mod tests {
         assert!(max_diff < 5e-2, "packed Qwen3.5 GGUF parity diff too high: {max_diff}");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn qwen35_v_head_unpermute_matches_hf_layout() {
+        let layout = Qwen35HeadLayout {
+            num_k_heads: 2,
+            num_v_heads: 6,
+            key_head_dim: 2,
+            val_head_dim: 2,
+            conv_kernel: 4,
+        };
+        // GGUF head order: g=0 -> [hk=0, hk=1], g=1 -> [hk=0, hk=1], g=2 -> [hk=0, hk=1]
+        // HF head order:   hk=0 -> [g=0, g=1, g=2], hk=1 -> [g=0, g=1, g=2]
+        // So GGUF head indices [0, 1, 2, 3, 4, 5] map to HF slots [0, 3, 1, 4, 2, 5],
+        // meaning HF output contains GGUF heads [0, 2, 4, 1, 3, 5].
+        let expected_heads = [0.0f32, 2.0, 4.0, 1.0, 3.0, 5.0];
+
+        // 1. A_log and dt_bias (1D [num_v_heads])
+        for suffix in ["A_log", "dt_bias"] {
+            let name = format!("model.language_model.layers.0.linear_attn.{suffix}");
+            let mut vals = vec![0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0];
+            unpermute_qwen35_v_heads_f32(&name, &mut vals, 6, 1, &layout).unwrap();
+            assert_eq!(vals, expected_heads, "mismatch for {suffix}");
+        }
+
+        // 2. conv1d.weight ([conv_dim=20, conv_kernel=4])
+        let conv_name = "model.language_model.layers.0.linear_attn.conv1d.weight";
+        let mut conv = Vec::new();
+        for r in 0..8 {
+            for k in 0..4 {
+                conv.push(100.0 + (r * 10 + k) as f32);
+            }
+        }
+        for h in 0..6 {
+            for d in 0..2 {
+                for k in 0..4 {
+                    conv.push((h * 10 + d) as f32 + k as f32 * 0.1);
+                }
+            }
+        }
+        unpermute_qwen35_v_heads_f32(conv_name, &mut conv, 20, 4, &layout).unwrap();
+        assert_eq!(conv[0], 100.0);
+        assert_eq!(conv[7 * 4 + 3], 173.0);
+        for (hf_idx, &gg_head) in expected_heads.iter().enumerate() {
+            let off = (8 + hf_idx * 2) * 4;
+            assert_eq!(conv[off], gg_head * 10.0);
+            assert_eq!(conv[off + 4], gg_head * 10.0 + 1.0);
+        }
+
+        // Helpers for BF16 conversion
+        let f32s_to_bf16 = |vals: &[f32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(vals.len() * 2);
+            for &v in vals {
+                out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+            }
+            out
+        };
+        let bf16_to_f32s = |raw: &[u8]| -> Vec<f32> {
+            raw.chunks_exact(2)
+                .map(|chunk| bf16::from_le_bytes([chunk[0], chunk[1]]).to_f32())
+                .collect()
+        };
+
+        // 3. in_proj_a / in_proj_b ([num_v_heads=6, hidden=4]) in F32 & BF16
+        for suffix in ["in_proj_a.weight", "in_proj_b.weight"] {
+            let name = format!("model.language_model.layers.0.linear_attn.{suffix}");
+            let mut f32_mat = Vec::new();
+            for h in 0..6 {
+                for c in 0..4 {
+                    f32_mat.push(h as f32 + c as f32 * 0.25);
+                }
+            }
+            let mut bf16_mat = f32s_to_bf16(&f32_mat);
+            unpermute_qwen35_v_heads_f32(&name, &mut f32_mat, 6, 4, &layout).unwrap();
+            unpermute_qwen35_v_heads_bf16(&name, &mut bf16_mat, 6, 4, &layout).unwrap();
+            let bf16_roundtrip = bf16_to_f32s(&bf16_mat);
+            assert_eq!(f32_mat, bf16_roundtrip);
+            for (hf_idx, &gg_head) in expected_heads.iter().enumerate() {
+                assert_eq!(f32_mat[hf_idx * 4], gg_head);
+            }
+        }
+
+        // 4. in_proj_z.weight ([val_dim=12, hidden=4]) in F32 & BF16
+        let z_name = "model.language_model.layers.0.linear_attn.in_proj_z.weight";
+        let mut z_f32 = Vec::new();
+        for h in 0..6 {
+            for d in 0..2 {
+                for c in 0..4 {
+                    z_f32.push((h * 10 + d) as f32 + c as f32 * 0.25);
+                }
+            }
+        }
+        let mut z_bf16 = f32s_to_bf16(&z_f32);
+        unpermute_qwen35_v_heads_f32(z_name, &mut z_f32, 12, 4, &layout).unwrap();
+        unpermute_qwen35_v_heads_bf16(z_name, &mut z_bf16, 12, 4, &layout).unwrap();
+        assert_eq!(z_f32, bf16_to_f32s(&z_bf16));
+        for (hf_idx, &gg_head) in expected_heads.iter().enumerate() {
+            assert_eq!(z_f32[hf_idx * 8], gg_head * 10.0);
+            assert_eq!(z_f32[hf_idx * 8 + 4], gg_head * 10.0 + 1.0);
+        }
+
+        // 5. in_proj_qkv.weight ([conv_dim=20, hidden=4]) in F32 & BF16
+        let qkv_name = "model.language_model.layers.0.linear_attn.in_proj_qkv.weight";
+        let mut qkv_f32 = Vec::new();
+        for r in 0..8 {
+            for c in 0..4 {
+                qkv_f32.push(200.0 + (r * 4 + c) as f32);
+            }
+        }
+        for h in 0..6 {
+            for d in 0..2 {
+                for c in 0..4 {
+                    qkv_f32.push((h * 10 + d) as f32 + c as f32 * 0.25);
+                }
+            }
+        }
+        let mut qkv_bf16 = f32s_to_bf16(&qkv_f32);
+        unpermute_qwen35_v_heads_f32(qkv_name, &mut qkv_f32, 20, 4, &layout).unwrap();
+        unpermute_qwen35_v_heads_bf16(qkv_name, &mut qkv_bf16, 20, 4, &layout).unwrap();
+        assert_eq!(qkv_f32, bf16_to_f32s(&qkv_bf16));
+        assert_eq!(qkv_f32[0], 200.0);
+        for (hf_idx, &gg_head) in expected_heads.iter().enumerate() {
+            let off = (8 + hf_idx * 2) * 4;
+            assert_eq!(qkv_f32[off], gg_head * 10.0);
+        }
+
+        // 6. out_proj.weight ([hidden=4, val_dim=12]) columns permuted in F32 & BF16
+        let out_name = "model.language_model.layers.0.linear_attn.out_proj.weight";
+        let mut out_f32 = Vec::new();
+        for r in 0..4 {
+            for h in 0..6 {
+                for d in 0..2 {
+                    out_f32.push((r * 64 + h * 4 + d) as f32);
+                }
+            }
+        }
+        let mut out_bf16 = f32s_to_bf16(&out_f32);
+        unpermute_qwen35_v_heads_f32(out_name, &mut out_f32, 4, 12, &layout).unwrap();
+        unpermute_qwen35_v_heads_bf16(out_name, &mut out_bf16, 4, 12, &layout).unwrap();
+        assert_eq!(out_f32, bf16_to_f32s(&out_bf16));
+        for r in 0..4 {
+            for (hf_idx, &gg_head) in expected_heads.iter().enumerate() {
+                let off = r * 12 + hf_idx * 2;
+                assert_eq!(out_f32[off], (r * 64) as f32 + gg_head * 4.0);
+                assert_eq!(out_f32[off + 1], (r * 64) as f32 + gg_head * 4.0 + 1.0);
+            }
+        }
     }
 }

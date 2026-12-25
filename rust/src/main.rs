@@ -610,6 +610,10 @@ struct ChatCmd {
     chat_template: String,
     #[arg(long, default_value = "auto")]
     backend: String,
+    #[arg(long)]
+    host_embeddings: bool,
+    #[arg(long)]
+    host_layers: Option<usize>,
 }
 
 #[derive(Args)]
@@ -690,6 +694,10 @@ struct ServeCmd {
     /// Coalescing window in milliseconds when waiting for sibling requests to batch
     #[arg(long, default_value_t = 5)]
     batch_wait_ms: u64,
+    #[arg(long)]
+    host_embeddings: bool,
+    #[arg(long)]
+    host_layers: Option<usize>,
 }
 
 fn run_doctor(lib_override: Option<&std::path::Path>) -> Result<serde_json::Value> {
@@ -811,6 +819,56 @@ fn dispatch(cli: Cli) -> Result<()> {
                 cmd.cache_dir.as_deref(),
                 None,
             )?;
+            if crate::config::is_qwen35_raw_config(&raw_config) {
+                let qcfg = crate::config::parse_qwen35_config(raw_config)?;
+                if cmd.fit {
+                    let vram_bytes = cmd.vram_gb.map(|value| (value * 1e9) as u64);
+                    let ram_bytes = cmd.ram_gb.map(|value| (value * 1e9) as u64);
+                    let report = crate::memory_plan::auto_fit_qwen35(
+                        &qcfg,
+                        cmd.batch,
+                        cmd.length,
+                        cmd.rank,
+                        cmd.targets.as_deref(),
+                        cmd.accumulate_steps,
+                        cmd.dpo,
+                        cmd.reserve_mib,
+                        vram_bytes,
+                        ram_bytes,
+                        lib_override.as_deref(),
+                    )?;
+                    if ui::pretty_stdout_enabled(cmd.json) {
+                        ui::print_autofit_pretty(&cmd.base, &report);
+                    } else {
+                        println!("{}", serde_json::to_string(&report)?);
+                    }
+                } else {
+                    let report = crate::memory_plan::plan_qwen35(
+                        &qcfg,
+                        cmd.batch,
+                        cmd.length,
+                        cmd.rank,
+                        &PlanOptions {
+                            targets: cmd.targets.as_deref(),
+                            host_embeddings: cmd.host_embeddings,
+                            host_checkpoints: cmd.host_checkpoints,
+                            host_layers: cmd.host_layers,
+                            stream_embeddings: cmd.stream_embeddings,
+                            async_checkpoints: cmd.async_checkpoints,
+                            checkpoint_layers: cmd.checkpoint_layers,
+                            accumulate_steps: cmd.accumulate_steps,
+                            dpo: cmd.dpo,
+                            reserve_mib: cmd.reserve_mib,
+                        },
+                    )?;
+                    if ui::pretty_stdout_enabled(cmd.json) {
+                        ui::print_plan_pretty(&cmd.base, &report);
+                    } else {
+                        println!("{}", serde_json::to_string(&report)?);
+                    }
+                }
+                return Ok(());
+            }
             let config = parse_config(raw_config)?;
             if cmd.fit {
                 let vram_bytes = cmd.vram_gb.map(|value| (value * 1e9) as u64);
@@ -1112,6 +1170,8 @@ fn dispatch(cli: Cli) -> Result<()> {
                 no_think: cmd.no_think,
                 chat_template: cmd.chat_template,
                 backend: cmd.backend,
+                host_embeddings: cmd.host_embeddings,
+                host_layers: cmd.host_layers,
                 lib_override,
             })?;
         }
@@ -1155,6 +1215,8 @@ fn dispatch(cli: Cli) -> Result<()> {
                 prefix_cache_ram_mb: cmd.prefix_cache_ram_mb,
                 max_batch_size: cmd.max_batch_size,
                 batch_wait_ms: cmd.batch_wait_ms,
+                host_embeddings: cmd.host_embeddings,
+                host_layers: cmd.host_layers,
                 lib_override,
             })?;
         }

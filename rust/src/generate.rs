@@ -1150,11 +1150,41 @@ fn generate_qwen35(args: GenerateArgs, resolved_base: &Path, raw_cfg: Value) -> 
     }
     let use_nf4 = args.nf4 || args.fit;
     let use_quant_head = use_nf4 && args.quantize_lm_head;
-    let auto_host_embed = args.fit
+    let auto_host_embed = use_nf4
         && !config.tie_word_embeddings
         && config.vocab_size * config.hidden_size * 2 > 1_500_000_000;
     let use_host_embed = args.host_embeddings || auto_host_embed;
-    let model = Qwen35Model::load(
+    let effective_host_layers = if args.host_layers > 0 {
+        args.host_layers
+    } else if use_nf4 {
+        let free_vram = args
+            .vram_gb
+            .map(|gb| (gb * 1e9) as u64)
+            .or_else(|| crate::memory_plan::detect_gpu_memory(args.lib_override.as_deref()).map(|(free, _)| free));
+        free_vram
+            .map(|vram| {
+                crate::memory_plan::qwen35_inference_host_layers(
+                    &config,
+                    total_length,
+                    use_nf4,
+                    use_quant_head,
+                    use_host_embed,
+                    use_mtp,
+                    vram,
+                    1152,
+                )
+            })
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    if effective_host_layers > 0 {
+        eprintln!(
+            "[qwen35] offload host_embeddings={use_host_embed} host_layers={effective_host_layers}/{}",
+            config.num_hidden_layers
+        );
+    }
+    let model = Qwen35Model::load_with_offload(
         resolved_base,
         &config,
         total_length,
@@ -1162,6 +1192,7 @@ fn generate_qwen35(args: GenerateArgs, resolved_base: &Path, raw_cfg: Value) -> 
         use_quant_head,
         use_host_embed,
         use_mtp,
+        effective_host_layers,
         args.lib_override.as_deref(),
     )?;
     if use_mtp && !model.has_mtp() {

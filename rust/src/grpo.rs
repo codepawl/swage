@@ -2021,7 +2021,30 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
             || (valid_records.is_some() && !use_batch_multi_turn_candidate));
 
     fs::create_dir_all(&args.output)?;
-    let model = Qwen35Model::load(
+    let effective_host_layers = if args.host_layers > 0 {
+        args.host_layers
+    } else if args.fit && use_nf4 {
+        let vram_bytes = args.vram_gb.map(|value| (value * 1e9) as u64);
+        let ram_bytes = args.ram_gb.map(|value| (value * 1e9) as u64);
+        crate::memory_plan::auto_fit_qwen35(
+            &config,
+            1,
+            args.length,
+            rank,
+            args.targets.as_deref(),
+            1,
+            false,
+            512,
+            vram_bytes,
+            ram_bytes,
+            args.lib_override.as_deref(),
+        )
+        .map(|report| report.recommended.host_layers)
+        .unwrap_or(0)
+    } else {
+        0
+    };
+    let model = Qwen35Model::load_with_offload(
         base_path,
         &config,
         args.length,
@@ -2029,6 +2052,7 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
         false,
         use_host_embed,
         load_mtp,
+        effective_host_layers,
         args.lib_override.as_deref(),
     )?;
     let mtp_enabled = load_mtp && model.has_mtp();

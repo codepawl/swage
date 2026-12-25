@@ -35,6 +35,7 @@ license: MIT
 ## Hard rules
 
 - Require Ampere or newer GPUs (`sm_80`, `sm_86`, `sm_89`). Support HuggingFace safetensors, `swage_nf4_v1` packed checkpoints, and GGUF (Llama, Qwen2, Qwen3, `Qwen 3.5`, and Mistral with 15 GGML quant types). Reject MoE and external AWQ/GPTQ/FP8 safetensors.
+- `swage plan` supports `Qwen 3.5` Dense (including `27B`: `Qwen3.5-27B`, `Qwen3.6-27B`, `Qwen3.8-27B`). Use `--host-layers <N>` (or auto-computed offload) on `generate`, `chat`, `serve`, and `train` to stream NF4 layers from pinned RAM.
 - On `mistral`, keep `--length` less than or equal to `sliding_window`.
 - Keep `--batch 1` with `--dpo`. Do not combine `--dpo` with `--pack` or `--target-tokens-per-step`.
 - Do not combine `--target-tokens-per-step` with `--accumulate-steps` greater than `1`.

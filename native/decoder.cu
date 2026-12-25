@@ -3760,7 +3760,17 @@ API const char* qwen35_create(void** out,const int* shape,const int* layer_is_li
                               int quantize_lm_head,int host_embeddings) {
     return guarded([&] {
         auto engine=std::make_unique<Qwen35Engine>();
-        engine->init(shape,layer_is_linear,rotary,eps,use_nf4,quantize_lm_head,host_embeddings);
+        engine->init(shape,layer_is_linear,rotary,eps,use_nf4,quantize_lm_head,host_embeddings,0);
+        *out=engine.release();
+    });
+}
+API const char* qwen35_create_v2(void** out,const int* shape,const int* layer_is_linear,
+                                 const float* rotary,float eps,int use_nf4,
+                                 int quantize_lm_head,int host_embeddings,int host_layers) {
+    return guarded([&] {
+        auto engine=std::make_unique<Qwen35Engine>();
+        engine->init(shape,layer_is_linear,rotary,eps,use_nf4,quantize_lm_head,
+                     host_embeddings,host_layers);
         *out=engine.release();
     });
 }
