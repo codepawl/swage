@@ -1,0 +1,348 @@
+{
+  "ok": true,
+  "timestamp_utc": "2026-12-25T16:38:00Z",
+  "stage1_build": {
+    "gpus": [
+      "0, NVIDIA L4, 8.9, 23034 MiB, 620.70.10",
+      "1, NVIDIA L4, 8.9, 23034 MiB, 620.70.10"
+    ],
+    "topo": "\u001b[4mGPU0\tGPU1\tCPU Affinity\tNUMA Affinity\tGPU NUMA ID\u001b[0m\nFailed to run topology matrix: Unknown Error",
+    "nvcc": "nvcc: NVIDIA (R) Cuda compiler driver\nCopyright (c) 2005-2024 NVIDIA Corporation\nBuilt on Thu_Mar_28_02:18:24_PDT_2024\nCuda compilation tools, release 12.4, V12.4.131\nBuild cuda_12.4.r12.4/compiler.34097967_0",
+    "cuda_build_exit": 0,
+    "cuda_build_seconds": 39.133,
+    "exports_found": {
+      "swage_device_count": true,
+      "swage_device_info": true,
+      "swage_set_device": true,
+      "swage_peer_copy": true,
+      "lm_prefill_stage": true
+    },
+    "rust_build_exit": 0,
+    "rust_build_seconds": 60.753,
+    "swage_bin_path": "/cache/cargo-target/release/swage",
+    "bin_mb": 18.47,
+    "so_mb": 3.54,
+    "ok": true
+  },
+  "stage2_tests": {
+    "doctor_gpu0_exit": 0,
+    "doctor_gpu0": {
+      "ok": true,
+      "architecture": "sm_89",
+      "runtime": 12040,
+      "driver": 13050,
+      "vendor_build": false,
+      "devices": [
+        {
+          "id": 0,
+          "name": "NVIDIA L4",
+          "sm_major": 8,
+          "sm_minor": 9,
+          "free_bytes": 23470145536,
+          "total_bytes": 23712694272,
+          "peer_access": [
+            1
+          ]
+        },
+        {
+          "id": 1,
+          "name": "NVIDIA L4",
+          "sm_major": 8,
+          "sm_minor": 9,
+          "free_bytes": 23510515712,
+          "total_bytes": 23712694272,
+          "peer_access": [
+            0
+          ]
+        }
+      ],
+      "step": 1,
+      "loss": 3.454739809036255,
+      "nf4_projections": 14,
+      "torch_imported": false,
+      "python_runtime": false
+    },
+    "doctor_gpu1_exit": 0,
+    "doctor_gpu1": {
+      "ok": true,
+      "architecture": "sm_89",
+      "runtime": 12040,
+      "driver": 13050,
+      "vendor_build": false,
+      "devices": [
+        {
+          "id": 0,
+          "name": "NVIDIA L4",
+          "sm_major": 8,
+          "sm_minor": 9,
+          "free_bytes": 23505797120,
+          "total_bytes": 23712694272,
+          "peer_access": [
+            1
+          ]
+        },
+        {
+          "id": 1,
+          "name": "NVIDIA L4",
+          "sm_major": 8,
+          "sm_minor": 9,
+          "free_bytes": 23474864128,
+          "total_bytes": 23712694272,
+          "peer_access": [
+            0
+          ]
+        }
+      ],
+      "step": 1,
+      "loss": 3.454739809036255,
+      "nf4_projections": 14,
+      "torch_imported": false,
+      "python_runtime": false
+    },
+    "phase10_exit": 0,
+    "phase10_seconds": 42.171,
+    "phase10_ran_real_2gpu": true,
+    "phase10_tail": "ompiling yoke-derive v0.8.4\n   Compiling zerovec-derive v0.11.7\n   Compiling displaydoc v0.2.7\n   Compiling bytemuck_derive v1.12.1\n   Compiling ref-cast-impl v1.0.27\n   Compiling thiserror-impl v2.0.21\n   Compiling clap_derive v4.6.9\n   Compiling darling_macro v0.20.11\n   Compiling zerofrom v0.1.8\n   Compiling yoke v0.8.4\n   Compiling strum v0.28.0\n   Compiling zerovec v0.11.9\n   Compiling zerotrie v0.2.5\n   Compiling darling v0.20.11\n   Compiling clap v4.6.10\n   Compiling derive_builder_core v0.20.2\n   Compiling tinystr v0.8.5\n   Compiling potential_utf v0.1.6\n   Compiling icu_collections v2.4.0\n   Compiling icu_locale_core v2.4.0\n   Compiling derive_builder_macro v0.20.2\n   Compiling image v0.25.10\n   Compiling toktrie v1.11.0\n   Compiling dary_heap v0.3.9\n   Compiling compact_str v0.9.1\n   Compiling fluent-uri v0.4.1\n   Compiling spm_precompiled v0.1.4\n   Compiling safetensors v0.4.5\n   Compiling minijinja v2.24.0\n   Compiling derive_builder v0.20.2\n   Compiling icu_provider v2.4.0\n   Compiling icu_normalizer v2.4.0\n   Compiling icu_properties v2.4.0\n   Compiling rustls-webpki v0.103.17\n   Compiling idna_adapter v1.2.2\n   Compiling idna v1.1.0\n   Compiling url v2.5.9\n   Compiling ppv-lite86 v0.2.21\n   Compiling half v2.7.1\n   Compiling derivre v0.3.13\n   Compiling referencing v0.65.0\n   Compiling rand_chacha v0.9.0\n   Compiling rand_chacha v0.3.1\n   Compiling rand v0.9.5\n   Compiling rand v0.8.8\n   Compiling llguidance v1.11.0\n   Compiling tokenizers v0.23.2\n   Compiling rand_distr v0.4.3\n   Compiling ureq v2.12.1\n   Compiling toktrie_hf_tokenizers v1.11.0\n   Compiling swage-cli v0.8.0 (/work/rust)\nwarning: unused import: `std::net::SocketAddr`\n  --> src/diloco.rs:10:5\n   |\n10 | use std::net::SocketAddr;\n   |     ^^^^^^^^^^^^^^^^^^^^\n   |\n   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default\n\nwarning: function `infer_repo_root` is never used\n   --> src/ffi.rs:945:4\n    |\n945 | fn infer_repo_root(lib_path: &Path) -> Option<PathBuf> {\n    |    ^^^^^^^^^^^^^^^\n    |\n    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default\n\nwarning: `swage-cli` (bin \"swage\" test) generated 2 warnings (run `cargo fix --bin \"swage\" -p swage-cli --tests` to apply 1 suggestion)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 40.94s\n     Running unittests src/main.rs (/cache/cargo-target/debug/build/swage-cli/7f13fda33f6e8891/out/swage-7f13fda33f6e8891)\n[pass] 2-GPU peer_copy + stage-split parity max_diff=0.000000e0\n",
+    "full_test_exit": 0,
+    "full_test_seconds": 29.071,
+    "full_test_summary": [
+      "test result: ok. 150 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 27.51s"
+    ],
+    "full_test_failed": [],
+    "ok": true
+  },
+  "stage3_training": {
+    "plan_27b_exit": 0,
+    "plan_27b_stderr": "[download] config.json: 4.1 KB (0.0s)\n[plan] Multi-GPU layer split: {\"num_layers\":64,\"stages\":[{\"device_id\":0,\"layer_start\":0,\"layer_end\":32},{\"device_id\":1,\"layer_start\":32,\"layer_end\":64}]}",
+    "plan_27b_json": {
+      "assumptions": "Qwen 3.5 Dense NF4-64 (q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj, in_proj_qkv, in_proj_z, out_proj), Gated DeltaNet + head_dim=256, host_layers=0",
+      "targets": [
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "o_proj",
+        "gate_proj",
+        "up_proj",
+        "down_proj",
+        "in_proj_qkv",
+        "in_proj_z",
+        "out_proj"
+      ],
+      "components_bytes": {
+        "checkpoints": 2684354560,
+        "expanded": 178257920,
+        "nf4": 12981467136,
+        "optimizer_and_adapters": 870318080,
+        "tables": 5085593600,
+        "workspaces": 1060044800
+      },
+      "estimated_bytes": 22860036096,
+      "reserve_mib": 512,
+      "budget_bytes": 23396907008,
+      "pinned_host_bytes": 0,
+      "pinned_embedding_bytes": 0,
+      "pinned_checkpoint_bytes": 0,
+      "pinned_code_bytes": 0,
+      "host_embedding_bytes": 0,
+      "total_host_bytes": 0,
+      "embedding_file_bytes": 0,
+      "cache_file_bytes": 12923699200,
+      "trainable": 54394880,
+      "excludes": [
+        "allocator rounding",
+        "CUDA context",
+        "other applications"
+      ],
+      "fits": true,
+      "vram_budget_bytes": 23505797120,
+      "ram_budget_bytes": 360155275264,
+      "recommended": {
+        "nf4": true,
+        "bf16": true,
+        "flash": true,
+        "checkpoint_blocks": true,
+        "checkpoint_layers": 64,
+        "kept_layers": 0,
+        "activation_storage": "bf16",
+        "host_checkpoints": false,
+        "async_checkpoints": false,
+        "host_embeddings": false,
+        "stream_embeddings": false,
+        "host_layers": 0,
+        "targets": [
+          "q_proj",
+          "k_proj",
+          "v_proj",
+          "o_proj",
+          "gate_proj",
+          "up_proj",
+          "down_proj",
+          "in_proj_qkv",
+          "in_proj_z",
+          "out_proj"
+        ],
+        "rank": 8,
+        "batch": 1,
+        "length": 4096
+      },
+      "advice": null
+    },
+    "download_08b_exit": 0,
+    "download_08b_seconds": 69.223,
+    "model_08b_path": "/cache/hf/swage/Qwen--Qwen3.5-0.8B/2fc06364715b967f1860aea9cf38778875588b17",
+    "speedup_ddp_vs_1gpu": 6.357,
+    "speedup_diloco_vs_1gpu": 6.796,
+    "runs": {
+      "1gpu_baseline": {
+        "exit": 0,
+        "wall_seconds": 42.862,
+        "adapter_exists": true,
+        "summary_exists": true,
+        "worker1_isolated_exists": false,
+        "summary": {
+          "ok": true,
+          "model_type": "qwen3_5",
+          "base": "/cache/hf/swage/Qwen--Qwen3.5-0.8B/2fc06364715b967f1860aea9cf38778875588b17",
+          "rank": 8,
+          "alpha": 8.0,
+          "lora_params": 319488,
+          "lora_targets": [
+            "q_proj",
+            "v_proj"
+          ],
+          "nf4": false,
+          "pack": false,
+          "dpo": false,
+          "host_embeddings": false,
+          "epochs": 2,
+          "steps": 64,
+          "total_tokens": 248,
+          "seconds": 7.664978616,
+          "tokens_per_second": 32.35495001673205,
+          "init_valid_loss": 5.203965059916178,
+          "train_loss": 2.665154457092285,
+          "best_loss": 2.37140687306722,
+          "torch_imported": false
+        }
+      },
+      "2gpu_exact_ddp": {
+        "exit": 0,
+        "wall_seconds": 6.743,
+        "adapter_exists": true,
+        "summary_exists": true,
+        "worker1_isolated_exists": true,
+        "summary": {
+          "ok": true,
+          "model_type": "qwen3_5",
+          "base": "/cache/hf/swage/Qwen--Qwen3.5-0.8B/2fc06364715b967f1860aea9cf38778875588b17",
+          "rank": 8,
+          "alpha": 8.0,
+          "lora_params": 319488,
+          "lora_targets": [
+            "q_proj",
+            "v_proj"
+          ],
+          "nf4": false,
+          "pack": false,
+          "dpo": false,
+          "host_embeddings": false,
+          "epochs": 2,
+          "steps": 32,
+          "total_tokens": 132,
+          "seconds": 4.726793982,
+          "tokens_per_second": 27.925905064334575,
+          "init_valid_loss": 5.203965059916178,
+          "train_loss": 3.3086190223693848,
+          "best_loss": 3.9961727778116862,
+          "torch_imported": false,
+          "diloco": {
+            "worker_id": 0,
+            "shard_index": 0,
+            "shard_count": 2,
+            "fragments": 1,
+            "quant": "bf16",
+            "overlap": false,
+            "syncs": 32,
+            "bytes_sent": 21086208,
+            "bytes_recv": 21086208,
+            "total_sync_ms": 512.725,
+            "overlap_saved_ms": 0.0
+          }
+        }
+      },
+      "2gpu_diloco": {
+        "exit": 0,
+        "wall_seconds": 6.307,
+        "adapter_exists": true,
+        "summary_exists": true,
+        "worker1_isolated_exists": true,
+        "summary": {
+          "ok": true,
+          "model_type": "qwen3_5",
+          "base": "/cache/hf/swage/Qwen--Qwen3.5-0.8B/2fc06364715b967f1860aea9cf38778875588b17",
+          "rank": 8,
+          "alpha": 8.0,
+          "lora_params": 319488,
+          "lora_targets": [
+            "q_proj",
+            "v_proj"
+          ],
+          "nf4": false,
+          "pack": false,
+          "dpo": false,
+          "host_embeddings": false,
+          "epochs": 2,
+          "steps": 32,
+          "total_tokens": 132,
+          "seconds": 4.171358211,
+          "tokens_per_second": 31.644369369169,
+          "init_valid_loss": 5.203965059916178,
+          "train_loss": 3.491049289703369,
+          "best_loss": 4.246831480662028,
+          "torch_imported": false,
+          "diloco": {
+            "worker_id": 1,
+            "shard_index": 1,
+            "shard_count": 2,
+            "fragments": 1,
+            "quant": "bf16",
+            "overlap": true,
+            "syncs": 8,
+            "bytes_sent": 5750784,
+            "bytes_recv": 5750784,
+            "total_sync_ms": 100.77,
+            "overlap_saved_ms": 91.457
+          }
+        }
+      }
+    },
+    "ok": true
+  },
+  "stage4_serve_27b": {
+    "skipped": false,
+    "gguf_path": "/cache/hf/swage/unsloth--Qwen3.5-27B-GGUF/3221f178a6b842d04f1fb42f1c413534adcc0a6a/Qwen3.5-27B-Q4_K_M.gguf",
+    "gguf_gb": 15.59,
+    "resident_gpu": "1x NVIDIA L4 24 GB (sm_89)",
+    "load_seconds": 25.95,
+    "turn1_cold": {
+      "ttft_ms": 4707.4,
+      "total_ms": 7283.5,
+      "prompt_tokens": 1511,
+      "cached_tokens": 0,
+      "completion_tokens": 22,
+      "decode_tok_s": 8.15,
+      "text": "Module 10 describes deterministic KV prefix caching, which avoids recomputing unchanged tokens across multi-turn chats."
+    },
+    "turn2_warm": {
+      "ttft_ms": 686.5,
+      "total_ms": 3459.5,
+      "prompt_tokens": 1553,
+      "cached_tokens": 1507,
+      "completion_tokens": 24,
+      "decode_tok_s": 8.29,
+      "text": "KV cache hits eliminate redundant computation by reusing stored key-value pairs for unchanged tokens, significantly reducing latency and computational cost."
+    },
+    "peak_vram_gpu0_mib": 15841,
+    "ok": true
+  }
+}

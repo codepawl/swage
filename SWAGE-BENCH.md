@@ -51,6 +51,24 @@ On PCIe DDR4-3600 hardware, VRAM LRU with async prefetch beat `--n-cpu-moe 4` CP
 
 Two real bugs were uncovered and fixed during this benchmark run: `qwen35_save_checkpoint` trying to read FP32 moments under `--optim adamw8bit` (`rust/src/train.rs`), and `swage export-gguf` missing `qwen35.ssm.*` metadata and norm/`A_log` transforms (`rust/src/export_gguf.rs`).
 
+### 5. Real 2-GPU Linux `sm_89` verification & 24 GB resident 27B (Modal `2x NVIDIA L4`, 2026-12-25)
+
+Reproduced by [`benchmarks/modal_verify_2gpu.py`](benchmarks/modal_verify_2gpu.py) and saved in [`benchmarks/modal_2gpu_2026_12.json`](benchmarks/modal_2gpu_2026_12.json) (`CUDA 12.4.1`, `vendor_build=false`, `torch_imported=false`, `python_runtime=false`).
+
+| Check | Result | Notes |
+| --- | --- | --- |
+| Linux `sm_89` native build | `swage` `18.47 MB`, `libswage_native.so` `3.54 MB` | CUDA `39.1 s`, Rust release `60.8 s`, all 5 multi-GPU exports present |
+| `swage doctor --json` (GPU 0 & 1) | `ok=true` on both `NVIDIA L4` (`23,712 MiB` each) | Real hardware P2P reported: GPU 0 `peer_access=[1]`, GPU 1 `peer_access=[0]` |
+| `phase10_two_gpu_peer_copy_and_stage_split_parity` | **PASS** (`max_diff=0.000000e0`) | Real cross-GPU `peer_copy_f32` roundtrip + 2-card stage split |
+| Full Linux CUDA `cargo test` | **`150/150` passed** (`27.51 s`, `0` skipped) | `--test-threads=1` on `2x L4` |
+| `swage plan Qwen/Qwen3.5-27B --devices 0,1` | Split 64 layers: GPU 0 `[0, 32)`, GPU 1 `[32, 64)` | Balanced across `2x L4` |
+| `Qwen3.5-0.8B` `train` `1gpu_baseline` | `7.66 s` train (`64` steps, `42.86 s` wall incl. first load) | `init_valid_loss=5.20 -> best=2.37` |
+| `Qwen3.5-0.8B` `train --devices 0,1 --sync-mode exact-ddp` | **`4.73 s` train** (`6.74 s` wall, **`1.62x`** train speedup) | `32` syncs, `512.7 ms` sync, `21.1 MB` sent/recv, `worker_1/` isolated |
+| `Qwen3.5-0.8B` `train --devices 0,1 --sync-mode diloco --diloco-sync-every 4` | **`4.17 s` train** (`6.31 s` wall, **`1.84x`** train speedup) | `8` syncs, `100.8 ms` sync (`91.5 ms` overlap saved), `5.75 MB` sent/recv |
+| `Qwen3.5-27B` (`Q4_K_M`, `15.59 GB`, 100% resident on `1x L4 24 GB`, `--no-think`) | Load `25.95 s`, Cold TTFT `4,707.4 ms` (`8.15 tok/s`), **Warm TTFT `686.5 ms`** (`8.29 tok/s`) | `cached=1,507 / 1,553` (**`6.86x`** faster TTFT vs cold), `15,841 MiB` peak VRAM |
+
+Two real multi-GPU CLI bugs were fixed prior to this run: isolating non-primary shard output directories (`rewrite_worker_output_args` in `rust/src/multi_gpu.rs`) and stripping duplicate launcher flags when re-spawning worker processes (`rust/src/main.rs`). Total Modal spend for the full run and Stage 4 `--no-think` re-probe was `$0.65`.
+
 ---
 
 ## v0.4.0 Public Benchmark Suite (2026-12-23)
