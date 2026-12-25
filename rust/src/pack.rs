@@ -560,6 +560,7 @@ fn pack_gguf_model(
 ) -> Result<PackReport> {
     let gguf_file = crate::gguf::GgufFile::open(base_path)?;
     let arch = gguf_file.architecture()?.to_string();
+    let q35_layout = crate::gguf::qwen35_head_layout_from_file(&gguf_file)?;
     let config_value = crate::gguf::read_config_value_from_file(&gguf_file)?;
     let head_dim = config_value
         .get("head_dim")
@@ -584,6 +585,8 @@ fn pack_gguf_model(
 
     for (name, info) in entries {
         let shape = info.hf_shape();
+        let rows = shape.first().copied().unwrap_or(0);
+        let cols = shape.get(1).copied().unwrap_or(1);
         let unpermute = crate::gguf::needs_rope_unpermute(&arch, &name);
         if should_pack_tensor(&name, &shape, Dtype::BF16) {
             let mut bf16_bytes = gguf_file.dequantize_to_bf16(info)?;
@@ -593,6 +596,15 @@ fn pack_gguf_model(
                     shape[0],
                     shape[1],
                     head_dim,
+                )?;
+            }
+            if let Some(ref layout) = q35_layout {
+                crate::gguf::unpermute_qwen35_v_heads_bf16(
+                    &name,
+                    &mut bf16_bytes,
+                    rows,
+                    cols,
+                    layout,
                 )?;
             }
             let (codes, scales) = quantize_bf16_to_nf4_64(&bf16_bytes)?;
@@ -624,6 +636,9 @@ fn pack_gguf_model(
                 values = crate::gguf::unpermute_rope_rows_f32(&values, head_dim)?;
             }
             crate::gguf::transform_qwen35_gguf_f32(&arch, &name, &mut values)?;
+            if let Some(ref layout) = q35_layout {
+                crate::gguf::unpermute_qwen35_v_heads_f32(&name, &mut values, rows, cols, layout)?;
+            }
             let out_shape = if name.ends_with(".linear_attn.conv1d.weight") && shape.len() == 2 {
                 vec![shape[0], 1, shape[1]]
             } else {
@@ -657,6 +672,15 @@ fn pack_gguf_model(
                     shape[0],
                     shape[1],
                     head_dim,
+                )?;
+            }
+            if let Some(ref layout) = q35_layout {
+                crate::gguf::unpermute_qwen35_v_heads_bf16(
+                    &name,
+                    &mut bf16_bytes,
+                    rows,
+                    cols,
+                    layout,
                 )?;
             }
             let est = bf16_bytes.len() as u64;

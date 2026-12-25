@@ -2869,7 +2869,7 @@ fn load_qwen35_backend(
                     use_host_embed,
                     use_mtp,
                     free,
-                    640,
+                    1152,
                 )
             })
             .unwrap_or(0),
@@ -3940,6 +3940,8 @@ mod tests {
             prefix_cache_ram_mb: 64,
             max_batch_size: 1,
             batch_wait_ms: 0,
+            host_embeddings: false,
+            host_layers: None,
             lib_override: None,
         };
         let mut backend = load_qwen35_backend(

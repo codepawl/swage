@@ -1487,7 +1487,7 @@ __global__ void qwen35_chunk_token_logprobs(const float* logits, const int* labe
 }
 
 struct Qwen35Engine {
-    static constexpr int kPrefillChunk = 64;
+    static constexpr int kPrefillChunk = 256;
     static constexpr int kMaxMtpDraft = 4;
     static constexpr int kMaxMtpVerify = kMaxMtpDraft + 1;
     static constexpr int kMaxBatchDecode = Decoder::kMaxVerifyTokens;

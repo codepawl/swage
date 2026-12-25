@@ -1150,7 +1150,7 @@ fn generate_qwen35(args: GenerateArgs, resolved_base: &Path, raw_cfg: Value) -> 
     }
     let use_nf4 = args.nf4 || args.fit;
     let use_quant_head = use_nf4 && args.quantize_lm_head;
-    let auto_host_embed = args.fit
+    let auto_host_embed = use_nf4
         && !config.tie_word_embeddings
         && config.vocab_size * config.hidden_size * 2 > 1_500_000_000;
     let use_host_embed = args.host_embeddings || auto_host_embed;
@@ -1171,7 +1171,7 @@ fn generate_qwen35(args: GenerateArgs, resolved_base: &Path, raw_cfg: Value) -> 
                     use_host_embed,
                     use_mtp,
                     vram,
-                    640,
+                    1152,
                 )
             })
             .unwrap_or(0)

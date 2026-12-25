@@ -313,7 +313,7 @@ pub fn qwen35_inference_host_layers(
     } else {
         0
     };
-    let expand_bytes = qwen35_max_matrix_numel(config, quantize_lm_head) * 2;
+    let expand_bytes = qwen35_max_matrix_numel(config, false) * 2;
     let scratch_bytes = 256u64 << 20;
     let reserve_bytes = reserve_mib << 20;
     let resident =
@@ -1607,7 +1607,7 @@ mod tests {
             11_500_000_000,
             512,
         );
-        assert!(inf_hl_27b > 0 && inf_hl_27b <= 64, "got inf_hl_27b={inf_hl_27b}");
+        assert!(inf_hl_27b > 0 && inf_hl_27b <= 30, "got inf_hl_27b={inf_hl_27b}");
 
         let inf_hl_4b = qwen35_inference_host_layers(
             &qwen35_4b,

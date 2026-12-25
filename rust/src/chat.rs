@@ -102,7 +102,7 @@ fn run_chat_qwen35(args: ChatArgs, resolved_base: &std::path::Path, raw_cfg: ser
                     use_host_embed,
                     use_mtp,
                     free,
-                    640,
+                    1152,
                 )
             })
             .unwrap_or(0),

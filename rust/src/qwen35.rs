@@ -331,6 +331,7 @@ impl Qwen35Model {
         if crate::gguf::is_gguf_path(base_dir) {
             let gguf_file = crate::gguf::GgufFile::open(base_dir)?;
             let arch = gguf_file.architecture()?.to_string();
+            let q35_layout = crate::gguf::qwen35_head_layout_from_file(&gguf_file)?;
             let mut entries: Vec<(String, &crate::gguf::GgufTensorInfo)> =
                 crate::gguf::hf_tensor_map(&gguf_file).into_iter().collect();
             entries.sort_by(|left, right| left.0.cmp(&right.0));
@@ -338,10 +339,18 @@ impl Qwen35Model {
                 if hf_name.starts_with("model.visual.") || (!load_mtp && hf_name.starts_with("mtp.")) {
                     continue;
                 }
+                let shape = info.hf_shape();
+                let rows = shape.first().copied().unwrap_or(0);
+                let cols = shape.get(1).copied().unwrap_or(1);
                 let cname = CString::new(hf_name.as_str())?;
                 if info.dims.len() == 1 || hf_name.ends_with(".linear_attn.conv1d.weight") {
                     let mut values = gguf_file.dequantize_to_f32(info)?;
                     crate::gguf::transform_qwen35_gguf_f32(&arch, &hf_name, &mut values)?;
+                    if let Some(ref layout) = q35_layout {
+                        crate::gguf::unpermute_qwen35_v_heads_f32(
+                            &hf_name, &mut values, rows, cols, layout,
+                        )?;
+                    }
                     unsafe {
                         check_status(load_fn(
                             model.handle,
@@ -352,7 +361,16 @@ impl Qwen35Model {
                         ))?;
                     }
                 } else if use_nf4 {
-                    let bf16_bytes = gguf_file.dequantize_to_bf16(info)?;
+                    let mut bf16_bytes = gguf_file.dequantize_to_bf16(info)?;
+                    if let Some(ref layout) = q35_layout {
+                        crate::gguf::unpermute_qwen35_v_heads_bf16(
+                            &hf_name,
+                            &mut bf16_bytes,
+                            rows,
+                            cols,
+                            layout,
+                        )?;
+                    }
                     unsafe {
                         check_status(load_fn(
                             model.handle,
@@ -363,7 +381,12 @@ impl Qwen35Model {
                         ))?;
                     }
                 } else {
-                    let values = gguf_file.dequantize_to_f32(info)?;
+                    let mut values = gguf_file.dequantize_to_f32(info)?;
+                    if let Some(ref layout) = q35_layout {
+                        crate::gguf::unpermute_qwen35_v_heads_f32(
+                            &hf_name, &mut values, rows, cols, layout,
+                        )?;
+                    }
                     unsafe {
                         check_status(load_fn(
                             model.handle,
