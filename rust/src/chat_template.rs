@@ -126,9 +126,11 @@ pub fn detect_chat_template(
     if matches!(
         model_type,
         "mistral" | "mistral3" | "ministral3" | "ministral"
-    ) || template_text.contains("[/INST]")
-    {
+    ) {
         return Ok("mistral".to_string());
+    }
+    if template_text.contains("[/INST]") {
+        return Ok("llama2".to_string());
     }
     Ok("plain".to_string())
 }

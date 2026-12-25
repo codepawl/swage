@@ -15,6 +15,7 @@ mod grpo;
 mod hub;
 mod memory_plan;
 mod merge;
+mod multi_gpu;
 mod pack;
 mod qwen35;
 mod serve;
@@ -55,6 +56,9 @@ struct Cli {
     /// Override path to swage_native.dll or libswage_native.so
     #[arg(long, global = true)]
     lib: Option<PathBuf>,
+    /// Select CUDA GPU device index (0, 1, ...)
+    #[arg(long, global = true)]
+    device: Option<i32>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -199,6 +203,12 @@ struct PlanCmd {
     dpo: bool,
     #[arg(long, default_value_t = 512)]
     reserve_mib: i64,
+    /// Comma-separated CUDA GPU IDs for layer-split planning (e.g. 0,1)
+    #[arg(long)]
+    devices: Option<String>,
+    /// Comma-separated layer-split ratios matching --devices (e.g. 0.5,0.5)
+    #[arg(long)]
+    tensor_split: Option<String>,
     /// Force raw JSON output even on an interactive terminal
     #[arg(long)]
     json: bool,
@@ -588,6 +598,12 @@ struct TrainCmd {
     /// Optional W&B run name
     #[arg(long)]
     wandb_run: Option<String>,
+    /// Comma-separated CUDA GPU IDs to launch multi-worker training (e.g. 0,1)
+    #[arg(long)]
+    devices: Option<String>,
+    /// Multi-GPU sync mode: diloco or exact-ddp
+    #[arg(long, default_value = "diloco")]
+    sync_mode: String,
     /// Insert empty <think></think> block before assistant responses for Qwen3 chatml SFT
     #[arg(long)]
     no_think: bool,
@@ -913,12 +929,14 @@ fn run_doctor(lib_override: Option<&std::path::Path>) -> Result<serde_json::Valu
     let tokens: Vec<i32> = (0..8).collect();
     let targets: Vec<i32> = (1..9).collect();
     let loss = model.update(&[(tokens, targets)], None, 0.0)?;
+    let devices = crate::multi_gpu::query_devices(&library).unwrap_or_default();
     Ok(json!({
         "ok": true,
         "architecture": format!("sm_{}", identity[7]),
         "runtime": identity[5],
         "driver": identity[4],
         "vendor_build": library.has_vendor(),
+        "devices": devices,
         "step": model.step,
         "loss": loss,
         "nf4_projections": model.nf4_count,
@@ -929,6 +947,10 @@ fn run_doctor(lib_override: Option<&std::path::Path>) -> Result<serde_json::Valu
 
 fn dispatch(cli: Cli) -> Result<()> {
     let lib_override = cli.lib;
+    if let Some(device_id) = cli.device {
+        let library = NativeLib::load(lib_override.as_deref())?;
+        crate::multi_gpu::set_active_device(&library, device_id)?;
+    }
     match cli.command {
         Commands::Doctor { json } => {
             let mut spinner = if ui::pretty_stdout_enabled(json) {
@@ -998,6 +1020,50 @@ fn dispatch(cli: Cli) -> Result<()> {
                 cmd.cache_dir.as_deref(),
                 None,
             )?;
+            let multi_gpu_plan = if let Some(ref devices_raw) = cmd.devices {
+                let device_ids = crate::multi_gpu::parse_device_list(devices_raw)?;
+                let split_ratios = cmd
+                    .tensor_split
+                    .as_deref()
+                    .map(crate::multi_gpu::parse_tensor_split)
+                    .transpose()?;
+                let num_layers = raw_config
+                    .get("text_config")
+                    .unwrap_or(&raw_config)
+                    .get("num_hidden_layers")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(1) as usize;
+                let free_vram = NativeLib::load(lib_override.as_deref())
+                    .ok()
+                    .and_then(|library| crate::multi_gpu::query_devices(&library).ok())
+                    .map(|infos| {
+                        device_ids
+                            .iter()
+                            .map(|id| {
+                                infos
+                                    .iter()
+                                    .find(|info| info.id == *id)
+                                    .map(|info| info.free_bytes)
+                                    .unwrap_or(0)
+                            })
+                            .collect::<Vec<u64>>()
+                    })
+                    .unwrap_or_default();
+                Some(crate::multi_gpu::LayerSplitPlan::compute(
+                    num_layers,
+                    &device_ids,
+                    &free_vram,
+                    split_ratios.as_deref(),
+                )?)
+            } else {
+                None
+            };
+            if let Some(ref split_plan) = multi_gpu_plan {
+                eprintln!(
+                    "[plan] Multi-GPU layer split: {}",
+                    serde_json::to_string(split_plan)?
+                );
+            }
             if crate::config::is_qwen35_raw_config(&raw_config) {
                 let qcfg = crate::config::parse_qwen35_config(raw_config)?;
                 if cmd.fit {
@@ -1140,6 +1206,38 @@ fn dispatch(cli: Cli) -> Result<()> {
             }
         }
         Commands::Train(cmd) => {
+            if let Some(ref devices_raw) = cmd.devices {
+                let device_ids = crate::multi_gpu::parse_device_list(devices_raw)?;
+                if device_ids.len() >= 2 && cmd.diloco.is_none() {
+                    let exe_path = std::env::current_exe()?;
+                    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+                    let mut forwarded = Vec::with_capacity(raw_args.len());
+                    let mut skip_next = false;
+                    for arg in raw_args {
+                        if skip_next {
+                            skip_next = false;
+                            continue;
+                        }
+                        if arg == "--devices" || arg == "--sync-mode" || arg == "--device" {
+                            skip_next = true;
+                            continue;
+                        }
+                        if arg.starts_with("--devices=")
+                            || arg.starts_with("--sync-mode=")
+                            || arg.starts_with("--device=")
+                        {
+                            continue;
+                        }
+                        forwarded.push(arg);
+                    }
+                    return crate::multi_gpu::run_multi_gpu_train_launcher(
+                        &exe_path,
+                        &forwarded,
+                        &device_ids,
+                        &cmd.sync_mode,
+                    );
+                }
+            }
             let kernel_cache = if cmd.no_kernel_cache {
                 None
             } else {

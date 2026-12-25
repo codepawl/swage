@@ -6,7 +6,7 @@
   </picture>
 </h1>
 
-<h3 align="center">Train, run GRPO RL, and serve language models on one consumer GPU.</h3>
+<h3 align="center">Train, run GRPO RL, and serve language models on consumer NVIDIA GPUs.</h3>
 
 <p align="center">
   <a href="#install">Install</a> |
@@ -25,7 +25,7 @@
   </picture>
 </p>
 
-`swage` is an open-source training and inference CLI built in Rust and native CUDA (`swage_native.dll` or `libswage_native.so`). It supports Llama, Mistral, Qwen2, Qwen3, and `Qwen 3.5` Dense with zero Python or PyTorch runtime.
+`swage` is an open-source training and inference CLI built in Rust and native CUDA (`swage_native.dll` or `libswage_native.so`). It supports Llama, Mistral (`mistral3`/`ministral3`), Phi (`phi3`), Gemma (`gemma3`/`gemma4`), `gemma-embedding`, `modern-bert`/`bert`, Qwen2, Qwen3, `Qwen 3.5` Dense/MoE, `qwen3_moe`, and `gpt_oss` on consumer NVIDIA GPUs with zero Python, PyTorch, or NCCL runtime.
 
 ## Install
 
@@ -144,23 +144,24 @@ These 8K runs used the Windows `-Vendor` build with cuDNN attention and streamed
 
 ### Inference and serving
 
-- OpenAI-compatible HTTP server (`swage serve`) with streaming SSE, Bearer auth, CORS, `--max-queue`, and tool calls.
+- OpenAI-compatible HTTP server (`swage serve`) with streaming SSE, Bearer auth, CORS, `--max-queue`, tool calls, Anthropic `/v1/messages`, OpenAI `/v1/responses`, `/v1/embeddings`, `/v1/rerank`, `/tokenize`, `/detokenize`, and Prometheus `/metrics`.
 - Embedded web console at `GET /` with chat streaming, `<think>` blocks, and read-only `--runs-dir` charts (`--no-ui` disables it).
 - Speculative decoding via `--speculative mtp` (`Qwen 3.5`), `DFlash` NF4+Marlin, `--draft-model`, or `--speculative suffix`.
-- Structured JSON output through `llguidance` (`--json-object`, `--json-schema`, OpenAI `response_format`).
-- Host-RAM prefix cache (`--prefix-cache-slots`), `Qwen 3.5` micro-batching (`--max-batch-size`), and BF16 `lm_head` defaults with `--adapter`.
+- Structured outputs through `llguidance` (`json_object`, `json_schema`, `regex`, and Lark `grammar`), plus `min_p`, presence/frequency penalties, `logprobs`, and `n > 1`.
+- `--kv-cache-quant q8_0`, PagedAttention GPU Radix block pool (`--paged-kv-pages`), RAM + disk-persisted prefix cache (`SWAGEKV1`, `--prefix-cache-dir`), live per-request Multi-LoRA swapping (`--adapter-spec`, `--adapters-dir`), JIT multi-model router (`--models-dir`, `--keep-alive`), `minijinja` templates (`--chat-template jinja`), and GPU-backed `SigLIP`/`Qwen3.5-VL` `mmproj` vision towers (`--mmproj`).
 
 ### Training and RL
 
-- Native 4-bit QLoRA (NF4-64) with BF16 compute, selectable LoRA targets, `--pack` sequence packing, and `--dpo`.
-- Single-GPU on-policy `swage grpo` with `math`, `json`, `exact`, `contains`, `cmd`, and `http` verifiers.
-- Multi-turn masked GRPO environments (`--env-url`, `--env-cmd`), DAPO-style `--resample-max-tries`, and `swage train-draft`.
-- Streaming DiLoCo (`swage coordinator` and `--diloco`) for asynchronous training across machines over LAN or Tailscale.
+- Native 4-bit QLoRA (NF4-64) with BF16 compute, selectable LoRA targets, `--rslora`, `--optim adamw8bit`, `--qat int4|fp8`, `--lr-schedule linear|cosine|wsd`, `--pack` sequence packing, `--dpo`, and MoE QLoRA/GRPO backward (`--n-cpu-moe` hybrid CPU+GPU inference).
+- On-policy `swage grpo` with `grpo`/`dr_grpo`/`dapo`/`cispo`, GSPO (`--is-level sequence`), `math`, `json`, `exact`, `contains`, `cmd`, and `http` concurrent verifiers, multi-turn masked environments, and `swage train-draft`.
+- Zero-NCCL multi-GPU support via `--device <id>`, `swage train --devices 0,1 --sync-mode diloco|exact-ddp`, `swage plan --devices 0,1 --tensor-split ...`, and LAN/Tailscale Streaming DiLoCo (`swage coordinator` and `--diloco`).
+- Native `swage merge` (including Phi-3 fused `qkv_proj`/`gate_up_proj`) and `swage export-gguf` (`f16`, `q8_0`, `q4_k_m`).
+- Zero-Python TensorBoard TFRecord and W&B telemetry (`--tensorboard-dir`, `--wandb-project`, `--wandb-run`).
 
 ### Formats and memory
 
 - Direct HuggingFace Hub download with HTTP `Range` resume and LFS SHA-256 verification.
-- Native GGUF loader (15 quant types) across `llama`, `mistral`, `qwen2`, `qwen3`, and `qwen35`, plus `org/repo:quant` specs.
+- Native GGUF loader (16 quant types including `MXFP4` type 39, split multi-part shards, native CUDA GEMV for `Q4_K`/`Q6_K`/`Q8_0`) across `llama`, `mistral`, `mistral3`, `phi3`, `gemma3`, `gemma4`, `qwen2`, `qwen3`, `qwen35`, `qwen35moe`, `qwen3moe`, and `gptoss`, plus `org/repo:quant` specs.
 - Pre-packed `swage pack` checkpoints (`swage_nf4_v1` inside `safetensors`) for both training and inference.
 - Automatic `--fit` planning, async checkpoint offload, streamed embeddings, RAM-prefetched frozen layers, and cuBLASLt tuning.
 
@@ -173,7 +174,7 @@ These 8K runs used the Windows `-Vendor` build with cuDNN attention and streamed
 | macOS Apple Silicon (`swage-train`) | Legacy PyTorch tabular training on CPU and MPS |
 | Ubuntu x64 and ARM64 (`swage-train`) | Legacy PyTorch CPU training |
 
-Each worker process uses one GPU. Use `swage coordinator` and `--diloco` to connect multiple machines.
+Scales from one consumer NVIDIA GPU to multi-GPU rigs (`--devices 0,1 --sync-mode diloco|exact-ddp`, `swage plan --devices 0,1`) and LAN/Tailscale DiLoCo (`swage coordinator`). Real 2-physical-GPU P2P throughput has not yet been measured on multi-card hardware. Turing `sm_75`, Apple Metal, and AMD ROCm are outside this CUDA Ampere+ scope.
 
 ## Build from source
 

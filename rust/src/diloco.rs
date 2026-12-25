@@ -733,14 +733,12 @@ fn handle_connection(
     }
 }
 
-#[cfg(test)]
 pub struct CoordinatorHandle {
-    address: SocketAddr,
+    address: std::net::SocketAddr,
     stop_flag: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
-#[cfg(test)]
 impl CoordinatorHandle {
     pub fn url(&self) -> String {
         format!("http://{}", self.address)
@@ -755,7 +753,6 @@ impl CoordinatorHandle {
     }
 }
 
-#[cfg(test)]
 pub fn start_coordinator_background(
     bind: &str,
     config: CoordinatorConfig,
