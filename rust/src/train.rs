@@ -857,6 +857,11 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
         bail!("Qwen 3.5 Dense training requires QLoRA/LoRA with a positive --rank");
     }
     let config = parse_qwen35_config(raw_cfg)?;
+    if config.is_moe() {
+        bail!(
+            "Qwen 3.5 MoE currently supports plan, generate, chat, and serve (training/GRPO/pack planned for Phase 2)"
+        );
+    }
     let (target_names, target_mask) = resolve_qwen35_lora_targets(args.targets.as_deref())?;
     let alpha = resolve_lora_alpha(args.alpha, args.rank)?;
     let use_nf4 = args.nf4 || args.fit;

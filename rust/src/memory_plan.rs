@@ -200,7 +200,37 @@ fn qwen35_layer_dense_bytes(config: &Qwen35Config, is_linear: bool) -> u64 {
     } else {
         bytes += 2 * head_dim * 4;
     }
+    if config.is_moe() {
+        // Dense F32 router [num_experts, h] + shared_expert_gate [1, h] for routing precision.
+        bytes += ((config.num_experts as u64) + 1) * h * 4;
+    }
     bytes
+}
+
+/// Exact aligned byte footprint of one routed MoE expert (`gate`, `up`, `down`), matching `native/qwen35.cuh`.
+pub fn qwen35_expert_slot_bytes(config: &Qwen35Config, use_nf4: bool) -> u64 {
+    if !config.is_moe() {
+        return 0;
+    }
+    let h = config.hidden_size;
+    let moe_ff = config.moe_intermediate_size;
+    let numel = (h as u64) * (moe_ff as u64);
+    let mut cursor = 0u64;
+    if use_nf4 && qwen35_can_nf4(moe_ff, h) && qwen35_can_nf4(h, moe_ff) {
+        let code_bytes = numel / 2;
+        let scale_bytes = (numel / 64) * 2;
+        for _ in 0..3 {
+            cursor = align_up_256(cursor) + code_bytes;
+            cursor = align_up_256(cursor) + scale_bytes;
+        }
+    } else {
+        let elem_bytes = if use_nf4 { 2u64 } else { 4u64 };
+        let mat_bytes = numel * elem_bytes;
+        for _ in 0..3 {
+            cursor = align_up_256(cursor) + mat_bytes;
+        }
+    }
+    align_up_256(cursor)
 }
 
 fn qwen35_max_matrix_numel(config: &Qwen35Config, quantize_lm_head: bool) -> u64 {
@@ -212,6 +242,9 @@ fn qwen35_max_matrix_numel(config: &Qwen35Config, quantize_lm_head: bool) -> u64
     let lin_val_dim = (config.linear_num_value_heads * config.linear_value_head_dim) as u64;
     let conv_dim = 2 * lin_key_dim + lin_val_dim;
     let mut max_numel = h * ff;
+    if config.is_moe() {
+        max_numel = max_numel.max(h * (config.moe_intermediate_size as u64));
+    }
     max_numel = max_numel.max(h * 2 * q_dim);
     max_numel = max_numel.max(h * kv_dim);
     max_numel = max_numel.max(h * q_dim);
@@ -221,6 +254,67 @@ fn qwen35_max_matrix_numel(config: &Qwen35Config, quantize_lm_head: bool) -> u64
         max_numel = max_numel.max((config.vocab_size as u64) * h);
     }
     max_numel
+}
+
+/// Computes the VRAM hot-expert LRU cache slot count for Qwen 3.5 MoE inference.
+/// Returns `0` when all `depth * num_experts` fit directly in GPU VRAM.
+pub fn qwen35_inference_expert_cache_slots(
+    config: &Qwen35Config,
+    max_time: usize,
+    use_nf4: bool,
+    quantize_lm_head: bool,
+    host_embeddings: bool,
+    vram_free_bytes: u64,
+    reserve_mib: u64,
+) -> usize {
+    if !config.is_moe() {
+        return 0;
+    }
+    let depth = config.num_hidden_layers;
+    let total_experts = depth * config.num_experts;
+    let slot_bytes = qwen35_expert_slot_bytes(config, use_nf4);
+    let total_expert_bytes = (total_experts as u64) * slot_bytes;
+    let mut total_codes = 0u64;
+    let mut total_scales = 0u64;
+    let mut total_dense = (config.hidden_size as u64) * 4;
+    let mut num_linear = 0u64;
+    let mut num_full = 0u64;
+    for &is_linear in &config.layer_is_linear {
+        let (code_b, scale_b) = qwen35_layer_nf4_bytes(config, is_linear);
+        total_codes += code_b;
+        total_scales += scale_b;
+        total_dense += qwen35_layer_dense_bytes(config, is_linear);
+        if is_linear {
+            num_linear += 1;
+        } else {
+            num_full += 1;
+        }
+    }
+    let (tables_vram, _) =
+        qwen35_table_vram_bytes(config, use_nf4, quantize_lm_head, host_embeddings);
+    let kv_bytes =
+        num_full * 2 * (config.num_key_value_heads as u64) * (max_time as u64) * (config.head_dim as u64) * 2;
+    let lin_key_dim = (config.linear_num_key_heads * config.linear_key_head_dim) as u64;
+    let lin_val_dim = (config.linear_num_value_heads * config.linear_value_head_dim) as u64;
+    let conv_dim = 2 * lin_key_dim + lin_val_dim;
+    let ssm_bytes = num_linear
+        * (conv_dim * 3
+            + (config.linear_num_value_heads as u64)
+                * (config.linear_key_head_dim as u64)
+                * (config.linear_value_head_dim as u64))
+        * 4;
+    let expand_bytes = qwen35_max_matrix_numel(config, false) * 2;
+    let scratch_bytes = 256u64 << 20;
+    let reserve_bytes = reserve_mib << 20;
+    let resident =
+        tables_vram + total_codes + total_scales + total_dense + kv_bytes + ssm_bytes + expand_bytes + scratch_bytes + reserve_bytes;
+    if resident.saturating_add(total_expert_bytes) <= vram_free_bytes {
+        return 0;
+    }
+    let avail = vram_free_bytes.saturating_sub(resident.saturating_add(slot_bytes));
+    let min_slots = (config.num_experts_per_tok * 2).max(16).min(total_experts.saturating_sub(1));
+    let fitted = (avail / slot_bytes.max(1)) as usize;
+    fitted.clamp(min_slots.max(1), total_experts.saturating_sub(1).max(1))
 }
 
 fn qwen35_table_vram_bytes(
@@ -429,10 +523,13 @@ pub fn plan_qwen35(
         total_codes
     };
     let nf4_vram = nf4_codes_vram + total_scales + total_dense;
+    let total_experts = depth * config.num_experts;
+    let expert_slot_bytes = qwen35_expert_slot_bytes(config, true);
+    let total_expert_bytes = (total_experts as u64) * expert_slot_bytes;
     let (tables_vram, resident_host_embed) =
-        qwen35_table_vram_bytes(config, true, false, opts.host_embeddings);
+        qwen35_table_vram_bytes(config, true, config.is_moe(), opts.host_embeddings);
     let rows = length as u64;
-    let checkpoints = if rank > 0 {
+    let checkpoints = if rank > 0 && !config.is_moe() {
         2 * (depth as u64) * rows * h
     } else {
         0
@@ -449,9 +546,9 @@ pub fn plan_qwen35(
                 * (config.linear_value_head_dim as u64))
         * 4;
     let expand_bytes = qwen35_max_matrix_numel(config, false) * 2;
-    let opt_bytes = trainable * 16;
+    let opt_bytes = if config.is_moe() { 0 } else { trainable * 16 };
     let max_train_cols = h.max(ff).max(2 * q_dim).max(conv_dim).max(lin_val_dim);
-    let workspaces = if rank > 0 {
+    let workspaces = if rank > 0 && !config.is_moe() {
         rows * (12 * h + 6 * ff + 4 * max_train_cols) + 64 * (config.vocab_size as u64) * 6
     } else {
         kv_bytes + ssm_bytes + (256u64 << 20)
@@ -461,7 +558,21 @@ pub fn plan_qwen35(
     parts.insert("tables".to_string(), tables_vram);
     parts.insert("expanded".to_string(), expand_bytes);
     parts.insert("workspaces".to_string(), workspaces);
-    if rank > 0 {
+    let mut pinned_expert_bytes = 0u64;
+    if config.is_moe() {
+        // Reserve ~55% of remaining VRAM (or 0 slots placeholder inside plan_qwen35; auto_fit sizes exact slots).
+        let base_est: u64 = parts.values().sum();
+        let cache_slots = if opts.host_layers > 0 {
+            let vram_est_slots = (opts.host_layers as u64).min(total_experts as u64);
+            pinned_expert_bytes = total_expert_bytes;
+            vram_est_slots
+        } else {
+            let _ = base_est;
+            total_experts as u64
+        };
+        parts.insert("expert_cache".to_string(), cache_slots * expert_slot_bytes);
+    }
+    if rank > 0 && !config.is_moe() {
         parts.insert("checkpoints".to_string(), checkpoints);
         parts.insert("optimizer_and_adapters".to_string(), opt_bytes);
     }
@@ -471,19 +582,33 @@ pub fn plan_qwen35(
     } else {
         0
     };
-    let pinned_host_bytes = pinned_code_bytes + staging;
+    let pinned_host_bytes = pinned_code_bytes + pinned_expert_bytes + staging;
     let total_host_bytes = pinned_host_bytes + resident_host_embed;
-    let label = if resolved_targets.is_empty() {
+    let label = if config.is_moe() {
+        "inference".to_string()
+    } else if resolved_targets.is_empty() {
         "inference".to_string()
     } else {
         resolved_targets.join(", ")
     };
-    Ok(PlanReport {
-        assumptions: format!(
+    let assumptions = if config.is_moe() {
+        format!(
+            "Qwen 3.5 MoE NF4-64 ({} experts, top-{}, {} shared_ff, {} moe_ff), Gated DeltaNet + head_dim={}",
+            config.num_experts,
+            config.num_experts_per_tok,
+            config.shared_expert_intermediate_size,
+            config.moe_intermediate_size,
+            config.head_dim
+        )
+    } else {
+        format!(
             "Qwen 3.5 Dense NF4-64 ({label}), Gated DeltaNet + head_dim={}, host_layers={}",
             config.head_dim, opts.host_layers
-        ),
-        targets: resolved_targets,
+        )
+    };
+    Ok(PlanReport {
+        assumptions,
+        targets: if config.is_moe() { Vec::new() } else { resolved_targets },
         components_bytes: parts,
         estimated_bytes: estimated,
         reserve_mib: opts.reserve_mib,
@@ -491,12 +616,12 @@ pub fn plan_qwen35(
         pinned_host_bytes,
         pinned_embedding_bytes: staging,
         pinned_checkpoint_bytes: 0,
-        pinned_code_bytes,
+        pinned_code_bytes: pinned_code_bytes + pinned_expert_bytes,
         host_embedding_bytes: staging + resident_host_embed,
         total_host_bytes,
         embedding_file_bytes: 0,
-        cache_file_bytes: total_codes + total_scales,
-        trainable,
+        cache_file_bytes: total_codes + total_scales + total_expert_bytes,
+        trainable: if config.is_moe() { 0 } else { trainable },
         excludes: vec![
             "allocator rounding".into(),
             "CUDA context".into(),
@@ -529,6 +654,96 @@ pub fn auto_fit_qwen35(
     let ram = ram_bytes.or_else(|| detect_system_memory().map(|(avail, _)| avail));
     if vram == 0 || ram == Some(0) {
         bail!("Memory budgets must be positive");
+    }
+    if config.is_moe() {
+        let host_emb = !config.tie_word_embeddings;
+        let cache_slots = qwen35_inference_expert_cache_slots(
+            config,
+            length,
+            true,
+            true,
+            host_emb,
+            vram,
+            reserve_mib.max(0) as u64,
+        );
+        let slot_bytes = qwen35_expert_slot_bytes(config, true);
+        let total_experts = config.num_hidden_layers * config.num_experts;
+        let total_expert_bytes = (total_experts as u64) * slot_bytes;
+        let mut candidate = plan_qwen35(
+            config,
+            1,
+            length,
+            0,
+            &PlanOptions {
+                targets: None,
+                host_embeddings: host_emb,
+                host_checkpoints: false,
+                host_layers: 0,
+                stream_embeddings: false,
+                async_checkpoints: false,
+                checkpoint_layers: None,
+                accumulate_steps: 1,
+                dpo: false,
+                reserve_mib,
+            },
+        )?;
+        let gpu_experts = if cache_slots == 0 {
+            total_experts as u64
+        } else {
+            cache_slots as u64
+        };
+        let pinned_experts = if cache_slots == 0 {
+            0
+        } else {
+            total_expert_bytes
+        };
+        let cache_vram = gpu_experts * slot_bytes;
+        candidate.components_bytes.insert("expert_cache".to_string(), cache_vram);
+        candidate.estimated_bytes = candidate.components_bytes.values().sum();
+        candidate.budget_bytes = candidate.estimated_bytes + (reserve_mib as u64) * (1 << 20);
+        candidate.pinned_code_bytes = pinned_experts;
+        candidate.pinned_host_bytes = pinned_experts + candidate.pinned_embedding_bytes;
+        candidate.total_host_bytes =
+            candidate.pinned_host_bytes + (candidate.host_embedding_bytes - candidate.pinned_embedding_bytes);
+        candidate.assumptions = format!(
+            "Qwen 3.5 MoE NF4-64 inference ({} experts, top-{}, cache_slots={}), Gated DeltaNet + head_dim={}",
+            config.num_experts,
+            config.num_experts_per_tok,
+            if cache_slots == 0 { total_experts } else { cache_slots },
+            config.head_dim
+        );
+        let fits = within_budgets(&candidate, vram, ram);
+        let recommended = RecommendedFlags {
+            nf4: true,
+            bf16: true,
+            flash: true,
+            checkpoint_blocks: false,
+            checkpoint_layers: 0,
+            kept_layers: config.num_hidden_layers,
+            activation_storage: "gpu".into(),
+            host_checkpoints: false,
+            async_checkpoints: false,
+            host_embeddings: host_emb,
+            stream_embeddings: false,
+            host_layers: 0,
+            targets: Vec::new(),
+            rank: 0,
+            batch: 1,
+            length,
+        };
+        let advice = if fits {
+            None
+        } else {
+            Some("Qwen 3.5 MoE requires enough RAM for all pinned experts and ~2.5+ GB free VRAM.".into())
+        };
+        return Ok(FitReport {
+            plan: candidate,
+            fits,
+            vram_budget_bytes: vram,
+            ram_budget_bytes: ram,
+            recommended,
+            advice,
+        });
     }
     let depth = config.num_hidden_layers;
     let mut best: Option<(PlanReport, bool, usize)> = None;
@@ -1620,5 +1835,70 @@ mod tests {
             512,
         );
         assert_eq!(inf_hl_4b, 0);
+    }
+
+    #[test]
+    fn qwen35_moe_35b_a3b_plan_fits_12gb_vram_64gb_ram() {
+        let moe_cfg = crate::config::parse_qwen35_config(serde_json::json!({
+            "model_type": "qwen3_5_moe",
+            "text_config": {
+                "model_type": "qwen3_5_moe_text",
+                "hidden_size": 2048,
+                "num_hidden_layers": 40,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "vocab_size": 248320,
+                "max_position_embeddings": 262144,
+                "rms_norm_eps": 1e-6,
+                "rope_parameters": { "rope_theta": 10000000.0, "partial_rotary_factor": 0.25 },
+                "linear_conv_kernel_dim": 4,
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 32,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128,
+                "full_attention_interval": 4,
+                "num_experts": 256,
+                "num_experts_per_tok": 8,
+                "moe_intermediate_size": 512,
+                "shared_expert_intermediate_size": 512,
+                "tie_word_embeddings": false
+            }
+        }))
+        .unwrap();
+        assert!(moe_cfg.is_moe());
+        let slot_bytes = qwen35_expert_slot_bytes(&moe_cfg, true);
+        assert!(slot_bytes > 1_600_000 && slot_bytes < 1_800_000, "slot_bytes={slot_bytes}");
+
+        let fit = auto_fit_qwen35(
+            &moe_cfg,
+            1,
+            4096,
+            0,
+            None,
+            1,
+            false,
+            1152,
+            Some(11_000_000_000),
+            Some(64_000_000_000),
+            None,
+        )
+        .unwrap();
+        assert!(fit.fits, "expected 35B-A3B fit: {fit:?}");
+        assert!(fit.recommended.host_embeddings);
+        assert!(fit.plan.pinned_code_bytes > 16_000_000_000);
+        assert!(fit.plan.total_host_bytes < 25_000_000_000);
+        assert!(fit.plan.budget_bytes <= 11_000_000_000);
+
+        let slots = qwen35_inference_expert_cache_slots(
+            &moe_cfg,
+            4096,
+            true,
+            true,
+            true,
+            11_000_000_000,
+            1152,
+        );
+        assert!(slots > 2000 && slots < 10_240, "slots={slots}");
     }
 }

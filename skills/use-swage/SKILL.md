@@ -6,7 +6,7 @@ license: MIT
 
 # Use swage
 
-`swage` is a standalone Rust binary next to `swage_native.dll` (Windows) or `libswage_native.so` (Linux). It trains and serves Llama, Mistral (`--length <= sliding_window`), Qwen2, Qwen3, and `Qwen 3.5` Dense models on NVIDIA GPUs without Python or PyTorch.
+`swage` is a standalone Rust binary next to `swage_native.dll` (Windows) or `libswage_native.so` (Linux). It trains and serves Llama, Mistral (`--length <= sliding_window`), Qwen2, Qwen3, `Qwen 3.5` Dense, and `Qwen 3.5` MoE (inference) models on NVIDIA GPUs without Python or PyTorch.
 
 ## Quick workflow
 
@@ -34,7 +34,8 @@ license: MIT
 
 ## Hard rules
 
-- Require Ampere or newer GPUs (`sm_80`, `sm_86`, `sm_89`). Support HuggingFace safetensors, `swage_nf4_v1` packed checkpoints, and GGUF (Llama, Qwen2, Qwen3, `Qwen 3.5`, and Mistral with 15 GGML quant types). Reject MoE and external AWQ/GPTQ/FP8 safetensors.
+- Require Ampere or newer GPUs (`sm_80`, `sm_86`, `sm_89`). Support HuggingFace safetensors, `swage_nf4_v1` packed checkpoints, and GGUF (Llama, Qwen2, Qwen3, `Qwen 3.5`, `qwen35moe`, and Mistral with 15 GGML quant types). Reject external AWQ/GPTQ/FP8 safetensors.
+- `swage plan`, `generate`, `chat`, and `serve` support `Qwen 3.5` MoE (`qwen3_5_moe` / GGUF `qwen35moe`, e.g., `Qwen3.5-35B-A3B` and `Qwen3.6-35B-A3B`) using pinned-RAM expert storage plus an auto-sized VRAM hot-expert LRU cache. Phase 1 disables `--speculative mtp`, `--max-batch-size > 1`, `train`, `grpo`, and `pack` for MoE.
 - `swage plan` supports `Qwen 3.5` Dense (including `27B`: `Qwen3.5-27B`, `Qwen3.6-27B`, `Qwen3.8-27B`). Use `--host-layers <N>` (or auto-computed offload) on `generate`, `chat`, `serve`, and `train` to stream NF4 layers from pinned RAM.
 - On `mistral`, keep `--length` less than or equal to `sliding_window`.
 - Keep `--batch 1` with `--dpo`. Do not combine `--dpo` with `--pack` or `--target-tokens-per-step`.

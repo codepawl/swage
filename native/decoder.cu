@@ -3774,6 +3774,35 @@ API const char* qwen35_create_v2(void** out,const int* shape,const int* layer_is
         *out=engine.release();
     });
 }
+API const char* qwen35_create_v3(void** out,const int* shape,const int* layer_is_linear,
+                                 const float* rotary,float eps,int use_nf4,
+                                 int quantize_lm_head,int host_embeddings,int host_layers,
+                                 int num_experts,int top_k,int moe_ff,int shared_ff,
+                                 int expert_cache_slots) {
+    return guarded([&] {
+        auto engine=std::make_unique<Qwen35Engine>();
+        engine->init(shape,layer_is_linear,rotary,eps,use_nf4,quantize_lm_head,
+                     host_embeddings,host_layers,num_experts,top_k,moe_ff,
+                     shared_ff,expert_cache_slots);
+        *out=engine.release();
+    });
+}
+API const char* qwen35_load_expert_tensor(void* handle,int layer_idx,int expert_idx,int proj_kind,
+                                          const void* data,size_t count,int elem_bytes) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->load_expert_tensor(
+            layer_idx,expert_idx,proj_kind,data,count,elem_bytes);
+    });
+}
+API const char* qwen35_moe_cache_stats(void* handle,unsigned long long* out_hits,
+                                       unsigned long long* out_misses,int* out_slots) {
+    return guarded([&] {
+        auto* engine=static_cast<Qwen35Engine*>(handle);
+        if (out_hits) *out_hits=static_cast<unsigned long long>(engine->moe_cache_hits);
+        if (out_misses) *out_misses=static_cast<unsigned long long>(engine->moe_cache_misses);
+        if (out_slots) *out_slots=engine->expert_cache_slots;
+    });
+}
 API const char* qwen35_load_tensor(void* handle,const char* name,const void* data,
                                    size_t count,int elem_bytes) {
     return guarded([&] {

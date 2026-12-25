@@ -1910,6 +1910,11 @@ fn run_qwen35_batched_group_rollouts(
 fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<GrpoReport> {
     let started_total = Instant::now();
     let config = parse_qwen35_config(raw_cfg)?;
+    if config.is_moe() {
+        bail!(
+            "Qwen 3.5 MoE currently supports plan, generate, chat, and serve (training/GRPO/pack planned for Phase 2)"
+        );
+    }
     let base_label = args.base_id.clone().unwrap_or_else(|| args.base.clone());
     let (adapter_path_opt, rank, alpha, target_names, target_mask) = match args.adapter {
         Some(ref path) => {

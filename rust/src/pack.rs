@@ -560,6 +560,9 @@ fn pack_gguf_model(
 ) -> Result<PackReport> {
     let gguf_file = crate::gguf::GgufFile::open(base_path)?;
     let arch = gguf_file.architecture()?.to_string();
+    if arch == "qwen35moe" {
+        bail!("Qwen 3.5 MoE currently supports plan, generate, chat, and serve (pack planned for Phase 2)");
+    }
     let q35_layout = crate::gguf::qwen35_head_layout_from_file(&gguf_file)?;
     let config_value = crate::gguf::read_config_value_from_file(&gguf_file)?;
     let head_dim = config_value

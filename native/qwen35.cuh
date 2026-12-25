@@ -1636,6 +1636,122 @@ __global__ void qwen35_chunk_token_logprobs(const float* logits, const int* labe
     if (!threadIdx.x) out_logp[row] = (logits[y] - hi) - logf(z);
 }
 
+__global__ void qwen35_moe_router_topk(const float* logits, int num_experts, int top_k,
+                                       int* out_ids, float* out_weights) {
+    extern __shared__ float smem[];
+    const int token = blockIdx.x;
+    const float* row = logits + size_t(token) * num_experts;
+    float local_max = -FLT_MAX;
+    for (int e = threadIdx.x; e < num_experts; e += blockDim.x) {
+        float v = row[e];
+        smem[e] = v;
+        local_max = fmaxf(local_max, v);
+    }
+    __shared__ float s_reduce[32];
+    int lane = threadIdx.x & 31;
+    int warp = threadIdx.x >> 5;
+    int num_warps = (blockDim.x + 31) >> 5;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffff, local_max, offset));
+    }
+    if (lane == 0) s_reduce[warp] = local_max;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < num_warps) ? s_reduce[lane] : -FLT_MAX;
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, offset));
+        }
+        if (lane == 0) s_reduce[0] = v;
+    }
+    __syncthreads();
+    float row_max = s_reduce[0];
+    float local_sum = 0.f;
+    for (int e = threadIdx.x; e < num_experts; e += blockDim.x) {
+        float p = expf(smem[e] - row_max);
+        smem[e] = p;
+        local_sum += p;
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local_sum += __shfl_xor_sync(0xffffffff, local_sum, offset);
+    }
+    if (lane == 0) s_reduce[warp] = local_sum;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < num_warps) ? s_reduce[lane] : 0.f;
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            v += __shfl_xor_sync(0xffffffff, v, offset);
+        }
+        if (lane == 0) s_reduce[0] = v;
+    }
+    __syncthreads();
+    float inv_sum = (s_reduce[0] > 0.f) ? (1.f / s_reduce[0]) : 0.f;
+    for (int e = threadIdx.x; e < num_experts; e += blockDim.x) {
+        smem[e] *= inv_sum;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int* ids_row = out_ids + size_t(token) * top_k;
+        float* w_row = out_weights + size_t(token) * top_k;
+        float weight_sum = 0.f;
+        for (int r = 0; r < top_k; ++r) {
+            float best_val = -1.f;
+            int best_idx = 0;
+            for (int e = 0; e < num_experts; ++e) {
+                float p = smem[e];
+                if (p > best_val) {
+                    best_val = p;
+                    best_idx = e;
+                }
+            }
+            ids_row[r] = best_idx;
+            w_row[r] = best_val;
+            weight_sum += best_val;
+            smem[best_idx] = -2.f;
+        }
+        float renorm = (weight_sum > 0.f) ? (1.f / weight_sum) : 0.f;
+        for (int r = 0; r < top_k; ++r) {
+            w_row[r] *= renorm;
+        }
+    }
+}
+
+__global__ void qwen35_sigmoid_scale_rows(float* data, const float* gate_logits, int m, int h) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = m * h;
+    if (idx < total) {
+        int row = idx / h;
+        float g = 1.f / (1.f + expf(-gate_logits[row]));
+        data[idx] *= g;
+    }
+}
+
+__global__ void qwen35_scaled_add_inplace(float* dst, const float* src, float scale, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) dst[idx] = fmaf(scale, src[idx], dst[idx]);
+}
+
+__global__ void qwen35_moe_gather_rows(const float* src, const int* tok_ids, float* dst, int k, int h) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = k * h;
+    if (idx < total) {
+        int r = idx / h;
+        int col = idx % h;
+        dst[idx] = src[size_t(tok_ids[r]) * h + col];
+    }
+}
+
+__global__ void qwen35_moe_scatter_add_rows(const float* src, const int* tok_ids,
+                                            const float* tok_w, float* dst, int k, int h) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = k * h;
+    if (idx < total) {
+        int r = idx / h;
+        int col = idx % h;
+        float* target = dst + size_t(tok_ids[r]) * h + col;
+        *target = fmaf(tok_w[r], src[idx], *target);
+    }
+}
+
 struct Qwen35Engine {
     static constexpr int kPrefillChunk = 256;
     static constexpr int kMaxMtpDraft = 4;
@@ -1664,6 +1780,16 @@ struct Qwen35Engine {
     int lin_val_dim = 0;
     int conv_dim = 0;
     int conv_k = 0;
+    int num_experts = 0;
+    int top_k = 0;
+    int moe_ff = 0;
+    int shared_ff = 0;
+    int expert_cache_slots = 0;
+    bool is_moe = false;
+    bool exp_use_nf4 = false;
+    size_t exp_code_off[3] = {0, 0, 0};
+    size_t exp_scale_off[3] = {0, 0, 0};
+    size_t expert_slot_bytes = 0;
     bool tied = false;
     bool use_nf4 = false;
     bool quantize_lm_head = false;
@@ -1704,8 +1830,11 @@ struct Qwen35Engine {
         bool dt_bias_loaded = false;
         bool lin_norm_loaded = false;
 
-        // SwiGLU MLP
+        // SwiGLU MLP (Dense) or Shared Expert + Router (MoE)
         Q35Matrix gate_proj, up_proj, down_proj;
+        Q35Matrix router_w, shared_gate_w;
+        Q35Matrix shared_gate_proj, shared_up_proj, shared_down_proj;
+        std::vector<uint8_t> expert_proj_loaded;
 
         // Optional QLoRA adapters
         Q35Lora lora_q, lora_k, lora_v, lora_o;
@@ -1848,6 +1977,32 @@ struct Qwen35Engine {
     size_t total_host_code_bytes = 0;
     unsigned char* host_layer_codes = nullptr;
     Buffer<unsigned char> host_layer_slots;
+    unsigned char* host_expert_store = nullptr;
+    Buffer<unsigned char> gpu_expert_pool;
+    Buffer<unsigned char> moe_upload_slot;
+    Buffer<float> moe_router_logits;
+    Buffer<int> moe_topk_ids_dev;
+    Buffer<float> moe_topk_w_dev;
+    int* moe_topk_ids_host = nullptr;
+    float* moe_topk_w_host = nullptr;
+    Buffer<float> moe_shared_gate_logits;
+    Buffer<float> moe_gate_buf;
+    Buffer<float> moe_up_buf;
+    Buffer<float> moe_act_buf;
+    Buffer<float> moe_gather_buf;
+    Buffer<float> moe_out_buf;
+    Buffer<int> moe_group_idx_dev;
+    Buffer<float> moe_group_w_dev;
+    std::vector<int> expert_to_slot;
+    std::vector<int> slot_to_expert;
+    std::vector<int> slot_prev;
+    std::vector<int> slot_next;
+    std::vector<uint32_t> slot_pin_gen;
+    int lru_head = -1;
+    int lru_tail = -1;
+    uint32_t cur_pin_gen = 0;
+    uint64_t moe_cache_hits = 0;
+    uint64_t moe_cache_misses = 0;
     uint8_t* state_stage_host = nullptr;
     size_t state_stage_bytes = 0;
     Buffer<float> snap_conv_layer_dev;
@@ -1866,6 +2021,9 @@ struct Qwen35Engine {
 
     ~Qwen35Engine() {
         invalidate_decode_graph();
+        if (moe_topk_ids_host) cudaFreeHost(moe_topk_ids_host);
+        if (moe_topk_w_host) cudaFreeHost(moe_topk_w_host);
+        if (host_expert_store) cudaFreeHost(host_expert_store);
         if (state_stage_host) cudaFreeHost(state_stage_host);
         if (host_layer_codes) cudaFreeHost(host_layer_codes);
         if (logits_host) cudaFreeHost(logits_host);
@@ -1981,7 +2139,9 @@ struct Qwen35Engine {
     }
 
     void init(const int* shape, const int* layer_is_linear, const float* rotary, float eps_val,
-              int use_nf4_flag, int quant_head_flag, int host_emb_flag, int host_layers_flag = 0) {
+              int use_nf4_flag, int quant_head_flag, int host_emb_flag, int host_layers_flag = 0,
+              int num_experts_arg = 0, int top_k_arg = 0, int moe_ff_arg = 0,
+              int shared_ff_arg = 0, int expert_cache_slots_arg = 0) {
         // shape: [max_time, h, ff, depth, vocab, heads, kv_heads, d, rotary_dim,
         //         lin_k_heads, lin_v_heads, lin_kd, lin_vd, conv_k, tied]
         require(shape && layer_is_linear && rotary, "Invalid Qwen 3.5 init pointers");
@@ -2009,6 +2169,23 @@ struct Qwen35Engine {
         lin_key_dim = lin_k_heads * lin_kd;
         lin_val_dim = lin_v_heads * lin_vd;
         conv_dim = 2 * lin_key_dim + lin_val_dim;
+        num_experts = num_experts_arg;
+        top_k = top_k_arg;
+        moe_ff = moe_ff_arg;
+        shared_ff = shared_ff_arg;
+        expert_cache_slots = expert_cache_slots_arg;
+        is_moe = (num_experts > 0);
+        if (is_moe) {
+            require(num_experts >= 1 && num_experts <= 1024, "Invalid num_experts for Qwen 3.5 MoE");
+            require(top_k >= 1 && top_k <= num_experts && top_k <= 32, "Invalid top_k for Qwen 3.5 MoE");
+            require(moe_ff > 0 && shared_ff > 0, "Invalid MoE intermediate dimensions");
+            require(host_layers_flag == 0, "host_layers cannot be combined with MoE expert offload");
+            int total_experts = depth * num_experts;
+            require(expert_cache_slots == 0 ||
+                    (expert_cache_slots >= top_k + 2 && expert_cache_slots < total_experts),
+                    "Invalid expert_cache_slots for Qwen 3.5 MoE");
+            ff = shared_ff;
+        }
 
         require(max_time >= 16 && depth >= 1 && d > 0 && d <= 256 && (d % 32) == 0,
                 "Unsupported Qwen 3.5 dimensions");
@@ -2025,11 +2202,71 @@ struct Qwen35Engine {
         host_layers = host_layers_flag;
 
         const char* no_graph = std::getenv("SWAGE_NO_DECODE_GRAPH");
-        decode_graph_enabled = (host_layers == 0) && !(no_graph && no_graph[0] == '1');
+        decode_graph_enabled = (host_layers == 0 && !is_moe) && !(no_graph && no_graph[0] == '1');
 
         check(cudaStreamCreate(&stream));
         check_blas(cublasCreate(&blas), "qwen35_cublas_create", 0, 0, 0);
         check_blas(cublasSetStream(blas, stream), "qwen35_cublas_stream", 0, 0, 0);
+
+        if (is_moe) {
+            size_t cursor = 0;
+            size_t proj_numel = size_t(moe_ff) * size_t(h);
+            if (use_nf4 && can_nf4(moe_ff, h) && can_nf4(h, moe_ff)) {
+                exp_use_nf4 = true;
+                size_t code_b = proj_numel / 2;
+                size_t scale_b = (proj_numel / 64) * sizeof(BF);
+                for (int p = 0; p < 3; ++p) {
+                    exp_code_off[p] = align_up_256(cursor);
+                    cursor = exp_code_off[p] + code_b;
+                    exp_scale_off[p] = align_up_256(cursor);
+                    cursor = exp_scale_off[p] + scale_b;
+                }
+            } else {
+                exp_use_nf4 = false;
+                size_t elem_b = use_nf4 ? sizeof(BF) : sizeof(float);
+                size_t mat_b = proj_numel * elem_b;
+                for (int p = 0; p < 3; ++p) {
+                    exp_code_off[p] = align_up_256(cursor);
+                    exp_scale_off[p] = 0;
+                    cursor = exp_code_off[p] + mat_b;
+                }
+            }
+            expert_slot_bytes = align_up_256(cursor);
+            size_t total_experts = size_t(depth) * size_t(num_experts);
+            if (expert_cache_slots == 0) {
+                gpu_expert_pool.reserve(total_experts * expert_slot_bytes);
+            } else {
+                weights_copy.init();
+                check(cudaMallocHost(&host_expert_store, total_experts * expert_slot_bytes));
+                gpu_expert_pool.reserve(size_t(expert_cache_slots) * expert_slot_bytes);
+                moe_upload_slot.reserve(expert_slot_bytes);
+                expert_to_slot.assign(total_experts, -1);
+                slot_to_expert.assign(size_t(expert_cache_slots), -1);
+                slot_prev.assign(size_t(expert_cache_slots), -1);
+                slot_next.assign(size_t(expert_cache_slots), -1);
+                slot_pin_gen.assign(size_t(expert_cache_slots), 0);
+                for (int s = 0; s < expert_cache_slots; ++s) {
+                    slot_prev[s] = (s > 0) ? (s - 1) : -1;
+                    slot_next[s] = (s + 1 < expert_cache_slots) ? (s + 1) : -1;
+                }
+                lru_head = 0;
+                lru_tail = expert_cache_slots - 1;
+            }
+            moe_router_logits.reserve(size_t(kPrefillChunk) * size_t(num_experts));
+            moe_topk_ids_dev.reserve(size_t(kPrefillChunk) * size_t(top_k));
+            moe_topk_w_dev.reserve(size_t(kPrefillChunk) * size_t(top_k));
+            check(cudaMallocHost(&moe_topk_ids_host, size_t(kPrefillChunk) * size_t(top_k) * sizeof(int)));
+            check(cudaMallocHost(&moe_topk_w_host, size_t(kPrefillChunk) * size_t(top_k) * sizeof(float)));
+            moe_shared_gate_logits.reserve(kPrefillChunk);
+            int max_moe_ff = std::max(moe_ff, shared_ff);
+            moe_gate_buf.reserve(size_t(kPrefillChunk) * size_t(max_moe_ff));
+            moe_up_buf.reserve(size_t(kPrefillChunk) * size_t(max_moe_ff));
+            moe_act_buf.reserve(size_t(kPrefillChunk) * size_t(max_moe_ff));
+            moe_gather_buf.reserve(size_t(kPrefillChunk) * size_t(h));
+            moe_out_buf.reserve(size_t(kPrefillChunk) * size_t(h));
+            moe_group_idx_dev.reserve(kPrefillChunk);
+            moe_group_w_dev.reserve(kPrefillChunk);
+        }
 
         if (host_layers > 0) {
             max_layer_code_bytes = 0;
@@ -2122,9 +2359,22 @@ struct Qwen35Engine {
                     layer->kv_v32.reserve(kv_elems);
                 }
             }
-            alloc_matrix(layer->gate_proj, ff, h, use_nf4, offload_layer, host_off, cursor_ptr);
-            alloc_matrix(layer->up_proj, ff, h, use_nf4, offload_layer, host_off, cursor_ptr);
-            alloc_matrix(layer->down_proj, h, ff, use_nf4, offload_layer, host_off, cursor_ptr);
+            if (is_moe) {
+                layer->router_w.rows = num_experts;
+                layer->router_w.cols = h;
+                layer->router_w.f32.reserve(size_t(num_experts) * size_t(h));
+                layer->shared_gate_w.rows = 1;
+                layer->shared_gate_w.cols = h;
+                layer->shared_gate_w.f32.reserve(size_t(h));
+                alloc_matrix(layer->shared_gate_proj, shared_ff, h, use_nf4);
+                alloc_matrix(layer->shared_up_proj, shared_ff, h, use_nf4);
+                alloc_matrix(layer->shared_down_proj, h, shared_ff, use_nf4);
+                layer->expert_proj_loaded.assign(size_t(num_experts) * 3, 0);
+            } else {
+                alloc_matrix(layer->gate_proj, ff, h, use_nf4, offload_layer, host_off, cursor_ptr);
+                alloc_matrix(layer->up_proj, ff, h, use_nf4, offload_layer, host_off, cursor_ptr);
+                alloc_matrix(layer->down_proj, h, ff, use_nf4, offload_layer, host_off, cursor_ptr);
+            }
             if (l < host_layers) {
                 layer->code_bytes = align_up_256(cursor);
                 running_host_offset += layer->code_bytes;
@@ -2451,11 +2701,21 @@ struct Qwen35Engine {
             upload_f32_vec(layer.in_norm, layer.in_norm_loaded, data, count, elem_bytes, true);
         } else if (sub == "post_attention_layernorm.weight") {
             upload_f32_vec(layer.post_norm, layer.post_norm_loaded, data, count, elem_bytes, true);
-        } else if (sub == "mlp.gate_proj.weight") {
+        } else if (is_moe && sub == "mlp.gate.weight") {
+            upload_matrix(layer.router_w, data, count, elem_bytes, false);
+        } else if (is_moe && sub == "mlp.shared_expert_gate.weight") {
+            upload_matrix(layer.shared_gate_w, data, count, elem_bytes, false);
+        } else if (is_moe && sub == "mlp.shared_expert.gate_proj.weight") {
+            upload_matrix(layer.shared_gate_proj, data, count, elem_bytes);
+        } else if (is_moe && sub == "mlp.shared_expert.up_proj.weight") {
+            upload_matrix(layer.shared_up_proj, data, count, elem_bytes);
+        } else if (is_moe && sub == "mlp.shared_expert.down_proj.weight") {
+            upload_matrix(layer.shared_down_proj, data, count, elem_bytes);
+        } else if (!is_moe && sub == "mlp.gate_proj.weight") {
             upload_matrix(layer.gate_proj, data, count, elem_bytes);
-        } else if (sub == "mlp.up_proj.weight") {
+        } else if (!is_moe && sub == "mlp.up_proj.weight") {
             upload_matrix(layer.up_proj, data, count, elem_bytes);
-        } else if (sub == "mlp.down_proj.weight") {
+        } else if (!is_moe && sub == "mlp.down_proj.weight") {
             upload_matrix(layer.down_proj, data, count, elem_bytes);
         } else if (!layer.is_linear) {
             if (sub == "self_attn.q_proj.weight") upload_matrix(layer.q_proj, data, count, elem_bytes);
@@ -2479,6 +2739,114 @@ struct Qwen35Engine {
         }
     }
 
+    void load_expert_tensor(int layer_idx, int expert_idx, int proj_kind,
+                            const void* data, size_t count, int elem_bytes) {
+        require(is_moe, "load_expert_tensor requires a Qwen 3.5 MoE engine");
+        require(layer_idx >= 0 && layer_idx < depth, "Out-of-range MoE layer_idx");
+        require(expert_idx >= 0 && expert_idx < num_experts, "Out-of-range MoE expert_idx");
+        require(proj_kind >= 0 && proj_kind < 3, "Invalid MoE proj_kind (expected 0=gate,1=up,2=down)");
+        require(data && count == size_t(moe_ff) * size_t(h), "Unexpected MoE expert matrix size");
+        require(elem_bytes == int(sizeof(BF)) || elem_bytes == int(sizeof(float)),
+                "Unsupported MoE expert weight dtype");
+
+        int rows = (proj_kind == 2) ? h : moe_ff;
+        int cols = (proj_kind == 2) ? moe_ff : h;
+        size_t global_idx = size_t(layer_idx) * size_t(num_experts) + size_t(expert_idx);
+        unsigned char* gpu_slot = (expert_cache_slots == 0)
+            ? (gpu_expert_pool.p + global_idx * expert_slot_bytes)
+            : moe_upload_slot.p;
+
+        if (exp_use_nf4) {
+            unsigned char* dst_codes = gpu_slot + exp_code_off[proj_kind];
+            BF* dst_scales = reinterpret_cast<BF*>(gpu_slot + exp_scale_off[proj_kind]);
+            Buffer<BF> stage;
+            stage.reserve(count);
+            Buffer<float> stage_f32;
+            if (elem_bytes == int(sizeof(float))) stage_f32.reserve(count);
+            check(cudaMemsetAsync(invalid_flag.p, 0, sizeof(int), stream));
+            if (elem_bytes == int(sizeof(BF))) {
+                check(cudaMemcpyAsync(stage.p, data, count * sizeof(BF), cudaMemcpyHostToDevice, stream));
+            } else {
+                check(cudaMemcpyAsync(stage_f32.p, data, count * sizeof(float), cudaMemcpyHostToDevice, stream));
+                qwen35_f32_to_bf16_copy<<<blocks(int(count)), threads, 0, stream>>>(
+                    stage_f32.p, stage.p, int(count));
+            }
+            nf4::pack<<<blocks(int(count / 2)), threads, 0, stream>>>(
+                reinterpret_cast<__nv_bfloat162*>(stage.p),
+                dst_codes, dst_scales, int(count / 2), invalid_flag.p);
+            int invalid = 0;
+            check(cudaMemcpyAsync(&invalid, invalid_flag.p, sizeof(int), cudaMemcpyDeviceToHost, stream));
+            check(cudaStreamSynchronize(stream));
+            require(!invalid, "Nonfinite Qwen 3.5 MoE expert weight");
+            const size_t strip_bytes = size_t(4) * cols;
+            const size_t num_row_tiles = size_t(rows >> 3);
+            nf4::repack_to_marlin<<<dim3(cols >> 7, int(num_row_tiles)), 32, 0, stream>>>(
+                dst_codes, reinterpret_cast<uint4*>(stage.p), 0, int(num_row_tiles), cols);
+            check(cudaMemcpyAsync(dst_codes, stage.p, num_row_tiles * strip_bytes,
+                                  cudaMemcpyDeviceToDevice, stream));
+            if (expert_cache_slots > 0) {
+                unsigned char* host_slot = host_expert_store + global_idx * expert_slot_bytes;
+                size_t code_bytes = count / 2;
+                size_t scale_bytes = (count / 64) * sizeof(BF);
+                check(cudaMemcpyAsync(host_slot + exp_code_off[proj_kind], dst_codes,
+                                      code_bytes, cudaMemcpyDeviceToHost, stream));
+                check(cudaMemcpyAsync(host_slot + exp_scale_off[proj_kind], dst_scales,
+                                      scale_bytes, cudaMemcpyDeviceToHost, stream));
+            }
+            check(cudaGetLastError());
+            check(cudaStreamSynchronize(stream));
+        } else {
+            size_t elem_b = use_nf4 ? sizeof(BF) : sizeof(float);
+            size_t mat_bytes = count * elem_b;
+            unsigned char* dst = (expert_cache_slots == 0)
+                ? (gpu_slot + exp_code_off[proj_kind])
+                : (host_expert_store + global_idx * expert_slot_bytes + exp_code_off[proj_kind]);
+            if (expert_cache_slots == 0) {
+                if (use_nf4) {
+                    if (elem_bytes == int(sizeof(BF))) {
+                        check(cudaMemcpyAsync(dst, data, mat_bytes, cudaMemcpyHostToDevice, stream));
+                    } else {
+                        Buffer<float> stage_f32;
+                        stage_f32.reserve(count);
+                        check(cudaMemcpyAsync(stage_f32.p, data, count * sizeof(float), cudaMemcpyHostToDevice, stream));
+                        qwen35_f32_to_bf16_copy<<<blocks(int(count)), threads, 0, stream>>>(
+                            stage_f32.p, reinterpret_cast<BF*>(dst), int(count));
+                    }
+                } else {
+                    if (elem_bytes == int(sizeof(float))) {
+                        check(cudaMemcpyAsync(dst, data, mat_bytes, cudaMemcpyHostToDevice, stream));
+                    } else {
+                        Buffer<BF> stage_bf16;
+                        stage_bf16.reserve(count);
+                        check(cudaMemcpyAsync(stage_bf16.p, data, count * sizeof(BF), cudaMemcpyHostToDevice, stream));
+                        qwen35_bf16_to_f32_copy<<<blocks(int(count)), threads, 0, stream>>>(
+                            stage_bf16.p, reinterpret_cast<float*>(dst), int(count));
+                    }
+                }
+                check(cudaStreamSynchronize(stream));
+            } else {
+                if (use_nf4) {
+                    BF* out_bf = reinterpret_cast<BF*>(dst);
+                    if (elem_bytes == int(sizeof(BF))) {
+                        std::memcpy(out_bf, data, mat_bytes);
+                    } else {
+                        const float* src = static_cast<const float*>(data);
+                        for (size_t i = 0; i < count; ++i) out_bf[i] = __float2bfloat16_rn(src[i]);
+                    }
+                } else {
+                    float* out_f = reinterpret_cast<float*>(dst);
+                    if (elem_bytes == int(sizeof(float))) {
+                        std::memcpy(out_f, data, mat_bytes);
+                    } else {
+                        const BF* src = static_cast<const BF*>(data);
+                        for (size_t i = 0; i < count; ++i) out_f[i] = __bfloat162float(src[i]);
+                    }
+                }
+            }
+        }
+        layers[layer_idx]->expert_proj_loaded[size_t(expert_idx) * 3 + size_t(proj_kind)] = 1;
+    }
+
     void check_all_loaded() const {
         require(host_embeddings ? host_embed_loaded : embed_weight.loaded, "Missing Qwen 3.5 embed_tokens");
         require(tied || head_weight.loaded, "Missing Qwen 3.5 lm_head");
@@ -2486,8 +2854,18 @@ struct Qwen35Engine {
         for (int l = 0; l < depth; ++l) {
             const auto& layer = *layers[l];
             require(layer.in_norm_loaded && layer.post_norm_loaded, "Missing Qwen 3.5 layer norm");
-            require(layer.gate_proj.loaded && layer.up_proj.loaded && layer.down_proj.loaded,
-                    "Missing Qwen 3.5 MLP weight");
+            if (is_moe) {
+                require(layer.router_w.loaded && layer.shared_gate_w.loaded &&
+                        layer.shared_gate_proj.loaded && layer.shared_up_proj.loaded &&
+                        layer.shared_down_proj.loaded,
+                        "Missing Qwen 3.5 MoE router or shared expert weight");
+                for (uint8_t loaded_flag : layer.expert_proj_loaded) {
+                    require(loaded_flag != 0, "Missing Qwen 3.5 MoE routed expert weight");
+                }
+            } else {
+                require(layer.gate_proj.loaded && layer.up_proj.loaded && layer.down_proj.loaded,
+                        "Missing Qwen 3.5 MLP weight");
+            }
             if (layer.is_linear) {
                 require(layer.in_proj_qkv.loaded && layer.in_proj_z.loaded && layer.in_proj_b.loaded &&
                         layer.in_proj_a.loaded && layer.out_proj.loaded && layer.conv_w_loaded &&
@@ -2501,70 +2879,308 @@ struct Qwen35Engine {
         }
     }
 
-    void linear(const float* in, int m, const Q35Matrix& mat, float* out) {
+    void linear_raw(const float* in, int m,
+                    unsigned char* mat_codes, const BF* mat_absmax,
+                    const BF* mat_low, const float* mat_f32,
+                    int rows, int cols, bool marlin, float* out) {
         const float one = 1.f;
         const float zero = 0.f;
-        if (unsigned char* mat_codes = mat.dev_codes()) {
-            if (mat.marlin && m == 1) {
-                nf4::gemv_marlin<<<((mat.rows >> 3) + 3) / 4, 128, 0, stream>>>(
-                    reinterpret_cast<const uint4*>(mat_codes), mat.absmax.p, in, out, mat.rows, mat.cols);
-            } else if (mat.marlin && m >= 2 && m <= Decoder::kMaxVerifyTokens) {
+        const size_t numel = size_t(rows) * size_t(cols);
+        if (mat_codes) {
+            if (marlin && m == 1) {
+                nf4::gemv_marlin<<<((rows >> 3) + 3) / 4, 128, 0, stream>>>(
+                    reinterpret_cast<const uint4*>(mat_codes), mat_absmax, in, out, rows, cols);
+            } else if (marlin && m >= 2 && m <= Decoder::kMaxVerifyTokens) {
                 nf4::launch_gemm_marlin(
-                    reinterpret_cast<const unsigned*>(mat_codes), mat.absmax.p, in, out, m, mat.rows, mat.cols,
+                    reinterpret_cast<const unsigned*>(mat_codes), mat_absmax, in, out, m, rows, cols,
                     stream, split_buf.p, split_buf.capacity);
-            } else if (!mat.marlin && m == 1 && (mat.cols % 64) == 0) {
+            } else if (!marlin && m == 1 && (cols % 64) == 0) {
                 const unsigned* packed = reinterpret_cast<const unsigned*>(mat_codes);
-                if (mat.rows > 1024) {
-                    nf4::gemv<8, true><<<(mat.rows + 31) / 32, 128, 0, stream>>>(
-                        packed, mat.absmax.p, in, out, mat.rows, mat.cols);
+                if (rows > 1024) {
+                    nf4::gemv<8, true><<<(rows + 31) / 32, 128, 0, stream>>>(
+                        packed, mat_absmax, in, out, rows, cols);
                 } else {
-                    nf4::gemv<4, false><<<(mat.rows + 15) / 16, 128, 0, stream>>>(
-                        packed, mat.absmax.p, in, out, mat.rows, mat.cols);
+                    nf4::gemv<4, false><<<(rows + 15) / 16, 128, 0, stream>>>(
+                        packed, mat_absmax, in, out, rows, cols);
                 }
-            } else if (!mat.marlin && m >= 2 && m <= Decoder::kMaxVerifyTokens && (mat.cols % 64) == 0) {
+            } else if (!marlin && m >= 2 && m <= Decoder::kMaxVerifyTokens && (cols % 64) == 0) {
                 nf4::launch_gemm_small_m(
-                    reinterpret_cast<const unsigned*>(mat_codes), mat.absmax.p,
-                    in, out, m, mat.rows, mat.cols, stream);
+                    reinterpret_cast<const unsigned*>(mat_codes), mat_absmax,
+                    in, out, m, rows, cols, stream);
             } else {
-                expand_w16.reserve(mat.numel());
-                if (mat.marlin) {
-                    nf4::expand_marlin<<<dim3(mat.cols >> 7, mat.rows >> 3), 32, 0, stream>>>(
-                        reinterpret_cast<const uint4*>(mat_codes), mat.absmax.p,
-                        reinterpret_cast<__nv_bfloat162*>(expand_w16.p), mat.rows, mat.cols);
+                expand_w16.reserve(numel);
+                if (marlin) {
+                    nf4::expand_marlin<<<dim3(cols >> 7, rows >> 3), 32, 0, stream>>>(
+                        reinterpret_cast<const uint4*>(mat_codes), mat_absmax,
+                        reinterpret_cast<__nv_bfloat162*>(expand_w16.p), rows, cols);
                 } else {
-                    nf4::expand<<<blocks(int(mat.numel() / 8)), threads, 0, stream>>>(
-                        reinterpret_cast<const unsigned*>(mat_codes), mat.absmax.p,
-                        reinterpret_cast<uint4*>(expand_w16.p), int(mat.numel() / 8));
+                    nf4::expand<<<blocks(int(numel / 8)), threads, 0, stream>>>(
+                        reinterpret_cast<const unsigned*>(mat_codes), mat_absmax,
+                        reinterpret_cast<uint4*>(expand_w16.p), int(numel / 8));
                 }
-                tmp_in16.reserve(size_t(m) * mat.cols);
-                qwen35_f32_to_bf16_copy<<<blocks(m * mat.cols), threads, 0, stream>>>(
-                    in, tmp_in16.p, m * mat.cols);
+                tmp_in16.reserve(size_t(m) * size_t(cols));
+                qwen35_f32_to_bf16_copy<<<blocks(m * cols), threads, 0, stream>>>(
+                    in, tmp_in16.p, m * cols);
                 check_blas(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N,
-                                        mat.rows, m, mat.cols, &one,
-                                        expand_w16.p, CUDA_R_16BF, mat.cols,
-                                        tmp_in16.p, CUDA_R_16BF, mat.cols,
-                                        &zero, out, CUDA_R_32F, mat.rows,
+                                        rows, m, cols, &one,
+                                        expand_w16.p, CUDA_R_16BF, cols,
+                                        tmp_in16.p, CUDA_R_16BF, cols,
+                                        &zero, out, CUDA_R_32F, rows,
                                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-                           "qwen35_nf4_cublas", mat.rows, m, mat.cols);
+                           "qwen35_nf4_cublas", rows, m, cols);
             }
-        } else if (mat.low.p) {
-            tmp_in16.reserve(size_t(m) * mat.cols);
-            qwen35_f32_to_bf16_copy<<<blocks(m * mat.cols), threads, 0, stream>>>(
-                in, tmp_in16.p, m * mat.cols);
+        } else if (mat_low) {
+            tmp_in16.reserve(size_t(m) * size_t(cols));
+            qwen35_f32_to_bf16_copy<<<blocks(m * cols), threads, 0, stream>>>(
+                in, tmp_in16.p, m * cols);
             check_blas(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N,
-                                    mat.rows, m, mat.cols, &one,
-                                    mat.low.p, CUDA_R_16BF, mat.cols,
-                                    tmp_in16.p, CUDA_R_16BF, mat.cols,
-                                    &zero, out, CUDA_R_32F, mat.rows,
+                                    rows, m, cols, &one,
+                                    mat_low, CUDA_R_16BF, cols,
+                                    tmp_in16.p, CUDA_R_16BF, cols,
+                                    &zero, out, CUDA_R_32F, rows,
                                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-                       "qwen35_bf16_cublas", mat.rows, m, mat.cols);
+                       "qwen35_bf16_cublas", rows, m, cols);
         } else {
             check_blas(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N,
-                                   mat.rows, m, mat.cols, &one,
-                                   mat.f32.p, mat.cols, in, mat.cols,
-                                   &zero, out, mat.rows),
-                       "qwen35_f32_cublas", mat.rows, m, mat.cols);
+                                   rows, m, cols, &one,
+                                   mat_f32, cols, in, cols,
+                                   &zero, out, rows),
+                       "qwen35_f32_cublas", rows, m, cols);
         }
+    }
+
+    void linear(const float* in, int m, const Q35Matrix& mat, float* out) {
+        linear_raw(in, m, mat.dev_codes(), mat.absmax.p, mat.low.p, mat.f32.p,
+                   mat.rows, mat.cols, mat.marlin, out);
+    }
+
+    void linear_expert_slot(const float* in, int m, unsigned char* slot_ptr,
+                            int proj_kind, float* out) {
+        int rows = (proj_kind == 2) ? h : moe_ff;
+        int cols = (proj_kind == 2) ? moe_ff : h;
+        if (exp_use_nf4) {
+            unsigned char* codes = slot_ptr + exp_code_off[proj_kind];
+            const BF* scales = reinterpret_cast<const BF*>(slot_ptr + exp_scale_off[proj_kind]);
+            linear_raw(in, m, codes, scales, nullptr, nullptr, rows, cols, true, out);
+        } else if (use_nf4) {
+            const BF* low = reinterpret_cast<const BF*>(slot_ptr + exp_code_off[proj_kind]);
+            linear_raw(in, m, nullptr, nullptr, low, nullptr, rows, cols, false, out);
+        } else {
+            const float* f32 = reinterpret_cast<const float*>(slot_ptr + exp_code_off[proj_kind]);
+            linear_raw(in, m, nullptr, nullptr, nullptr, f32, rows, cols, false, out);
+        }
+    }
+
+    void lru_move_to_head(int slot) {
+        if (slot == lru_head) return;
+        int p = slot_prev[slot];
+        int n = slot_next[slot];
+        if (p >= 0) slot_next[p] = n;
+        if (n >= 0) slot_prev[n] = p;
+        if (slot == lru_tail) lru_tail = p;
+        slot_prev[slot] = -1;
+        slot_next[slot] = lru_head;
+        if (lru_head >= 0) slot_prev[lru_head] = slot;
+        lru_head = slot;
+        if (lru_tail < 0) lru_tail = slot;
+    }
+
+    int lru_evict_and_assign(int global_expert) {
+        int victim = lru_tail;
+        while (victim >= 0 && slot_pin_gen[victim] == cur_pin_gen) {
+            victim = slot_prev[victim];
+        }
+        require(victim >= 0, "MoE LRU cache exhausted all unpinned slots");
+        int old_expert = slot_to_expert[victim];
+        if (old_expert >= 0) {
+            expert_to_slot[old_expert] = -1;
+        }
+        slot_to_expert[victim] = global_expert;
+        expert_to_slot[global_expert] = victim;
+        slot_pin_gen[victim] = cur_pin_gen;
+        lru_move_to_head(victim);
+        return victim;
+    }
+
+    void run_moe_mlp_block(Layer& layer, int layer_idx, float* x_ptr, int m) {
+        rms<false><<<m, threads, 0, stream>>>(
+            x_ptr, layer.post_norm.p, norm_buf.p, nullptr, nullptr, nullptr, h, eps);
+        // 1. Router softmax -> top-k -> renorm, kick off D2H async
+        linear(norm_buf.p, m, layer.router_w, moe_router_logits.p);
+        qwen35_moe_router_topk<<<m, 256, size_t(num_experts) * sizeof(float), stream>>>(
+            moe_router_logits.p, num_experts, top_k, moe_topk_ids_dev.p, moe_topk_w_dev.p);
+        check(cudaMemcpyAsync(moe_topk_ids_host, moe_topk_ids_dev.p,
+                              size_t(m) * size_t(top_k) * sizeof(int),
+                              cudaMemcpyDeviceToHost, stream));
+        check(cudaMemcpyAsync(moe_topk_w_host, moe_topk_w_dev.p,
+                              size_t(m) * size_t(top_k) * sizeof(float),
+                              cudaMemcpyDeviceToHost, stream));
+        // 2. Overlap shared expert + sigmoid gate on GPU while router top-k D2H completes
+        linear(norm_buf.p, m, layer.shared_gate_proj, moe_gate_buf.p);
+        linear(norm_buf.p, m, layer.shared_up_proj, moe_up_buf.p);
+        swiglu<false><<<blocks(m * shared_ff), threads, 0, stream>>>(
+            moe_gate_buf.p, moe_up_buf.p, moe_act_buf.p, nullptr, nullptr, nullptr, m * shared_ff);
+        linear(moe_act_buf.p, m, layer.shared_down_proj, delta_buf.p);
+        linear(norm_buf.p, m, layer.shared_gate_w, moe_shared_gate_logits.p);
+        qwen35_sigmoid_scale_rows<<<blocks(m * h), threads, 0, stream>>>(
+            delta_buf.p, moe_shared_gate_logits.p, m, h);
+        check(cudaStreamSynchronize(stream));
+
+        const int layer_base = layer_idx * num_experts;
+        auto run_expert_m1 = [&](unsigned char* slot_ptr, float weight) {
+            linear_expert_slot(norm_buf.p, 1, slot_ptr, 0, moe_gate_buf.p);
+            linear_expert_slot(norm_buf.p, 1, slot_ptr, 1, moe_up_buf.p);
+            swiglu<false><<<blocks(moe_ff), threads, 0, stream>>>(
+                moe_gate_buf.p, moe_up_buf.p, moe_act_buf.p, nullptr, nullptr, nullptr, moe_ff);
+            linear_expert_slot(moe_act_buf.p, 1, slot_ptr, 2, moe_out_buf.p);
+            qwen35_scaled_add_inplace<<<blocks(h), threads, 0, stream>>>(
+                delta_buf.p, moe_out_buf.p, weight, h);
+        };
+
+        if (m == 1) {
+            if (expert_cache_slots == 0) {
+                for (int r = 0; r < top_k; ++r) {
+                    int global_e = layer_base + moe_topk_ids_host[r];
+                    ++moe_cache_hits;
+                    run_expert_m1(gpu_expert_pool.p + size_t(global_e) * expert_slot_bytes,
+                                  moe_topk_w_host[r]);
+                }
+            } else {
+                ++cur_pin_gen;
+                std::pair<int, float> hits[32];
+                std::pair<int, float> misses[32];
+                int n_hits = 0, n_misses = 0;
+                for (int r = 0; r < top_k; ++r) {
+                    int global_e = layer_base + moe_topk_ids_host[r];
+                    float w = moe_topk_w_host[r];
+                    int slot = expert_to_slot[global_e];
+                    if (slot >= 0) {
+                        slot_pin_gen[slot] = cur_pin_gen;
+                        lru_move_to_head(slot);
+                        hits[n_hits++] = {slot, w};
+                        ++moe_cache_hits;
+                    } else {
+                        misses[n_misses++] = {global_e, w};
+                        ++moe_cache_misses;
+                    }
+                }
+                int cur_miss_slot = -1;
+                if (n_misses > 0) {
+                    cur_miss_slot = lru_evict_and_assign(misses[0].first);
+                    weights_copy.enqueue(
+                        stream,
+                        gpu_expert_pool.p + size_t(cur_miss_slot) * expert_slot_bytes,
+                        host_expert_store + size_t(misses[0].first) * expert_slot_bytes,
+                        expert_slot_bytes, cudaMemcpyHostToDevice);
+                }
+                for (int i = 0; i < n_hits; ++i) {
+                    run_expert_m1(gpu_expert_pool.p + size_t(hits[i].first) * expert_slot_bytes,
+                                  hits[i].second);
+                }
+                for (int i = 0; i < n_misses; ++i) {
+                    weights_copy.wait(stream);
+                    int run_slot = cur_miss_slot;
+                    float run_w = misses[i].second;
+                    if (i + 1 < n_misses) {
+                        cur_miss_slot = lru_evict_and_assign(misses[i + 1].first);
+                        weights_copy.enqueue(
+                            stream,
+                            gpu_expert_pool.p + size_t(cur_miss_slot) * expert_slot_bytes,
+                            host_expert_store + size_t(misses[i + 1].first) * expert_slot_bytes,
+                            expert_slot_bytes, cudaMemcpyHostToDevice);
+                    }
+                    run_expert_m1(gpu_expert_pool.p + size_t(run_slot) * expert_slot_bytes, run_w);
+                }
+            }
+        } else {
+            // Prefill path (m > 1): group tokens by expert_id
+            std::vector<std::vector<int>> grp_tok;
+            grp_tok.resize(size_t(num_experts));
+            std::vector<std::vector<float>> grp_w;
+            grp_w.resize(size_t(num_experts));
+            for (int t = 0; t < m; ++t) {
+                for (int r = 0; r < top_k; ++r) {
+                    int e = moe_topk_ids_host[size_t(t) * size_t(top_k) + size_t(r)];
+                    float w = moe_topk_w_host[size_t(t) * size_t(top_k) + size_t(r)];
+                    grp_tok[e].push_back(t);
+                    grp_w[e].push_back(w);
+                }
+            }
+            auto run_expert_group = [&](unsigned char* slot_ptr, int e) {
+                int k = int(grp_tok[e].size());
+                check(cudaMemcpyAsync(moe_group_idx_dev.p, grp_tok[e].data(),
+                                      size_t(k) * sizeof(int), cudaMemcpyHostToDevice, stream));
+                check(cudaMemcpyAsync(moe_group_w_dev.p, grp_w[e].data(),
+                                      size_t(k) * sizeof(float), cudaMemcpyHostToDevice, stream));
+                qwen35_moe_gather_rows<<<blocks(k * h), threads, 0, stream>>>(
+                    norm_buf.p, moe_group_idx_dev.p, moe_gather_buf.p, k, h);
+                linear_expert_slot(moe_gather_buf.p, k, slot_ptr, 0, moe_gate_buf.p);
+                linear_expert_slot(moe_gather_buf.p, k, slot_ptr, 1, moe_up_buf.p);
+                swiglu<false><<<blocks(k * moe_ff), threads, 0, stream>>>(
+                    moe_gate_buf.p, moe_up_buf.p, moe_act_buf.p, nullptr, nullptr, nullptr, k * moe_ff);
+                linear_expert_slot(moe_act_buf.p, k, slot_ptr, 2, moe_out_buf.p);
+                qwen35_moe_scatter_add_rows<<<blocks(k * h), threads, 0, stream>>>(
+                    moe_out_buf.p, moe_group_idx_dev.p, moe_group_w_dev.p, delta_buf.p, k, h);
+            };
+            if (expert_cache_slots == 0) {
+                for (int e = 0; e < num_experts; ++e) {
+                    if (grp_tok[e].empty()) continue;
+                    ++moe_cache_hits;
+                    run_expert_group(gpu_expert_pool.p + size_t(layer_base + e) * expert_slot_bytes, e);
+                }
+            } else {
+                std::vector<int> hit_e;
+                std::vector<int> miss_e;
+                hit_e.reserve(num_experts);
+                miss_e.reserve(num_experts);
+                ++cur_pin_gen;
+                for (int e = 0; e < num_experts; ++e) {
+                    if (grp_tok[e].empty()) continue;
+                    int slot = expert_to_slot[layer_base + e];
+                    if (slot >= 0) {
+                        hit_e.push_back(e);
+                        ++moe_cache_hits;
+                    } else {
+                        miss_e.push_back(e);
+                        ++moe_cache_misses;
+                    }
+                }
+                for (int e : hit_e) {
+                    int slot = expert_to_slot[layer_base + e];
+                    slot_pin_gen[slot] = cur_pin_gen;
+                    lru_move_to_head(slot);
+                    run_expert_group(gpu_expert_pool.p + size_t(slot) * expert_slot_bytes, e);
+                }
+                if (!miss_e.empty()) {
+                    // Use fresh pin gen per miss pair so large prefill chunks never exhaust LRU slots.
+                    int cur_slot = -1;
+                    ++cur_pin_gen;
+                    cur_slot = lru_evict_and_assign(layer_base + miss_e[0]);
+                    weights_copy.enqueue(
+                        stream,
+                        gpu_expert_pool.p + size_t(cur_slot) * expert_slot_bytes,
+                        host_expert_store + size_t(layer_base + miss_e[0]) * expert_slot_bytes,
+                        expert_slot_bytes, cudaMemcpyHostToDevice);
+                    for (size_t i = 0; i < miss_e.size(); ++i) {
+                        weights_copy.wait(stream);
+                        int run_slot = cur_slot;
+                        int run_e = miss_e[i];
+                        if (i + 1 < miss_e.size()) {
+                            ++cur_pin_gen;
+                            slot_pin_gen[run_slot] = cur_pin_gen;
+                            cur_slot = lru_evict_and_assign(layer_base + miss_e[i + 1]);
+                            weights_copy.enqueue(
+                                stream,
+                                gpu_expert_pool.p + size_t(cur_slot) * expert_slot_bytes,
+                                host_expert_store + size_t(layer_base + miss_e[i + 1]) * expert_slot_bytes,
+                                expert_slot_bytes, cudaMemcpyHostToDevice);
+                        }
+                        run_expert_group(gpu_expert_pool.p + size_t(run_slot) * expert_slot_bytes, run_e);
+                    }
+                }
+            }
+        }
+        qwen35_add_inplace<<<blocks(m * h), threads, 0, stream>>>(x_ptr, delta_buf.p, m * h);
     }
 
     void linear_maybe_lora(const float* in, int m, const Q35Matrix& mat, const Q35Lora& lora,
@@ -2713,7 +3329,11 @@ struct Qwen35Engine {
         stage_inputs_into(ids, m, x.p);
     }
 
-    void run_mlp_block(Layer& layer, float* x_ptr, int m) {
+    void run_mlp_block(Layer& layer, int layer_idx, float* x_ptr, int m) {
+        if (is_moe && layer_idx >= 0) {
+            run_moe_mlp_block(layer, layer_idx, x_ptr, m);
+            return;
+        }
         rms<false><<<m, threads, 0, stream>>>(
             x_ptr, layer.post_norm.p, norm_buf.p, nullptr, nullptr, nullptr, h, eps);
         linear_maybe_lora(norm_buf.p, m, layer.gate_proj, layer.lora_gate, mlp_gate.p);
@@ -2724,7 +3344,7 @@ struct Qwen35Engine {
         qwen35_add_inplace<<<blocks(m * h), threads, 0, stream>>>(x_ptr, delta_buf.p, m * h);
     }
 
-    void run_full_attn_layer(Layer& layer, float* x_ptr, int m, int base_pos, const int* pdev) {
+    void run_full_attn_layer(Layer& layer, int layer_idx, float* x_ptr, int m, int base_pos, const int* pdev) {
         const size_t attn_smem = size_t(16 + 8 * d) * sizeof(float);
         rms<false><<<m, threads, 0, stream>>>(
             x_ptr, layer.in_norm.p, norm_buf.p, nullptr, nullptr, nullptr, h, eps);
@@ -2758,7 +3378,7 @@ struct Qwen35Engine {
         }
         linear_maybe_lora(attn_out.p, m, layer.o_proj, layer.lora_o, delta_buf.p);
         qwen35_add_inplace<<<blocks(m * h), threads, 0, stream>>>(x_ptr, delta_buf.p, m * h);
-        run_mlp_block(layer, x_ptr, m);
+        run_mlp_block(layer, layer_idx, x_ptr, m);
     }
 
     void launch_compute(int m, int base_pos, const int* pdev, bool emit_last_logits,
@@ -2820,9 +3440,9 @@ struct Qwen35Engine {
                     lin_out.p, lin_z.p, layer.lin_norm.p, lin_norm_out.p, lin_v_heads, lin_vd, eps);
                 linear_maybe_lora(lin_norm_out.p, m, layer.out_proj, layer.lora_out, delta_buf.p);
                 qwen35_add_inplace<<<blocks(m * h), threads, 0, stream>>>(x.p, delta_buf.p, m * h);
-                run_mlp_block(layer, x.p, m);
+                run_mlp_block(layer, l, x.p, m);
             } else {
-                run_full_attn_layer(layer, x.p, m, base_pos, pdev);
+                run_full_attn_layer(layer, l, x.p, m, base_pos, pdev);
             }
         }
         if (emit_last_logits) {
@@ -2845,7 +3465,7 @@ struct Qwen35Engine {
         qwen35_concat_halves<<<blocks(m * 2 * h), threads, 0, stream>>>(
             mtp.in_emb.p, mtp.in_hid.p, mtp.concat.p, m, h);
         linear(mtp.concat.p, m, mtp.fc, mtp.mtp_x.p);
-        run_full_attn_layer(mtp.layer, mtp.mtp_x.p, m, base_pos, nullptr);
+        run_full_attn_layer(mtp.layer, -1, mtp.mtp_x.p, m, base_pos, nullptr);
         if (hidden_out) {
             rms<false><<<m, threads, 0, stream>>>(
                 mtp.mtp_x.p, mtp.norm.p, hidden_out, nullptr, nullptr, nullptr, h, eps);
@@ -3417,7 +4037,7 @@ struct Qwen35Engine {
                     lin_out.p, lin_z.p, layer.lin_norm.p, lin_norm_out.p, lin_v_heads, lin_vd, eps);
                 linear_maybe_lora(lin_norm_out.p, batch_size, layer.out_proj, layer.lora_out, delta_buf.p);
                 qwen35_add_inplace<<<blocks(batch_size * h), threads, 0, stream>>>(x.p, delta_buf.p, batch_size * h);
-                run_mlp_block(layer, x.p, batch_size);
+                run_mlp_block(layer, l, x.p, batch_size);
             } else {
                 rms<false><<<batch_size, threads, 0, stream>>>(
                     x.p, layer.in_norm.p, norm_buf.p, nullptr, nullptr, nullptr, h, eps);
@@ -3457,7 +4077,7 @@ struct Qwen35Engine {
                 }
                 linear_maybe_lora(attn_out.p, batch_size, layer.o_proj, layer.lora_o, delta_buf.p);
                 qwen35_add_inplace<<<blocks(batch_size * h), threads, 0, stream>>>(x.p, delta_buf.p, batch_size * h);
-                run_mlp_block(layer, x.p, batch_size);
+                run_mlp_block(layer, l, x.p, batch_size);
             }
         }
         rms<false><<<batch_size, threads, 0, stream>>>(

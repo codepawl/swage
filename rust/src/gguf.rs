@@ -510,6 +510,62 @@ impl GgufFile {
         let count = info.numel()?;
         dequantize_bytes_to_bf16(raw, count, info.ggml_type)
     }
+
+    pub fn dequantize_slice_to_f32(
+        &self,
+        info: &GgufTensorInfo,
+        slice_index: usize,
+        slice_count: usize,
+    ) -> Result<Vec<f32>> {
+        let raw = self.tensor_bytes(info)?;
+        let total = info.numel()?;
+        if slice_count == 0 || slice_index >= slice_count || total % slice_count != 0 {
+            bail!(
+                "Invalid GGUF slice {slice_index}/{slice_count} for `{}` (numel={total})",
+                info.name
+            );
+        }
+        let slice_elems = total / slice_count;
+        let (block_elems, block_bytes) = ggml_type_geometry(info.ggml_type)?;
+        if slice_elems % block_elems != 0 {
+            bail!(
+                "GGUF slice element count {slice_elems} for `{}` not divisible by block size {block_elems}",
+                info.name
+            );
+        }
+        let slice_bytes = (slice_elems / block_elems) * block_bytes;
+        let start = slice_index * slice_bytes;
+        let end = start + slice_bytes;
+        dequantize_bytes_to_f32(&raw[start..end], slice_elems, info.ggml_type)
+    }
+
+    pub fn dequantize_slice_to_bf16(
+        &self,
+        info: &GgufTensorInfo,
+        slice_index: usize,
+        slice_count: usize,
+    ) -> Result<Vec<u8>> {
+        let raw = self.tensor_bytes(info)?;
+        let total = info.numel()?;
+        if slice_count == 0 || slice_index >= slice_count || total % slice_count != 0 {
+            bail!(
+                "Invalid GGUF slice {slice_index}/{slice_count} for `{}` (numel={total})",
+                info.name
+            );
+        }
+        let slice_elems = total / slice_count;
+        let (block_elems, block_bytes) = ggml_type_geometry(info.ggml_type)?;
+        if slice_elems % block_elems != 0 {
+            bail!(
+                "GGUF slice element count {slice_elems} for `{}` not divisible by block size {block_elems}",
+                info.name
+            );
+        }
+        let slice_bytes = (slice_elems / block_elems) * block_bytes;
+        let start = slice_index * slice_bytes;
+        let end = start + slice_bytes;
+        dequantize_bytes_to_bf16(&raw[start..end], slice_elems, info.ggml_type)
+    }
 }
 
 #[inline]
@@ -1012,7 +1068,7 @@ pub fn gguf_to_hf_name(gguf_name: &str) -> Option<String> {
 }
 
 pub fn gguf_to_hf_name_for_arch(arch: &str, gguf_name: &str) -> Option<String> {
-    if arch == "qwen35" {
+    if matches!(arch, "qwen35" | "qwen35moe") {
         match gguf_name {
             "token_embd.weight" => return Some("model.language_model.embed_tokens.weight".into()),
             "output_norm.weight" => return Some("model.language_model.norm.weight".into()),
@@ -1043,6 +1099,14 @@ pub fn gguf_to_hf_name_for_arch(arch: &str, gguf_name: &str) -> Option<String> {
             "ffn_gate.weight" => "mlp.gate_proj.weight",
             "ffn_up.weight" => "mlp.up_proj.weight",
             "ffn_down.weight" => "mlp.down_proj.weight",
+            "ffn_gate_inp.weight" => "mlp.gate.weight",
+            "ffn_gate_inp_shexp.weight" => "mlp.shared_expert_gate.weight",
+            "ffn_gate_shexp.weight" => "mlp.shared_expert.gate_proj.weight",
+            "ffn_up_shexp.weight" => "mlp.shared_expert.up_proj.weight",
+            "ffn_down_shexp.weight" => "mlp.shared_expert.down_proj.weight",
+            "ffn_gate_exps.weight" => "mlp.experts.gate_proj",
+            "ffn_up_exps.weight" => "mlp.experts.up_proj",
+            "ffn_down_exps.weight" => "mlp.experts.down_proj",
             _ => return None,
         };
         return Some(format!("model.language_model.layers.{layer}.{mapped}"));
@@ -1055,7 +1119,7 @@ pub fn gguf_to_hf_name_for_arch(arch: &str, gguf_name: &str) -> Option<String> {
 ///   `qwen35.cuh::load_tensor` adds +1.0 again (`ssm_norm.weight` stays untouched).
 /// - Convert `ssm_a = -exp(A_log)` back to `A_log = ln(-ssm_a)`.
 pub fn transform_qwen35_gguf_f32(arch: &str, hf_name: &str, values: &mut [f32]) -> Result<()> {
-    if arch != "qwen35" {
+    if !matches!(arch, "qwen35" | "qwen35moe") {
         return Ok(());
     }
     let is_zero_centered_norm = hf_name == "model.language_model.norm.weight"
@@ -1110,28 +1174,29 @@ impl Qwen35HeadLayout {
 }
 
 pub fn qwen35_head_layout_from_file(file: &GgufFile) -> Result<Option<Qwen35HeadLayout>> {
-    if file.architecture()? != "qwen35" {
+    let arch = file.architecture()?;
+    if !matches!(arch, "qwen35" | "qwen35moe") {
         return Ok(None);
     }
     let num_k_heads = file
-        .get_meta_usize("qwen35.ssm.group_count")
-        .context("GGUF missing `qwen35.ssm.group_count`")?;
+        .get_meta_usize(&format!("{arch}.ssm.group_count"))
+        .with_context(|| format!("GGUF missing `{arch}.ssm.group_count`"))?;
     let num_v_heads = file
-        .get_meta_usize("qwen35.ssm.time_step_rank")
-        .context("GGUF missing `qwen35.ssm.time_step_rank`")?;
+        .get_meta_usize(&format!("{arch}.ssm.time_step_rank"))
+        .with_context(|| format!("GGUF missing `{arch}.ssm.time_step_rank`"))?;
     let key_head_dim = file
-        .get_meta_usize("qwen35.ssm.state_size")
-        .context("GGUF missing `qwen35.ssm.state_size`")?;
+        .get_meta_usize(&format!("{arch}.ssm.state_size"))
+        .with_context(|| format!("GGUF missing `{arch}.ssm.state_size`"))?;
     let inner_size = file
-        .get_meta_usize("qwen35.ssm.inner_size")
-        .context("GGUF missing `qwen35.ssm.inner_size`")?;
+        .get_meta_usize(&format!("{arch}.ssm.inner_size"))
+        .with_context(|| format!("GGUF missing `{arch}.ssm.inner_size`"))?;
     if num_v_heads == 0 || inner_size % num_v_heads != 0 {
         bail!(
             "Invalid Qwen 3.5 GGUF ssm dimensions: inner_size={inner_size}, time_step_rank={num_v_heads}"
         );
     }
     let val_head_dim = inner_size / num_v_heads;
-    let conv_kernel = file.get_meta_usize("qwen35.ssm.conv_kernel").unwrap_or(4);
+    let conv_kernel = file.get_meta_usize(&format!("{arch}.ssm.conv_kernel")).unwrap_or(4);
     Ok(Some(Qwen35HeadLayout {
         num_k_heads,
         num_v_heads,
@@ -1317,15 +1382,23 @@ pub fn unpermute_qwen35_v_heads_bf16(
 
 pub fn read_config_value_from_file(file: &GgufFile) -> Result<Value> {
     let arch = file.architecture()?;
-    if !matches!(arch, "llama" | "qwen2" | "qwen3" | "qwen35") {
-        bail!("Unsupported GGUF architecture `{arch}` (supported: llama, qwen2, qwen3, qwen35)");
+    if !matches!(arch, "llama" | "qwen2" | "qwen3" | "qwen35" | "qwen35moe") {
+        bail!(
+            "Unsupported GGUF architecture `{arch}` (supported: llama, qwen2, qwen3, qwen35, qwen35moe)"
+        );
     }
     let hidden_size = file
         .get_meta_usize(&format!("{arch}.embedding_length"))
         .with_context(|| format!("GGUF missing `{arch}.embedding_length`"))?;
-    let intermediate_size = file
-        .get_meta_usize(&format!("{arch}.feed_forward_length"))
-        .with_context(|| format!("GGUF missing `{arch}.feed_forward_length`"))?;
+    let is_qwen35_moe = arch == "qwen35moe";
+    let intermediate_size = if is_qwen35_moe {
+        file.get_meta_usize(&format!("{arch}.expert_shared_feed_forward_length"))
+            .or_else(|| file.get_meta_usize(&format!("{arch}.feed_forward_length")))
+            .with_context(|| format!("GGUF missing `{arch}.expert_shared_feed_forward_length`"))?
+    } else {
+        file.get_meta_usize(&format!("{arch}.feed_forward_length"))
+            .with_context(|| format!("GGUF missing `{arch}.feed_forward_length`"))?
+    };
     let num_hidden_layers = file
         .get_meta_usize(&format!("{arch}.block_count"))
         .with_context(|| format!("GGUF missing `{arch}.block_count`"))?;
@@ -1370,24 +1443,26 @@ pub fn read_config_value_from_file(file: &GgufFile) -> Result<Value> {
         }
     }
     let mut object = Map::new();
-    if arch == "qwen35" {
+    if matches!(arch, "qwen35" | "qwen35moe") {
         let rotary_dim = file
-            .get_meta_usize("qwen35.rope.dimension_count")
+            .get_meta_usize(&format!("{arch}.rope.dimension_count"))
             .unwrap_or(head_dim / 4);
         let partial_rotary_factor = (rotary_dim as f64) / (head_dim as f64);
-        let linear_conv_kernel_dim = file.get_meta_usize("qwen35.ssm.conv_kernel").unwrap_or(4);
+        let linear_conv_kernel_dim = file
+            .get_meta_usize(&format!("{arch}.ssm.conv_kernel"))
+            .unwrap_or(4);
         let linear_key_head_dim = file
-            .get_meta_usize("qwen35.ssm.state_size")
-            .context("GGUF missing `qwen35.ssm.state_size`")?;
+            .get_meta_usize(&format!("{arch}.ssm.state_size"))
+            .with_context(|| format!("GGUF missing `{arch}.ssm.state_size`"))?;
         let linear_num_key_heads = file
-            .get_meta_usize("qwen35.ssm.group_count")
-            .context("GGUF missing `qwen35.ssm.group_count`")?;
+            .get_meta_usize(&format!("{arch}.ssm.group_count"))
+            .with_context(|| format!("GGUF missing `{arch}.ssm.group_count`"))?;
         let linear_num_value_heads = file
-            .get_meta_usize("qwen35.ssm.time_step_rank")
-            .context("GGUF missing `qwen35.ssm.time_step_rank`")?;
+            .get_meta_usize(&format!("{arch}.ssm.time_step_rank"))
+            .with_context(|| format!("GGUF missing `{arch}.ssm.time_step_rank`"))?;
         let inner_size = file
-            .get_meta_usize("qwen35.ssm.inner_size")
-            .context("GGUF missing `qwen35.ssm.inner_size`")?;
+            .get_meta_usize(&format!("{arch}.ssm.inner_size"))
+            .with_context(|| format!("GGUF missing `{arch}.ssm.inner_size`"))?;
         if linear_num_value_heads == 0 || inner_size % linear_num_value_heads != 0 {
             bail!(
                 "Invalid Qwen 3.5 GGUF ssm dimensions: inner_size={inner_size}, time_step_rank={linear_num_value_heads}"
@@ -1395,7 +1470,7 @@ pub fn read_config_value_from_file(file: &GgufFile) -> Result<Value> {
         }
         let linear_value_head_dim = inner_size / linear_num_value_heads;
         let interval = file
-            .get_meta_usize("qwen35.full_attention_interval")
+            .get_meta_usize(&format!("{arch}.full_attention_interval"))
             .unwrap_or(4);
         let layer_types: Vec<&'static str> = (0..num_hidden_layers)
             .map(|layer| {
@@ -1410,9 +1485,30 @@ pub fn read_config_value_from_file(file: &GgufFile) -> Result<Value> {
                 }
             })
             .collect();
-        object.insert("model_type".into(), json!("qwen3_5_text"));
+        if is_qwen35_moe {
+            let num_experts = file
+                .get_meta_usize("qwen35moe.expert_count")
+                .context("GGUF missing `qwen35moe.expert_count`")?;
+            let num_experts_per_tok = file
+                .get_meta_usize("qwen35moe.expert_used_count")
+                .context("GGUF missing `qwen35moe.expert_used_count`")?;
+            let moe_intermediate_size = file
+                .get_meta_usize("qwen35moe.expert_feed_forward_length")
+                .context("GGUF missing `qwen35moe.expert_feed_forward_length`")?;
+            let shared_expert_intermediate_size = intermediate_size;
+            object.insert("model_type".into(), json!("qwen3_5_moe_text"));
+            object.insert("num_experts".into(), json!(num_experts));
+            object.insert("num_experts_per_tok".into(), json!(num_experts_per_tok));
+            object.insert("moe_intermediate_size".into(), json!(moe_intermediate_size));
+            object.insert(
+                "shared_expert_intermediate_size".into(),
+                json!(shared_expert_intermediate_size),
+            );
+        } else {
+            object.insert("model_type".into(), json!("qwen3_5_text"));
+            object.insert("intermediate_size".into(), json!(intermediate_size));
+        }
         object.insert("hidden_size".into(), json!(hidden_size));
-        object.insert("intermediate_size".into(), json!(intermediate_size));
         object.insert("num_hidden_layers".into(), json!(num_hidden_layers));
         object.insert("num_attention_heads".into(), json!(num_attention_heads));
         object.insert("num_key_value_heads".into(), json!(num_key_value_heads));
@@ -2671,5 +2767,172 @@ mod tests {
                 assert_eq!(out_f32[off + 1], (r * 64) as f32 + gg_head * 4.0 + 1.0);
             }
         }
+    }
+
+    #[test]
+    fn synthetic_qwen35_moe_gguf_loads_and_infers() {
+        let root = temp_dir("qwen35-moe-synth");
+        let gguf_path = root.join("qwen35moe-tiny.gguf");
+        let hidden = 128usize;
+        let moe_ff = 64usize;
+        let shared_ff = 64usize;
+        let num_experts = 8usize;
+        let top_k = 2usize;
+        let vocab = 64usize;
+        let layers = 2usize;
+        let heads = 4usize;
+        let kv_heads = 2usize;
+        let head_dim = 32usize;
+        let rotary_dim = 16usize;
+        let lin_k_heads = 2usize;
+        let lin_v_heads = 4usize;
+        let lin_kd = 32usize;
+        let lin_vd = 32usize;
+        let conv_k = 4usize;
+        let q_dim = heads * head_dim;
+        let kv_dim = kv_heads * head_dim;
+        let key_dim = lin_k_heads * lin_kd;
+        let val_dim = lin_v_heads * lin_vd;
+        let conv_dim = 2 * key_dim + val_dim;
+
+        let make_q8 = |rows: usize, cols: usize, seed: u8| -> Vec<u8> {
+            let mut out = Vec::new();
+            let blocks = (rows * cols) / 32;
+            for b in 0..blocks {
+                out.extend_from_slice(&f16::from_f32(0.01).to_le_bytes());
+                for j in 0..32 {
+                    let v = (((b * 7 + j * 3 + seed as usize) % 11) as i8) - 5;
+                    out.push(v as u8);
+                }
+            }
+            out
+        };
+        let make_f32 = |n: usize, fill_value: f32| -> Vec<u8> {
+            (0..n).flat_map(|_| fill_value.to_le_bytes()).collect()
+        };
+
+        let mut tensor_entries: Vec<(String, Vec<u64>, u32, Vec<u8>)> = Vec::new();
+        tensor_entries.push(("token_embd.weight".into(), vec![hidden as u64, vocab as u64], GGML_TYPE_Q8_0, make_q8(vocab, hidden, 1)));
+        tensor_entries.push(("output.weight".into(), vec![hidden as u64, vocab as u64], GGML_TYPE_Q8_0, make_q8(vocab, hidden, 2)));
+        tensor_entries.push(("output_norm.weight".into(), vec![hidden as u64], GGML_TYPE_F32, make_f32(hidden, 1.0)));
+
+        for layer_index in 0..layers {
+            let prefix = format!("blk.{layer_index}.");
+            tensor_entries.push((format!("{prefix}attn_norm.weight"), vec![hidden as u64], GGML_TYPE_F32, make_f32(hidden, 1.0)));
+            tensor_entries.push((format!("{prefix}post_attention_norm.weight"), vec![hidden as u64], GGML_TYPE_F32, make_f32(hidden, 1.0)));
+            if layer_index == 0 {
+                tensor_entries.push((format!("{prefix}attn_qkv.weight"), vec![hidden as u64, conv_dim as u64], GGML_TYPE_Q8_0, make_q8(conv_dim, hidden, 3)));
+                tensor_entries.push((format!("{prefix}attn_gate.weight"), vec![hidden as u64, val_dim as u64], GGML_TYPE_Q8_0, make_q8(val_dim, hidden, 4)));
+                tensor_entries.push((format!("{prefix}ssm_alpha.weight"), vec![hidden as u64, lin_v_heads as u64], GGML_TYPE_Q8_0, make_q8(lin_v_heads, hidden, 5)));
+                tensor_entries.push((format!("{prefix}ssm_beta.weight"), vec![hidden as u64, lin_v_heads as u64], GGML_TYPE_Q8_0, make_q8(lin_v_heads, hidden, 6)));
+                tensor_entries.push((format!("{prefix}ssm_conv1d.weight"), vec![conv_k as u64, conv_dim as u64], GGML_TYPE_F32, make_f32(conv_dim * conv_k, 0.25)));
+                tensor_entries.push((format!("{prefix}ssm_a"), vec![lin_v_heads as u64], GGML_TYPE_F32, make_f32(lin_v_heads, -0.5)));
+                tensor_entries.push((format!("{prefix}ssm_dt.bias"), vec![lin_v_heads as u64], GGML_TYPE_F32, make_f32(lin_v_heads, 0.1)));
+                tensor_entries.push((format!("{prefix}ssm_norm.weight"), vec![lin_vd as u64], GGML_TYPE_F32, make_f32(lin_vd, 1.0)));
+                tensor_entries.push((format!("{prefix}ssm_out.weight"), vec![val_dim as u64, hidden as u64], GGML_TYPE_Q8_0, make_q8(hidden, val_dim, 7)));
+            } else {
+                tensor_entries.push((format!("{prefix}attn_q.weight"), vec![hidden as u64, (2 * q_dim) as u64], GGML_TYPE_Q8_0, make_q8(2 * q_dim, hidden, 8)));
+                tensor_entries.push((format!("{prefix}attn_k.weight"), vec![hidden as u64, kv_dim as u64], GGML_TYPE_Q8_0, make_q8(kv_dim, hidden, 9)));
+                tensor_entries.push((format!("{prefix}attn_v.weight"), vec![hidden as u64, kv_dim as u64], GGML_TYPE_Q8_0, make_q8(kv_dim, hidden, 10)));
+                tensor_entries.push((format!("{prefix}attn_output.weight"), vec![q_dim as u64, hidden as u64], GGML_TYPE_Q8_0, make_q8(hidden, q_dim, 11)));
+                tensor_entries.push((format!("{prefix}attn_q_norm.weight"), vec![head_dim as u64], GGML_TYPE_F32, make_f32(head_dim, 1.0)));
+                tensor_entries.push((format!("{prefix}attn_k_norm.weight"), vec![head_dim as u64], GGML_TYPE_F32, make_f32(head_dim, 1.0)));
+            }
+            tensor_entries.push((format!("{prefix}ffn_gate_inp.weight"), vec![hidden as u64, num_experts as u64], GGML_TYPE_F32, make_f32(num_experts * hidden, 0.05)));
+            tensor_entries.push((format!("{prefix}ffn_gate_inp_shexp.weight"), vec![hidden as u64], GGML_TYPE_F32, make_f32(hidden, 0.1)));
+            tensor_entries.push((format!("{prefix}ffn_gate_shexp.weight"), vec![hidden as u64, shared_ff as u64], GGML_TYPE_Q8_0, make_q8(shared_ff, hidden, 12)));
+            tensor_entries.push((format!("{prefix}ffn_up_shexp.weight"), vec![hidden as u64, shared_ff as u64], GGML_TYPE_Q8_0, make_q8(shared_ff, hidden, 13)));
+            tensor_entries.push((format!("{prefix}ffn_down_shexp.weight"), vec![shared_ff as u64, hidden as u64], GGML_TYPE_Q8_0, make_q8(hidden, shared_ff, 14)));
+            tensor_entries.push((format!("{prefix}ffn_gate_exps.weight"), vec![hidden as u64, moe_ff as u64, num_experts as u64], GGML_TYPE_Q8_0, make_q8(num_experts * moe_ff, hidden, (15 + layer_index * 3) as u8)));
+            tensor_entries.push((format!("{prefix}ffn_up_exps.weight"), vec![hidden as u64, moe_ff as u64, num_experts as u64], GGML_TYPE_Q8_0, make_q8(num_experts * moe_ff, hidden, (16 + layer_index * 3) as u8)));
+            tensor_entries.push((format!("{prefix}ffn_down_exps.weight"), vec![moe_ff as u64, hidden as u64, num_experts as u64], GGML_TYPE_Q8_0, make_q8(num_experts * hidden, moe_ff, (17 + layer_index * 3) as u8)));
+        }
+
+        let tokens: Vec<String> = (0..vocab).map(|i| if i == 0 { "<|endoftext|>".into() } else { format!("t{i}") }).collect();
+        let token_types: Vec<i32> = (0..vocab).map(|i| if i == 0 { 3 } else { 1 }).collect();
+        let merges = vec!["t1 t2".to_string()];
+
+        let mut header = Vec::new();
+        header.extend_from_slice(GGUF_MAGIC);
+        header.extend_from_slice(&3u32.to_le_bytes());
+        header.extend_from_slice(&(tensor_entries.len() as u64).to_le_bytes());
+        header.extend_from_slice(&25u64.to_le_bytes());
+        write_kv_str(&mut header, "general.architecture", "qwen35moe");
+        write_kv_u32(&mut header, "qwen35moe.embedding_length", hidden as u32);
+        write_kv_u32(&mut header, "qwen35moe.block_count", layers as u32);
+        write_kv_u32(&mut header, "qwen35moe.attention.head_count", heads as u32);
+        write_kv_u32(&mut header, "qwen35moe.attention.head_count_kv", kv_heads as u32);
+        write_kv_u32(&mut header, "qwen35moe.attention.key_length", head_dim as u32);
+        write_kv_u32(&mut header, "qwen35moe.rope.dimension_count", rotary_dim as u32);
+        write_kv_f32(&mut header, "qwen35moe.attention.layer_norm_rms_epsilon", 1e-6);
+        write_kv_f32(&mut header, "qwen35moe.rope.freq_base", 10_000_000.0);
+        write_kv_u32(&mut header, "qwen35moe.context_length", 256);
+        write_kv_u32(&mut header, "qwen35moe.ssm.conv_kernel", conv_k as u32);
+        write_kv_u32(&mut header, "qwen35moe.ssm.state_size", lin_kd as u32);
+        write_kv_u32(&mut header, "qwen35moe.ssm.group_count", lin_k_heads as u32);
+        write_kv_u32(&mut header, "qwen35moe.ssm.time_step_rank", lin_v_heads as u32);
+        write_kv_u32(&mut header, "qwen35moe.ssm.inner_size", val_dim as u32);
+        write_kv_u32(&mut header, "qwen35moe.full_attention_interval", 2);
+        write_kv_u32(&mut header, "qwen35moe.expert_count", num_experts as u32);
+        write_kv_u32(&mut header, "qwen35moe.expert_used_count", top_k as u32);
+        write_kv_u32(&mut header, "qwen35moe.expert_feed_forward_length", moe_ff as u32);
+        write_kv_u32(&mut header, "qwen35moe.expert_shared_feed_forward_length", shared_ff as u32);
+        write_kv_str(&mut header, "tokenizer.ggml.model", "gpt2");
+        write_kv_str(&mut header, "tokenizer.ggml.pre", "qwen35");
+        write_kv_str_array(&mut header, "tokenizer.ggml.tokens", &tokens);
+        write_kv_str_array(&mut header, "tokenizer.ggml.merges", &merges);
+        write_kv_i32_array(&mut header, "tokenizer.ggml.token_type", &token_types);
+
+        let mut data_section = Vec::new();
+        for (name, dims, ggml_type, payload) in &tensor_entries {
+            let offset = data_section.len() as u64;
+            write_string(&mut header, name);
+            header.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for dim in dims {
+                header.extend_from_slice(&dim.to_le_bytes());
+            }
+            header.extend_from_slice(&ggml_type.to_le_bytes());
+            header.extend_from_slice(&offset.to_le_bytes());
+            data_section.extend_from_slice(payload);
+            let pad = (32 - (data_section.len() % 32)) % 32;
+            data_section.resize(data_section.len() + pad, 0);
+        }
+        let pad_header = (32 - (header.len() % 32)) % 32;
+        header.resize(header.len() + pad_header, 0);
+        let mut out_file = File::create(&gguf_path).unwrap();
+        out_file.write_all(&header).unwrap();
+        out_file.write_all(&data_section).unwrap();
+
+        let file = GgufFile::open(&gguf_path).unwrap();
+        let cfg_val = read_config_value_from_file(&file).unwrap();
+        assert_eq!(cfg_val["model_type"], "qwen3_5_moe_text");
+        let parsed = crate::config::parse_qwen35_config(cfg_val).unwrap();
+        assert!(parsed.is_moe());
+        assert_eq!(parsed.num_experts, 8);
+        assert_eq!(parsed.num_experts_per_tok, 2);
+        assert_eq!(parsed.layer_is_linear, vec![true, false]);
+        let layout = qwen35_head_layout_from_file(&file).unwrap().unwrap();
+        assert_eq!(layout.num_v_heads, 4);
+        assert_eq!(layout.num_k_heads, 2);
+
+        if crate::ffi::NativeLib::load(None).is_ok() {
+            let res_model = crate::qwen35::Qwen35Model::load_with_moe_offload(
+                &gguf_path, &parsed, 32, false, false, false, false, 0, 0, None,
+            )
+            .unwrap();
+            let off_model = crate::qwen35::Qwen35Model::load_with_moe_offload(
+                &gguf_path, &parsed, 32, false, false, false, false, 0, 4, None,
+            )
+            .unwrap();
+            let r_pre = res_model.prefill(&[1, 2, 3, 4]).unwrap();
+            let o_pre = off_model.prefill(&[1, 2, 3, 4]).unwrap();
+            let diff = r_pre.iter().zip(o_pre.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(diff < 1e-4, "synthetic qwen35moe GGUF prefill diff={diff}");
+            let r_dec = res_model.decode_step(5).unwrap();
+            let o_dec = off_model.decode_step(5).unwrap();
+            let d_diff = r_dec.iter().zip(o_dec.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(d_diff < 1e-4, "synthetic qwen35moe GGUF decode diff={d_diff}");
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }

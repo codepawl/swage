@@ -388,6 +388,33 @@ pub type FnQwen35CreateV2 = unsafe extern "C" fn(
     i32,
     i32,
 ) -> *const c_char;
+pub type FnQwen35CreateV3 = unsafe extern "C" fn(
+    *mut *mut c_void,
+    *const i32,
+    *const i32,
+    *const f32,
+    f32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+) -> *const c_char;
+pub type FnQwen35LoadExpertTensor = unsafe extern "C" fn(
+    *mut c_void,
+    i32,
+    i32,
+    i32,
+    *const c_void,
+    usize,
+    i32,
+) -> *const c_char;
+pub type FnQwen35MoeCacheStats =
+    unsafe extern "C" fn(*mut c_void, *mut u64, *mut u64, *mut i32) -> *const c_char;
 pub type FnQwen35LoadTensor =
     unsafe extern "C" fn(*mut c_void, *const c_char, *const c_void, usize, i32) -> *const c_char;
 pub type FnQwen35Prefill =
@@ -954,6 +981,9 @@ pub struct NativeLib {
     pub dflash_close: Option<FnDflashClose>,
     pub qwen35_create: Option<FnQwen35Create>,
     pub qwen35_create_v2: Option<FnQwen35CreateV2>,
+    pub qwen35_create_v3: Option<FnQwen35CreateV3>,
+    pub qwen35_load_expert_tensor: Option<FnQwen35LoadExpertTensor>,
+    pub qwen35_moe_cache_stats: Option<FnQwen35MoeCacheStats>,
     pub qwen35_load_tensor: Option<FnQwen35LoadTensor>,
     pub qwen35_prefill: Option<FnQwen35Prefill>,
     pub qwen35_prefill_append: Option<FnQwen35PrefillAppend>,
@@ -1125,6 +1155,17 @@ impl NativeLib {
                 dflash_close: load_opt!(library, "dflash_close", FnDflashClose),
                 qwen35_create: load_opt!(library, "qwen35_create", FnQwen35Create),
                 qwen35_create_v2: load_opt!(library, "qwen35_create_v2", FnQwen35CreateV2),
+                qwen35_create_v3: load_opt!(library, "qwen35_create_v3", FnQwen35CreateV3),
+                qwen35_load_expert_tensor: load_opt!(
+                    library,
+                    "qwen35_load_expert_tensor",
+                    FnQwen35LoadExpertTensor
+                ),
+                qwen35_moe_cache_stats: load_opt!(
+                    library,
+                    "qwen35_moe_cache_stats",
+                    FnQwen35MoeCacheStats
+                ),
                 qwen35_load_tensor: load_opt!(library, "qwen35_load_tensor", FnQwen35LoadTensor),
                 qwen35_prefill: load_opt!(library, "qwen35_prefill", FnQwen35Prefill),
                 qwen35_prefill_append: load_opt!(

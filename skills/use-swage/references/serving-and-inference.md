@@ -46,9 +46,10 @@ swage serve Qwen/Qwen3.5-4B --speculative mtp --no-think \
 
 - Run `swage pack <base> <out>` to write pre-packed NF4-64 weights (`swage_nf4_v1`) inside open `safetensors` files with `swage_quant_config.json`. One packed directory runs both QLoRA training and inference.
 - Pass a local `.gguf` file or `<org>/<repo>:<quant>` as `<base>` to `download`, `plan`, `generate`, `chat`, `serve`, `train`, `grpo`, or `pack`. No external `config.json` or `tokenizer.json` is needed.
-- Supported GGUF architectures are `llama`, `mistral`, `qwen2`, `qwen3`, and `qwen35` (Gated DeltaNet hybrid). Supported types are `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, and `IQ4_XS`.
+- Supported GGUF architectures are `llama`, `mistral`, `qwen2`, `qwen3`, `qwen35` (Gated DeltaNet hybrid), and `qwen35moe` (inference only in Phase 1). Supported types are `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, and `IQ4_XS`.
 - Do not pass `--stream-embeddings` with a GGUF file. GGUF tensors dequantize to BF16/NF4-64 during load.
-- On large `Qwen 3.5` models (`27B`), `generate`, `chat`, and `serve` auto-compute `--host-layers` from free VRAM. Override with `--host-layers <N>` or `--host-embeddings`.
+- On large `Qwen 3.5` Dense models (`27B`), `generate`, `chat`, and `serve` auto-compute `--host-layers` from free VRAM. Override with `--host-layers <N>` or `--host-embeddings`.
+- On `Qwen 3.5` MoE models (`Qwen3.5-35B-A3B`, `Qwen3.6-35B-A3B`), inference keeps the backbone in VRAM. It stores routed experts in pinned host RAM and auto-sizes a VRAM hot-expert LRU cache. `swage generate --json` reports `moe_cache_hits`, `moe_cache_misses`, and `moe_cache_hit_rate`.
 
 ### Runtime details
 

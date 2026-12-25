@@ -64,28 +64,81 @@ pub struct Qwen35Config {
     pub linear_num_value_heads: usize,
     pub linear_key_head_dim: usize,
     pub linear_value_head_dim: usize,
+    pub num_experts: usize,
+    pub num_experts_per_tok: usize,
+    pub moe_intermediate_size: usize,
+    pub shared_expert_intermediate_size: usize,
+}
+
+impl Qwen35Config {
+    pub fn is_moe(&self) -> bool {
+        self.num_experts > 0
+    }
 }
 
 pub fn is_qwen35_raw_config(raw: &Value) -> bool {
     matches!(
         raw.get("model_type").and_then(Value::as_str),
-        Some("qwen3_5" | "qwen3_5_text")
+        Some("qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text")
     )
 }
 
 pub fn parse_qwen35_config(raw: Value) -> Result<Qwen35Config> {
     let text = raw.get("text_config").unwrap_or(&raw);
     let text_model_type = text.get("model_type").and_then(Value::as_str).unwrap_or("");
-    if !matches!(text_model_type, "qwen3_5" | "qwen3_5_text") {
-        bail!("Expected Qwen 3.5 config (model_type qwen3_5 or qwen3_5_text)");
-    }
+    let is_moe = match text_model_type {
+        "qwen3_5" | "qwen3_5_text" => false,
+        "qwen3_5_moe" | "qwen3_5_moe_text" => true,
+        _ => bail!(
+            "Expected Qwen 3.5 config (model_type qwen3_5, qwen3_5_text, qwen3_5_moe, or qwen3_5_moe_text)"
+        ),
+    };
     let tie_word_embeddings = text
         .get("tie_word_embeddings")
         .and_then(Value::as_bool)
         .or_else(|| raw.get("tie_word_embeddings").and_then(Value::as_bool))
         .unwrap_or(false);
     let hidden_size = req_usize(text, "hidden_size")?;
-    let intermediate_size = req_usize(text, "intermediate_size")?;
+    let (
+        num_experts,
+        num_experts_per_tok,
+        moe_intermediate_size,
+        shared_expert_intermediate_size,
+        intermediate_size,
+    ) = if is_moe {
+        let num_experts = req_usize(text, "num_experts")?;
+        let num_experts_per_tok = req_usize(text, "num_experts_per_tok")?;
+        let moe_intermediate_size = req_usize(text, "moe_intermediate_size")?;
+        let shared_expert_intermediate_size = req_usize(text, "shared_expert_intermediate_size")?;
+        if num_experts == 0 || num_experts > 1024 {
+            bail!("Invalid Qwen 3.5 MoE num_experts ({num_experts}); expected 1..=1024");
+        }
+        if num_experts_per_tok == 0 || num_experts_per_tok > num_experts {
+            bail!(
+                "Invalid Qwen 3.5 MoE num_experts_per_tok ({num_experts_per_tok}) for num_experts={num_experts}"
+            );
+        }
+        if moe_intermediate_size == 0 || shared_expert_intermediate_size == 0 {
+            bail!("Qwen 3.5 MoE intermediate sizes must be positive");
+        }
+        if text
+            .get("mlp_only_layers")
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty())
+        {
+            bail!("Non-empty mlp_only_layers is not yet supported for Qwen 3.5 MoE");
+        }
+        (
+            num_experts,
+            num_experts_per_tok,
+            moe_intermediate_size,
+            shared_expert_intermediate_size,
+            shared_expert_intermediate_size,
+        )
+    } else {
+        let intermediate_size = req_usize(text, "intermediate_size")?;
+        (0, 0, 0, 0, intermediate_size)
+    };
     let num_hidden_layers = req_usize(text, "num_hidden_layers")?;
     let num_attention_heads = req_usize(text, "num_attention_heads")?;
     let num_key_value_heads = req_usize(text, "num_key_value_heads")?;
@@ -193,6 +246,10 @@ pub fn parse_qwen35_config(raw: Value) -> Result<Qwen35Config> {
         linear_num_value_heads,
         linear_key_head_dim,
         linear_value_head_dim,
+        num_experts,
+        num_experts_per_tok,
+        moe_intermediate_size,
+        shared_expert_intermediate_size,
     })
 }
 

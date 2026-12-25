@@ -74,6 +74,9 @@ fn run_chat_qwen35(args: ChatArgs, resolved_base: &std::path::Path, raw_cfg: ser
     };
     sampling.validate()?;
     let config = parse_qwen35_config(raw_cfg)?;
+    if config.is_moe() && use_mtp {
+        bail!("--speculative mtp is not yet supported for Qwen 3.5 MoE (Phase 1)");
+    }
     let mut tokenizer = crate::gguf::load_tokenizer_from_base(resolved_base)?;
     let _ = tokenizer.with_truncation(None);
     tokenizer.with_padding(None);
@@ -88,41 +91,65 @@ fn run_chat_qwen35(args: ChatArgs, resolved_base: &std::path::Path, raw_cfg: ser
     }
     let total_length = args.length.min(config.max_position_embeddings).max(64);
     let auto_host_embed = !config.tie_word_embeddings
-        && config.vocab_size * config.hidden_size * 2 > 1_500_000_000;
+        && (config.is_moe() || config.vocab_size * config.hidden_size * 2 > 1_500_000_000);
     let use_host_embed = args.host_embeddings || auto_host_embed;
-    let effective_host_layers = match args.host_layers {
-        Some(value) => value,
-        None if args.nf4 => crate::memory_plan::detect_gpu_memory(args.lib_override.as_deref())
+    let use_quant_head = args.nf4 && (args.quantize_lm_head || config.is_moe());
+    let (effective_host_layers, expert_cache_slots) = if config.is_moe() {
+        let slots = crate::memory_plan::detect_gpu_memory(args.lib_override.as_deref())
             .map(|(free, _)| {
-                crate::memory_plan::qwen35_inference_host_layers(
+                crate::memory_plan::qwen35_inference_expert_cache_slots(
                     &config,
                     total_length,
                     args.nf4,
-                    args.nf4 && args.quantize_lm_head,
+                    use_quant_head,
                     use_host_embed,
-                    use_mtp,
                     free,
                     1152,
                 )
             })
-            .unwrap_or(0),
-        None => 0,
-    };
-    if effective_host_layers > 0 {
+            .unwrap_or(0);
         eprintln!(
-            "[qwen35] offload host_embeddings={use_host_embed} host_layers={effective_host_layers}/{}",
-            config.num_hidden_layers
+            "[qwen35-moe] host_embeddings={use_host_embed} expert_cache_slots={slots}/{}",
+            config.num_hidden_layers * config.num_experts
         );
-    }
-    let model = Qwen35Model::load_with_offload(
+        (0, slots)
+    } else {
+        let hl = match args.host_layers {
+            Some(value) => value,
+            None if args.nf4 => crate::memory_plan::detect_gpu_memory(args.lib_override.as_deref())
+                .map(|(free, _)| {
+                    crate::memory_plan::qwen35_inference_host_layers(
+                        &config,
+                        total_length,
+                        args.nf4,
+                        use_quant_head,
+                        use_host_embed,
+                        use_mtp,
+                        free,
+                        1152,
+                    )
+                })
+                .unwrap_or(0),
+            None => 0,
+        };
+        if hl > 0 {
+            eprintln!(
+                "[qwen35] offload host_embeddings={use_host_embed} host_layers={hl}/{}",
+                config.num_hidden_layers
+            );
+        }
+        (hl, 0)
+    };
+    let model = Qwen35Model::load_with_moe_offload(
         resolved_base,
         &config,
         total_length,
         args.nf4,
-        args.nf4 && args.quantize_lm_head,
+        use_quant_head,
         use_host_embed,
         use_mtp,
         effective_host_layers,
+        expert_cache_slots,
         args.lib_override.as_deref(),
     )?;
     if use_mtp && !model.has_mtp() {

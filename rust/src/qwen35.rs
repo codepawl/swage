@@ -245,6 +245,32 @@ impl Qwen35Model {
         host_layers: usize,
         lib_override: Option<&Path>,
     ) -> Result<Self> {
+        Self::load_with_moe_offload(
+            base_dir,
+            config,
+            max_time,
+            use_nf4,
+            quantize_lm_head,
+            host_embeddings,
+            load_mtp,
+            host_layers,
+            0,
+            lib_override,
+        )
+    }
+
+    pub fn load_with_moe_offload(
+        base_dir: &Path,
+        config: &Qwen35Config,
+        max_time: usize,
+        use_nf4: bool,
+        quantize_lm_head: bool,
+        host_embeddings: bool,
+        load_mtp: bool,
+        host_layers: usize,
+        expert_cache_slots: usize,
+        lib_override: Option<&Path>,
+    ) -> Result<Self> {
         let library = NativeLib::load(lib_override)?;
         let load_fn = library
             .qwen35_load_tensor
@@ -287,7 +313,29 @@ impl Qwen35Model {
         let rope = compute_partial_rope(max_time, config.rotary_dim, config.rope_theta);
 
         let mut handle: *mut c_void = std::ptr::null_mut();
-        if let Some(create_v2) = library.qwen35_create_v2 {
+        if config.is_moe() {
+            let create_v3 = library
+                .qwen35_create_v3
+                .context("Rebuild the native library for Qwen 3.5 MoE support")?;
+            unsafe {
+                check_status(create_v3(
+                    &mut handle,
+                    shape.as_ptr(),
+                    layer_flags.as_ptr(),
+                    rope.as_ptr(),
+                    config.rms_norm_eps,
+                    i32::from(use_nf4),
+                    i32::from(effective_quant_head),
+                    i32::from(host_embeddings),
+                    host_layers as i32,
+                    config.num_experts as i32,
+                    config.num_experts_per_tok as i32,
+                    config.moe_intermediate_size as i32,
+                    config.shared_expert_intermediate_size as i32,
+                    expert_cache_slots as i32,
+                ))?;
+            }
+        } else if let Some(create_v2) = library.qwen35_create_v2 {
             unsafe {
                 check_status(create_v2(
                     &mut handle,
@@ -327,6 +375,7 @@ impl Qwen35Model {
             max_time,
             quantize_lm_head: effective_quant_head,
         };
+        let load_expert_fn = model.library.qwen35_load_expert_tensor;
 
         if crate::gguf::is_gguf_path(base_dir) {
             let gguf_file = crate::gguf::GgufFile::open(base_dir)?;
@@ -338,6 +387,74 @@ impl Qwen35Model {
             for (hf_name, info) in entries {
                 if hf_name.starts_with("model.visual.") || (!load_mtp && hf_name.starts_with("mtp.")) {
                     continue;
+                }
+                if config.is_moe() {
+                    let proj_kind = if hf_name.ends_with(".mlp.experts.gate_proj") {
+                        Some(0i32)
+                    } else if hf_name.ends_with(".mlp.experts.up_proj") {
+                        Some(1i32)
+                    } else if hf_name.ends_with(".mlp.experts.down_proj") {
+                        Some(2i32)
+                    } else {
+                        None
+                    };
+                    if let Some(kind) = proj_kind {
+                        let exp_fn = load_expert_fn
+                            .context("Rebuild the native library for Qwen 3.5 MoE expert loading")?;
+                        let after = hf_name
+                            .strip_prefix("model.language_model.layers.")
+                            .context("Malformed MoE expert layer name")?;
+                        let (layer_str, _) =
+                            after.split_once('.').context("Malformed MoE expert layer index")?;
+                        let layer_idx: i32 = layer_str.parse()?;
+                        let num_experts = config.num_experts;
+                        let expected_slice_elems =
+                            config.hidden_size * config.moe_intermediate_size;
+                        for expert_idx in 0..num_experts {
+                            if use_nf4 {
+                                let bf16_bytes =
+                                    gguf_file.dequantize_slice_to_bf16(info, expert_idx, num_experts)?;
+                                let count = bf16_bytes.len() / 2;
+                                if count != expected_slice_elems {
+                                    bail!(
+                                        "Unexpected MoE GGUF expert slice size for `{hf_name}`: {count} vs {expected_slice_elems}"
+                                    );
+                                }
+                                unsafe {
+                                    check_status(exp_fn(
+                                        model.handle,
+                                        layer_idx,
+                                        expert_idx as i32,
+                                        kind,
+                                        bf16_bytes.as_ptr() as *const c_void,
+                                        count,
+                                        2,
+                                    ))?;
+                                }
+                            } else {
+                                let values =
+                                    gguf_file.dequantize_slice_to_f32(info, expert_idx, num_experts)?;
+                                if values.len() != expected_slice_elems {
+                                    bail!(
+                                        "Unexpected MoE GGUF expert slice size for `{hf_name}`: {} vs {expected_slice_elems}",
+                                        values.len()
+                                    );
+                                }
+                                unsafe {
+                                    check_status(exp_fn(
+                                        model.handle,
+                                        layer_idx,
+                                        expert_idx as i32,
+                                        kind,
+                                        values.as_ptr() as *const c_void,
+                                        values.len(),
+                                        4,
+                                    ))?;
+                                }
+                            }
+                        }
+                        continue;
+                    }
                 }
                 let shape = info.hf_shape();
                 let rows = shape.first().copied().unwrap_or(0);
@@ -473,6 +590,86 @@ impl Qwen35Model {
                     }
                 }
                 let view = tensors.tensor(name)?;
+                if config.is_moe()
+                    && (name.ends_with(".mlp.experts.gate_up_proj")
+                        || name.ends_with(".mlp.experts.down_proj"))
+                {
+                    let exp_fn = load_expert_fn
+                        .context("Rebuild the native library for Qwen 3.5 MoE expert loading")?;
+                    let stripped = name
+                        .strip_prefix("model.language_model.layers.")
+                        .or_else(|| name.strip_prefix("model.layers."))
+                        .or_else(|| name.strip_prefix("layers."))
+                        .context("Malformed safetensors MoE layer name")?;
+                    let (layer_str, _) = stripped
+                        .split_once('.')
+                        .context("Malformed safetensors MoE layer index")?;
+                    let layer_idx: i32 = layer_str.parse()?;
+                    let (elem_bytes, raw_bytes) = match view.dtype() {
+                        Dtype::BF16 => (2usize, view.data()),
+                        Dtype::F32 => (4usize, view.data()),
+                        other => bail!("Unsupported MoE expert dtype {other:?} for `{name}`"),
+                    };
+                    let per_mat_elems = config.hidden_size * config.moe_intermediate_size;
+                    let per_mat_bytes = per_mat_elems * elem_bytes;
+                    if name.ends_with(".mlp.experts.gate_up_proj") {
+                        let expected = config.num_experts * 2 * per_mat_bytes;
+                        if raw_bytes.len() != expected {
+                            bail!(
+                                "Unexpected gate_up_proj size for `{name}`: {} vs {expected}",
+                                raw_bytes.len()
+                            );
+                        }
+                        for expert_idx in 0..config.num_experts {
+                            let base = expert_idx * 2 * per_mat_bytes;
+                            unsafe {
+                                check_status(exp_fn(
+                                    model.handle,
+                                    layer_idx,
+                                    expert_idx as i32,
+                                    0,
+                                    raw_bytes[base..base + per_mat_bytes].as_ptr() as *const c_void,
+                                    per_mat_elems,
+                                    elem_bytes as i32,
+                                ))?;
+                                check_status(exp_fn(
+                                    model.handle,
+                                    layer_idx,
+                                    expert_idx as i32,
+                                    1,
+                                    raw_bytes[base + per_mat_bytes..base + 2 * per_mat_bytes]
+                                        .as_ptr()
+                                        as *const c_void,
+                                    per_mat_elems,
+                                    elem_bytes as i32,
+                                ))?;
+                            }
+                        }
+                    } else {
+                        let expected = config.num_experts * per_mat_bytes;
+                        if raw_bytes.len() != expected {
+                            bail!(
+                                "Unexpected down_proj size for `{name}`: {} vs {expected}",
+                                raw_bytes.len()
+                            );
+                        }
+                        for expert_idx in 0..config.num_experts {
+                            let base = expert_idx * per_mat_bytes;
+                            unsafe {
+                                check_status(exp_fn(
+                                    model.handle,
+                                    layer_idx,
+                                    expert_idx as i32,
+                                    2,
+                                    raw_bytes[base..base + per_mat_bytes].as_ptr() as *const c_void,
+                                    per_mat_elems,
+                                    elem_bytes as i32,
+                                ))?;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let count: usize = view.shape().iter().product();
                 let (data_ptr, elem_bytes) = match view.dtype() {
                     Dtype::BF16 => (view.data().as_ptr() as *const c_void, 2i32),
@@ -500,6 +697,17 @@ impl Qwen35Model {
             bail!("Incomplete NF4 packed tensor pair in Qwen 3.5 checkpoint");
         }
         Ok(model)
+    }
+
+    pub fn moe_cache_stats(&self) -> Option<(u64, u64, usize)> {
+        let stats_fn = self.library.qwen35_moe_cache_stats?;
+        let mut hits: u64 = 0;
+        let mut misses: u64 = 0;
+        let mut slots: i32 = 0;
+        unsafe {
+            check_status(stats_fn(self.handle, &mut hits, &mut misses, &mut slots)).ok()?;
+        }
+        Some((hits, misses, slots.max(0) as usize))
     }
 
     pub fn prefill(&self, tokens: &[i32]) -> Result<Vec<f32>> {
@@ -3433,6 +3641,526 @@ pub(crate) mod tests {
             .fold(0.0f32, f32::max);
         assert!(app_restore_diff < 1e-4, "single-pass append restore diff={app_restore_diff}");
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn write_tiny_qwen35_moe_dir(
+        root: &Path,
+        hidden: usize,
+        moe_ff: usize,
+        shared_ff: usize,
+        num_experts: usize,
+        top_k: usize,
+        use_bf16: bool,
+    ) -> (Qwen35Config, BTreeMap<String, Vec<f32>>) {
+        use rand::Rng;
+        use rand::SeedableRng;
+        use safetensors::serialize_to_file;
+
+        fs::create_dir_all(root).unwrap();
+        let vocab = 64usize;
+        let depth = 2usize;
+        let heads = 4usize;
+        let kv_heads = 2usize;
+        let head_dim = 32usize;
+        let rotary_dim = 16usize;
+        let lin_k_heads = 2usize;
+        let lin_v_heads = 4usize;
+        let lin_kd = 32usize;
+        let lin_vd = 32usize;
+        let conv_k = 4usize;
+        let q_dim = heads * head_dim;
+        let kv_dim = kv_heads * head_dim;
+        let lin_key_dim = lin_k_heads * lin_kd;
+        let lin_val_dim = lin_v_heads * lin_vd;
+        let conv_dim = 2 * lin_key_dim + lin_val_dim;
+
+        let raw_cfg = json!({
+            "model_type": "qwen3_5_moe",
+            "text_config": {
+                "model_type": "qwen3_5_moe_text",
+                "hidden_size": hidden,
+                "num_hidden_layers": depth,
+                "num_attention_heads": heads,
+                "num_key_value_heads": kv_heads,
+                "head_dim": head_dim,
+                "vocab_size": vocab,
+                "max_position_embeddings": 64,
+                "rms_norm_eps": 1e-6,
+                "rope_parameters": { "rope_theta": 10000.0, "partial_rotary_factor": 0.5 },
+                "linear_conv_kernel_dim": conv_k,
+                "linear_num_key_heads": lin_k_heads,
+                "linear_num_value_heads": lin_v_heads,
+                "linear_key_head_dim": lin_kd,
+                "linear_value_head_dim": lin_vd,
+                "layer_types": ["linear_attention", "full_attention"],
+                "num_experts": num_experts,
+                "num_experts_per_tok": top_k,
+                "moe_intermediate_size": moe_ff,
+                "shared_expert_intermediate_size": shared_ff,
+                "tie_word_embeddings": false
+            }
+        });
+        fs::write(root.join("config.json"), serde_json::to_string_pretty(&raw_cfg).unwrap()).unwrap();
+        let config = parse_qwen35_config(raw_cfg).unwrap();
+
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(20261225);
+        let mut weights = BTreeMap::<String, Vec<f32>>::new();
+        let mut shapes = BTreeMap::<String, Vec<usize>>::new();
+        let mut add = |name: String, shape: Vec<usize>, scale: f32| {
+            let n: usize = shape.iter().product();
+            let vals: Vec<f32> = (0..n).map(|_| rng.gen_range(-scale..scale)).collect();
+            weights.insert(name.clone(), vals);
+            shapes.insert(name, shape);
+        };
+        let mut linear_norm_keys = Vec::new();
+
+        add("model.language_model.embed_tokens.weight".into(), vec![vocab, hidden], 0.15);
+        add("lm_head.weight".into(), vec![vocab, hidden], 0.15);
+        add("model.language_model.norm.weight".into(), vec![hidden], 0.05);
+        for layer_index in 0..depth {
+            let prefix = format!("model.language_model.layers.{layer_index}");
+            add(format!("{prefix}.input_layernorm.weight"), vec![hidden], 0.05);
+            add(format!("{prefix}.post_attention_layernorm.weight"), vec![hidden], 0.05);
+            if config.layer_is_linear[layer_index] {
+                add(format!("{prefix}.linear_attn.in_proj_qkv.weight"), vec![conv_dim, hidden], 0.08);
+                add(format!("{prefix}.linear_attn.in_proj_z.weight"), vec![lin_val_dim, hidden], 0.08);
+                add(format!("{prefix}.linear_attn.in_proj_a.weight"), vec![lin_v_heads, hidden], 0.08);
+                add(format!("{prefix}.linear_attn.in_proj_b.weight"), vec![lin_v_heads, hidden], 0.08);
+                add(format!("{prefix}.linear_attn.out_proj.weight"), vec![hidden, lin_val_dim], 0.08);
+                add(format!("{prefix}.linear_attn.conv1d.weight"), vec![conv_dim, conv_k], 0.1);
+                add(format!("{prefix}.linear_attn.A_log"), vec![lin_v_heads], 0.3);
+                add(format!("{prefix}.linear_attn.dt_bias"), vec![lin_v_heads], 0.1);
+                linear_norm_keys.push(format!("{prefix}.linear_attn.norm.weight"));
+            } else {
+                add(format!("{prefix}.self_attn.q_proj.weight"), vec![2 * q_dim, hidden], 0.08);
+                add(format!("{prefix}.self_attn.k_proj.weight"), vec![kv_dim, hidden], 0.08);
+                add(format!("{prefix}.self_attn.v_proj.weight"), vec![kv_dim, hidden], 0.08);
+                add(format!("{prefix}.self_attn.o_proj.weight"), vec![hidden, q_dim], 0.08);
+                add(format!("{prefix}.self_attn.q_norm.weight"), vec![head_dim], 0.05);
+                add(format!("{prefix}.self_attn.k_norm.weight"), vec![head_dim], 0.05);
+            }
+            add(format!("{prefix}.mlp.gate.weight"), vec![num_experts, hidden], 0.2);
+            add(format!("{prefix}.mlp.shared_expert_gate.weight"), vec![1, hidden], 0.2);
+            add(format!("{prefix}.mlp.shared_expert.gate_proj.weight"), vec![shared_ff, hidden], 0.08);
+            add(format!("{prefix}.mlp.shared_expert.up_proj.weight"), vec![shared_ff, hidden], 0.08);
+            add(format!("{prefix}.mlp.shared_expert.down_proj.weight"), vec![hidden, shared_ff], 0.08);
+            add(format!("{prefix}.mlp.experts.gate_up_proj"), vec![num_experts, 2 * moe_ff, hidden], 0.08);
+            add(format!("{prefix}.mlp.experts.down_proj"), vec![num_experts, hidden, moe_ff], 0.08);
+        }
+        drop(add);
+        for key in linear_norm_keys {
+            weights.insert(key.clone(), vec![1.0f32; lin_vd]);
+            shapes.insert(key, vec![lin_vd]);
+        }
+
+        let mut buffers = BTreeMap::<String, Vec<u8>>::new();
+        for (name, vals) in &weights {
+            let bytes: Vec<u8> = if use_bf16 && name.contains("proj") && !name.contains("in_proj_a") && !name.contains("in_proj_b") {
+                vals.iter()
+                    .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+                    .collect()
+            } else {
+                vals.iter().flat_map(|&v| v.to_le_bytes()).collect()
+            };
+            buffers.insert(name.clone(), bytes);
+        }
+        let views: Vec<(String, TensorView<'_>)> = buffers
+            .iter()
+            .map(|(name, raw)| {
+                let dtype = if use_bf16 && name.contains("proj") && !name.contains("in_proj_a") && !name.contains("in_proj_b") {
+                    Dtype::BF16
+                } else {
+                    Dtype::F32
+                };
+                (name.clone(), TensorView::new(dtype, shapes[name].clone(), raw).unwrap())
+            })
+            .collect();
+        serialize_to_file(views, &None, &root.join("model.safetensors")).unwrap();
+        let _ = rotary_dim;
+        (config, weights)
+    }
+
+    fn qwen35_moe_cpu_ref_forward(
+        config: &Qwen35Config,
+        weights: &BTreeMap<String, Vec<f32>>,
+        tokens: &[i32],
+    ) -> Vec<f32> {
+        let h = config.hidden_size;
+        let t = tokens.len();
+        let vocab = config.vocab_size;
+        let rms = |x: &[f32], w: &[f32]| -> Vec<f32> {
+            let sq = x.iter().map(|&v| v * v).sum::<f32>() / (x.len() as f32);
+            let inv = 1.0f32 / (sq + config.rms_norm_eps).sqrt();
+            x.iter().zip(w.iter()).map(|(&xv, &wv)| xv * inv * (1.0 + wv)).collect()
+        };
+        let matvec = |w: &[f32], x: &[f32], rows: usize, cols: usize| -> Vec<f32> {
+            let mut out = vec![0.0f32; rows];
+            for r in 0..rows {
+                let row = &w[r * cols..(r + 1) * cols];
+                out[r] = row.iter().zip(x.iter()).map(|(&a, &b)| a * b).sum();
+            }
+            out
+        };
+        let silu = |v: f32| v / (1.0 + (-v).exp());
+        let sigmoid = |v: f32| 1.0 / (1.0 + (-v).exp());
+        let rope = compute_partial_rope(t, config.rotary_dim, config.rope_theta);
+
+        let emb = &weights["model.language_model.embed_tokens.weight"];
+        let mut hidden: Vec<Vec<f32>> = tokens
+            .iter()
+            .map(|&id| emb[id as usize * h..(id as usize + 1) * h].to_vec())
+            .collect();
+
+        for layer_index in 0..config.num_hidden_layers {
+            let prefix = format!("model.language_model.layers.{layer_index}");
+            let in_norm = &weights[&format!("{prefix}.input_layernorm.weight")];
+            if config.layer_is_linear[layer_index] {
+                let w_qkv = &weights[&format!("{prefix}.linear_attn.in_proj_qkv.weight")];
+                let w_z = &weights[&format!("{prefix}.linear_attn.in_proj_z.weight")];
+                let w_a = &weights[&format!("{prefix}.linear_attn.in_proj_a.weight")];
+                let w_b = &weights[&format!("{prefix}.linear_attn.in_proj_b.weight")];
+                let w_out = &weights[&format!("{prefix}.linear_attn.out_proj.weight")];
+                let conv_w = &weights[&format!("{prefix}.linear_attn.conv1d.weight")];
+                let a_log = &weights[&format!("{prefix}.linear_attn.A_log")];
+                let dt_bias = &weights[&format!("{prefix}.linear_attn.dt_bias")];
+                let lin_norm = &weights[&format!("{prefix}.linear_attn.norm.weight")];
+                let lk = config.linear_num_key_heads;
+                let lv = config.linear_num_value_heads;
+                let kd = config.linear_key_head_dim;
+                let vd = config.linear_value_head_dim;
+                let key_dim = lk * kd;
+                let val_dim = lv * vd;
+                let conv_dim = 2 * key_dim + val_dim;
+                let mut conv_state = vec![0.0f32; conv_dim * 3];
+                let mut ssm_state = vec![0.0f32; lv * kd * vd];
+                let mut next_h = Vec::with_capacity(t);
+                for tok in 0..t {
+                    let nx = rms(&hidden[tok], in_norm);
+                    let raw_qkv = matvec(w_qkv, &nx, conv_dim, h);
+                    let z = matvec(w_z, &nx, val_dim, h);
+                    let a = matvec(w_a, &nx, lv, h);
+                    let b = matvec(w_b, &nx, lv, h);
+                    let mut qkv = vec![0.0f32; conv_dim];
+                    for channel in 0..conv_dim {
+                        let cw = &conv_w[channel * 4..(channel + 1) * 4];
+                        let s0 = conv_state[channel * 3];
+                        let s1 = conv_state[channel * 3 + 1];
+                        let s2 = conv_state[channel * 3 + 2];
+                        let raw_val = raw_qkv[channel];
+                        conv_state[channel * 3] = s1;
+                        conv_state[channel * 3 + 1] = s2;
+                        conv_state[channel * 3 + 2] = raw_val;
+                        qkv[channel] = silu(s0 * cw[0] + s1 * cw[1] + s2 * cw[2] + raw_val * cw[3]);
+                    }
+                    let mut lin_out = vec![0.0f32; val_dim];
+                    let ratio = lv / lk;
+                    let q_scale = 1.0f32 / (kd as f32).sqrt();
+                    for hv in 0..lv {
+                        let hk = hv / ratio;
+                        let q_raw = &qkv[hk * kd..(hk + 1) * kd];
+                        let k_raw = &qkv[key_dim + hk * kd..key_dim + (hk + 1) * kd];
+                        let v_raw = &qkv[2 * key_dim + hv * vd..2 * key_dim + (hv + 1) * vd];
+                        let qn = (q_raw.iter().map(|v| v * v).sum::<f32>() + 1e-6).sqrt();
+                        let kn = (k_raw.iter().map(|v| v * v).sum::<f32>() + 1e-6).sqrt();
+                        let query_vec: Vec<f32> = q_raw.iter().map(|v| v / qn * q_scale).collect();
+                        let key_vec: Vec<f32> = k_raw.iter().map(|v| v / kn).collect();
+                        let sp = (a[hv] + dt_bias[hv]).exp().ln_1p();
+                        let decay = (-(a_log[hv].exp()) * sp).exp();
+                        let beta = sigmoid(b[hv]);
+                        let s_off = hv * kd * vd;
+                        for j in 0..vd {
+                            for i in 0..kd {
+                                ssm_state[s_off + i * vd + j] *= decay;
+                            }
+                            let mut kv_mem = 0.0f32;
+                            for i in 0..kd {
+                                kv_mem += ssm_state[s_off + i * vd + j] * key_vec[i];
+                            }
+                            let delta = (v_raw[j] - kv_mem) * beta;
+                            let mut out_j = 0.0f32;
+                            for i in 0..kd {
+                                let nv = ssm_state[s_off + i * vd + j] + key_vec[i] * delta;
+                                ssm_state[s_off + i * vd + j] = nv;
+                                out_j += nv * query_vec[i];
+                            }
+                            lin_out[hv * vd + j] = out_j;
+                        }
+                    }
+                    let mut gated = vec![0.0f32; val_dim];
+                    for hv in 0..lv {
+                        let o_sl = &lin_out[hv * vd..(hv + 1) * vd];
+                        let z_sl = &z[hv * vd..(hv + 1) * vd];
+                        let sq = o_sl.iter().map(|v| v * v).sum::<f32>() / (vd as f32);
+                        let inv = 1.0f32 / (sq + config.rms_norm_eps).sqrt();
+                        for j in 0..vd {
+                            gated[hv * vd + j] = o_sl[j] * inv * lin_norm[j] * silu(z_sl[j]);
+                        }
+                    }
+                    let delta = matvec(w_out, &gated, h, val_dim);
+                    next_h.push(hidden[tok].iter().zip(delta.iter()).map(|(a, b)| a + b).collect());
+                }
+                hidden = next_h;
+            } else {
+                let heads = config.num_attention_heads;
+                let kv_heads = config.num_key_value_heads;
+                let head_dim = config.head_dim;
+                let rd = config.rotary_dim;
+                let q_dim = heads * head_dim;
+                let kv_dim = kv_heads * head_dim;
+                let w_q = &weights[&format!("{prefix}.self_attn.q_proj.weight")];
+                let w_k = &weights[&format!("{prefix}.self_attn.k_proj.weight")];
+                let w_v = &weights[&format!("{prefix}.self_attn.v_proj.weight")];
+                let w_o = &weights[&format!("{prefix}.self_attn.o_proj.weight")];
+                let q_norm = &weights[&format!("{prefix}.self_attn.q_norm.weight")];
+                let k_norm = &weights[&format!("{prefix}.self_attn.k_norm.weight")];
+                let mut k_hist = Vec::with_capacity(t);
+                let mut v_hist = Vec::with_capacity(t);
+                let mut q_hist = Vec::with_capacity(t);
+                let mut g_hist = Vec::with_capacity(t);
+                let apply_rope = |vec: &[f32], pos: usize, n_heads: usize| -> Vec<f32> {
+                    let mut out = vec.to_vec();
+                    let half = rd / 2;
+                    let cs = &rope[pos * rd..(pos + 1) * rd];
+                    for hd in 0..n_heads {
+                        let base = hd * head_dim;
+                        for pair in 0..half {
+                            let cos_val = cs[pair];
+                            let sin_val = cs[half + pair];
+                            let x0 = vec[base + pair];
+                            let x1 = vec[base + half + pair];
+                            out[base + pair] = x0 * cos_val - x1 * sin_val;
+                            out[base + half + pair] = x1 * cos_val + x0 * sin_val;
+                        }
+                    }
+                    out
+                };
+                for tok in 0..t {
+                    let nx = rms(&hidden[tok], in_norm);
+                    let qr = matvec(w_q, &nx, 2 * q_dim, h);
+                    let mut query_buf = vec![0.0f32; q_dim];
+                    let mut gate_buf = vec![0.0f32; q_dim];
+                    for hd in 0..heads {
+                        let base = hd * 2 * head_dim;
+                        let normed = rms(&qr[base..base + head_dim], q_norm);
+                        query_buf[hd * head_dim..(hd + 1) * head_dim].copy_from_slice(&normed);
+                        gate_buf[hd * head_dim..(hd + 1) * head_dim]
+                            .copy_from_slice(&qr[base + head_dim..base + 2 * head_dim]);
+                    }
+                    let kr_raw = matvec(w_k, &nx, kv_dim, h);
+                    let mut key_buf = vec![0.0f32; kv_dim];
+                    for hd in 0..kv_heads {
+                        let normed = rms(&kr_raw[hd * head_dim..(hd + 1) * head_dim], k_norm);
+                        key_buf[hd * head_dim..(hd + 1) * head_dim].copy_from_slice(&normed);
+                    }
+                    let val_buf = matvec(w_v, &nx, kv_dim, h);
+                    q_hist.push(apply_rope(&query_buf, tok, heads));
+                    k_hist.push(apply_rope(&key_buf, tok, kv_heads));
+                    v_hist.push(val_buf);
+                    g_hist.push(gate_buf);
+                }
+                let mut next_h = Vec::with_capacity(t);
+                let scale = 1.0f32 / (head_dim as f32).sqrt();
+                let group = heads / kv_heads;
+                for tok in 0..t {
+                    let mut attn_out = vec![0.0f32; q_dim];
+                    for hd in 0..heads {
+                        let kh = hd / group;
+                        let q_sl = &q_hist[tok][hd * head_dim..(hd + 1) * head_dim];
+                        let mut scores = vec![0.0f32; tok + 1];
+                        let mut max_s = f32::NEG_INFINITY;
+                        for s_pos in 0..=tok {
+                            let k_sl = &k_hist[s_pos][kh * head_dim..(kh + 1) * head_dim];
+                            let sc = q_sl.iter().zip(k_sl.iter()).map(|(a, b)| a * b).sum::<f32>() * scale;
+                            scores[s_pos] = sc;
+                            max_s = max_s.max(sc);
+                        }
+                        let exps: Vec<f32> = scores.iter().map(|&score| (score - max_s).exp()).collect();
+                        let denom: f32 = exps.iter().sum();
+                        for j in 0..head_dim {
+                            let mut acc = 0.0f32;
+                            for s_pos in 0..=tok {
+                                acc += (exps[s_pos] / denom) * v_hist[s_pos][kh * head_dim + j];
+                            }
+                            attn_out[hd * head_dim + j] = acc * sigmoid(g_hist[tok][hd * head_dim + j]);
+                        }
+                    }
+                    let delta = matvec(w_o, &attn_out, h, q_dim);
+                    next_h.push(hidden[tok].iter().zip(delta.iter()).map(|(a, b)| a + b).collect());
+                }
+                hidden = next_h;
+            }
+
+            // MoE block
+            let post_norm = &weights[&format!("{prefix}.post_attention_layernorm.weight")];
+            let router = &weights[&format!("{prefix}.mlp.gate.weight")];
+            let sh_gate_w = &weights[&format!("{prefix}.mlp.shared_expert_gate.weight")];
+            let sh_g = &weights[&format!("{prefix}.mlp.shared_expert.gate_proj.weight")];
+            let sh_u = &weights[&format!("{prefix}.mlp.shared_expert.up_proj.weight")];
+            let sh_d = &weights[&format!("{prefix}.mlp.shared_expert.down_proj.weight")];
+            let exp_gu = &weights[&format!("{prefix}.mlp.experts.gate_up_proj")];
+            let exp_d = &weights[&format!("{prefix}.mlp.experts.down_proj")];
+            let n_exp = config.num_experts;
+            let top_k = config.num_experts_per_tok;
+            let mff = config.moe_intermediate_size;
+            let sff = config.shared_expert_intermediate_size;
+
+            for tok in 0..t {
+                let nx = rms(&hidden[tok], post_norm);
+                let sg = matvec(sh_g, &nx, sff, h);
+                let su = matvec(sh_u, &nx, sff, h);
+                let sact: Vec<f32> = sg.iter().zip(su.iter()).map(|(&a, &b)| silu(a) * b).collect();
+                let mut delta = matvec(sh_d, &sact, h, sff);
+                let sg_logit: f32 = sh_gate_w.iter().zip(nx.iter()).map(|(&a, &b)| a * b).sum();
+                let sg_scale = sigmoid(sg_logit);
+                for v in &mut delta {
+                    *v *= sg_scale;
+                }
+
+                let r_logits = matvec(router, &nx, n_exp, h);
+                let r_max = r_logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut r_probs: Vec<f32> = r_logits.iter().map(|&v| (v - r_max).exp()).collect();
+                let r_sum: f32 = r_probs.iter().sum();
+                for v in &mut r_probs {
+                    *v /= r_sum;
+                }
+                let mut picked = Vec::with_capacity(top_k);
+                let mut w_sum = 0.0f32;
+                for _ in 0..top_k {
+                    let mut best_i = 0usize;
+                    let mut best_p = -1.0f32;
+                    for (idx, &pr) in r_probs.iter().enumerate() {
+                        if pr > best_p {
+                            best_p = pr;
+                            best_i = idx;
+                        }
+                    }
+                    picked.push((best_i, best_p));
+                    w_sum += best_p;
+                    r_probs[best_i] = -2.0;
+                }
+                for (e_idx, raw_w) in picked {
+                    let rw = raw_w / w_sum;
+                    let gu_base = e_idx * 2 * mff * h;
+                    let g_mat = &exp_gu[gu_base..gu_base + mff * h];
+                    let u_mat = &exp_gu[gu_base + mff * h..gu_base + 2 * mff * h];
+                    let d_mat = &exp_d[e_idx * h * mff..(e_idx + 1) * h * mff];
+                    let eg = matvec(g_mat, &nx, mff, h);
+                    let eu = matvec(u_mat, &nx, mff, h);
+                    let eact: Vec<f32> = eg.iter().zip(eu.iter()).map(|(&a, &b)| silu(a) * b).collect();
+                    let eout = matvec(d_mat, &eact, h, mff);
+                    for j in 0..h {
+                        delta[j] += rw * eout[j];
+                    }
+                }
+                for j in 0..h {
+                    hidden[tok][j] += delta[j];
+                }
+            }
+        }
+
+        let final_norm = &weights["model.language_model.norm.weight"];
+        let head = &weights["lm_head.weight"];
+        let last_norm = rms(&hidden[t - 1], final_norm);
+        matvec(head, &last_norm, vocab, h)
+    }
+
+    #[test]
+    fn qwen35_moe_gpu_matches_fp32_reference_prefill_and_decode() {
+        let root = std::env::temp_dir().join(format!("swage-qwen35-moe-fp32-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (config, weights) = write_tiny_qwen35_moe_dir(&root, 128, 64, 64, 8, 2, false);
+
+        let resident = Qwen35Model::load_with_moe_offload(
+            &root, &config, 32, false, false, false, false, 0, 0, None,
+        )
+        .unwrap();
+        let offloaded = Qwen35Model::load_with_moe_offload(
+            &root, &config, 32, false, false, false, false, 0, 4, None,
+        )
+        .unwrap();
+
+        let prompt = vec![1i32, 3, 5, 7, 9];
+        let ref_prefill = qwen35_moe_cpu_ref_forward(&config, &weights, &prompt);
+        let res_prefill = resident.prefill(&prompt).unwrap();
+        let off_prefill = offloaded.prefill(&prompt).unwrap();
+
+        let diff_res = ref_prefill
+            .iter()
+            .zip(res_prefill.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let diff_off = ref_prefill
+            .iter()
+            .zip(off_prefill.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff_res < 1e-4, "MoE FP32 prefill resident vs ref diff={diff_res}");
+        assert!(diff_off < 1e-4, "MoE FP32 prefill LRU offload vs ref diff={diff_off}");
+
+        let mut full_seq = prompt.clone();
+        for next_tok in [11i32, 13, 17] {
+            full_seq.push(next_tok);
+            let ref_dec = qwen35_moe_cpu_ref_forward(&config, &weights, &full_seq);
+            let res_dec = resident.decode_step(next_tok).unwrap();
+            let off_dec = offloaded.decode_step(next_tok).unwrap();
+            let d_res = ref_dec
+                .iter()
+                .zip(res_dec.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let d_off = ref_dec
+                .iter()
+                .zip(off_dec.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(d_res < 1e-4, "MoE FP32 decode tok={next_tok} resident diff={d_res}");
+            assert!(d_off < 1e-4, "MoE FP32 decode tok={next_tok} offload diff={d_off}");
+        }
+        let (hits, misses, slots) = offloaded.moe_cache_stats().unwrap();
+        assert_eq!(slots, 4);
+        assert!(hits + misses > 0 && misses > 0, "expected LRU misses: hits={hits} misses={misses}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn qwen35_moe_nf4_resident_matches_lru_offload() {
+        let root = std::env::temp_dir().join(format!("swage-qwen35-moe-nf4-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (config, _weights) = write_tiny_qwen35_moe_dir(&root, 256, 128, 128, 8, 2, true);
+
+        let resident = Qwen35Model::load_with_moe_offload(
+            &root, &config, 32, true, true, true, false, 0, 0, None,
+        )
+        .unwrap();
+        let offloaded = Qwen35Model::load_with_moe_offload(
+            &root, &config, 32, true, true, true, false, 0, 4, None,
+        )
+        .unwrap();
+
+        let prompt = vec![2i32, 4, 6, 8, 10, 12];
+        let res_pre = resident.prefill(&prompt).unwrap();
+        let off_pre = offloaded.prefill(&prompt).unwrap();
+        let diff_pre = res_pre
+            .iter()
+            .zip(off_pre.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff_pre < 1e-5, "MoE NF4 prefill resident vs LRU offload diff={diff_pre}");
+
+        for next_tok in [14i32, 16, 18, 20] {
+            let res_dec = resident.decode_step(next_tok).unwrap();
+            let off_dec = offloaded.decode_step(next_tok).unwrap();
+            let diff_dec = res_dec
+                .iter()
+                .zip(off_dec.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(diff_dec < 1e-5, "MoE NF4 decode tok={next_tok} diff={diff_dec}");
+        }
+        let (hits, misses, slots) = offloaded.moe_cache_stats().unwrap();
+        assert_eq!(slots, 4);
+        assert!(misses > 0, "expected evictions/misses: hits={hits} misses={misses}");
         let _ = fs::remove_dir_all(&root);
     }
 }

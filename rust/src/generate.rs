@@ -102,6 +102,12 @@ pub struct GenerateReport {
     pub tokens_per_verify: f64,
     pub fallback_decode_tokens: usize,
     pub torch_imported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moe_cache_hits: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moe_cache_misses: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moe_cache_hit_rate: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -1094,6 +1100,9 @@ fn generate_qwen35(args: GenerateArgs, resolved_base: &Path, raw_cfg: Value) -> 
         0
     };
     let config = parse_qwen35_config(raw_cfg)?;
+    if config.is_moe() && use_mtp {
+        bail!("--speculative mtp is not yet supported for Qwen 3.5 MoE (Phase 1)");
+    }
     let mut tokenizer = crate::gguf::load_tokenizer_from_base(resolved_base)?;
     let _ = tokenizer.with_truncation(None);
     tokenizer.with_padding(None);
@@ -1149,42 +1158,76 @@ fn generate_qwen35(args: GenerateArgs, resolved_base: &Path, raw_cfg: Value) -> 
         );
     }
     let use_nf4 = args.nf4 || args.fit;
-    let use_quant_head = use_nf4 && args.quantize_lm_head;
+    let use_quant_head = use_nf4 && (args.quantize_lm_head || config.is_moe());
     let auto_host_embed = use_nf4
         && !config.tie_word_embeddings
-        && config.vocab_size * config.hidden_size * 2 > 1_500_000_000;
+        && (config.is_moe() || config.vocab_size * config.hidden_size * 2 > 1_500_000_000);
     let use_host_embed = args.host_embeddings || auto_host_embed;
-    let effective_host_layers = if args.host_layers > 0 {
-        args.host_layers
-    } else if use_nf4 {
+    let (effective_host_layers, expert_cache_slots) = if config.is_moe() {
         let free_vram = args
             .vram_gb
             .map(|gb| (gb * 1e9) as u64)
             .or_else(|| crate::memory_plan::detect_gpu_memory(args.lib_override.as_deref()).map(|(free, _)| free));
-        free_vram
+        let slots = free_vram
             .map(|vram| {
-                crate::memory_plan::qwen35_inference_host_layers(
+                crate::memory_plan::qwen35_inference_expert_cache_slots(
                     &config,
                     total_length,
                     use_nf4,
                     use_quant_head,
                     use_host_embed,
-                    use_mtp,
                     vram,
                     1152,
                 )
             })
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    if effective_host_layers > 0 {
+            .unwrap_or(0);
+        let pinned_mb = if slots > 0 {
+            (config.num_hidden_layers as u64)
+                * (config.num_experts as u64)
+                * crate::memory_plan::qwen35_expert_slot_bytes(&config, use_nf4)
+                / (1 << 20)
+        } else {
+            0
+        };
         eprintln!(
-            "[qwen35] offload host_embeddings={use_host_embed} host_layers={effective_host_layers}/{}",
-            config.num_hidden_layers
+            "[qwen35-moe] host_embeddings={use_host_embed} expert_cache_slots={slots}/{} pinned_experts={pinned_mb}MiB",
+            config.num_hidden_layers * config.num_experts
         );
-    }
-    let model = Qwen35Model::load_with_offload(
+        (0, slots)
+    } else {
+        let hl = if args.host_layers > 0 {
+            args.host_layers
+        } else if use_nf4 {
+            let free_vram = args
+                .vram_gb
+                .map(|gb| (gb * 1e9) as u64)
+                .or_else(|| crate::memory_plan::detect_gpu_memory(args.lib_override.as_deref()).map(|(free, _)| free));
+            free_vram
+                .map(|vram| {
+                    crate::memory_plan::qwen35_inference_host_layers(
+                        &config,
+                        total_length,
+                        use_nf4,
+                        use_quant_head,
+                        use_host_embed,
+                        use_mtp,
+                        vram,
+                        1152,
+                    )
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        if hl > 0 {
+            eprintln!(
+                "[qwen35] offload host_embeddings={use_host_embed} host_layers={hl}/{}",
+                config.num_hidden_layers
+            );
+        }
+        (hl, 0)
+    };
+    let model = Qwen35Model::load_with_moe_offload(
         resolved_base,
         &config,
         total_length,
@@ -1193,6 +1236,7 @@ fn generate_qwen35(args: GenerateArgs, resolved_base: &Path, raw_cfg: Value) -> 
         use_host_embed,
         use_mtp,
         effective_host_layers,
+        expert_cache_slots,
         args.lib_override.as_deref(),
     )?;
     if use_mtp && !model.has_mtp() {
@@ -1269,6 +1313,22 @@ fn generate_qwen35(args: GenerateArgs, resolved_base: &Path, raw_cfg: Value) -> 
     } else {
         0.0
     };
+    let (moe_cache_hits, moe_cache_misses, moe_cache_hit_rate) = if config.is_moe() {
+        match model.moe_cache_stats() {
+            Some((hits, misses, _)) => {
+                let total = hits + misses;
+                let rate = if total > 0 {
+                    hits as f64 / total as f64
+                } else {
+                    0.0
+                };
+                (Some(hits), Some(misses), Some(rate))
+            }
+            None => (None, None, None),
+        }
+    } else {
+        (None, None, None)
+    };
     Ok(GenerateReport {
         ok: true,
         base: args.base,
@@ -1305,6 +1365,9 @@ fn generate_qwen35(args: GenerateArgs, resolved_base: &Path, raw_cfg: Value) -> 
         tokens_per_verify,
         fallback_decode_tokens: 0,
         torch_imported: false,
+        moe_cache_hits,
+        moe_cache_misses,
+        moe_cache_hit_rate,
     })
 }
 
@@ -1718,6 +1781,9 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
         tokens_per_verify,
         fallback_decode_tokens: outcome.fallback_decode_tokens,
         torch_imported: false,
+        moe_cache_hits: None,
+        moe_cache_misses: None,
+        moe_cache_hit_rate: None,
     })
 }
 
