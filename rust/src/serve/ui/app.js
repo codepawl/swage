@@ -2,7 +2,11 @@
   "use strict";
 
   const SESSION_KEY_STORAGE = "swage.console.apiKey";
+  const THEME_STORAGE_KEY = "swage-theme";
+  const SIDEBAR_STORAGE_KEY = "swage-sidebar-open";
   const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
+  const NARROW_QUERY = window.matchMedia("(max-width: 820px)");
+  const DARK_QUERY = window.matchMedia("(prefers-color-scheme: dark)");
 
   const state = {
     modelId: "",
@@ -10,6 +14,9 @@
     conversation: [],
     activeAbort: null,
     pollTimer: null,
+    toastTimer: null,
+    autoScrollPinned: true,
+    desktopSidebarOpen: true,
     runs: [],
     selectedRunId: null,
     selectedRunData: null,
@@ -18,36 +25,49 @@
   };
 
   const dom = {
+    themeMeta: document.querySelector('meta[name="color-scheme"]'),
+    topbar: document.querySelector(".topbar"),
+    viewportCard: document.querySelector(".viewport-card"),
     topbarModel: document.getElementById("topbar-model"),
+    composerModel: document.getElementById("composer-model"),
     statusText: document.getElementById("status-text"),
     telemetryKv: document.getElementById("telemetry-kv"),
     telemetryQueue: document.getElementById("telemetry-queue"),
+    buttonSidebar: document.getElementById("button-sidebar"),
+    buttonCloseSidebar: document.getElementById("button-close-sidebar"),
+    sidebarRail: document.getElementById("sidebar-rail"),
+    drawerBackdrop: document.getElementById("drawer-backdrop"),
+    buttonTheme: document.getElementById("button-theme"),
     specBackend: document.getElementById("spec-backend"),
     specMode: document.getElementById("spec-mode"),
     specTemplate: document.getElementById("spec-template"),
     specTools: document.getElementById("spec-tools"),
-    railDetails: document.getElementById("rail-details"),
     inputSystem: document.getElementById("input-system"),
     inputTemperature: document.getElementById("input-temperature"),
     inputMaxTokens: document.getElementById("input-max-tokens"),
     inputTopK: document.getElementById("input-top-k"),
     inputTopP: document.getElementById("input-top-p"),
     inputThinking: document.getElementById("input-thinking"),
+    buttonQuickThink: document.getElementById("button-quick-think"),
     inputResponseFormat: document.getElementById("input-response-format"),
+    composerFormatNote: document.getElementById("composer-format-note"),
     schemaWrap: document.getElementById("schema-wrap"),
     inputJsonSchema: document.getElementById("input-json-schema"),
     schemaError: document.getElementById("schema-error"),
     inputApiKey: document.getElementById("input-api-key"),
     buttonClear: document.getElementById("button-clear"),
+    chatStage: document.getElementById("chat-stage"),
     messagesScroll: document.getElementById("messages-scroll"),
     messagesList: document.getElementById("messages-list"),
     chatEmpty: document.getElementById("chat-empty"),
     starterList: document.getElementById("starter-list"),
+    buttonJumpBottom: document.getElementById("button-jump-bottom"),
     chatForm: document.getElementById("chat-form"),
     chatInput: document.getElementById("chat-input"),
     composerHint: document.getElementById("composer-hint"),
     buttonSend: document.getElementById("button-send"),
     buttonStop: document.getElementById("button-stop"),
+    toastPill: document.getElementById("toast-pill"),
     tabButtons: Array.from(document.querySelectorAll('[role="tab"]')),
     tabPanels: Array.from(document.querySelectorAll('[role="tabpanel"]')),
     buttonRefreshRuns: document.getElementById("button-refresh-runs"),
@@ -72,6 +92,142 @@
     modelsOutput: document.getElementById("models-output"),
   };
 
+  function safeStorageGet(storage, key) {
+    try {
+      return storage.getItem(key);
+    } catch (_error) {
+      return null;
+    }
+  }
+
+  function safeStorageSet(storage, key, value) {
+    try {
+      storage.setItem(key, value);
+    } catch (_error) {
+      // ignore blocked storage
+    }
+  }
+
+  function safeStorageRemove(storage, key) {
+    try {
+      storage.removeItem(key);
+    } catch (_error) {
+      // ignore blocked storage
+    }
+  }
+
+  function suppressTransitionsBriefly() {
+    document.documentElement.classList.add("theme-switching");
+    void document.documentElement.offsetHeight;
+    window.requestAnimationFrame(function () {
+      document.documentElement.classList.remove("theme-switching");
+    });
+  }
+
+  function applyStoredTheme(storedTheme) {
+    suppressTransitionsBriefly();
+    if (storedTheme === "light" || storedTheme === "dark") {
+      document.documentElement.dataset.theme = storedTheme;
+      if (dom.themeMeta) {
+        dom.themeMeta.content = storedTheme;
+      }
+      dom.buttonTheme.setAttribute(
+        "aria-label",
+        storedTheme === "dark" ? "Switch to light theme" : "Switch to dark theme"
+      );
+      dom.buttonTheme.title = storedTheme === "dark" ? "Light theme" : "Dark theme";
+    } else {
+      delete document.documentElement.dataset.theme;
+      if (dom.themeMeta) {
+        dom.themeMeta.content = "light dark";
+      }
+      const nextLabel = DARK_QUERY.matches ? "Switch to light theme" : "Switch to dark theme";
+      dom.buttonTheme.setAttribute("aria-label", nextLabel);
+      dom.buttonTheme.title = DARK_QUERY.matches ? "Light theme" : "Dark theme";
+    }
+  }
+
+  function currentRenderedTheme() {
+    const stored = safeStorageGet(window.localStorage, THEME_STORAGE_KEY);
+    if (stored === "light" || stored === "dark") {
+      return stored;
+    }
+    return DARK_QUERY.matches ? "dark" : "light";
+  }
+
+  function toggleTheme() {
+    const target = currentRenderedTheme() === "dark" ? "light" : "dark";
+    const systemTheme = DARK_QUERY.matches ? "dark" : "light";
+    if (target === systemTheme) {
+      safeStorageRemove(window.localStorage, THEME_STORAGE_KEY);
+      applyStoredTheme(null);
+      showToast("Theme: system");
+    } else {
+      safeStorageSet(window.localStorage, THEME_STORAGE_KEY, target);
+      applyStoredTheme(target);
+      showToast("Theme: " + target);
+    }
+  }
+
+  function showToast(message) {
+    if (!dom.toastPill) {
+      return;
+    }
+    if (state.toastTimer !== null) {
+      window.clearTimeout(state.toastTimer);
+    }
+    dom.toastPill.textContent = message;
+    dom.toastPill.hidden = false;
+    state.toastTimer = window.setTimeout(function () {
+      dom.toastPill.hidden = true;
+      state.toastTimer = null;
+    }, 1800);
+  }
+
+  function setSidebarOpen(open, persistDesktop) {
+    dom.sidebarRail.hidden = !open;
+    dom.buttonSidebar.setAttribute("aria-expanded", open ? "true" : "false");
+    if (NARROW_QUERY.matches) {
+      dom.drawerBackdrop.hidden = !open;
+      if (dom.topbar) {
+        dom.topbar.inert = open;
+      }
+      if (dom.viewportCard) {
+        dom.viewportCard.inert = open;
+      }
+      if (open) {
+        dom.sidebarRail.setAttribute("role", "dialog");
+        dom.sidebarRail.setAttribute("aria-modal", "true");
+        dom.buttonCloseSidebar.focus();
+      } else {
+        dom.sidebarRail.removeAttribute("role");
+        dom.sidebarRail.removeAttribute("aria-modal");
+      }
+    } else {
+      dom.drawerBackdrop.hidden = true;
+      dom.sidebarRail.removeAttribute("role");
+      dom.sidebarRail.removeAttribute("aria-modal");
+      if (dom.topbar) {
+        dom.topbar.inert = false;
+      }
+      if (dom.viewportCard) {
+        dom.viewportCard.inert = false;
+      }
+      if (persistDesktop) {
+        state.desktopSidebarOpen = open;
+        safeStorageSet(window.localStorage, SIDEBAR_STORAGE_KEY, open ? "1" : "0");
+      }
+    }
+  }
+
+  function syncSidebarForViewport() {
+    if (NARROW_QUERY.matches) {
+      setSidebarOpen(false, false);
+    } else {
+      setSidebarOpen(state.desktopSidebarOpen, false);
+    }
+  }
+
   function getApiKey() {
     return dom.inputApiKey.value.trim();
   }
@@ -90,11 +246,41 @@
     dom.statusText.dataset.tone = tone;
   }
 
+  function syncThinkControls() {
+    const enabled = Boolean(dom.inputThinking.checked);
+    dom.buttonQuickThink.setAttribute("aria-pressed", enabled ? "true" : "false");
+  }
+
+  function syncFormatNote() {
+    const format = dom.inputResponseFormat.value;
+    if (format === "text") {
+      dom.composerFormatNote.hidden = true;
+      dom.composerFormatNote.textContent = "";
+    } else {
+      dom.composerFormatNote.hidden = false;
+      dom.composerFormatNote.textContent = format === "json_schema" ? "JSON Schema" : "JSON";
+    }
+  }
+
+  function resizeComposerInput() {
+    dom.chatInput.style.height = "auto";
+    const nextHeight = Math.min(Math.max(dom.chatInput.scrollHeight, 24), 180);
+    dom.chatInput.style.height = nextHeight + "px";
+  }
+
+  function updateEmptyStage() {
+    const hasMessages = dom.messagesList.querySelectorAll(".message").length > 0;
+    dom.chatStage.dataset.empty = hasMessages ? "false" : "true";
+    dom.chatEmpty.hidden = hasMessages;
+    if (!hasMessages) {
+      dom.buttonJumpBottom.hidden = true;
+    }
+  }
+
   function selectTab(targetTab, moveFocus) {
     for (const button of dom.tabButtons) {
       const isSelected = button === targetTab;
       button.setAttribute("aria-selected", isSelected ? "true" : "false");
-      button.toggleAttribute("focusgroupstart", isSelected);
       if (isSelected && moveFocus) {
         button.focus();
       }
@@ -154,58 +340,187 @@
     }
   }
 
+  function createSvgElement(tag, attributes) {
+    const node = document.createElementNS(SVG_NAMESPACE, tag);
+    for (const key of Object.keys(attributes || {})) {
+      node.setAttribute(key, String(attributes[key]));
+    }
+    return node;
+  }
+
+  function createActionIcon(pathData) {
+    const svg = createSvgElement("svg", {
+      viewBox: "0 0 24 24",
+      fill: "none",
+      stroke: "currentColor",
+      "stroke-width": 1.8,
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+      "aria-hidden": "true",
+    });
+    svg.appendChild(createSvgElement("path", { d: pathData }));
+    return svg;
+  }
+
   function appendInlineText(parent, text) {
     let cursor = 0;
     while (cursor < text.length) {
       const openTick = text.indexOf("`", cursor);
       const openBold = text.indexOf("**", cursor);
-      const hasTick = openTick !== -1;
-      const hasBold = openBold !== -1;
-      if (!hasTick && !hasBold) {
+      const openItalic = text.indexOf("*", cursor);
+
+      const candidates = [];
+      if (openTick !== -1) {
+        candidates.push({ kind: "code", index: openTick });
+      }
+      if (openBold !== -1) {
+        candidates.push({ kind: "bold", index: openBold });
+      }
+      if (openItalic !== -1 && openItalic !== openBold) {
+        candidates.push({ kind: "italic", index: openItalic });
+      }
+      if (!candidates.length) {
         parent.appendChild(document.createTextNode(text.slice(cursor)));
         break;
       }
-      if (hasTick && (!hasBold || openTick < openBold)) {
-        const closeTick = text.indexOf("`", openTick + 1);
+      candidates.sort(function (left, right) {
+        return left.index - right.index;
+      });
+      const next = candidates[0];
+      if (next.kind === "code") {
+        const closeTick = text.indexOf("`", next.index + 1);
         if (closeTick === -1) {
           parent.appendChild(document.createTextNode(text.slice(cursor)));
           break;
         }
-        if (openTick > cursor) {
-          parent.appendChild(document.createTextNode(text.slice(cursor, openTick)));
+        if (next.index > cursor) {
+          parent.appendChild(document.createTextNode(text.slice(cursor, next.index)));
         }
         const codeElement = document.createElement("code");
         codeElement.className = "inline-code";
-        codeElement.textContent = text.slice(openTick + 1, closeTick);
+        codeElement.textContent = text.slice(next.index + 1, closeTick);
         parent.appendChild(codeElement);
         cursor = closeTick + 1;
-      } else {
-        const closeBold = text.indexOf("**", openBold + 2);
+      } else if (next.kind === "bold") {
+        const closeBold = text.indexOf("**", next.index + 2);
         if (closeBold === -1) {
           parent.appendChild(document.createTextNode(text.slice(cursor)));
           break;
         }
-        if (openBold > cursor) {
-          parent.appendChild(document.createTextNode(text.slice(cursor, openBold)));
+        if (next.index > cursor) {
+          parent.appendChild(document.createTextNode(text.slice(cursor, next.index)));
         }
         const strongElement = document.createElement("strong");
-        strongElement.textContent = text.slice(openBold + 2, closeBold);
+        strongElement.textContent = text.slice(next.index + 2, closeBold);
         parent.appendChild(strongElement);
         cursor = closeBold + 2;
+      } else {
+        const closeItalic = text.indexOf("*", next.index + 1);
+        if (closeItalic === -1 || closeItalic === next.index + 1) {
+          parent.appendChild(document.createTextNode(text.slice(cursor, next.index + 1)));
+          cursor = next.index + 1;
+          continue;
+        }
+        if (next.index > cursor) {
+          parent.appendChild(document.createTextNode(text.slice(cursor, next.index)));
+        }
+        const emElement = document.createElement("em");
+        emElement.textContent = text.slice(next.index + 1, closeItalic);
+        parent.appendChild(emElement);
+        cursor = closeItalic + 1;
       }
     }
   }
 
   function copyText(text, button, defaultLabel) {
     if (!navigator.clipboard) {
+      showToast("Clipboard unavailable");
       return;
     }
     navigator.clipboard.writeText(text).then(function () {
-      button.textContent = "Copied";
-      window.setTimeout(function () {
-        button.textContent = defaultLabel;
-      }, 1400);
+      if (button && defaultLabel) {
+        button.textContent = "Copied";
+        window.setTimeout(function () {
+          button.textContent = defaultLabel;
+        }, 1400);
+      }
+      showToast("Copied");
     });
+  }
+
+  function appendParagraphs(container, segment) {
+    const cleaned = segment.replace(/^\n+|\n+$/g, "");
+    if (!cleaned) {
+      return;
+    }
+    const blocks = cleaned.split(/\n{2,}/);
+    for (const block of blocks) {
+      const lines = block.split("\n");
+      const trimmedFirst = lines[0].trim();
+
+      if (lines.length === 1) {
+        const headingMatch = trimmedFirst.match(/^(#{1,3})\s+(.*)$/);
+        if (headingMatch) {
+          const level = headingMatch[1].length;
+          const heading = document.createElement(level === 1 ? "h2" : "h3");
+          heading.className = "prose-heading prose-h" + level;
+          appendInlineText(heading, headingMatch[2]);
+          container.appendChild(heading);
+          continue;
+        }
+      }
+
+      const allBullets = lines.every(function (line) {
+        return /^[-*]\s+/.test(line.trim());
+      });
+      if (allBullets) {
+        const list = document.createElement("ul");
+        list.className = "prose-list";
+        for (const line of lines) {
+          const item = document.createElement("li");
+          appendInlineText(item, line.trim().replace(/^[-*]\s+/, ""));
+          list.appendChild(item);
+        }
+        container.appendChild(list);
+        continue;
+      }
+
+      const allNumbered = lines.every(function (line) {
+        return /^\d+\.\s+/.test(line.trim());
+      });
+      if (allNumbered) {
+        const list = document.createElement("ol");
+        list.className = "prose-list";
+        for (const line of lines) {
+          const item = document.createElement("li");
+          appendInlineText(item, line.trim().replace(/^\d+\.\s+/, ""));
+          list.appendChild(item);
+        }
+        container.appendChild(list);
+        continue;
+      }
+
+      const allQuotes = lines.every(function (line) {
+        return /^>\s?/.test(line.trim());
+      });
+      if (allQuotes) {
+        const quote = document.createElement("blockquote");
+        quote.className = "prose-quote";
+        const quoteText = lines
+          .map(function (line) {
+            return line.trim().replace(/^>\s?/, "");
+          })
+          .join("\n");
+        appendInlineText(quote, quoteText);
+        container.appendChild(quote);
+        continue;
+      }
+
+      const paragraph = document.createElement("p");
+      paragraph.className = "message-paragraph";
+      appendInlineText(paragraph, block);
+      container.appendChild(paragraph);
+    }
   }
 
   function renderMarkdownSafe(container, rawText) {
@@ -251,47 +566,38 @@
     appendParagraphs(container, rawText.slice(lastIndex));
   }
 
-  function appendParagraphs(container, segment) {
-    const cleaned = segment.replace(/^\n+|\n+$/g, "");
-    if (!cleaned) {
-      return;
-    }
-    const blocks = cleaned.split(/\n{2,}/);
-    for (const block of blocks) {
-      const paragraph = document.createElement("p");
-      paragraph.className = "message-paragraph";
-      appendInlineText(paragraph, block);
-      container.appendChild(paragraph);
-    }
+  function updateScrollJumpButton() {
+    const distanceFromBottom =
+      dom.messagesScroll.scrollHeight - dom.messagesScroll.scrollTop - dom.messagesScroll.clientHeight;
+    const isNearBottom = distanceFromBottom <= 80;
+    state.autoScrollPinned = isNearBottom;
+    const hasMessages = dom.chatStage.dataset.empty === "false";
+    dom.buttonJumpBottom.hidden = !hasMessages || isNearBottom;
   }
 
-  function scrollMessagesToBottom() {
+  function scrollMessagesToBottom(force) {
+    if (!force && !state.autoScrollPinned) {
+      return;
+    }
     dom.messagesScroll.scrollTop = dom.messagesScroll.scrollHeight;
+    updateScrollJumpButton();
   }
 
   function appendUserBubble(text) {
-    dom.chatEmpty.hidden = true;
     const wrapper = document.createElement("article");
     wrapper.className = "message message-user";
-    const roleLabel = document.createElement("div");
-    roleLabel.className = "message-role";
-    roleLabel.textContent = "You";
     const body = document.createElement("div");
     body.className = "message-body";
     body.textContent = text;
-    wrapper.appendChild(roleLabel);
     wrapper.appendChild(body);
     dom.messagesList.appendChild(wrapper);
-    scrollMessagesToBottom();
+    updateEmptyStage();
+    scrollMessagesToBottom(true);
   }
 
-  function createAssistantBubble() {
-    dom.chatEmpty.hidden = true;
+  function createAssistantBubble(userPrompt) {
     const wrapper = document.createElement("article");
     wrapper.className = "message message-assistant";
-    const roleLabel = document.createElement("div");
-    roleLabel.className = "message-role";
-    roleLabel.textContent = "Assistant";
 
     const reasoningDetails = document.createElement("details");
     reasoningDetails.className = "reasoning-details";
@@ -308,8 +614,23 @@
 
     const reasoningSummary = document.createElement("summary");
     reasoningSummary.className = "reasoning-summary";
-    reasoningSummary.textContent = "Reasoning";
-    const reasoningBody = document.createElement("pre");
+    const chevron = createSvgElement("svg", {
+      class: "reasoning-chevron",
+      viewBox: "0 0 24 24",
+      fill: "none",
+      stroke: "currentColor",
+      "stroke-width": 2,
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+      "aria-hidden": "true",
+    });
+    chevron.appendChild(createSvgElement("path", { d: "M9 18l6-6-6-6" }));
+    const reasoningLabel = document.createElement("span");
+    reasoningLabel.textContent = "Thinking";
+    reasoningSummary.appendChild(chevron);
+    reasoningSummary.appendChild(reasoningLabel);
+
+    const reasoningBody = document.createElement("div");
     reasoningBody.className = "reasoning-body";
     reasoningDetails.appendChild(reasoningSummary);
     reasoningDetails.appendChild(reasoningBody);
@@ -317,15 +638,55 @@
     const body = document.createElement("div");
     body.className = "message-body";
 
+    const footer = document.createElement("div");
+    footer.className = "message-footer";
     const telemetry = document.createElement("div");
     telemetry.className = "message-telemetry";
+    const actions = document.createElement("div");
+    actions.className = "message-actions";
+    actions.hidden = true;
 
-    wrapper.appendChild(roleLabel);
+    let latestAnswer = "";
+    const copyButton = document.createElement("button");
+    copyButton.type = "button";
+    copyButton.className = "action-icon-button";
+    copyButton.setAttribute("aria-label", "Copy response");
+    copyButton.title = "Copy response";
+    copyButton.appendChild(createActionIcon("M8 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2zM16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"));
+    copyButton.addEventListener("click", function () {
+      if (latestAnswer) {
+        copyText(latestAnswer);
+      }
+    });
+
+    const retryButton = document.createElement("button");
+    retryButton.type = "button";
+    retryButton.className = "action-icon-button";
+    retryButton.setAttribute("aria-label", "Retry turn");
+    retryButton.title = "Retry turn";
+    retryButton.appendChild(createActionIcon("M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5"));
+    retryButton.addEventListener("click", function () {
+      if (state.activeAbort || !userPrompt) {
+        return;
+      }
+      if (state.conversation.length >= 2) {
+        state.conversation.pop();
+        state.conversation.pop();
+      }
+      submitPrompt(userPrompt);
+    });
+
+    actions.appendChild(copyButton);
+    actions.appendChild(retryButton);
+    footer.appendChild(telemetry);
+    footer.appendChild(actions);
+
     wrapper.appendChild(reasoningDetails);
     wrapper.appendChild(body);
-    wrapper.appendChild(telemetry);
+    wrapper.appendChild(footer);
     dom.messagesList.appendChild(wrapper);
-    scrollMessagesToBottom();
+    updateEmptyStage();
+    scrollMessagesToBottom(false);
 
     return {
       updateReasoning: function (text) {
@@ -333,27 +694,35 @@
           return;
         }
         reasoningDetails.hidden = false;
+        reasoningLabel.className = "shimmer-text";
+        reasoningLabel.textContent = "Thinking...";
         reasoningBody.textContent = text;
+        scrollMessagesToBottom(false);
       },
       autoCollapseReasoning: function () {
+        reasoningLabel.className = "";
+        reasoningLabel.textContent = "Reasoning";
         if (!reasoningDetails.hidden && reasoningDetails.open && !userToggledReasoning) {
           reasoningDetails.dataset.autoClosing = "1";
           reasoningDetails.open = false;
         }
       },
       updateContent: function (text) {
+        latestAnswer = text;
         renderMarkdownSafe(body, text);
-        scrollMessagesToBottom();
+        scrollMessagesToBottom(false);
       },
       setError: function (message) {
         const errorElement = document.createElement("p");
         errorElement.className = "message-error";
         errorElement.textContent = message;
         body.appendChild(errorElement);
-        scrollMessagesToBottom();
+        actions.hidden = false;
+        scrollMessagesToBottom(false);
       },
       setTelemetry: function (text) {
         telemetry.textContent = text;
+        actions.hidden = false;
       },
     };
   }
@@ -396,6 +765,7 @@
       state.modelId = payload.model || state.modelId || "local";
       state.contextLength = Number(payload.context_length || 0);
       dom.topbarModel.textContent = state.modelId;
+      dom.composerModel.textContent = state.modelId;
       dom.specBackend.textContent = payload.backend || "unknown";
       dom.specMode.textContent = payload.speculative || "none";
       dom.specTemplate.textContent = payload.template || "auto";
@@ -425,8 +795,10 @@
 
   function setGenerating(running) {
     dom.buttonSend.disabled = running;
+    dom.buttonSend.hidden = running;
     dom.buttonStop.hidden = !running;
-    dom.composerHint.textContent = running ? "Streaming response (Esc to stop)" : "Esc stops generation";
+    dom.composerHint.hidden = !running;
+    dom.composerHint.textContent = running ? "Streaming (Esc stops)" : "";
     if (running) {
       setStatus("STREAMING", "active");
     }
@@ -480,8 +852,10 @@
       }
     }
     dom.chatInput.value = "";
+    resizeComposerInput();
+    state.autoScrollPinned = true;
     appendUserBubble(text);
-    const bubble = createAssistantBubble();
+    const bubble = createAssistantBubble(text);
     const requestMessages = buildRequestMessages(text);
     const controller = new AbortController();
     state.activeAbort = controller;
@@ -624,14 +998,6 @@
     return value.toFixed(decimals);
   }
 
-  function createSvgElement(tag, attributes) {
-    const node = document.createElementNS(SVG_NAMESPACE, tag);
-    for (const key of Object.keys(attributes || {})) {
-      node.setAttribute(key, String(attributes[key]));
-    }
-    return node;
-  }
-
   function metricSeriesForRun(runData, metric) {
     const points = Array.isArray(runData && runData.points) ? runData.points : [];
     const series = [];
@@ -643,10 +1009,10 @@
         .filter(function (point) { return typeof point.valid_loss === "number"; })
         .map(function (point) { return { step: point.step, value: point.valid_loss }; });
       if (trainData.length) {
-        series.push({ label: "train_loss", color: "var(--tone-active)", data: trainData });
+        series.push({ label: "train_loss", color: "var(--molten)", data: trainData });
       }
       if (validData.length) {
-        series.push({ label: "valid_loss", color: "var(--tone-improved)", data: validData });
+        series.push({ label: "valid_loss", color: "var(--info)", data: validData });
       }
     } else if (metric === "reward") {
       const rewardData = points
@@ -656,17 +1022,17 @@
         .filter(function (point) { return typeof point.pass_rate === "number"; })
         .map(function (point) { return { step: point.step, value: point.pass_rate }; });
       if (rewardData.length) {
-        series.push({ label: "reward", color: "var(--tone-improved)", data: rewardData });
+        series.push({ label: "reward", color: "var(--ok)", data: rewardData });
       }
       if (passData.length) {
-        series.push({ label: "pass_rate", color: "var(--tone-active)", data: passData });
+        series.push({ label: "pass_rate", color: "var(--info)", data: passData });
       }
     } else if (metric === "throughput") {
       const speedData = points
         .filter(function (point) { return typeof point.tok_s === "number"; })
         .map(function (point) { return { step: point.step, value: point.tok_s }; });
       if (speedData.length) {
-        series.push({ label: "tok/s", color: "var(--ink)", data: speedData });
+        series.push({ label: "tok/s", color: "var(--fg)", data: speedData });
       }
     }
     return series;
@@ -747,7 +1113,7 @@
         x: marginLeft - 8,
         y: yPos + 4,
         "text-anchor": "end",
-        fill: "var(--ink-soft)",
+        fill: "var(--subtle)",
         "font-family": "var(--font-mono)",
         "font-size": 10.5,
       });
@@ -759,7 +1125,7 @@
       x: marginLeft,
       y: height - 10,
       "text-anchor": "start",
-      fill: "var(--ink-soft)",
+      fill: "var(--subtle)",
       "font-family": "var(--font-mono)",
       "font-size": 10.5,
     });
@@ -770,7 +1136,7 @@
       x: width - marginRight,
       y: height - 10,
       "text-anchor": "end",
-      fill: "var(--ink-soft)",
+      fill: "var(--subtle)",
       "font-family": "var(--font-mono)",
       "font-size": 10.5,
     });
@@ -795,7 +1161,7 @@
           cy: mapY(point.value).toFixed(1),
           r: 3.5,
           fill: series.color,
-          stroke: "var(--bg)",
+          stroke: "var(--surface)",
           "stroke-width": 1.2,
           tabindex: 0,
         });
@@ -884,7 +1250,7 @@
         dom.runsGrid.hidden = true;
         dom.runsEmptyMessage.textContent =
           response.status === 401
-            ? "Unauthorized. Enter your Bearer API key in the Chat panel first."
+            ? "Unauthorized. Enter your Bearer API key in the sidebar first."
             : "Failed to load runs (HTTP " + response.status + ").";
         return;
       }
@@ -941,21 +1307,54 @@
   }
 
   function bindEvents() {
-    const narrowQuery = window.matchMedia("(max-width: 820px)");
-    function syncRailForViewport() {
-      dom.railDetails.open = !narrowQuery.matches;
+    const savedTheme = safeStorageGet(window.localStorage, THEME_STORAGE_KEY);
+    applyStoredTheme(savedTheme);
+    window.addEventListener("storage", function (event) {
+      if (event.key === THEME_STORAGE_KEY) {
+        applyStoredTheme(event.newValue);
+      }
+    });
+    if (typeof DARK_QUERY.addEventListener === "function") {
+      DARK_QUERY.addEventListener("change", function () {
+        if (!safeStorageGet(window.localStorage, THEME_STORAGE_KEY)) {
+          applyStoredTheme(null);
+        }
+      });
     }
-    syncRailForViewport();
-    if (typeof narrowQuery.addEventListener === "function") {
-      narrowQuery.addEventListener("change", syncRailForViewport);
+    dom.buttonTheme.addEventListener("click", toggleTheme);
+
+    const savedSidebar = safeStorageGet(window.localStorage, SIDEBAR_STORAGE_KEY);
+    state.desktopSidebarOpen = savedSidebar !== "0";
+    syncSidebarForViewport();
+    if (typeof NARROW_QUERY.addEventListener === "function") {
+      NARROW_QUERY.addEventListener("change", syncSidebarForViewport);
     }
 
-    const savedKey = window.sessionStorage.getItem(SESSION_KEY_STORAGE);
+    dom.buttonSidebar.addEventListener("click", function () {
+      setSidebarOpen(dom.sidebarRail.hidden, true);
+    });
+    dom.buttonCloseSidebar.addEventListener("click", function () {
+      setSidebarOpen(false, true);
+      dom.buttonSidebar.focus();
+    });
+    dom.drawerBackdrop.addEventListener("click", function () {
+      setSidebarOpen(false, false);
+      dom.buttonSidebar.focus();
+    });
+
+    const savedKey = safeStorageGet(window.sessionStorage, SESSION_KEY_STORAGE);
     if (savedKey) {
       dom.inputApiKey.value = savedKey;
     }
     dom.inputApiKey.addEventListener("input", function () {
-      window.sessionStorage.setItem(SESSION_KEY_STORAGE, dom.inputApiKey.value);
+      safeStorageSet(window.sessionStorage, SESSION_KEY_STORAGE, dom.inputApiKey.value);
+    });
+
+    dom.inputThinking.addEventListener("change", syncThinkControls);
+    dom.buttonQuickThink.addEventListener("click", function () {
+      dom.inputThinking.checked = !dom.inputThinking.checked;
+      syncThinkControls();
+      showToast(dom.inputThinking.checked ? "Thinking enabled" : "Thinking disabled");
     });
 
     dom.inputResponseFormat.addEventListener("change", function () {
@@ -965,6 +1364,7 @@
         dom.schemaError.hidden = true;
         dom.schemaError.textContent = "";
       }
+      syncFormatNote();
     });
 
     dom.buttonClear.addEventListener("click", function () {
@@ -977,7 +1377,8 @@
           child.remove();
         }
       }
-      dom.chatEmpty.hidden = false;
+      updateEmptyStage();
+      showToast("Chat cleared");
     });
 
     dom.starterList.addEventListener("click", function (event) {
@@ -988,11 +1389,18 @@
       submitPrompt(button.dataset.prompt || "");
     });
 
+    dom.messagesScroll.addEventListener("scroll", updateScrollJumpButton);
+    dom.buttonJumpBottom.addEventListener("click", function () {
+      state.autoScrollPinned = true;
+      scrollMessagesToBottom(true);
+    });
+
     dom.chatForm.addEventListener("submit", function (event) {
       event.preventDefault();
       submitPrompt(dom.chatInput.value);
     });
 
+    dom.chatInput.addEventListener("input", resizeComposerInput);
     dom.chatInput.addEventListener("keydown", function (event) {
       if (event.key === "Enter" && !event.shiftKey) {
         event.preventDefault();
@@ -1001,8 +1409,17 @@
     });
 
     document.addEventListener("keydown", function (event) {
-      if (event.key === "Escape" && state.activeAbort) {
-        state.activeAbort.abort();
+      if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === "b") {
+        event.preventDefault();
+        setSidebarOpen(dom.sidebarRail.hidden, true);
+        return;
+      }
+      if (event.key === "Escape") {
+        if (state.activeAbort) {
+          state.activeAbort.abort();
+        } else if (NARROW_QUERY.matches && !dom.sidebarRail.hidden) {
+          setSidebarOpen(false, false);
+        }
       }
     });
 
@@ -1053,6 +1470,10 @@
 
   bindTabs();
   bindEvents();
+  setGenerating(false);
+  syncThinkControls();
+  syncFormatNote();
+  updateEmptyStage();
   updateApiSnippets();
   pollHealth();
   startHealthPolling();
