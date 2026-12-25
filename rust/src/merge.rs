@@ -459,6 +459,72 @@ pub fn run_merge(args: MergeArgs) -> Result<MergeReport> {
                 matched_adapters.insert(output_name.clone());
                 let bytes = encode_f32_to_dtype(&f32_values, target_dtype);
                 (shape, target_dtype.safetensor_dtype(), bytes)
+            } else if let Some(prefix) = output_name.strip_suffix(".self_attn.qkv_proj.weight") {
+                let q_key = format!("{prefix}.self_attn.q_proj.weight");
+                let k_key = format!("{prefix}.self_attn.k_proj.weight");
+                let v_key = format!("{prefix}.self_attn.v_proj.weight");
+                if adapter_pairs.contains_key(&q_key)
+                    || adapter_pairs.contains_key(&k_key)
+                    || adapter_pairs.contains_key(&v_key)
+                {
+                    let config_raw = fs::read_to_string(resolved_base.join("config.json"))
+                        .context("Fused qkv_proj merge requires config.json for head dimensions")?;
+                    let config_json: Value = serde_json::from_str(&config_raw)?;
+                    let model_config = config_json.get("text_config").unwrap_or(&config_json);
+                    let hidden = shape.get(1).copied().unwrap_or(0);
+                    let total_rows = shape.first().copied().unwrap_or(0);
+                    let num_heads = model_config["num_attention_heads"].as_u64().unwrap_or(0) as usize;
+                    let num_kv_heads = model_config["num_key_value_heads"].as_u64().unwrap_or(num_heads as u64) as usize;
+                    let head_dim = model_config["head_dim"]
+                        .as_u64()
+                        .map(|dim_value| dim_value as usize)
+                        .unwrap_or_else(|| if num_heads > 0 { hidden / num_heads } else { 0 });
+                    let q_dim = num_heads * head_dim;
+                    let kv_dim = num_kv_heads * head_dim;
+                    if q_dim + 2 * kv_dim != total_rows {
+                        bail!("Fused qkv_proj rows ({total_rows}) != q_dim ({q_dim}) + 2*kv_dim ({kv_dim})");
+                    }
+                    let mut f32_values = decode_view_to_f32(&view, output_name)?;
+                    let mut row_cursor = 0usize;
+                    for (sub_key, sub_rows) in [(q_key, q_dim), (k_key, kv_dim), (v_key, kv_dim)] {
+                        let slice_elems = sub_rows * hidden;
+                        if let Some(pair) = adapter_pairs.get(&sub_key) {
+                            if pair.in_dim != hidden || pair.out_dim != sub_rows {
+                                bail!("Fused qkv_proj shape mismatch while folding `{sub_key}`");
+                            }
+                            fold_lora_into_weight(
+                                &mut f32_values[row_cursor..row_cursor + slice_elems],
+                                pair,
+                                scale,
+                            )?;
+                            matched_adapters.insert(sub_key);
+                        }
+                        row_cursor += slice_elems;
+                    }
+                    let bytes = encode_f32_to_dtype(&f32_values, target_dtype);
+                    (shape, target_dtype.safetensor_dtype(), bytes)
+                } else {
+                    (shape, view.dtype(), view.data().to_vec())
+                }
+            } else if let Some(prefix) = output_name.strip_suffix(".mlp.gate_up_proj.weight") {
+                let gate_key = format!("{prefix}.mlp.gate_proj.weight");
+                let up_key = format!("{prefix}.mlp.up_proj.weight");
+                if adapter_pairs.contains_key(&gate_key) || adapter_pairs.contains_key(&up_key) {
+                    let mut f32_values = decode_view_to_f32(&view, output_name)?;
+                    let half = f32_values.len() / 2;
+                    if let Some(pair) = adapter_pairs.get(&gate_key) {
+                        fold_lora_into_weight(&mut f32_values[..half], pair, scale)?;
+                        matched_adapters.insert(gate_key);
+                    }
+                    if let Some(pair) = adapter_pairs.get(&up_key) {
+                        fold_lora_into_weight(&mut f32_values[half..], pair, scale)?;
+                        matched_adapters.insert(up_key);
+                    }
+                    let bytes = encode_f32_to_dtype(&f32_values, target_dtype);
+                    (shape, target_dtype.safetensor_dtype(), bytes)
+                } else {
+                    (shape, view.dtype(), view.data().to_vec())
+                }
             } else if matches!(view.dtype(), Dtype::F32 | Dtype::BF16 | Dtype::F16) {
                 (shape, view.dtype(), view.data().to_vec())
             } else {
@@ -737,6 +803,127 @@ mod tests {
         assert!((report_rs.scale - 4.0).abs() < 1e-6);
         let cfg_text = fs::read_to_string(out_rs.join("config.json")).unwrap();
         assert!(!cfg_text.contains("swage_pack"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn phase7_merge_folds_split_lora_into_phi3_fused_qkv_and_gate_up() {
+        let root = std::env::temp_dir().join(format!("swage_phi3_merge_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let base_dir = root.join("base");
+        let adapter_dir = root.join("adapter");
+        let out_dir = root.join("merged");
+        fs::create_dir_all(&base_dir).unwrap();
+        fs::create_dir_all(&adapter_dir).unwrap();
+
+        let hidden = 8usize;
+        let q_dim = 8usize;
+        let kv_dim = 4usize;
+        let intermediate = 6usize;
+        let qkv_base_bytes = encode_f32_to_dtype(&vec![1.0f32; (q_dim + 2 * kv_dim) * hidden], MergeDtype::F32);
+        let gate_up_base_bytes = encode_f32_to_dtype(&vec![2.0f32; 2 * intermediate * hidden], MergeDtype::F32);
+        let base_views = vec![
+            (
+                "model.layers.0.self_attn.qkv_proj.weight",
+                TensorView::new(Dtype::F32, vec![q_dim + 2 * kv_dim, hidden], qkv_base_bytes.as_slice()).unwrap(),
+            ),
+            (
+                "model.layers.0.mlp.gate_up_proj.weight",
+                TensorView::new(Dtype::F32, vec![2 * intermediate, hidden], gate_up_base_bytes.as_slice()).unwrap(),
+            ),
+        ];
+        let base_bytes = safetensors::tensor::serialize(
+            base_views.iter().map(|(name, view)| (*name, view.clone())),
+            &None,
+        )
+        .unwrap();
+        fs::write(base_dir.join("model.safetensors"), base_bytes).unwrap();
+        fs::write(
+            base_dir.join("config.json"),
+            serde_json::to_string(&json!({
+                "model_type": "phi3",
+                "hidden_size": hidden,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "intermediate_size": intermediate
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let rank = 2usize;
+        let lora_a_q = encode_f32_to_dtype(&vec![1.0f32; rank * hidden], MergeDtype::F32);
+        let lora_b_q = encode_f32_to_dtype(&vec![0.5f32; q_dim * rank], MergeDtype::F32);
+        let lora_a_v = encode_f32_to_dtype(&vec![1.0f32; rank * hidden], MergeDtype::F32);
+        let lora_b_v = encode_f32_to_dtype(&vec![0.25f32; kv_dim * rank], MergeDtype::F32);
+        let lora_a_up = encode_f32_to_dtype(&vec![1.0f32; rank * hidden], MergeDtype::F32);
+        let lora_b_up = encode_f32_to_dtype(&vec![1.0f32; intermediate * rank], MergeDtype::F32);
+        let adapter_views = vec![
+            (
+                "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight",
+                TensorView::new(Dtype::F32, vec![rank, hidden], lora_a_q.as_slice()).unwrap(),
+            ),
+            (
+                "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight",
+                TensorView::new(Dtype::F32, vec![q_dim, rank], lora_b_q.as_slice()).unwrap(),
+            ),
+            (
+                "base_model.model.model.layers.0.self_attn.v_proj.lora_A.weight",
+                TensorView::new(Dtype::F32, vec![rank, hidden], lora_a_v.as_slice()).unwrap(),
+            ),
+            (
+                "base_model.model.model.layers.0.self_attn.v_proj.lora_B.weight",
+                TensorView::new(Dtype::F32, vec![kv_dim, rank], lora_b_v.as_slice()).unwrap(),
+            ),
+            (
+                "base_model.model.model.layers.0.mlp.up_proj.lora_A.weight",
+                TensorView::new(Dtype::F32, vec![rank, hidden], lora_a_up.as_slice()).unwrap(),
+            ),
+            (
+                "base_model.model.model.layers.0.mlp.up_proj.lora_B.weight",
+                TensorView::new(Dtype::F32, vec![intermediate, rank], lora_b_up.as_slice()).unwrap(),
+            ),
+        ];
+        let adapter_bytes = safetensors::tensor::serialize(
+            adapter_views.iter().map(|(name, view)| (*name, view.clone())),
+            &None,
+        )
+        .unwrap();
+        fs::write(adapter_dir.join("adapter_model.safetensors"), adapter_bytes).unwrap();
+        fs::write(
+            adapter_dir.join("adapter_config.json"),
+            serde_json::to_string(&json!({
+                "r": rank,
+                "lora_alpha": 2.0,
+                "target_modules": ["q_proj", "v_proj", "up_proj"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        run_merge(MergeArgs {
+            model: base_dir.display().to_string(),
+            adapter: adapter_dir,
+            output: out_dir.clone(),
+            dtype: "f32".to_string(),
+            max_shard_gb: 4.5,
+            revision: None,
+            cache_dir: None,
+        })
+        .unwrap();
+
+        let merged_raw = fs::read(out_dir.join("model.safetensors")).unwrap();
+        let merged = SafeTensors::deserialize(&merged_raw).unwrap();
+        let qkv_merged = decode_view_to_f32(&merged.tensor("model.layers.0.self_attn.qkv_proj.weight").unwrap(), "qkv").unwrap();
+        // scale = 2.0 / 2.0 = 1.0; q delta = 2 * 0.5 = 1.0; k untouched (0.0); v delta = 2 * 0.25 = 0.5
+        assert!((qkv_merged[0] - 2.0).abs() < 1e-5);
+        assert!((qkv_merged[q_dim * hidden] - 1.0).abs() < 1e-5);
+        assert!((qkv_merged[(q_dim + kv_dim) * hidden] - 1.5).abs() < 1e-5);
+
+        let gate_up_merged = decode_view_to_f32(&merged.tensor("model.layers.0.mlp.gate_up_proj.weight").unwrap(), "gate_up").unwrap();
+        assert!((gate_up_merged[0] - 2.0).abs() < 1e-5);
+        assert!((gate_up_merged[intermediate * hidden] - 4.0).abs() < 1e-5);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

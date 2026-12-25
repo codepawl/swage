@@ -9,7 +9,9 @@ use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use tokenizers::Tokenizer;
 
-pub const CHAT_TEMPLATES: [&str; 6] = ["auto", "jinja", "chatml", "llama3", "llama2", "plain"];
+pub const CHAT_TEMPLATES: [&str; 9] = [
+    "auto", "jinja", "chatml", "llama3", "llama2", "gemma", "phi3", "mistral", "plain",
+];
 
 /// Evaluates a HuggingFace Jinja2 `chat_template` natively using `minijinja`.
 #[allow(dead_code)]
@@ -108,8 +110,25 @@ pub fn detect_chat_template(
     {
         return Ok("chatml".to_string());
     }
-    if template_text.contains("[/INST]") {
-        return Ok("llama2".to_string());
+    if matches!(model_type, "gemma3" | "gemma3_text" | "gemma4")
+        || tokenizer.token_to_id("<start_of_turn>").is_some()
+        || template_text.contains("<start_of_turn>")
+    {
+        return Ok("gemma".to_string());
+    }
+    if model_type == "phi3"
+        || (tokenizer.token_to_id("<|user|>").is_some()
+            && tokenizer.token_to_id("<|end|>").is_some())
+        || template_text.contains("<|user|>")
+    {
+        return Ok("phi3".to_string());
+    }
+    if matches!(
+        model_type,
+        "mistral" | "mistral3" | "ministral3" | "ministral"
+    ) || template_text.contains("[/INST]")
+    {
+        return Ok("mistral".to_string());
     }
     Ok("plain".to_string())
 }
@@ -118,7 +137,9 @@ pub fn turn_stop_token_id(template_name: &str, tokenizer: &Tokenizer) -> Option<
     match template_name {
         "chatml" => tokenizer.token_to_id("<|im_end|>").map(|id| id as usize),
         "llama3" => tokenizer.token_to_id("<|eot_id|>").map(|id| id as usize),
-        "llama2" => tokenizer.token_to_id("</s>").map(|id| id as usize),
+        "gemma" => tokenizer.token_to_id("<end_of_turn>").map(|id| id as usize),
+        "phi3" => tokenizer.token_to_id("<|end|>").map(|id| id as usize),
+        "llama2" | "mistral" => tokenizer.token_to_id("</s>").map(|id| id as usize),
         _ => None,
     }
 }
@@ -269,7 +290,7 @@ fn format_turns(
                 append_segment(&mut all_ids, &mut supervised, &prompt, false);
             }
         }
-        "llama2" => {
+        "llama2" | "mistral" => {
             let bos_id = tokenizer.token_to_id("<s>").map(|id| id as i32);
             let turn_end_id = tokenizer
                 .token_to_id("</s>")
@@ -302,6 +323,73 @@ fn format_turns(
                         append_segment(&mut all_ids, &mut supervised, &[turn_end_id], true);
                     }
                 }
+            }
+        }
+        "gemma" => {
+            let turn_end_id = tokenizer
+                .token_to_id("<end_of_turn>")
+                .map(|id| id as i32)
+                .unwrap_or(eos as i32);
+            let mut pending_system: Option<String> = None;
+            for (role, content) in messages {
+                match role.as_str() {
+                    "system" => {
+                        pending_system = Some(match pending_system.take() {
+                            Some(existing) => format!("{existing}\n{content}"),
+                            None => content.clone(),
+                        });
+                    }
+                    "user" => {
+                        let text = if let Some(system_text) = pending_system.take() {
+                            format!("{system_text}\n\n{content}")
+                        } else {
+                            content.clone()
+                        };
+                        let header = encode_piece(tokenizer, &format!("<start_of_turn>user\n{text}"))?;
+                        append_segment(&mut all_ids, &mut supervised, &header, false);
+                        append_segment(&mut all_ids, &mut supervised, &[turn_end_id], false);
+                        let newline = encode_piece(tokenizer, "\n")?;
+                        append_segment(&mut all_ids, &mut supervised, &newline, false);
+                    }
+                    _ => {
+                        let header = encode_piece(tokenizer, "<start_of_turn>model\n")?;
+                        let body = encode_piece(tokenizer, content)?;
+                        append_segment(&mut all_ids, &mut supervised, &header, false);
+                        append_segment(&mut all_ids, &mut supervised, &body, true);
+                        append_segment(&mut all_ids, &mut supervised, &[turn_end_id], true);
+                        let newline = encode_piece(tokenizer, "\n")?;
+                        append_segment(&mut all_ids, &mut supervised, &newline, false);
+                    }
+                }
+            }
+            if add_generation_prompt {
+                let prompt = encode_piece(tokenizer, "<start_of_turn>model\n")?;
+                append_segment(&mut all_ids, &mut supervised, &prompt, false);
+            }
+        }
+        "phi3" => {
+            let turn_end_id = tokenizer
+                .token_to_id("<|end|>")
+                .map(|id| id as i32)
+                .unwrap_or(eos as i32);
+            for (role, content) in messages {
+                let role_tag = match role.as_str() {
+                    "system" => "<|system|>\n",
+                    "user" => "<|user|>\n",
+                    _ => "<|assistant|>\n",
+                };
+                let is_assistant = role == "assistant";
+                let header = encode_piece(tokenizer, role_tag)?;
+                let body = encode_piece(tokenizer, content)?;
+                append_segment(&mut all_ids, &mut supervised, &header, false);
+                append_segment(&mut all_ids, &mut supervised, &body, is_assistant);
+                append_segment(&mut all_ids, &mut supervised, &[turn_end_id], is_assistant);
+                let newline = encode_piece(tokenizer, "\n")?;
+                append_segment(&mut all_ids, &mut supervised, &newline, false);
+            }
+            if add_generation_prompt {
+                let prompt = encode_piece(tokenizer, "<|assistant|>\n")?;
+                append_segment(&mut all_ids, &mut supervised, &prompt, false);
             }
         }
         "plain" => {
@@ -492,7 +580,7 @@ pub fn encode_chat_turn_delta(
                 "<|start_header_id|>assistant<|end_header_id|>\n\n",
             )?);
         }
-        "llama2" => {
+        "llama2" | "mistral" => {
             if append_turn_end {
                 let turn_end_id = tokenizer
                     .token_to_id("</s>")
@@ -507,6 +595,36 @@ pub fn encode_chat_turn_delta(
                 tokenizer,
                 &format!("[INST] {user_message} [/INST] "),
             )?);
+        }
+        "gemma" => {
+            let turn_end_id = tokenizer
+                .token_to_id("<end_of_turn>")
+                .map(|id| id as i32)
+                .unwrap_or(eos as i32);
+            if append_turn_end {
+                delta.push(turn_end_id);
+            }
+            delta.extend_from_slice(&encode_piece(
+                tokenizer,
+                &format!("\n<start_of_turn>user\n{user_message}"),
+            )?);
+            delta.push(turn_end_id);
+            delta.extend_from_slice(&encode_piece(tokenizer, "\n<start_of_turn>model\n")?);
+        }
+        "phi3" => {
+            let turn_end_id = tokenizer
+                .token_to_id("<|end|>")
+                .map(|id| id as i32)
+                .unwrap_or(eos as i32);
+            if append_turn_end {
+                delta.push(turn_end_id);
+            }
+            delta.extend_from_slice(&encode_piece(
+                tokenizer,
+                &format!("\n<|user|>\n{user_message}"),
+            )?);
+            delta.push(turn_end_id);
+            delta.extend_from_slice(&encode_piece(tokenizer, "\n<|assistant|>\n")?);
         }
         "plain" => {
             if append_turn_end {
@@ -811,5 +929,24 @@ mod tests {
         let mistral_tpl = "{{ bos_token }}{% for m in messages %}{% if m.role == 'user' %}[INST] {{ m.content }} [/INST]{% elif m.role == 'assistant' %}{{ m.content }}{{ eos_token }}{% endif %}{% endfor %}";
         let mistral_out = render_jinja_chat_template(mistral_tpl, &messages, None, true, true, "<s>", "</s>").unwrap();
         assert!(mistral_out.contains("[INST] Hi [/INST]Hello</s>[INST] 2+2? [/INST]"));
+    }
+
+    #[test]
+    fn phase7_builtin_templates_detect_and_format_gemma_phi3_and_mistral() {
+        let gemma_tok = make_word_tokenizer(&["<start_of_turn>", "<end_of_turn>"]);
+        let phi_tok = make_word_tokenizer(&["<|system|>", "<|user|>", "<|assistant|>", "<|end|>"]);
+        let mistral_tok = make_word_tokenizer(&["<s>", "</s>"]);
+        assert_eq!(detect_chat_template(None, "gemma4", &gemma_tok, "auto").unwrap(), "gemma");
+        assert_eq!(detect_chat_template(None, "phi3", &phi_tok, "auto").unwrap(), "phi3");
+        assert_eq!(detect_chat_template(None, "mistral3", &mistral_tok, "auto").unwrap(), "mistral");
+
+        let messages = json!([
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "ok"}
+        ]);
+        let (_, gemma_labels) = encode_chat_sft(&messages, &gemma_tok, 2, "gemma", 64, 1).unwrap();
+        let (_, phi_labels) = encode_chat_sft(&messages, &phi_tok, 2, "phi3", 64, 1).unwrap();
+        assert!(gemma_labels.iter().any(|&label| label != -100));
+        assert!(phi_labels.iter().any(|&label| label != -100));
     }
 }

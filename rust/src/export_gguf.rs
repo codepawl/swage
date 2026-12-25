@@ -400,7 +400,7 @@ fn write_meta_kv(writer: &mut impl Write, key: &str, value: &MetaValue) -> Resul
     Ok(())
 }
 
-fn hf_to_gguf_name(hf_name: &str) -> Option<String> {
+fn hf_to_gguf_name_for_arch(arch: &str, hf_name: &str) -> Option<String> {
     let trimmed = hf_name
         .strip_prefix("model.language_model.")
         .or_else(|| hf_name.strip_prefix("model."))
@@ -414,21 +414,38 @@ fn hf_to_gguf_name(hf_name: &str) -> Option<String> {
     let rest = trimmed.strip_prefix("layers.")?;
     let (layer_str, sub) = rest.split_once('.')?;
     let layer_index: usize = layer_str.parse().ok()?;
+    let is_gemma = matches!(arch, "gemma3" | "gemma4");
     let suffix = match sub {
         "input_layernorm.weight" => "attn_norm.weight",
+        "post_attention_layernorm.weight" if is_gemma => "post_attention_norm.weight",
         "post_attention_layernorm.weight" => "ffn_norm.weight",
+        "pre_feedforward_layernorm.weight" => "ffn_norm.weight",
+        "post_feedforward_layernorm.weight" => "post_ffw_norm.weight",
         "self_attn.q_proj.weight" => "attn_q.weight",
         "self_attn.q_proj.bias" => "attn_q.bias",
         "self_attn.k_proj.weight" => "attn_k.weight",
         "self_attn.k_proj.bias" => "attn_k.bias",
         "self_attn.v_proj.weight" => "attn_v.weight",
         "self_attn.v_proj.bias" => "attn_v.bias",
+        "self_attn.qkv_proj.weight" => "attn_qkv.weight",
         "self_attn.o_proj.weight" => "attn_output.weight",
+        "self_attn.o_proj.bias" => "attn_output.bias",
         "self_attn.q_norm.weight" => "attn_q_norm.weight",
         "self_attn.k_norm.weight" => "attn_k_norm.weight",
+        "self_attn.sinks" => "attn_sinks",
         "mlp.gate_proj.weight" => "ffn_gate.weight",
-        "mlp.up_proj.weight" => "ffn_up.weight",
+        "mlp.up_proj.weight" | "mlp.gate_up_proj.weight" => "ffn_up.weight",
         "mlp.down_proj.weight" => "ffn_down.weight",
+        "mlp.gate.weight" => "ffn_gate_inp.weight",
+        "mlp.gate.bias" => "ffn_gate_inp.bias",
+        "mlp.shared_expert_gate.weight" => "ffn_gate_inp_shexp.weight",
+        "mlp.shared_expert.gate_proj.weight" => "ffn_gate_shexp.weight",
+        "mlp.shared_expert.up_proj.weight" => "ffn_up_shexp.weight",
+        "mlp.shared_expert.down_proj.weight" => "ffn_down_shexp.weight",
+        "mlp.experts.gate_proj" => "ffn_gate_exps.weight",
+        "mlp.experts.up_proj" => "ffn_up_exps.weight",
+        "mlp.experts.down_proj" => "ffn_down_exps.weight",
+        "mlp.experts.gate_up_proj" => "ffn_gate_up_exps.weight",
         "linear_attn.in_proj_qkv.weight" => "attn_qkv.weight",
         "linear_attn.in_proj_z.weight" => "attn_gate.weight",
         "linear_attn.in_proj_a.weight" => "ssm_alpha.weight",
@@ -613,9 +630,16 @@ fn build_metadata(base_dir: &Path, raw_config: &Value, quant: ExportQuant) -> Re
         .unwrap_or("llama");
     let arch = match model_type {
         "qwen3_5" | "qwen3_5_text" => "qwen35",
+        "qwen3_5_moe" | "qwen3_5_moe_text" => "qwen35moe",
+        "qwen3_moe" => "qwen3moe",
+        "gpt_oss" => "gptoss",
+        "gemma3" | "gemma3_text" => "gemma3",
+        "gemma4" => "gemma4",
+        "phi3" => "phi3",
+        "mistral3" | "ministral3" | "ministral" => "mistral3",
         "qwen3" => "qwen3",
         "qwen2" => "qwen2",
-        "mistral" => "mistral",
+        "mistral" | "llama" => "llama",
         _ => "llama",
     }
     .to_string();
@@ -722,6 +746,39 @@ fn build_metadata(base_dir: &Path, raw_config: &Value, quant: ExportQuant) -> Re
         metadata.push((
             format!("{arch}.vocab_size"),
             MetaValue::U32(vocab_size as u32),
+        ));
+    }
+    if let Some(window) = config["sliding_window"].as_u64().filter(|&count| count > 0) {
+        metadata.push((
+            format!("{arch}.attention.sliding_window"),
+            MetaValue::U32(window as u32),
+        ));
+    }
+    if let Some(num_experts) = config["num_experts"].as_u64().filter(|&count| count > 0) {
+        metadata.push((
+            format!("{arch}.expert_count"),
+            MetaValue::U32(num_experts as u32),
+        ));
+    }
+    if let Some(top_k) = config["num_experts_per_tok"].as_u64().filter(|&count| count > 0) {
+        metadata.push((
+            format!("{arch}.expert_used_count"),
+            MetaValue::U32(top_k as u32),
+        ));
+    }
+    if let Some(moe_ff) = config["moe_intermediate_size"].as_u64().filter(|&size_value| size_value > 0) {
+        metadata.push((
+            format!("{arch}.expert_feed_forward_length"),
+            MetaValue::U32(moe_ff as u32),
+        ));
+    }
+    if let Some(shared_ff) = config["shared_expert_intermediate_size"]
+        .as_u64()
+        .filter(|&size_value| size_value > 0)
+    {
+        metadata.push((
+            format!("{arch}.expert_shared_feed_forward_length"),
+            MetaValue::U32(shared_ff as u32),
         ));
     }
 
@@ -946,7 +1003,7 @@ pub fn run_export_gguf(args: &ExportGgufArgs) -> Result<ExportGgufReport> {
     let mut next_offset = 0u64;
 
     for (hf_name, (shard_idx, raw_key)) in tensor_index {
-        let Some(gguf_name) = hf_to_gguf_name(&hf_name) else {
+        let Some(gguf_name) = hf_to_gguf_name_for_arch(&arch, &hf_name) else {
             continue;
         };
         let st = SafeTensors::deserialize(&mmaps[shard_idx])?;

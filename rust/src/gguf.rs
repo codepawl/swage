@@ -1385,7 +1385,7 @@ pub fn unpermute_rope_rows_f32(values: &[f32], head_dim: usize) -> Result<Vec<f3
 }
 
 pub fn needs_rope_unpermute(arch: &str, hf_name: &str) -> bool {
-    matches!(arch, "llama" | "mistral")
+    matches!(arch, "llama" | "mistral" | "mistral3")
         && (hf_name.ends_with(".self_attn.q_proj.weight")
             || hf_name.ends_with(".self_attn.k_proj.weight")
             || hf_name.ends_with(".self_attn.q_proj.bias")
@@ -1423,7 +1423,7 @@ pub fn gguf_to_hf_name(gguf_name: &str) -> Option<String> {
 }
 
 pub fn gguf_to_hf_name_for_arch(arch: &str, gguf_name: &str) -> Option<String> {
-    if matches!(arch, "qwen35" | "qwen35moe") {
+    if matches!(arch, "qwen35" | "qwen35moe" | "qwen3moe" | "gptoss") {
         match gguf_name {
             "token_embd.weight" => return Some("model.language_model.embed_tokens.weight".into()),
             "output_norm.weight" => return Some("model.language_model.norm.weight".into()),
@@ -1437,11 +1437,16 @@ pub fn gguf_to_hf_name_for_arch(arch: &str, gguf_name: &str) -> Option<String> {
             "attn_norm.weight" => "input_layernorm.weight",
             "post_attention_norm.weight" | "ffn_norm.weight" => "post_attention_layernorm.weight",
             "attn_q.weight" => "self_attn.q_proj.weight",
+            "attn_q.bias" => "self_attn.q_proj.bias",
             "attn_k.weight" => "self_attn.k_proj.weight",
+            "attn_k.bias" => "self_attn.k_proj.bias",
             "attn_v.weight" => "self_attn.v_proj.weight",
+            "attn_v.bias" => "self_attn.v_proj.bias",
             "attn_output.weight" => "self_attn.o_proj.weight",
+            "attn_output.bias" => "self_attn.o_proj.bias",
             "attn_q_norm.weight" => "self_attn.q_norm.weight",
             "attn_k_norm.weight" => "self_attn.k_norm.weight",
+            "attn_sinks.weight" | "attn_sinks" => "self_attn.sinks",
             "attn_qkv.weight" => "linear_attn.in_proj_qkv.weight",
             "attn_gate.weight" => "linear_attn.in_proj_z.weight",
             "ssm_alpha.weight" => "linear_attn.in_proj_a.weight",
@@ -1455,6 +1460,7 @@ pub fn gguf_to_hf_name_for_arch(arch: &str, gguf_name: &str) -> Option<String> {
             "ffn_up.weight" => "mlp.up_proj.weight",
             "ffn_down.weight" => "mlp.down_proj.weight",
             "ffn_gate_inp.weight" => "mlp.gate.weight",
+            "ffn_gate_inp.bias" => "mlp.gate.bias",
             "ffn_gate_inp_shexp.weight" => "mlp.shared_expert_gate.weight",
             "ffn_gate_shexp.weight" => "mlp.shared_expert.gate_proj.weight",
             "ffn_up_shexp.weight" => "mlp.shared_expert.up_proj.weight",
@@ -1462,9 +1468,58 @@ pub fn gguf_to_hf_name_for_arch(arch: &str, gguf_name: &str) -> Option<String> {
             "ffn_gate_exps.weight" => "mlp.experts.gate_proj",
             "ffn_up_exps.weight" => "mlp.experts.up_proj",
             "ffn_down_exps.weight" => "mlp.experts.down_proj",
+            "ffn_gate_up_exps.weight" => "mlp.experts.gate_up_proj",
+            "ffn_gate_exps.bias" => "mlp.experts.gate_proj.bias",
+            "ffn_up_exps.bias" => "mlp.experts.up_proj.bias",
+            "ffn_down_exps.bias" => "mlp.experts.down_proj.bias",
             _ => return None,
         };
         return Some(format!("model.language_model.layers.{layer}.{mapped}"));
+    }
+    if matches!(arch, "gemma3" | "gemma4") {
+        match gguf_name {
+            "token_embd.weight" => return Some("model.embed_tokens.weight".into()),
+            "output_norm.weight" => return Some("model.norm.weight".into()),
+            "output.weight" => return Some("lm_head.weight".into()),
+            _ => {}
+        }
+        let rest = gguf_name.strip_prefix("blk.")?;
+        let (layer_str, suffix) = rest.split_once('.')?;
+        let layer: usize = layer_str.parse().ok()?;
+        let mapped = match suffix {
+            "attn_norm.weight" => "input_layernorm.weight",
+            "post_attention_norm.weight" => "post_attention_layernorm.weight",
+            "ffn_norm.weight" => "pre_feedforward_layernorm.weight",
+            "post_ffw_norm.weight" => "post_feedforward_layernorm.weight",
+            "attn_q.weight" => "self_attn.q_proj.weight",
+            "attn_k.weight" => "self_attn.k_proj.weight",
+            "attn_v.weight" => "self_attn.v_proj.weight",
+            "attn_output.weight" => "self_attn.o_proj.weight",
+            "attn_q_norm.weight" => "self_attn.q_norm.weight",
+            "attn_k_norm.weight" => "self_attn.k_norm.weight",
+            "ffn_gate.weight" => "mlp.gate_proj.weight",
+            "ffn_up.weight" => "mlp.up_proj.weight",
+            "ffn_down.weight" => "mlp.down_proj.weight",
+            _ => return None,
+        };
+        return Some(format!("model.layers.{layer}.{mapped}"));
+    }
+    if arch == "phi3" {
+        if let Some(rest) = gguf_name.strip_prefix("blk.") {
+            if let Some((layer_str, suffix)) = rest.split_once('.') {
+                if let Ok(layer) = layer_str.parse::<usize>() {
+                    match suffix {
+                        "attn_qkv.weight" => {
+                            return Some(format!("model.layers.{layer}.self_attn.qkv_proj.weight"));
+                        }
+                        "ffn_up.weight" => {
+                            return Some(format!("model.layers.{layer}.mlp.gate_up_proj.weight"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
     gguf_to_hf_name(gguf_name)
 }
@@ -1739,10 +1794,10 @@ pub fn read_config_value_from_file(file: &GgufFile) -> Result<Value> {
     let arch = file.architecture()?;
     if !matches!(
         arch,
-        "llama" | "qwen2" | "qwen3" | "qwen35" | "qwen35moe" | "qwen3moe" | "gptoss" | "gemma3" | "gemma4" | "phi3" | "mistral3"
+        "llama" | "mistral" | "qwen2" | "qwen3" | "qwen35" | "qwen35moe" | "qwen3moe" | "gptoss" | "gemma3" | "gemma4" | "phi3" | "mistral3"
     ) {
         bail!(
-            "Unsupported GGUF architecture `{arch}` (supported: llama, qwen2, qwen3, qwen35, qwen35moe, qwen3moe, gptoss, gemma3, gemma4, phi3, mistral3)"
+            "Unsupported GGUF architecture `{arch}` (supported: llama, mistral, qwen2, qwen3, qwen35, qwen35moe, qwen3moe, gptoss, gemma3, gemma4, phi3, mistral3)"
         );
     }
     let hidden_size = file
@@ -3423,5 +3478,44 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn phase7_arch_mappings_cover_phi3_gemma_mistral3_qwen3moe_and_gptoss() {
+        assert!(needs_rope_unpermute("mistral3", "model.layers.0.self_attn.q_proj.weight"));
+        assert!(needs_rope_unpermute("mistral3", "model.layers.0.self_attn.k_proj.weight"));
+        assert_eq!(
+            gguf_to_hf_name_for_arch("phi3", "blk.0.attn_qkv.weight").as_deref(),
+            Some("model.layers.0.self_attn.qkv_proj.weight")
+        );
+        assert_eq!(
+            gguf_to_hf_name_for_arch("phi3", "blk.0.ffn_up.weight").as_deref(),
+            Some("model.layers.0.mlp.gate_up_proj.weight")
+        );
+        assert_eq!(
+            gguf_to_hf_name_for_arch("gemma3", "blk.0.post_attention_norm.weight").as_deref(),
+            Some("model.layers.0.post_attention_layernorm.weight")
+        );
+        assert_eq!(
+            gguf_to_hf_name_for_arch("gemma4", "blk.0.ffn_norm.weight").as_deref(),
+            Some("model.layers.0.pre_feedforward_layernorm.weight")
+        );
+        assert_eq!(
+            gguf_to_hf_name_for_arch("gemma4", "blk.0.post_ffw_norm.weight").as_deref(),
+            Some("model.layers.0.post_feedforward_layernorm.weight")
+        );
+        assert_eq!(
+            gguf_to_hf_name_for_arch("qwen3moe", "blk.0.ffn_gate_exps.weight").as_deref(),
+            Some("model.language_model.layers.0.mlp.experts.gate_proj")
+        );
+        assert_eq!(
+            gguf_to_hf_name_for_arch("gptoss", "blk.0.attn_sinks").as_deref(),
+            Some("model.language_model.layers.0.self_attn.sinks")
+        );
+        let wrapped = serde_json::json!({
+            "model_type": "wrapper_vlm",
+            "text_config": { "model_type": "qwen3_5_text" }
+        });
+        assert!(crate::config::is_qwen35_raw_config(&wrapped));
     }
 }

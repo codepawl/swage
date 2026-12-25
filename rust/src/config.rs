@@ -140,8 +140,13 @@ impl Qwen35Config {
 }
 
 pub fn is_qwen35_raw_config(raw: &Value) -> bool {
+    let text = raw.get("text_config").unwrap_or(raw);
+    let model_type = text
+        .get("model_type")
+        .or_else(|| raw.get("model_type"))
+        .and_then(Value::as_str);
     matches!(
-        raw.get("model_type").and_then(Value::as_str),
+        model_type,
         Some(
             "qwen3_5"
                 | "qwen3_5_text"

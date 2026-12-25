@@ -1268,14 +1268,65 @@ impl Decoder {
         if disk_config != config.raw {
             bail!("Base GGUF configuration mismatch");
         }
+        if config.post_norms && config.ple_dim.is_some() && gguf_file.tensors.contains_key("per_layer_token_embd.weight") {
+            bail!("Gemma 4 GGUF contains per-layer embeddings (`per_layer_token_embd.weight`), which are not yet supported on the GGUF path");
+        }
         let arch = gguf_file.architecture()?.to_string();
         let hf_map = crate::gguf::hf_tensor_map(&gguf_file);
         let head_name = "lm_head.weight";
         let embed_name = "model.embed_tokens.weight";
+        let q_dim = self.dims.q_dim();
+        let kv_dim = self.dims.kv_dim();
+        let hidden = self.dims.hidden;
+        let intermediate = self.dims.intermediate;
+        let mut pre_ffn_norms: BTreeMap<usize, Vec<f32>> = BTreeMap::new();
+        let mut post_ffn_norms: BTreeMap<usize, Vec<f32>> = BTreeMap::new();
+        let mut loaded_keys: BTreeSet<String> = BTreeSet::new();
+
+        // Handle fused Phi-3/Phi-4 GGUF projections (`qkv_proj` / `gate_up_proj`) up front.
+        if config.model_type == "phi3" {
+            for layer_index in 0..self.dims.layers {
+                let qkv_key = format!("model.layers.{layer_index}.self_attn.qkv_proj.weight");
+                if let Some(&info) = hf_map.get(&qkv_key) {
+                    let expected = [q_dim + 2 * kv_dim, hidden];
+                    if info.hf_shape() != expected {
+                        bail!("Unexpected shape for fused GGUF `{qkv_key}`: expected {expected:?}, got {:?}", info.hf_shape());
+                    }
+                    let values = gguf_file.dequantize_to_f32(info)?;
+                    let q_end = q_dim * hidden;
+                    let k_end = (q_dim + kv_dim) * hidden;
+                    let q_key = format!("model.layers.{layer_index}.self_attn.q_proj.weight");
+                    let k_key = format!("model.layers.{layer_index}.self_attn.k_proj.weight");
+                    let v_key = format!("model.layers.{layer_index}.self_attn.v_proj.weight");
+                    self.upload_tensor_f32_or_bf16(&q_key, &values[..q_end])?;
+                    self.upload_tensor_f32_or_bf16(&k_key, &values[q_end..k_end])?;
+                    self.upload_tensor_f32_or_bf16(&v_key, &values[k_end..])?;
+                    loaded_keys.insert(q_key);
+                    loaded_keys.insert(k_key);
+                    loaded_keys.insert(v_key);
+                }
+                let gate_up_key = format!("model.layers.{layer_index}.mlp.gate_up_proj.weight");
+                if let Some(&info) = hf_map.get(&gate_up_key) {
+                    let expected = [2 * intermediate, hidden];
+                    if info.hf_shape() != expected {
+                        bail!("Unexpected shape for fused GGUF `{gate_up_key}`: expected {expected:?}, got {:?}", info.hf_shape());
+                    }
+                    let values = gguf_file.dequantize_to_f32(info)?;
+                    let split = intermediate * hidden;
+                    let gate_key = format!("model.layers.{layer_index}.mlp.gate_proj.weight");
+                    let up_key = format!("model.layers.{layer_index}.mlp.up_proj.weight");
+                    self.upload_tensor_f32_or_bf16(&gate_key, &values[..split])?;
+                    self.upload_tensor_f32_or_bf16(&up_key, &values[split..])?;
+                    loaded_keys.insert(gate_key);
+                    loaded_keys.insert(up_key);
+                }
+            }
+        }
+
         let spec_count = self.specs.len();
         for index in 0..spec_count {
             let key = self.specs[index].name.clone();
-            if key.contains(".lora_") {
+            if key.contains(".lora_") || loaded_keys.contains(&key) {
                 continue;
             }
             let expected_shape = self.specs[index].shape.clone();
@@ -1371,6 +1422,37 @@ impl Decoder {
             self.base_transfer_s += elapsed;
             if is_projection {
                 self.pack_transfer_s += elapsed;
+            }
+        }
+        if config.post_norms {
+            for layer_index in 0..self.dims.layers {
+                let pre_key = format!("model.layers.{layer_index}.pre_feedforward_layernorm.weight");
+                let post_key = format!("model.layers.{layer_index}.post_feedforward_layernorm.weight");
+                let pre_info = *hf_map
+                    .get(&pre_key)
+                    .with_context(|| format!("GGUF missing Gemma `{pre_key}`"))?;
+                let post_info = *hf_map
+                    .get(&post_key)
+                    .with_context(|| format!("GGUF missing Gemma `{post_key}`"))?;
+                pre_ffn_norms.insert(layer_index, gguf_file.dequantize_to_f32(pre_info)?);
+                post_ffn_norms.insert(layer_index, gguf_file.dequantize_to_f32(post_info)?);
+            }
+            let set_norms = self
+                .library
+                .lm_set_gemma_post_norms
+                .context("Rebuild the native library for Gemma 3/4 post-norms")?;
+            for layer_index in 0..self.dims.layers {
+                let pre = &pre_ffn_norms[&layer_index];
+                let post = &post_ffn_norms[&layer_index];
+                unsafe {
+                    check_status(set_norms(
+                        self.handle,
+                        layer_index as i32,
+                        pre.as_ptr(),
+                        post.as_ptr(),
+                        hidden as i32,
+                    ))?;
+                }
             }
         }
         if self.compact {

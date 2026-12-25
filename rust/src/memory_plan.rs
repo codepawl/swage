@@ -1021,8 +1021,15 @@ pub fn plan(
     parts.insert("checkpoints".to_string(), checkpoints);
     parts.insert("workspaces".to_string(), workspaces);
     parts.insert("output".to_string(), output_bytes);
-    if config.model_type == "qwen3" {
+    let has_qk_norm = matches!(
+        config.model_type.as_str(),
+        "qwen3" | "gemma3" | "gemma3_text" | "gemma4"
+    );
+    if has_qk_norm {
         parts.insert("query_key_norm".to_string(), 8 * rows * (q_width + kv_width));
+    }
+    if config.post_norms {
+        parts.insert("gemma_post_norms".to_string(), 8 * layer_count * w);
     }
     if ckpt_layers < layers {
         let mut kept_layer_bytes = rows
@@ -1038,7 +1045,7 @@ pub fn plan(
         if mlp_in_lora {
             kept_layer_bytes += 4 * rows * w;
         }
-        if config.model_type == "qwen3" {
+        if has_qk_norm {
             kept_layer_bytes += 4 * rows * (q_width + kv_width);
         }
         parts.insert(
