@@ -12,13 +12,30 @@ namespace ggml_cuda {
 constexpr int GGML_TYPE_Q8_0 = 8;
 constexpr int GGML_TYPE_Q4_K = 12;
 constexpr int GGML_TYPE_Q6_K = 14;
+constexpr int GGML_TYPE_MXFP4 = 39;
 
 constexpr int QK8_0 = 32;
 constexpr int Q8_0_BLOCK_BYTES = 34;
 
+constexpr int QK_MXFP4 = 32;
+constexpr int MXFP4_BLOCK_BYTES = 17;
+
 constexpr int QK_K = 256;
 constexpr int Q4_K_BLOCK_BYTES = 144;
 constexpr int Q6_K_BLOCK_BYTES = 210;
+
+__device__ __forceinline__ float ue8m0_to_f32(uint8_t exp_byte) {
+    const uint32_t bits = (exp_byte == 0) ? 0x00400000u : (uint32_t(exp_byte) << 23);
+    return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ float fp4_e2m1_lut(int nibble) {
+    constexpr float lut[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+    return lut[nibble & 0x0F];
+}
 
 __device__ __forceinline__ float f16_bits_to_f32(uint8_t lo, uint8_t hi) {
     __half_raw raw;
@@ -224,14 +241,54 @@ __global__ void expand_q6_k_bf16(const uint8_t* w, __nv_bfloat16* dst, int rows,
     }
 }
 
+// ---------------------------------------------------------------------------
+// MXFP4 (32 elems, 17 bytes: uint8 e8m0 scale, uint8 qs[16] packed E2M1 nibbles)
+// ---------------------------------------------------------------------------
+__global__ void gemv_mxfp4(const uint8_t* w, const float* x, float* y, int rows, int cols) {
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (warp >= rows) return;
+    const int lane = threadIdx.x & 31;
+    const int num_blocks = cols >> 5;
+    const size_t row_bytes = size_t(num_blocks) * MXFP4_BLOCK_BYTES;
+    const uint8_t* row_ptr = w + size_t(warp) * row_bytes;
+    const int nibble_byte_idx = lane & 15;
+    const bool is_high = lane >= 16;
+
+    float sum = 0.f;
+    for (int b = 0; b < num_blocks; ++b) {
+        const uint8_t* blk = row_ptr + size_t(b) * MXFP4_BLOCK_BYTES;
+        const float scale = ue8m0_to_f32(blk[0]);
+        const uint8_t byte = blk[1 + nibble_byte_idx];
+        const int nibble = is_high ? (byte >> 4) : (byte & 0x0F);
+        sum = fmaf(scale * fp4_e2m1_lut(nibble), x[size_t(b) * QK_MXFP4 + lane], sum);
+    }
+    sum = warp_sum(sum);
+    if (lane == 0) y[warp] = sum;
+}
+
+__global__ void expand_mxfp4_bf16(const uint8_t* w, __nv_bfloat16* dst, int rows, int cols) {
+    const int num_blocks = cols >> 5;
+    const int total_blocks = rows * num_blocks;
+    const int block_index = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (block_index >= total_blocks) return;
+    const int lane = threadIdx.x & 31;
+    const uint8_t* blk = w + size_t(block_index) * MXFP4_BLOCK_BYTES;
+    const float scale = ue8m0_to_f32(blk[0]);
+    const uint8_t byte = blk[1 + (lane & 15)];
+    const int nibble = (lane >= 16) ? (byte >> 4) : (byte & 0x0F);
+    dst[size_t(block_index) * QK_MXFP4 + lane] = __float2bfloat16_rn(scale * fp4_e2m1_lut(nibble));
+}
+
 inline int block_elements(int ggml_type) {
     if (ggml_type == GGML_TYPE_Q8_0) return QK8_0;
+    if (ggml_type == GGML_TYPE_MXFP4) return QK_MXFP4;
     if (ggml_type == GGML_TYPE_Q4_K || ggml_type == GGML_TYPE_Q6_K) return QK_K;
     return 0;
 }
 
 inline size_t block_bytes(int ggml_type) {
     if (ggml_type == GGML_TYPE_Q8_0) return Q8_0_BLOCK_BYTES;
+    if (ggml_type == GGML_TYPE_MXFP4) return MXFP4_BLOCK_BYTES;
     if (ggml_type == GGML_TYPE_Q4_K) return Q4_K_BLOCK_BYTES;
     if (ggml_type == GGML_TYPE_Q6_K) return Q6_K_BLOCK_BYTES;
     return 0;
@@ -243,6 +300,8 @@ inline void launch_gemv(int ggml_type, const uint8_t* w, const float* x, float* 
     const int grid = (rows + 3) / 4;
     if (ggml_type == GGML_TYPE_Q8_0) {
         gemv_q8_0<<<grid, 128, 0, stream>>>(w, x, y, rows, cols);
+    } else if (ggml_type == GGML_TYPE_MXFP4) {
+        gemv_mxfp4<<<grid, 128, 0, stream>>>(w, x, y, rows, cols);
     } else if (ggml_type == GGML_TYPE_Q4_K) {
         gemv_q4_k<<<grid, 128, 0, stream>>>(w, x, y, rows, cols);
     } else if (ggml_type == GGML_TYPE_Q6_K) {
@@ -262,6 +321,8 @@ inline void launch_expand_bf16(int ggml_type, const uint8_t* w, __nv_bfloat16* d
     const int grid = (total_blocks + 3) / 4;
     if (ggml_type == GGML_TYPE_Q8_0) {
         expand_q8_0_bf16<<<grid, 128, 0, stream>>>(w, dst, rows, cols);
+    } else if (ggml_type == GGML_TYPE_MXFP4) {
+        expand_mxfp4_bf16<<<grid, 128, 0, stream>>>(w, dst, rows, cols);
     } else if (ggml_type == GGML_TYPE_Q4_K) {
         expand_q4_k_bf16<<<grid, 128, 0, stream>>>(w, dst, rows, cols);
     } else if (ggml_type == GGML_TYPE_Q6_K) {

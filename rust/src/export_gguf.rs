@@ -1146,10 +1146,21 @@ mod tests {
             .map(|index| ((index as f32 * 0.11).cos() * 0.6) - ((index as f32 * 0.05).sin() * 0.3))
             .collect();
 
+        let mut mxfp4_encoded = Vec::with_capacity((rows * cols / 32) * 17);
+        for block_index in 0..(rows * cols / 32) {
+            let exponent = (126u8).wrapping_add((block_index % 4) as u8);
+            mxfp4_encoded.push(exponent);
+            for pair in 0..16 {
+                let low_nib = ((block_index + pair) & 0x0F) as u8;
+                let high_nib = ((block_index * 3 + pair * 5) & 0x0F) as u8;
+                mxfp4_encoded.push((high_nib << 4) | low_nib);
+            }
+        }
         for (ggml_type, encoded) in [
             (GGML_TYPE_Q8_0, quantize_q8_0(&matrix)?),
             (GGML_TYPE_Q4_K, quantize_q4_k(&matrix)?),
             (GGML_TYPE_Q6_K, quantize_q6_k(&matrix)?),
+            (crate::gguf::GGML_TYPE_MXFP4, mxfp4_encoded),
         ] {
             let dequantized = dequantize_bytes_to_f32(&encoded, rows * cols, ggml_type)?;
             let mut cpu_out = vec![0.0f32; rows];

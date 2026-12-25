@@ -39,6 +39,28 @@ pub const GGML_TYPE_Q6_K: u32 = 14;
 pub const GGML_TYPE_IQ4_NL: u32 = 20;
 pub const GGML_TYPE_IQ4_XS: u32 = 23;
 pub const GGML_TYPE_BF16: u32 = 30;
+pub const GGML_TYPE_MXFP4: u32 = 39;
+
+const FP4_E2M1_LUT: [f32; 16] = [
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+];
+
+#[inline]
+pub fn dequant_mxfp4_block(src: &[u8], dst: &mut [f32]) {
+    let exponent = src[0];
+    let scale_bits = if exponent == 0 {
+        0x0040_0000u32
+    } else {
+        (exponent as u32) << 23
+    };
+    let scale = f32::from_bits(scale_bits);
+    for pair in 0..16 {
+        let byte = src[1 + pair];
+        dst[pair] = FP4_E2M1_LUT[(byte & 0x0F) as usize] * scale;
+        dst[pair + 16] = FP4_E2M1_LUT[(byte >> 4) as usize] * scale;
+    }
+}
 
 pub fn is_gguf_path(path: &Path) -> bool {
     path.is_file()
@@ -75,6 +97,7 @@ pub fn ggml_type_name(ggml_type: u32) -> &'static str {
         GGML_TYPE_IQ4_NL => "IQ4_NL",
         GGML_TYPE_IQ4_XS => "IQ4_XS",
         GGML_TYPE_BF16 => "BF16",
+        GGML_TYPE_MXFP4 => "MXFP4",
         _ => "UNKNOWN",
     }
 }
@@ -97,6 +120,7 @@ pub fn ggml_type_geometry(ggml_type: u32) -> Result<(usize, usize)> {
         GGML_TYPE_Q6_K => Ok((QK_K, 210)),
         GGML_TYPE_IQ4_NL => Ok((QK_LEGACY, 18)),
         GGML_TYPE_IQ4_XS => Ok((QK_K, 136)),
+        GGML_TYPE_MXFP4 => Ok((QK_LEGACY, 17)),
         other => bail!(
             "Unsupported GGUF tensor quantization type id {other} ({})",
             ggml_type_name(other)
@@ -1062,6 +1086,12 @@ pub fn dequantize_bytes_to_f32(raw: &[u8], count: usize, ggml_type: u32) -> Resu
                 .zip(raw.par_chunks_exact(block_bytes))
                 .for_each(|(dst, src)| dequant_iq4_xs_block(src, dst));
         }
+        GGML_TYPE_MXFP4 => {
+            output
+                .par_chunks_exact_mut(QK_LEGACY)
+                .zip(raw.par_chunks_exact(block_bytes))
+                .for_each(|(dst, src)| dequant_mxfp4_block(src, dst));
+        }
         other => bail!(
             "Unsupported GGUF tensor quantization type id {other} ({})",
             ggml_type_name(other)
@@ -1215,6 +1245,14 @@ fn dequantize_bytes_into_f32_seq(raw: &[u8], output: &mut [f32], ggml_type: u32)
                 dequant_iq4_xs_block(src, dst);
             }
         }
+        GGML_TYPE_MXFP4 => {
+            for (dst, src) in output
+                .chunks_exact_mut(QK_LEGACY)
+                .zip(raw.chunks_exact(block_bytes))
+            {
+                dequant_mxfp4_block(src, dst);
+            }
+        }
         other => bail!(
             "Unsupported GGUF tensor quantization type id {other} ({})",
             ggml_type_name(other)
@@ -1282,6 +1320,7 @@ fn dequantize_bytes_into_bf16_seq(
                     GGML_TYPE_Q6_K => dequant_q6_k_block(src, dst_f32),
                     GGML_TYPE_IQ4_NL => dequant_iq4_nl_block(src, dst_f32),
                     GGML_TYPE_IQ4_XS => dequant_iq4_xs_block(src, dst_f32),
+                    GGML_TYPE_MXFP4 => dequant_mxfp4_block(src, dst_f32),
                     other => bail!(
                         "Unsupported GGUF tensor quantization type id {other} ({})",
                         ggml_type_name(other)
@@ -1698,9 +1737,12 @@ pub fn unpermute_qwen35_v_heads_bf16(
 
 pub fn read_config_value_from_file(file: &GgufFile) -> Result<Value> {
     let arch = file.architecture()?;
-    if !matches!(arch, "llama" | "qwen2" | "qwen3" | "qwen35" | "qwen35moe") {
+    if !matches!(
+        arch,
+        "llama" | "qwen2" | "qwen3" | "qwen35" | "qwen35moe" | "qwen3moe" | "gptoss" | "gemma3" | "gemma4" | "phi3" | "mistral3"
+    ) {
         bail!(
-            "Unsupported GGUF architecture `{arch}` (supported: llama, qwen2, qwen3, qwen35, qwen35moe)"
+            "Unsupported GGUF architecture `{arch}` (supported: llama, qwen2, qwen3, qwen35, qwen35moe, qwen3moe, gptoss, gemma3, gemma4, phi3, mistral3)"
         );
     }
     let hidden_size = file
@@ -1863,14 +1905,59 @@ pub fn read_config_value_from_file(file: &GgufFile) -> Result<Value> {
     let sliding_window = file
         .get_meta_usize(&format!("{arch}.attention.sliding_window"))
         .filter(|&window| window > 0 && window < max_position_embeddings);
+    if matches!(arch, "qwen3moe" | "gptoss") {
+        let model_type = if arch == "qwen3moe" { "qwen3_moe" } else { "gpt_oss" };
+        let num_experts = file
+            .get_meta_usize(&format!("{arch}.expert_count"))
+            .with_context(|| format!("GGUF missing `{arch}.expert_count`"))?;
+        let num_experts_per_tok = file
+            .get_meta_usize(&format!("{arch}.expert_used_count"))
+            .with_context(|| format!("GGUF missing `{arch}.expert_used_count`"))?;
+        let moe_intermediate_size = file
+            .get_meta_usize(&format!("{arch}.expert_feed_forward_length"))
+            .unwrap_or(intermediate_size);
+        object.insert("model_type".into(), json!(model_type));
+        object.insert("hidden_size".into(), json!(hidden_size));
+        object.insert("num_hidden_layers".into(), json!(num_hidden_layers));
+        object.insert("num_attention_heads".into(), json!(num_attention_heads));
+        object.insert("num_key_value_heads".into(), json!(num_key_value_heads));
+        object.insert("head_dim".into(), json!(head_dim));
+        object.insert("rms_norm_eps".into(), json!(rms_norm_eps));
+        object.insert("rope_theta".into(), json!(rope_theta));
+        object.insert("max_position_embeddings".into(), json!(max_position_embeddings));
+        object.insert("vocab_size".into(), json!(vocab_size));
+        object.insert("tie_word_embeddings".into(), json!(tie_word_embeddings));
+        object.insert("num_experts".into(), json!(num_experts));
+        object.insert("num_experts_per_tok".into(), json!(num_experts_per_tok));
+        object.insert("moe_intermediate_size".into(), json!(moe_intermediate_size));
+        if let Some(window) = sliding_window {
+            object.insert("sliding_window".into(), json!(window));
+        }
+        if let Some(bos) = file.get_meta_usize("tokenizer.ggml.bos_token_id") {
+            object.insert("bos_token_id".into(), json!(bos));
+        }
+        if eos_ids.len() == 1 {
+            object.insert("eos_token_id".into(), json!(eos_ids[0]));
+        } else if eos_ids.len() > 1 {
+            object.insert("eos_token_id".into(), json!(eos_ids));
+        }
+        return Ok(Value::Object(object));
+    }
     let model_type = if arch == "llama" && sliding_window.is_some() {
         "mistral"
+    } else if arch == "gemma3" {
+        "gemma3_text"
     } else {
         arch
     };
+    let hidden_act = if matches!(arch, "gemma3" | "gemma4") {
+        "gelu_pytorch_tanh"
+    } else {
+        "silu"
+    };
     let has_qkv_bias = file.tensors.contains_key("blk.0.attn_q.bias");
     object.insert("model_type".into(), json!(model_type));
-    object.insert("hidden_act".into(), json!("silu"));
+    object.insert("hidden_act".into(), json!(hidden_act));
     object.insert("hidden_size".into(), json!(hidden_size));
     object.insert("intermediate_size".into(), json!(intermediate_size));
     object.insert("num_hidden_layers".into(), json!(num_hidden_layers));
@@ -2347,6 +2434,14 @@ mod tests {
         let out = dequantize_bytes_to_f32(&iq4_xs, 256, GGML_TYPE_IQ4_XS).unwrap();
         assert!((out[0] - (-10.0)).abs() < 1e-4);
         assert!((out[16] - 1.0).abs() < 1e-4);
+
+        // MXFP4: exp=128 -> scale=2.0, byte[0] = (0x0D << 4) | 0x05 => lo=3.0*2=6.0, hi=-3.0*2=-6.0
+        let mut mxfp4 = vec![0u8; 17];
+        mxfp4[0] = 128;
+        mxfp4[1] = (0x0Du8 << 4) | 0x05u8;
+        let out = dequantize_bytes_to_f32(&mxfp4, 32, GGML_TYPE_MXFP4).unwrap();
+        assert!((out[0] - 6.0).abs() < 1e-5);
+        assert!((out[16] - (-6.0)).abs() < 1e-5);
     }
 
     #[test]

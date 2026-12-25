@@ -83,26 +83,47 @@ __global__ void embed(const int* ids, float* table, float* x, int n, int h) {
 
 template<bool Back, class Out, class In>
 __global__ void rms(const In* x, const float* w, Out* y, float* dx,
-                    float* dw, const float* dy, int h, float eps) {
+                    float* dw, const float* dy, int h, float eps, float unit_off = 0.f) {
     int row = blockIdx.x * h;
     float s = 0, dot = 0;
     for (int j = threadIdx.x; j < h; j += threads) {
         float a = x[row + j];
         s += a * a;
-        if (Back) dot += dy[row + j] * w[j] * a;
+        if (Back) dot += dy[row + j] * (w[j] + unit_off) * a;
     }
     float inv = rsqrtf(eps + reduce(s) / h);
     if (Back) dot = reduce(dot) * inv * inv / h;
     for (int j = threadIdx.x; j < h; j += threads) {
         int i = row + j;
+        float wv = w[j] + unit_off;
         if (Back) {
-            dx[i] += inv * (dy[i] * w[j] - float(x[i]) * dot);
+            dx[i] += inv * (dy[i] * wv - float(x[i]) * dot);
             if (dw) atomicAdd(dw + j, dy[i] * float(x[i]) * inv);
-        } else y[i] = float(x[i]) * inv * w[j];
+        } else y[i] = float(x[i]) * inv * wv;
     }
 }
 
-__global__ void add_rms(float* x, const float* delta, const float* w, float* y, int h, float eps) {
+__global__ void scale_inplace(float* x, float factor, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] *= factor;
+}
+
+__global__ void add_rms_normed_inplace(float* x, const float* delta, const float* w,
+                                       int h, float eps, float unit_off = 0.f) {
+    int row = blockIdx.x * h;
+    float s = 0.f;
+    for (int j = threadIdx.x; j < h; j += threads) {
+        float v = delta[row + j];
+        s += v * v;
+    }
+    float inv = rsqrtf(eps + reduce(s) / h);
+    for (int j = threadIdx.x; j < h; j += threads) {
+        int i = row + j;
+        x[i] += delta[i] * inv * (w[j] + unit_off);
+    }
+}
+
+__global__ void add_rms(float* x, const float* delta, const float* w, float* y, int h, float eps, float unit_off = 0.f) {
     int row = blockIdx.x * h;
     float s = 0.f;
     for (int j = threadIdx.x; j < h; j += threads) {
@@ -113,13 +134,13 @@ __global__ void add_rms(float* x, const float* delta, const float* w, float* y, 
     float inv = rsqrtf(eps + reduce(s) / h);
     for (int j = threadIdx.x; j < h; j += threads) {
         int i = row + j;
-        y[i] = x[i] * inv * w[j];
+        y[i] = x[i] * inv * (w[j] + unit_off);
     }
 }
 
 template<bool Back, class Out, class In>
 __global__ void rms_head(const In* x, const float* w, Out* y, float* dx,
-                         float* dw, const float* dy, int count, int d, float eps) {
+                         float* dw, const float* dy, int count, int d, float eps, float unit_off = 0.f) {
     const int head_idx = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (head_idx >= count) return;
     const int lane = threadIdx.x & 31;
@@ -129,7 +150,7 @@ __global__ void rms_head(const In* x, const float* w, Out* y, float* dx,
     for (int j = lane; j < d; j += 32) {
         float a = float(x[row + j]);
         s += a * a;
-        if constexpr (Back) dot += dy[row + j] * w[j] * a;
+        if constexpr (Back) dot += dy[row + j] * (w[j] + unit_off) * a;
     }
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -140,11 +161,12 @@ __global__ void rms_head(const In* x, const float* w, Out* y, float* dx,
     if constexpr (Back) dot = dot * inv * inv / float(d);
     for (int j = lane; j < d; j += 32) {
         int i = row + j;
+        float wv = w[j] + unit_off;
         if constexpr (Back) {
-            dx[i] += inv * (dy[i] * w[j] - float(x[i]) * dot);
+            dx[i] += inv * (dy[i] * wv - float(x[i]) * dot);
             if (dw) atomicAdd(dw + j, dy[i] * float(x[i]) * inv);
         } else {
-            y[i] = float(x[i]) * inv * w[j];
+            y[i] = float(x[i]) * inv * wv;
         }
     }
 }
@@ -232,6 +254,29 @@ __global__ void swiglu(const float* gate, const float* up, float* out, float* dg
     } else out[i] = g * sig * up[i];
 }
 
+// Gemma 3 / 4 GeGLU: gelu_pytorch_tanh(gate) * up
+template<bool Back>
+__global__ void geglu(const float* gate, const float* up, float* out, float* dg,
+                      float* du, const float* dy, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    constexpr float kSqrt2OverPi = 0.7978845608f;
+    constexpr float kCubic = 0.044715f;
+    float g = gate[i];
+    float g2 = g * g;
+    float inner = kSqrt2OverPi * (g + kCubic * g2 * g);
+    float t = tanhf(inner);
+    float gelu = 0.5f * g * (1.f + t);
+    if constexpr (Back) {
+        float dt_dg = (1.f - t * t) * kSqrt2OverPi * (1.f + 3.f * kCubic * g2);
+        float dgelu = 0.5f * (1.f + t) + 0.5f * g * dt_dg;
+        dg[i] = dy[i] * up[i] * dgelu;
+        du[i] = dy[i] * gelu;
+    } else {
+        out[i] = gelu * up[i];
+    }
+}
+
 // gate_proj and up_proj occupy adjacent rows of the frozen weight buffer.
 // Save the packed BF16 preactivations for backward. Both products use
 // FP32 accumulation and the same gate/up ordering in the reverse pass.
@@ -263,23 +308,31 @@ __global__ void extract_pair_half(const BF* pair, float* out, int ff, int n, int
 }
 
 __global__ void kv_rotate_q(const float* q_in, float* q_out, const float* rope,
-                            int m, int kv_pos, int heads, int d, const int* kv_pos_dev = nullptr) {
+                            int m, int kv_pos, int heads, int d, const int* kv_pos_dev = nullptr,
+                            int rotary_dim = 0) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     int total = m * heads * d;
     if (i >= total) return;
     int j = i % d;
+    int rdim = (rotary_dim > 0 && rotary_dim < d) ? rotary_dim : d;
+    if (j >= rdim) {
+        q_out[i] = q_in[i];
+        return;
+    }
+    int half_r = rdim >> 1;
     int t = i / (heads * d);
     int pos = (kv_pos_dev ? *kv_pos_dev : kv_pos) + t;
-    int shift = j < d / 2 ? d / 2 : -d / 2;
-    float c = rope[pos * d + j % (d / 2)];
-    float s = rope[pos * d + j % (d / 2) + d / 2] * (shift > 0 ? -1.f : 1.f);
+    int shift = j < half_r ? half_r : -half_r;
+    int j_half = j < half_r ? j : j - half_r;
+    float c = rope[pos * rdim + j_half];
+    float s = rope[pos * rdim + j_half + half_r] * (shift > 0 ? -1.f : 1.f);
     q_out[i] = c * q_in[i] + s * q_in[i + shift];
 }
 
 template<class T>
 __global__ void kv_write_kv(const float* k_in, const float* v_in, T* k_cache, T* v_cache,
                             const float* rope, int m, int kv_pos, int max_time, int kv, int d,
-                            const int* kv_pos_dev = nullptr) {
+                            const int* kv_pos_dev = nullptr, int rotary_dim = 0) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     int total = m * kv * d;
     if (i >= total) return;
@@ -287,10 +340,16 @@ __global__ void kv_write_kv(const float* k_in, const float* v_in, T* k_cache, T*
     int head = (i / d) % kv;
     int t = i / (kv * d);
     int pos = (kv_pos_dev ? *kv_pos_dev : kv_pos) + t;
-    int shift = j < d / 2 ? d / 2 : -d / 2;
-    float c = rope[pos * d + j % (d / 2)];
-    float s = rope[pos * d + j % (d / 2) + d / 2] * (shift > 0 ? -1.f : 1.f);
-    float k_rot = c * k_in[i] + s * k_in[i + shift];
+    int rdim = (rotary_dim > 0 && rotary_dim < d) ? rotary_dim : d;
+    float k_rot = k_in[i];
+    if (j < rdim) {
+        int half_r = rdim >> 1;
+        int shift = j < half_r ? half_r : -half_r;
+        int j_half = j < half_r ? j : j - half_r;
+        float c = rope[pos * rdim + j_half];
+        float s = rope[pos * rdim + j_half + half_r] * (shift > 0 ? -1.f : 1.f);
+        k_rot = c * k_in[i] + s * k_in[i + shift];
+    }
     size_t dst = (size_t(head) * max_time + pos) * d + j;
     if constexpr (std::is_same_v<T, BF>) {
         k_cache[dst] = __float2bfloat16(k_rot);
@@ -306,7 +365,7 @@ __global__ void kv_write_kv(const float* k_in, const float* v_in, T* k_cache, T*
 template<class T, bool Causal = true>
 __global__ void kv_attention(const float* q, const T* k_cache, const T* v_cache, float* out,
                              int m, int kv_pos, int max_time, int heads, int kv, int d,
-                             const int* kv_pos_dev = nullptr) {
+                             const int* kv_pos_dev = nullptr, int window = 0) {
     extern __shared__ float smem[];
     float* s_max = smem;
     float* s_sum = smem + 8;
@@ -337,11 +396,12 @@ __global__ void kv_attention(const float* q, const T* k_cache, const T* v_cache,
 
     float local_max = -FLT_MAX;
     float local_sum = 0.f;
+    const int start_pos = (Causal && window > 0 && end > window) ? (end - window) : 0;
     if constexpr (std::is_same_v<T, BF>) {
         if (d == 128) {
             const float4 qv = __ldg(reinterpret_cast<const float4*>(q_ptr) + lane);
             float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
-            for (int key = warp; key < end; key += 8) {
+            for (int key = start_pos + warp; key < end; key += 8) {
                 const uint2 kv2 = __ldg(reinterpret_cast<const uint2*>(k_base + size_t(key) * 128) + lane);
                 const float2 k01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kv2.x));
                 const float2 k23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kv2.y));
@@ -409,7 +469,7 @@ __global__ void kv_attention(const float* q, const T* k_cache, const T* v_cache,
             return;
         }
     }
-    for (int key = warp; key < end; key += 8) {
+    for (int key = start_pos + warp; key < end; key += 8) {
         const T* k_row = k_base + size_t(key) * d;
         float dot = 0.f;
         for (int e = 0; e < elems; ++e) {
@@ -476,7 +536,8 @@ __global__ void kv_write_kv_q8(const float* k_in, const float* v_in,
                                int8_t* k_cache, BF* k_scales,
                                int8_t* v_cache, BF* v_scales,
                                const float* rope, int m, int kv_pos, int max_time,
-                               int kv, int d, const int* kv_pos_dev = nullptr) {
+                               int kv, int d, const int* kv_pos_dev = nullptr,
+                               int rotary_dim = 0) {
     const int groups_per_head = d >> 5;
     const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const int total_warps = m * kv * groups_per_head;
@@ -487,11 +548,17 @@ __global__ void kv_write_kv_q8(const float* k_in, const float* v_in,
     const int t = warp / (kv * groups_per_head);
     const int j = group_idx * 32 + lane;
     const int pos = (kv_pos_dev ? *kv_pos_dev : kv_pos) + t;
-    const int shift = j < d / 2 ? d / 2 : -d / 2;
-    const float c = rope[pos * d + j % (d / 2)];
-    const float s = rope[pos * d + j % (d / 2) + d / 2] * (shift > 0 ? -1.f : 1.f);
     const size_t src = (size_t(t) * kv + head) * d + j;
-    const float k_rot = c * k_in[src] + s * k_in[src + shift];
+    const int rdim = (rotary_dim > 0 && rotary_dim < d) ? rotary_dim : d;
+    float k_rot = k_in[src];
+    if (j < rdim) {
+        const int half_r = rdim >> 1;
+        const int shift = j < half_r ? half_r : -half_r;
+        const int j_half = j < half_r ? j : j - half_r;
+        const float c = rope[pos * rdim + j_half];
+        const float s = rope[pos * rdim + j_half + half_r] * (shift > 0 ? -1.f : 1.f);
+        k_rot = c * k_in[src] + s * k_in[src + shift];
+    }
     const float v_val = v_in[src];
     float k_max = fabsf(k_rot);
     float v_max = fabsf(v_val);
@@ -522,7 +589,7 @@ template<bool Causal = true>
 __global__ void kv_attention_q8(const float* q, const int8_t* k_cache, const BF* k_scales,
                                 const int8_t* v_cache, const BF* v_scales, float* out,
                                 int m, int kv_pos, int max_time, int heads, int kv, int d,
-                                const int* kv_pos_dev = nullptr) {
+                                const int* kv_pos_dev = nullptr, int window = 0) {
     extern __shared__ float smem[];
     float* s_max = smem;
     float* s_sum = smem + 8;
@@ -556,7 +623,8 @@ __global__ void kv_attention_q8(const float* q, const int8_t* k_cache, const BF*
 
     float local_max = -FLT_MAX;
     float local_sum = 0.f;
-    for (int key = warp; key < end; key += 8) {
+    const int start_pos = (Causal && window > 0 && end > window) ? (end - window) : 0;
+    for (int key = start_pos + warp; key < end; key += 8) {
         const int8_t* k_row = k_base + size_t(key) * d;
         const BF* ks_row = ks_base + size_t(key) * groups_per_head;
         float dot = 0.f;
@@ -632,7 +700,7 @@ __global__ void kv_write_kv_paged(const float* k_in, const float* v_in,
                                   T* paged_k, T* paged_v, const int* page_table,
                                   const float* rope, int m, int kv_pos, int layer,
                                   int depth, int kv, int page_size, int d,
-                                  const int* kv_pos_dev = nullptr) {
+                                  const int* kv_pos_dev = nullptr, int rotary_dim = 0) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     int total = m * kv * d;
     if (i >= total) return;
@@ -642,10 +710,16 @@ __global__ void kv_write_kv_paged(const float* k_in, const float* v_in,
     int pos = (kv_pos_dev ? *kv_pos_dev : kv_pos) + t;
     int phys = page_table[pos / page_size];
     int off = pos % page_size;
-    int shift = j < d / 2 ? d / 2 : -d / 2;
-    float c = rope[pos * d + j % (d / 2)];
-    float s = rope[pos * d + j % (d / 2) + d / 2] * (shift > 0 ? -1.f : 1.f);
-    float k_rot = c * k_in[i] + s * k_in[i + shift];
+    int rdim = (rotary_dim > 0 && rotary_dim < d) ? rotary_dim : d;
+    float k_rot = k_in[i];
+    if (j < rdim) {
+        int half_r = rdim >> 1;
+        int shift = j < half_r ? half_r : -half_r;
+        int j_half = j < half_r ? j : j - half_r;
+        float c = rope[pos * rdim + j_half];
+        float s = rope[pos * rdim + j_half + half_r] * (shift > 0 ? -1.f : 1.f);
+        k_rot = c * k_in[i] + s * k_in[i + shift];
+    }
     size_t dst = (((size_t(phys) * depth + layer) * kv + head) * page_size + off) * d + j;
     if constexpr (std::is_same_v<T, BF>) {
         paged_k[dst] = __float2bfloat16(k_rot);
@@ -661,7 +735,7 @@ __global__ void kv_attention_paged(const float* q, const T* paged_k, const T* pa
                                    const int* page_table, float* out,
                                    int m, int kv_pos, int layer, int depth,
                                    int heads, int kv, int page_size, int d,
-                                   const int* kv_pos_dev = nullptr) {
+                                   const int* kv_pos_dev = nullptr, int window = 0) {
     extern __shared__ float smem[];
     float* s_max = smem;
     float* s_sum = smem + 8;
@@ -690,7 +764,8 @@ __global__ void kv_attention_paged(const float* q, const T* paged_k, const T* pa
 
     float local_max = -FLT_MAX;
     float local_sum = 0.f;
-    for (int key = warp; key < end; key += 8) {
+    const int start_pos = (window > 0 && end > window) ? (end - window) : 0;
+    for (int key = start_pos + warp; key < end; key += 8) {
         const int phys = page_table[key / page_size];
         const int off = key % page_size;
         const size_t row_off = size_t(phys) * page_stride + layer_head_off + size_t(off) * d;
@@ -761,7 +836,7 @@ __global__ void kv_write_kv_paged_q8(const float* k_in, const float* v_in,
                                      const int* page_table, const float* rope,
                                      int m, int kv_pos, int layer, int depth,
                                      int kv, int page_size, int d,
-                                     const int* kv_pos_dev = nullptr) {
+                                     const int* kv_pos_dev = nullptr, int rotary_dim = 0) {
     const int groups_per_head = d >> 5;
     const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const int total_warps = m * kv * groups_per_head;
@@ -774,11 +849,17 @@ __global__ void kv_write_kv_paged_q8(const float* k_in, const float* v_in,
     const int pos = (kv_pos_dev ? *kv_pos_dev : kv_pos) + t;
     const int phys = page_table[pos / page_size];
     const int off = pos % page_size;
-    const int shift = j < d / 2 ? d / 2 : -d / 2;
-    const float c = rope[pos * d + j % (d / 2)];
-    const float s = rope[pos * d + j % (d / 2) + d / 2] * (shift > 0 ? -1.f : 1.f);
     const size_t src = (size_t(t) * kv + head) * d + j;
-    const float k_rot = c * k_in[src] + s * k_in[src + shift];
+    const int rdim = (rotary_dim > 0 && rotary_dim < d) ? rotary_dim : d;
+    float k_rot = k_in[src];
+    if (j < rdim) {
+        const int half_r = rdim >> 1;
+        const int shift = j < half_r ? half_r : -half_r;
+        const int j_half = j < half_r ? j : j - half_r;
+        const float c = rope[pos * rdim + j_half];
+        const float s = rope[pos * rdim + j_half + half_r] * (shift > 0 ? -1.f : 1.f);
+        k_rot = c * k_in[src] + s * k_in[src + shift];
+    }
     const float v_val = v_in[src];
     float k_max = fabsf(k_rot);
     float v_max = fabsf(v_val);
@@ -810,7 +891,7 @@ __global__ void kv_attention_paged_q8(const float* q, const int8_t* paged_k, con
                                       const int* page_table, float* out,
                                       int m, int kv_pos, int layer, int depth,
                                       int heads, int kv, int page_size, int d,
-                                      const int* kv_pos_dev = nullptr) {
+                                      const int* kv_pos_dev = nullptr, int window = 0) {
     extern __shared__ float smem[];
     float* s_max = smem;
     float* s_sum = smem + 8;
@@ -842,7 +923,8 @@ __global__ void kv_attention_paged_q8(const float* q, const int8_t* paged_k, con
 
     float local_max = -FLT_MAX;
     float local_sum = 0.f;
-    for (int key = warp; key < end; key += 8) {
+    const int start_pos = (window > 0 && end > window) ? (end - window) : 0;
+    for (int key = start_pos + warp; key < end; key += 8) {
         const int phys = page_table[key / page_size];
         const int off = key % page_size;
         const size_t row_off = size_t(phys) * page_stride + layer_head_off + size_t(off) * d;
@@ -1396,6 +1478,17 @@ struct Decoder {
     }
     Buffer<float> carry, logit_grad;
     bool bf16, flash, checkpoint, qkv_bias, qk_norm;
+    int mlp_act = 0; // 0 = silu, 1 = gelu_tanh (Gemma 3/4)
+    float rms_unit_off = 0.f; // 1.0f for Gemma 3/4
+    float embed_scale = 1.f; // sqrt(h) for Gemma 3/4
+    int sliding_window = 0;
+    int rotary_dim_override = 0;
+    int qat_mode = 0; // 0 = none, 1 = int4 STE, 2 = fp8 e4m3 STE
+    std::vector<int> layer_is_sliding;
+    Buffer<float> local_rope;
+    bool has_gemma_post_norms = false;
+    std::vector<std::unique_ptr<Buffer<float>>> gemma_pre_ffn_norm;
+    std::vector<std::unique_ptr<Buffer<float>>> gemma_post_ffn_norm;
     int checkpoint_layers = -1;
     bool building_checkpoint = false;
     Tuning tuning;
@@ -1772,15 +1865,15 @@ struct Decoder {
             // Frozen gate/up GEMM consumes BF16 directly. Backward needs
             // the original residual and scale, never the normalized output.
             if (pack_mlp)
-                rms<false><<<rows,threads,0,stream>>>(x.x,w.x,inputs().p,nullptr,nullptr,nullptr,h,eps);
+                rms<false><<<rows,threads,0,stream>>>(x.x,w.x,inputs().p,nullptr,nullptr,nullptr,h,eps,rms_unit_off);
             else if (x.low)
-                rms<false><<<rows,threads,0,stream>>>(x.low,w.x,y.x,nullptr,nullptr,nullptr,h,eps);
-            else rms<false><<<rows,threads,0,stream>>>(x.x, w.x, y.x, nullptr, nullptr, nullptr, h, eps);
+                rms<false><<<rows,threads,0,stream>>>(x.low,w.x,y.x,nullptr,nullptr,nullptr,h,eps,rms_unit_off);
+            else rms<false><<<rows,threads,0,stream>>>(x.x, w.x, y.x, nullptr, nullptr, nullptr, h, eps, rms_unit_off);
         });
         backward.emplace_back([=] {
             if (w.g) check(cudaMemsetAsync(w.g,0,h*sizeof(float),stream));
-            if (x.low) rms<true,float><<<rows,threads,0,stream>>>(x.low,w.x,nullptr,x.g,w.g,y.g,h,eps);
-            else rms<true,float><<<rows,threads,0,stream>>>(x.x,w.x,nullptr,x.g,w.g,y.g,h,eps);
+            if (x.low) rms<true,float><<<rows,threads,0,stream>>>(x.low,w.x,nullptr,x.g,w.g,y.g,h,eps,rms_unit_off);
+            else rms<true,float><<<rows,threads,0,stream>>>(x.x,w.x,nullptr,x.g,w.g,y.g,h,eps,rms_unit_off);
         });
         return y;
     }
@@ -2035,10 +2128,20 @@ struct Decoder {
         auto product = tmp(ff,rank!=0 && !has_lora(6));
         int n = rows * ff;
         forward.emplace_back([=] {
-            swiglu<false><<<blocks(n),threads,0,stream>>>(gate.x,up.x,product.x,nullptr,nullptr,nullptr,n);
+            if (qat_mode > 0) {
+                launch_fake_quant_ste(gate.x, n, qat_mode, stream);
+                launch_fake_quant_ste(up.x, n, qat_mode, stream);
+            }
+            if (mlp_act == 1)
+                geglu<false><<<blocks(n),threads,0,stream>>>(gate.x,up.x,product.x,nullptr,nullptr,nullptr,n);
+            else
+                swiglu<false><<<blocks(n),threads,0,stream>>>(gate.x,up.x,product.x,nullptr,nullptr,nullptr,n);
         });
         backward.emplace_back([=] {
-            swiglu<true><<<blocks(n),threads,0,stream>>>(gate.x,up.x,nullptr,gate.g,up.g,product.g,n);
+            if (mlp_act == 1)
+                geglu<true><<<blocks(n),threads,0,stream>>>(gate.x,up.x,nullptr,gate.g,up.g,product.g,n);
+            else
+                swiglu<true><<<blocks(n),threads,0,stream>>>(gate.x,up.x,nullptr,gate.g,up.g,product.g,n);
         });
         return project(product,h,has_lora(6));
     }
@@ -2221,6 +2324,7 @@ struct Decoder {
             });
             else forward.emplace_back([=] {
                 embed<false><<<blocks(n),threads,0,stream>>>(tokens.p,table.x,input.x,n,h);
+                if (embed_scale != 1.f) scale_inplace<<<blocks(n),threads,0,stream>>>(input.x, embed_scale, n);
             });
         }
         if (!rank) backward.emplace_back([=] {
@@ -2277,6 +2381,61 @@ struct Decoder {
             adamw<<<blocks(train_count), threads, 0, stream>>>(
                 trainable.p, gradient, m.p, v.p, 0, train_count, scale.p, rate, wd);
         }
+    }
+
+    void set_arch_options(int mlp_act_mode, int unit_offset, float embed_scale_val,
+                          int window_val, const int* layer_sliding_ptr,
+                          const float* local_rope_ptr, int local_rope_len, int rotary_dim_val) {
+        require(mlp_act_mode == 0 || mlp_act_mode == 1, "mlp_act must be 0 (silu) or 1 (gelu_tanh)");
+        require(embed_scale_val > 0.f && std::isfinite(embed_scale_val), "Invalid embed_scale");
+        require(window_val >= 0, "Invalid sliding_window");
+        require(rotary_dim_val >= 0 && rotary_dim_val <= d && (rotary_dim_val % 2) == 0,
+                "Invalid rotary_dim");
+        mlp_act = mlp_act_mode;
+        rms_unit_off = unit_offset ? 1.f : 0.f;
+        embed_scale = embed_scale_val;
+        sliding_window = window_val;
+        rotary_dim_override = rotary_dim_val;
+        if (layer_sliding_ptr) {
+            layer_is_sliding.assign(layer_sliding_ptr, layer_sliding_ptr + depth);
+        } else {
+            layer_is_sliding.clear();
+        }
+        if (local_rope_ptr && local_rope_len > 0) {
+            local_rope.reserve(size_t(local_rope_len));
+            check(cudaMemcpyAsync(local_rope.p, local_rope_ptr,
+                                  size_t(local_rope_len) * sizeof(float),
+                                  cudaMemcpyHostToDevice, stream));
+            check(cudaStreamSynchronize(stream));
+        }
+        invalidate_decode_graph();
+    }
+
+    void set_gemma_post_norms(int layer, const float* pre_ffn_ptr, const float* post_ffn_ptr, int count) {
+        require(layer >= 0 && layer < depth, "Invalid Gemma norm layer index");
+        require(count == h && pre_ffn_ptr && post_ffn_ptr, "Invalid Gemma norm pointers or size");
+        if (gemma_pre_ffn_norm.size() != size_t(depth)) {
+            gemma_pre_ffn_norm.resize(size_t(depth));
+            gemma_post_ffn_norm.resize(size_t(depth));
+            for (int l = 0; l < depth; ++l) {
+                gemma_pre_ffn_norm[l] = std::make_unique<Buffer<float>>();
+                gemma_post_ffn_norm[l] = std::make_unique<Buffer<float>>();
+            }
+        }
+        gemma_pre_ffn_norm[layer]->reserve(size_t(h));
+        gemma_post_ffn_norm[layer]->reserve(size_t(h));
+        check(cudaMemcpyAsync(gemma_pre_ffn_norm[layer]->p, pre_ffn_ptr,
+                              size_t(h) * sizeof(float), cudaMemcpyHostToDevice, stream));
+        check(cudaMemcpyAsync(gemma_post_ffn_norm[layer]->p, post_ffn_ptr,
+                              size_t(h) * sizeof(float), cudaMemcpyHostToDevice, stream));
+        check(cudaStreamSynchronize(stream));
+        has_gemma_post_norms = true;
+        invalidate_decode_graph();
+    }
+
+    void set_qat_mode(int mode) {
+        require(mode >= 0 && mode <= 2, "qat_mode must be 0 (none), 1 (int4), or 2 (fp8)");
+        qat_mode = mode;
     }
 
     void set_optimizer_mode(int mode) {
@@ -3049,17 +3208,26 @@ struct Decoder {
     }
 
     void launch_kv_compute(int m, int kv_pos, const int* kv_pos_ptr, int emit_logits_mode,
-                           const int* tap_offset_ptr = nullptr) {
+                           const int* tap_offset_ptr = nullptr,
+                           const float* embed_override_dev = nullptr) {
         const auto& embed_param = params.at(0);
         int n = m * h;
-        if (embed_param.tensor.host_table) {
-            gather_bf16<<<blocks(n), threads, 0, stream>>>(nullptr, kv_in16.p, kv_x.p, n, h);
-        } else if (embed_param.tensor.codes) {
-            gather_nf4<<<blocks(n), threads, 0, stream>>>(tokens.p, embed_param.tensor.codes, embed_param.tensor.absmax, kv_x.p, n, h);
-        } else if (embed_param.tensor.low) {
-            gather_bf16<<<blocks(n), threads, 0, stream>>>(tokens.p, embed_param.tensor.low, kv_x.p, n, h);
+        if (embed_override_dev) {
+            check(cudaMemcpyAsync(kv_x.p, embed_override_dev, size_t(n) * sizeof(float),
+                                  cudaMemcpyDeviceToDevice, stream));
         } else {
-            embed<false><<<blocks(n), threads, 0, stream>>>(tokens.p, embed_param.tensor.x, kv_x.p, n, h);
+            if (embed_param.tensor.host_table) {
+                gather_bf16<<<blocks(n), threads, 0, stream>>>(nullptr, kv_in16.p, kv_x.p, n, h);
+            } else if (embed_param.tensor.codes) {
+                gather_nf4<<<blocks(n), threads, 0, stream>>>(tokens.p, embed_param.tensor.codes, embed_param.tensor.absmax, kv_x.p, n, h);
+            } else if (embed_param.tensor.low) {
+                gather_bf16<<<blocks(n), threads, 0, stream>>>(tokens.p, embed_param.tensor.low, kv_x.p, n, h);
+            } else {
+                embed<false><<<blocks(n), threads, 0, stream>>>(tokens.p, embed_param.tensor.x, kv_x.p, n, h);
+            }
+            if (embed_scale != 1.f) {
+                scale_inplace<<<blocks(n), threads, 0, stream>>>(kv_x.p, embed_scale, n);
+            }
         }
 
         int p_cursor = 1;
@@ -3067,50 +3235,53 @@ struct Decoder {
         size_t smem_bytes = size_t(16 + 8 * d) * sizeof(float);
         {
             const auto& first_norm = params.at(p_cursor++);
-            rms<false><<<m, threads, 0, stream>>>(kv_x.p, first_norm.tensor.x, kv_norm.p, nullptr, nullptr, nullptr, h, eps);
+            rms<false><<<m, threads, 0, stream>>>(kv_x.p, first_norm.tensor.x, kv_norm.p, nullptr, nullptr, nullptr, h, eps, rms_unit_off);
         }
         for (int layer = 0; layer < depth; ++layer) {
             enter_layer(layer, +1);
+            const bool is_sliding_layer = (layer < int(layer_is_sliding.size())) && (layer_is_sliding[layer] != 0);
+            const int active_window = is_sliding_layer ? sliding_window : 0;
+            const float* active_rope = (is_sliding_layer && local_rope.p) ? local_rope.p : rope.p;
 
             infer_project(kv_norm.p, m, h, q_dim, 0, qkv_bias, kv_q.p, p_cursor);
             float* q_src = kv_q.p;
             if (qk_norm) {
                 const auto& q_norm_param = params.at(p_cursor++);
                 int q_count = m * heads;
-                rms_head<false><<<blocks(q_count * 32), threads, 0, stream>>>(kv_q.p, q_norm_param.tensor.x, kv_q.p, nullptr, nullptr, nullptr, q_count, d, eps);
+                rms_head<false><<<blocks(q_count * 32), threads, 0, stream>>>(kv_q.p, q_norm_param.tensor.x, kv_q.p, nullptr, nullptr, nullptr, q_count, d, eps, rms_unit_off);
             }
             infer_project(kv_norm.p, m, h, kv * d, 1, qkv_bias, kv_k_tmp.p, p_cursor);
             if (qk_norm) {
                 const auto& k_norm_param = params.at(p_cursor++);
                 int k_count = m * kv;
-                rms_head<false><<<blocks(k_count * 32), threads, 0, stream>>>(kv_k_tmp.p, k_norm_param.tensor.x, kv_k_tmp.p, nullptr, nullptr, nullptr, k_count, d, eps);
+                rms_head<false><<<blocks(k_count * 32), threads, 0, stream>>>(kv_k_tmp.p, k_norm_param.tensor.x, kv_k_tmp.p, nullptr, nullptr, nullptr, k_count, d, eps, rms_unit_off);
             }
             infer_project(kv_norm.p, m, h, kv * d, 2, qkv_bias, kv_v_tmp.p, p_cursor);
 
-            kv_rotate_q<<<blocks(m * heads * d), threads, 0, stream>>>(q_src, kv_q_rot.p, rope.p, m, kv_pos, heads, d, kv_pos_ptr);
+            kv_rotate_q<<<blocks(m * heads * d), threads, 0, stream>>>(q_src, kv_q_rot.p, active_rope, m, kv_pos, heads, d, kv_pos_ptr, rotary_dim_override);
             if (paged_kv) {
                 if (kv_quant == 1) {
                     const int total_warps = m * kv * (d >> 5);
                     kv_write_kv_paged_q8<<<(total_warps + 3) / 4, 128, 0, stream>>>(
                         kv_k_tmp.p, kv_v_tmp.p, paged_k8.p, paged_k8_scale.p, paged_v8.p, paged_v8_scale.p,
-                        page_table_dev.p, rope.p, m, kv_pos, layer, depth, kv, page_size, d, kv_pos_ptr);
+                        page_table_dev.p, active_rope, m, kv_pos, layer, depth, kv, page_size, d, kv_pos_ptr, rotary_dim_override);
                     kv_attention_paged_q8<<<dim3(m, heads), threads, smem_bytes, stream>>>(
                         kv_q_rot.p, paged_k8.p, paged_k8_scale.p, paged_v8.p, paged_v8_scale.p,
-                        page_table_dev.p, kv_q.p, m, kv_pos, layer, depth, heads, kv, page_size, d, kv_pos_ptr);
+                        page_table_dev.p, kv_q.p, m, kv_pos, layer, depth, heads, kv, page_size, d, kv_pos_ptr, active_window);
                 } else if (bf16) {
                     kv_write_kv_paged<BF><<<blocks(m * kv * d), threads, 0, stream>>>(
                         kv_k_tmp.p, kv_v_tmp.p, paged_k16.p, paged_v16.p,
-                        page_table_dev.p, rope.p, m, kv_pos, layer, depth, kv, page_size, d, kv_pos_ptr);
+                        page_table_dev.p, active_rope, m, kv_pos, layer, depth, kv, page_size, d, kv_pos_ptr, rotary_dim_override);
                     kv_attention_paged<BF><<<dim3(m, heads), threads, smem_bytes, stream>>>(
                         kv_q_rot.p, paged_k16.p, paged_v16.p,
-                        page_table_dev.p, kv_q.p, m, kv_pos, layer, depth, heads, kv, page_size, d, kv_pos_ptr);
+                        page_table_dev.p, kv_q.p, m, kv_pos, layer, depth, heads, kv, page_size, d, kv_pos_ptr, active_window);
                 } else {
                     kv_write_kv_paged<float><<<blocks(m * kv * d), threads, 0, stream>>>(
                         kv_k_tmp.p, kv_v_tmp.p, paged_k32.p, paged_v32.p,
-                        page_table_dev.p, rope.p, m, kv_pos, layer, depth, kv, page_size, d, kv_pos_ptr);
+                        page_table_dev.p, active_rope, m, kv_pos, layer, depth, kv, page_size, d, kv_pos_ptr, rotary_dim_override);
                     kv_attention_paged<float><<<dim3(m, heads), threads, smem_bytes, stream>>>(
                         kv_q_rot.p, paged_k32.p, paged_v32.p,
-                        page_table_dev.p, kv_q.p, m, kv_pos, layer, depth, heads, kv, page_size, d, kv_pos_ptr);
+                        page_table_dev.p, kv_q.p, m, kv_pos, layer, depth, heads, kv, page_size, d, kv_pos_ptr, active_window);
                 }
             } else if (kv_quant == 1) {
                 const size_t scale_layer_stride = size_t(kv) * time * (d >> 5);
@@ -3121,33 +3292,38 @@ struct Decoder {
                 const int total_warps = m * kv * (d >> 5);
                 kv_write_kv_q8<<<(total_warps + 3) / 4, 128, 0, stream>>>(
                     kv_k_tmp.p, kv_v_tmp.p, k_layer, ks_layer, v_layer, vs_layer,
-                    rope.p, m, kv_pos, time, kv, d, kv_pos_ptr);
+                    active_rope, m, kv_pos, time, kv, d, kv_pos_ptr, rotary_dim_override);
                 kv_attention_q8<<<dim3(m, heads), threads, smem_bytes, stream>>>(
                     kv_q_rot.p, k_layer, ks_layer, v_layer, vs_layer,
-                    kv_q.p, m, kv_pos, time, heads, kv, d, kv_pos_ptr);
+                    kv_q.p, m, kv_pos, time, heads, kv, d, kv_pos_ptr, active_window);
             } else if (bf16) {
                 BF* k_layer = kv_k16.p + size_t(layer) * layer_stride;
                 BF* v_layer = kv_v16.p + size_t(layer) * layer_stride;
                 kv_write_kv<BF><<<blocks(m * kv * d), threads, 0, stream>>>(
-                    kv_k_tmp.p, kv_v_tmp.p, k_layer, v_layer, rope.p, m, kv_pos, time, kv, d, kv_pos_ptr);
+                    kv_k_tmp.p, kv_v_tmp.p, k_layer, v_layer, active_rope, m, kv_pos, time, kv, d, kv_pos_ptr, rotary_dim_override);
                 kv_attention<BF><<<dim3(m, heads), threads, smem_bytes, stream>>>(
-                    kv_q_rot.p, k_layer, v_layer, kv_q.p, m, kv_pos, time, heads, kv, d, kv_pos_ptr);
+                    kv_q_rot.p, k_layer, v_layer, kv_q.p, m, kv_pos, time, heads, kv, d, kv_pos_ptr, active_window);
             } else {
                 float* k_layer = kv_k32.p + size_t(layer) * layer_stride;
                 float* v_layer = kv_v32.p + size_t(layer) * layer_stride;
                 kv_write_kv<float><<<blocks(m * kv * d), threads, 0, stream>>>(
-                    kv_k_tmp.p, kv_v_tmp.p, k_layer, v_layer, rope.p, m, kv_pos, time, kv, d, kv_pos_ptr);
+                    kv_k_tmp.p, kv_v_tmp.p, k_layer, v_layer, active_rope, m, kv_pos, time, kv, d, kv_pos_ptr, rotary_dim_override);
                 kv_attention<float><<<dim3(m, heads), threads, smem_bytes, stream>>>(
-                    kv_q_rot.p, k_layer, v_layer, kv_q.p, m, kv_pos, time, heads, kv, d, kv_pos_ptr);
+                    kv_q_rot.p, k_layer, v_layer, kv_q.p, m, kv_pos, time, heads, kv, d, kv_pos_ptr, active_window);
             }
             infer_project(kv_q.p, m, q_dim, h, 3, false, kv_norm.p, p_cursor);
             const auto& post_norm = params.at(p_cursor++);
-            add_rms<<<m, threads, 0, stream>>>(kv_x.p, kv_norm.p, post_norm.tensor.x, kv_norm.p, h, eps);
+            if (has_gemma_post_norms && gemma_pre_ffn_norm[layer] && gemma_pre_ffn_norm[layer]->p) {
+                add_rms_normed_inplace<<<m, threads, 0, stream>>>(kv_x.p, kv_norm.p, post_norm.tensor.x, h, eps, rms_unit_off);
+                rms<false><<<m, threads, 0, stream>>>(kv_x.p, gemma_pre_ffn_norm[layer]->p, kv_norm.p, nullptr, nullptr, nullptr, h, eps, rms_unit_off);
+            } else {
+                add_rms<<<m, threads, 0, stream>>>(kv_x.p, kv_norm.p, post_norm.tensor.x, kv_norm.p, h, eps, rms_unit_off);
+            }
 
             const auto& gate_param = params.at(p_cursor);
             const int up_cursor = p_cursor + (has_lora(4) ? 3 : 1);
             const auto& up_param = params.at(up_cursor);
-            const bool can_fuse_mlp = (m >= 2 && m <= kMaxVerifyTokens)
+            const bool can_fuse_mlp = (mlp_act == 0) && (m >= 2 && m <= kMaxVerifyTokens)
                 && gate_param.tensor.codes && gate_param.tensor.marlin
                 && up_param.tensor.codes && up_param.tensor.marlin
                 && (!lora_enabled || (!has_lora(4) && !has_lora(5)));
@@ -3161,15 +3337,27 @@ struct Decoder {
                 infer_project(kv_norm.p, m, h, ff, 4, false, kv_gate.p, p_cursor);
                 infer_project(kv_norm.p, m, h, ff, 5, false, kv_up.p, p_cursor);
                 int mlp_n = m * ff;
-                swiglu<false><<<blocks(mlp_n), threads, 0, stream>>>(kv_gate.p, kv_up.p, kv_gate.p, nullptr, nullptr, nullptr, mlp_n);
+                if (mlp_act == 1)
+                    geglu<false><<<blocks(mlp_n), threads, 0, stream>>>(kv_gate.p, kv_up.p, kv_gate.p, nullptr, nullptr, nullptr, mlp_n);
+                else
+                    swiglu<false><<<blocks(mlp_n), threads, 0, stream>>>(kv_gate.p, kv_up.p, kv_gate.p, nullptr, nullptr, nullptr, mlp_n);
             }
             infer_project(kv_gate.p, m, ff, h, 6, false, kv_norm.p, p_cursor);
-            if (layer + 1 < depth) {
+            if (has_gemma_post_norms && gemma_post_ffn_norm[layer] && gemma_post_ffn_norm[layer]->p) {
+                add_rms_normed_inplace<<<m, threads, 0, stream>>>(kv_x.p, kv_norm.p, gemma_post_ffn_norm[layer]->p, h, eps, rms_unit_off);
+                if (layer + 1 < depth) {
+                    const auto& next_in_norm = params.at(p_cursor++);
+                    rms<false><<<m, threads, 0, stream>>>(kv_x.p, next_in_norm.tensor.x, kv_norm.p, nullptr, nullptr, nullptr, h, eps, rms_unit_off);
+                } else if (emit_logits_mode == 2 || emit_logits_mode == 3) {
+                    const auto& final_norm = params.at(p_cursor);
+                    rms<false><<<m, threads, 0, stream>>>(kv_x.p, final_norm.tensor.x, kv_norm.p, nullptr, nullptr, nullptr, h, eps, rms_unit_off);
+                }
+            } else if (layer + 1 < depth) {
                 const auto& next_in_norm = params.at(p_cursor++);
-                add_rms<<<m, threads, 0, stream>>>(kv_x.p, kv_norm.p, next_in_norm.tensor.x, kv_norm.p, h, eps);
-            } else if (emit_logits_mode == 2) {
+                add_rms<<<m, threads, 0, stream>>>(kv_x.p, kv_norm.p, next_in_norm.tensor.x, kv_norm.p, h, eps, rms_unit_off);
+            } else if (emit_logits_mode == 2 || emit_logits_mode == 3) {
                 const auto& final_norm = params.at(p_cursor);
-                add_rms<<<m, threads, 0, stream>>>(kv_x.p, kv_norm.p, final_norm.tensor.x, kv_norm.p, h, eps);
+                add_rms<<<m, threads, 0, stream>>>(kv_x.p, kv_norm.p, final_norm.tensor.x, kv_norm.p, h, eps, rms_unit_off);
             } else {
                 add<<<blocks(n), threads, 0, stream>>>(kv_x.p, kv_norm.p, kv_x.p, n);
             }
@@ -3188,11 +3376,44 @@ struct Decoder {
         require(p_cursor == int(params.size()), "KV parameter cursor mismatch");
         if (emit_logits_mode == 1) {
             const float* last_hidden = kv_x.p + size_t(m - 1) * h;
-            rms<false><<<1, threads, 0, stream>>>(last_hidden, final_norm.tensor.x, kv_norm.p, nullptr, nullptr, nullptr, h, eps);
+            rms<false><<<1, threads, 0, stream>>>(last_hidden, final_norm.tensor.x, kv_norm.p, nullptr, nullptr, nullptr, h, eps, rms_unit_off);
             infer_linear(kv_norm.p, 1, h, vocab, head_param, kv_logits.p);
         } else if (emit_logits_mode == 2) {
             infer_linear(kv_norm.p, m, h, vocab, head_param, kv_logits.p);
         }
+    }
+
+    void hidden_state(const int* input, int count, float* out_hidden) {
+        require(batch == 1 && input && out_hidden && count > 0 && count <= time,
+                "Invalid hidden_state args");
+        for (auto& p : params) require(p.loaded, "Missing parameter");
+        ensure_kv_buffers(count);
+        stage_kv_inputs(input, count);
+        launch_kv_compute(count, 0, nullptr, 3);
+        check(cudaMemcpyAsync(out_hidden, kv_norm.p, size_t(count) * h * sizeof(float),
+                              cudaMemcpyDeviceToHost, stream));
+        check(cudaGetLastError());
+        check(cudaStreamSynchronize(stream));
+        kv_len = 0;
+    }
+
+    void prefill_embeds(const float* host_embeds, int count, float* out_logits) {
+        require(batch == 1 && host_embeds && out_logits && count > 0 && count <= time,
+                "Invalid prefill_embeds args");
+        for (auto& p : params) require(p.loaded, "Missing parameter");
+        ensure_kv_buffers(count);
+        Buffer<float> emb_dev;
+        emb_dev.reserve(size_t(count) * h);
+        check(cudaMemcpyAsync(emb_dev.p, host_embeds, size_t(count) * h * sizeof(float),
+                              cudaMemcpyHostToDevice, stream));
+        kv_len = 0;
+        launch_kv_compute(count, 0, nullptr, 1, nullptr, emb_dev.p);
+        check(cudaMemcpyAsync(kv_logits_host, kv_logits.p, size_t(vocab) * sizeof(float),
+                              cudaMemcpyDeviceToHost, stream));
+        kv_len = count;
+        check(cudaGetLastError());
+        check(cudaStreamSynchronize(stream));
+        std::memcpy(out_logits, kv_logits_host, size_t(vocab) * sizeof(float));
     }
 
     void prefill(const int* input, int count, float* out_logits) {
@@ -4306,6 +4527,36 @@ API const char* lm_set_optimizer_mode(void* handle,int mode) {
         static_cast<Decoder*>(handle)->set_optimizer_mode(mode);
     });
 }
+API const char* lm_set_arch_options(void* handle,int mlp_act_mode,int unit_offset,float embed_scale_val,
+                                    int window_val,const int* layer_sliding_ptr,
+                                    const float* local_rope_ptr,int local_rope_len,int rotary_dim_val) {
+    return guarded([&] {
+        static_cast<Decoder*>(handle)->set_arch_options(
+            mlp_act_mode,unit_offset,embed_scale_val,window_val,
+            layer_sliding_ptr,local_rope_ptr,local_rope_len,rotary_dim_val);
+    });
+}
+API const char* lm_set_gemma_post_norms(void* handle,int layer,const float* pre_ffn_ptr,
+                                        const float* post_ffn_ptr,int count) {
+    return guarded([&] {
+        static_cast<Decoder*>(handle)->set_gemma_post_norms(layer,pre_ffn_ptr,post_ffn_ptr,count);
+    });
+}
+API const char* lm_set_qat_mode(void* handle,int mode) {
+    return guarded([&] {
+        static_cast<Decoder*>(handle)->set_qat_mode(mode);
+    });
+}
+API const char* lm_hidden_state(void* handle,const int* input,int count,float* out_hidden) {
+    return guarded([&] {
+        static_cast<Decoder*>(handle)->hidden_state(input,count,out_hidden);
+    });
+}
+API const char* lm_prefill_embeds(void* handle,const float* host_embeds,int count,float* out_logits) {
+    return guarded([&] {
+        static_cast<Decoder*>(handle)->prefill_embeds(host_embeds,count,out_logits);
+    });
+}
 API const char* lm_write_ggml(void* handle,int index,int ggml_type,const void* bytes,size_t byte_len) {
     return guarded([&] {
         static_cast<Decoder*>(handle)->write_ggml(index,ggml_type,bytes,byte_len);
@@ -4697,6 +4948,43 @@ API const char* qwen35_create_v3(void** out,const int* shape,const int* layer_is
                      host_embeddings,host_layers,num_experts,top_k,moe_ff,
                      shared_ff,expert_cache_slots);
         *out=engine.release();
+    });
+}
+API const char* qwen35_create_v4(void** out,const int* shape,const int* layer_is_linear,
+                                 const float* rotary,float eps,int use_nf4,
+                                 int quantize_lm_head,int host_embeddings,int host_layers,
+                                 int num_experts,int top_k,int moe_ff,int shared_ff,
+                                 int expert_cache_slots,int gated_q_proj,int rms_unit_offset,
+                                 int has_shared_expert,int mlp_act_mode,int has_attn_sinks,
+                                 int qk_norm,int sliding_window,const int* layer_is_sliding) {
+    return guarded([&] {
+        auto engine=std::make_unique<Qwen35Engine>();
+        engine->init(shape,layer_is_linear,rotary,eps,use_nf4,quantize_lm_head,
+                     host_embeddings,host_layers,num_experts,top_k,moe_ff,
+                     shared_ff,expert_cache_slots,gated_q_proj,rms_unit_offset,
+                     has_shared_expert,mlp_act_mode,has_attn_sinks,qk_norm,
+                     sliding_window,layer_is_sliding);
+        *out=engine.release();
+    });
+}
+API const char* qwen35_set_cpu_moe_layers(void* handle,int n) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->set_cpu_moe_layers(n);
+    });
+}
+API const char* qwen35_set_qat_mode(void* handle,int mode) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->set_qat_mode(mode);
+    });
+}
+API const char* qwen35_hidden_state(void* handle,const int* ids,int count,float* out_hidden) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->hidden_state(ids,count,out_hidden);
+    });
+}
+API const char* qwen35_prefill_embeds(void* handle,const float* host_embeds,int count,float* out_logits) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->prefill_embeds(host_embeds,count,out_logits);
     });
 }
 API const char* qwen35_load_expert_tensor(void* handle,int layer_idx,int expert_idx,int proj_kind,

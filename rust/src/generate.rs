@@ -68,6 +68,7 @@ pub struct GenerateArgs {
     pub chat_template: String,
     pub quantize_lm_head: bool,
     pub kv_cache_quant: String,
+    pub cpu_moe_layers: usize,
     pub speculative: String,
     pub draft_model: Option<String>,
     pub draft_adapter: Option<PathBuf>,
@@ -1447,6 +1448,9 @@ fn generate_qwen35(args: GenerateArgs, resolved_base: &Path, raw_cfg: Value) -> 
             args.kv_cache_quant
         );
     }
+    if config.is_moe() && args.cpu_moe_layers > 0 {
+        model.set_cpu_moe_layers(args.cpu_moe_layers.min(config.num_hidden_layers))?;
+    }
     if use_mtp && !model.has_mtp() {
         bail!("This Qwen 3.5 checkpoint does not contain complete built-in mtp.* tensors");
     }
@@ -2129,6 +2133,7 @@ mod tests {
             chat_template: "auto".to_string(),
             quantize_lm_head: true,
             kv_cache_quant: "bf16".to_string(),
+            cpu_moe_layers: 0,
             speculative: speculative.to_string(),
             draft_model,
             draft_adapter: None,
@@ -2342,6 +2347,7 @@ mod tests {
             chat_template: "auto".to_string(),
             quantize_lm_head: true,
             kv_cache_quant: "bf16".to_string(),
+            cpu_moe_layers: 0,
             speculative: speculative.to_string(),
             draft_model,
             draft_adapter: None,

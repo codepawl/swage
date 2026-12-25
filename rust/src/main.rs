@@ -351,6 +351,9 @@ struct GrpoCmd {
     /// Optimizer state format: adamw or adamw8bit
     #[arg(long, default_value = "adamw")]
     optim: String,
+    /// Quantization-Aware Training fake-quant mode: none, int4, or fp8
+    #[arg(long, default_value = "none")]
+    qat: String,
     #[arg(long, default_value_t = 1.0)]
     max_grad_norm: f64,
     #[arg(long, default_value_t = 0)]
@@ -562,6 +565,9 @@ struct TrainCmd {
     /// Optimizer state format: adamw or adamw8bit
     #[arg(long, default_value = "adamw")]
     optim: String,
+    /// Quantization-Aware Training fake-quant mode: none, int4, or fp8
+    #[arg(long, default_value = "none")]
+    qat: String,
     /// Insert empty <think></think> block before assistant responses for Qwen3 chatml SFT
     #[arg(long)]
     no_think: bool,
@@ -609,6 +615,9 @@ struct GenerateCmd {
     /// KV-cache quantization format: bf16 or q8_0
     #[arg(long, default_value = "bf16")]
     kv_cache_quant: String,
+    /// Number of trailing MoE layers executed directly on CPU pinned RAM (zero PCIe weight copy)
+    #[arg(long, default_value_t = 0)]
+    n_cpu_moe: usize,
     /// Speculative decoding mode: none, suffix, draft, dflash, or mtp (Qwen 3.5 built-in)
     #[arg(long, default_value = "none")]
     speculative: String,
@@ -702,6 +711,9 @@ struct ChatCmd {
     /// KV-cache quantization format: bf16 or q8_0
     #[arg(long, default_value = "bf16")]
     kv_cache_quant: String,
+    /// Number of trailing MoE layers executed directly on CPU pinned RAM (zero PCIe weight copy)
+    #[arg(long, default_value_t = 0)]
+    n_cpu_moe: usize,
     #[arg(long, default_value = "none")]
     speculative: String,
     #[arg(long)]
@@ -777,6 +789,9 @@ struct ServeCmd {
     /// KV-cache quantization format: bf16 or q8_0
     #[arg(long, default_value = "bf16")]
     kv_cache_quant: String,
+    /// Number of trailing MoE layers executed directly on CPU pinned RAM (zero PCIe weight copy)
+    #[arg(long, default_value_t = 0)]
+    n_cpu_moe: usize,
     /// Enable GPU paged KV block pool size (0 disables paged KV, default auto when Decoder)
     #[arg(long, default_value_t = 0)]
     paged_kv_pages: usize,
@@ -1154,6 +1169,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 lr: cmd.lr,
                 wd: cmd.wd,
                 optim: cmd.optim,
+                qat: cmd.qat,
                 no_think: cmd.no_think,
                 lib_override,
             })?;
@@ -1235,6 +1251,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 lr: cmd.lr,
                 wd: cmd.wd,
                 optim: cmd.optim,
+                qat: cmd.qat,
                 max_grad_norm: cmd.max_grad_norm,
                 warmup_steps: cmd.warmup_steps,
                 decay_steps: cmd.decay_steps,
@@ -1319,6 +1336,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 chat_template: cmd.chat_template,
                 quantize_lm_head: cmd.quantize_lm_head,
                 kv_cache_quant: cmd.kv_cache_quant,
+                cpu_moe_layers: cmd.n_cpu_moe,
                 speculative: cmd.speculative,
                 draft_model: cmd.draft_model,
                 draft_adapter: cmd.draft_adapter,
@@ -1350,6 +1368,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 nf4: !cmd.no_nf4,
                 quantize_lm_head: !cmd.no_quantize_lm_head,
                 kv_cache_quant: cmd.kv_cache_quant,
+                cpu_moe_layers: cmd.n_cpu_moe,
                 speculative: cmd.speculative,
                 draft_model: cmd.draft_model,
                 draft_adapter: cmd.draft_adapter,
@@ -1393,6 +1412,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                     cmd.quantize_lm_head,
                 ),
                 kv_cache_quant: cmd.kv_cache_quant,
+                cpu_moe_layers: cmd.n_cpu_moe,
                 paged_kv_pages: cmd.paged_kv_pages,
                 prefill_chunk_tokens: cmd.prefill_chunk_tokens,
                 speculative: cmd.speculative,

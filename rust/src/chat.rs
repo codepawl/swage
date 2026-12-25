@@ -42,6 +42,7 @@ pub struct ChatArgs {
     pub nf4: bool,
     pub quantize_lm_head: bool,
     pub kv_cache_quant: String,
+    pub cpu_moe_layers: usize,
     pub speculative: String,
     pub draft_model: Option<String>,
     pub draft_adapter: Option<PathBuf>,
@@ -166,6 +167,9 @@ fn run_chat_qwen35(args: ChatArgs, resolved_base: &std::path::Path, raw_cfg: ser
             "Unsupported --kv-cache-quant `{}` (expected bf16 or q8_0)",
             args.kv_cache_quant
         );
+    }
+    if config.is_moe() && args.cpu_moe_layers > 0 {
+        model.set_cpu_moe_layers(args.cpu_moe_layers.min(config.num_hidden_layers))?;
     }
     if use_mtp && !model.has_mtp() {
         bail!("This Qwen 3.5 checkpoint does not contain complete built-in mtp.* tensors");

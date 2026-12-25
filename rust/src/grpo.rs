@@ -95,6 +95,7 @@ pub struct GrpoArgs {
     pub lr: f64,
     pub wd: f64,
     pub optim: String,
+    pub qat: String,
     pub max_grad_norm: f64,
     pub warmup_steps: usize,
     pub decay_steps: usize,
@@ -2049,11 +2050,6 @@ fn run_qwen35_batched_group_rollouts(
 fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<GrpoReport> {
     let started_total = Instant::now();
     let config = parse_qwen35_config(raw_cfg)?;
-    if config.is_moe() {
-        bail!(
-            "Qwen 3.5 MoE currently supports plan, generate, chat, and serve (training/GRPO/pack planned for Phase 2)"
-        );
-    }
     let base_label = args.base_id.clone().unwrap_or_else(|| args.base.clone());
     let (adapter_path_opt, rank, alpha, target_names, target_mask) = match args.adapter {
         Some(ref path) => {
@@ -2214,6 +2210,14 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
     }
     if args.optim.eq_ignore_ascii_case("adamw8bit") {
         model.set_optimizer_mode(1)?;
+    }
+    if !args.qat.eq_ignore_ascii_case("none") {
+        let qat_code = match args.qat.to_ascii_lowercase().as_str() {
+            "int4" => 1,
+            "fp8" => 2,
+            other => bail!("Unsupported --qat mode `{other}` (expected none, int4, or fp8)"),
+        };
+        model.set_qat_mode(qat_code)?;
     } else if !args.optim.eq_ignore_ascii_case("adamw") {
         bail!(
             "Unsupported --optim `{}` (expected adamw or adamw8bit)",
@@ -3226,6 +3230,14 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
         },
         None,
     )?;
+    if !args.qat.eq_ignore_ascii_case("none") {
+        let qat_code = match args.qat.to_ascii_lowercase().as_str() {
+            "int4" => 1,
+            "fp8" => 2,
+            other => bail!("Unsupported --qat mode `{other}` (expected none, int4, or fp8)"),
+        };
+        decoder.set_qat_mode(qat_code)?;
+    }
 
     let dflash_enabled = draft_resolved.is_some();
     let mut drafter: Option<Box<dyn Drafter>> = if let Some((draft_path, draft_config, dflash_cfg)) = draft_resolved {
@@ -4049,6 +4061,7 @@ mod tests {
             lr: 5e-4,
             wd: 0.0,
             optim: "adamw".into(),
+            qat: "none".into(),
             max_grad_norm: 1.0,
             warmup_steps: 0,
             decay_steps: 0,
@@ -4132,6 +4145,7 @@ mod tests {
             chat_template: "auto".to_string(),
             quantize_lm_head: true,
             kv_cache_quant: "bf16".to_string(),
+            cpu_moe_layers: 0,
             speculative: "dflash".to_string(),
             draft_model: Some(draft_dir.display().to_string()),
             draft_adapter: None,
@@ -4452,6 +4466,7 @@ mod tests {
             lr: 1e-3,
             wd: 0.0,
             optim: "adamw".into(),
+            qat: "none".into(),
             max_grad_norm: 1.0,
             warmup_steps: 0,
             decay_steps: 0,
@@ -4783,6 +4798,7 @@ mod tests {
             lr: 1e-3,
             wd: 0.0,
             optim: "adamw".into(),
+            qat: "none".into(),
             max_grad_norm: 1.0,
             warmup_steps: 0,
             decay_steps: 0,

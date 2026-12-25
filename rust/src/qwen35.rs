@@ -345,7 +345,54 @@ impl Qwen35Model {
         let rope = compute_partial_rope(max_time, config.rotary_dim, config.rope_theta);
 
         let mut handle: *mut c_void = std::ptr::null_mut();
-        if config.is_moe() {
+        let needs_v4 = !config.gated_q_proj
+            || !config.rms_unit_offset
+            || (config.is_moe() && !config.has_shared_expert)
+            || config.mlp_act_mode != 0
+            || config.has_attn_sinks
+            || !config.qk_norm
+            || config.sliding_window > 0;
+        if needs_v4 {
+            let create_v4 = library
+                .qwen35_create_v4
+                .context("Rebuild the native library for Qwen3-MoE / gpt-oss support")?;
+            let sliding_flags: Vec<i32> = config
+                .layer_is_sliding
+                .iter()
+                .map(|&flag| i32::from(flag))
+                .collect();
+            let sliding_ptr = if sliding_flags.len() == config.num_hidden_layers {
+                sliding_flags.as_ptr()
+            } else {
+                std::ptr::null()
+            };
+            unsafe {
+                check_status(create_v4(
+                    &mut handle,
+                    shape.as_ptr(),
+                    layer_flags.as_ptr(),
+                    rope.as_ptr(),
+                    config.rms_norm_eps,
+                    i32::from(use_nf4),
+                    i32::from(effective_quant_head),
+                    i32::from(host_embeddings),
+                    host_layers as i32,
+                    config.num_experts as i32,
+                    config.num_experts_per_tok as i32,
+                    config.moe_intermediate_size as i32,
+                    config.shared_expert_intermediate_size as i32,
+                    expert_cache_slots as i32,
+                    i32::from(config.gated_q_proj),
+                    i32::from(config.rms_unit_offset),
+                    i32::from(config.has_shared_expert),
+                    config.mlp_act_mode,
+                    i32::from(config.has_attn_sinks),
+                    i32::from(config.qk_norm),
+                    config.sliding_window as i32,
+                    sliding_ptr,
+                ))?;
+            }
+        } else if config.is_moe() {
             let create_v3 = library
                 .qwen35_create_v3
                 .context("Rebuild the native library for Qwen 3.5 MoE support")?;
@@ -630,6 +677,7 @@ impl Qwen35Model {
                     crate::gguf::GGML_TYPE_Q8_0
                         | crate::gguf::GGML_TYPE_Q4_K
                         | crate::gguf::GGML_TYPE_Q6_K
+                        | crate::gguf::GGML_TYPE_MXFP4
                 );
                 let is_supported_q35_ggml_name = hf_name.ends_with(".mlp.gate_proj.weight")
                     || hf_name.ends_with(".mlp.up_proj.weight")
@@ -952,6 +1000,62 @@ impl Qwen35Model {
                     }
                     continue;
                 }
+                // Support per-expert safetensors layout used by Qwen3-MoE / Mixtral:
+                // `model.layers.<L>.mlp.experts.<E>.{gate,up,down}_proj.weight`
+                if config.is_moe() && name.contains(".mlp.experts.") && name.ends_with("_proj.weight") {
+                    let exp_fn = load_expert_fn
+                        .context("Rebuild the native library for MoE expert loading")?;
+                    let stripped = name
+                        .strip_prefix("model.language_model.layers.")
+                        .or_else(|| name.strip_prefix("model.layers."))
+                        .or_else(|| name.strip_prefix("layers."))
+                        .context("Malformed safetensors MoE layer name")?;
+                    let (layer_str, rest) = stripped
+                        .split_once('.')
+                        .context("Malformed safetensors MoE layer index")?;
+                    let layer_idx: i32 = layer_str.parse()?;
+                    let exp_rest = rest
+                        .strip_prefix("mlp.experts.")
+                        .context("Malformed safetensors MoE expert prefix")?;
+                    let (expert_str, proj_suffix) = exp_rest
+                        .split_once('.')
+                        .context("Malformed safetensors MoE expert index")?;
+                    let expert_idx: i32 = expert_str.parse()?;
+                    let proj_kind = match proj_suffix {
+                        "gate_proj.weight" => 0i32,
+                        "up_proj.weight" => 1i32,
+                        "down_proj.weight" => 2i32,
+                        other => bail!("Unexpected MoE expert tensor suffix `{other}` in `{name}`"),
+                    };
+                    let elem_count: usize = view.shape().iter().product();
+                    let (data_ptr, elem_bytes) = match view.dtype() {
+                        Dtype::BF16 => (view.data().as_ptr() as *const c_void, 2i32),
+                        Dtype::F32 => (view.data().as_ptr() as *const c_void, 4i32),
+                        Dtype::F16 => {
+                            let raw = view.data();
+                            converted_buffer.clear();
+                            converted_buffer.reserve(elem_count * 4);
+                            for chunk in raw.chunks_exact(2) {
+                                let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                                converted_buffer.extend_from_slice(&f16_bits_to_f32(bits).to_le_bytes());
+                            }
+                            (converted_buffer.as_ptr() as *const c_void, 4i32)
+                        }
+                        other => bail!("Unsupported dtype {other:?} for MoE expert tensor `{name}`"),
+                    };
+                    unsafe {
+                        check_status(exp_fn(
+                            model.handle,
+                            layer_idx,
+                            expert_idx,
+                            proj_kind,
+                            data_ptr,
+                            elem_count,
+                            elem_bytes,
+                        ))?;
+                    }
+                    continue;
+                }
                 let count: usize = view.shape().iter().product();
                 let (data_ptr, elem_bytes) = match view.dtype() {
                     Dtype::BF16 => (view.data().as_ptr() as *const c_void, 2i32),
@@ -1089,6 +1193,71 @@ impl Qwen35Model {
             check_status(func(self.handle, mode))?;
         }
         Ok(())
+    }
+
+    pub fn set_cpu_moe_layers(&self, count: usize) -> Result<()> {
+        let func = self
+            .library
+            .qwen35_set_cpu_moe_layers
+            .context("Rebuild the native library for --n-cpu-moe hybrid MoE")?;
+        unsafe {
+            check_status(func(self.handle, count as i32))?;
+        }
+        Ok(())
+    }
+
+    pub fn set_qat_mode(&self, mode: i32) -> Result<()> {
+        let func = self
+            .library
+            .qwen35_set_qat_mode
+            .context("Rebuild the native library for QAT")?;
+        unsafe {
+            check_status(func(self.handle, mode))?;
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn hidden_state(&self, tokens: &[i32], hidden_size: usize) -> Result<Vec<f32>> {
+        let func = self
+            .library
+            .qwen35_hidden_state
+            .context("Rebuild the native library for Qwen 3.5 hidden states")?;
+        let mut out = vec![0.0f32; tokens.len() * hidden_size];
+        unsafe {
+            check_status(func(
+                self.handle,
+                tokens.as_ptr(),
+                tokens.len() as i32,
+                out.as_mut_ptr(),
+            ))?;
+        }
+        Ok(out)
+    }
+
+    #[allow(dead_code)]
+    pub fn prefill_embeds(&self, embeds: &[f32], seq_len: usize, hidden_size: usize) -> Result<Vec<f32>> {
+        let func = self
+            .library
+            .qwen35_prefill_embeds
+            .context("Rebuild the native library for Qwen 3.5 multimodal prefill_embeds")?;
+        if embeds.len() != seq_len * hidden_size {
+            bail!(
+                "prefill_embeds size mismatch: expected {}, got {}",
+                seq_len * hidden_size,
+                embeds.len()
+            );
+        }
+        let mut logits = vec![0.0f32; self.vocab];
+        unsafe {
+            check_status(func(
+                self.handle,
+                embeds.as_ptr(),
+                seq_len as i32,
+                logits.as_mut_ptr(),
+            ))?;
+        }
+        Ok(logits)
     }
 
     pub fn state_save(&self, include_mtp: bool) -> Result<(Vec<u8>, usize, usize)> {
@@ -3350,6 +3519,7 @@ pub(crate) mod tests {
             lr: 1e-3,
             wd: 0.0,
             optim: "adamw".into(),
+            qat: "none".into(),
             max_grad_norm: 1.0,
             warmup_steps: 0,
             decay_steps: 0,
@@ -3617,6 +3787,7 @@ pub(crate) mod tests {
             lr: 2e-2,
             wd: 0.0,
             optim: "adamw".into(),
+            qat: "none".into(),
             lib_override: None,
         }
     }
@@ -4659,6 +4830,161 @@ pub(crate) mod tests {
             .map(|(left, right)| (left - right).abs())
             .fold(0.0f32, f32::max);
         assert!(restore_diff < 1e-5, "qwen35 q8_0 restore diff={restore_diff}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn phase5_qwen3_moe_gpt_oss_cpu_hybrid_and_moe_qlora_parity() {
+        use safetensors::tensor::{serialize, TensorView};
+        use safetensors::Dtype;
+        use serde_json::json;
+
+        let root = std::env::temp_dir().join(format!("swage_phase5_moe_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let q3_dir = root.join("qwen3_moe");
+        let gpt_dir = root.join("gpt_oss");
+        fs::create_dir_all(&q3_dir).unwrap();
+        fs::create_dir_all(&gpt_dir).unwrap();
+
+        let hidden = 128usize;
+        let heads = 4usize;
+        let kv_heads = 2usize;
+        let head_dim = 32usize;
+        let q_dim = heads * head_dim;
+        let kv_dim = kv_heads * head_dim;
+        let vocab = 64usize;
+        let num_experts = 4usize;
+        let top_k = 2usize;
+        let moe_ff = 64usize;
+
+        let make_vals = |len: usize, seed: f32, scale: f32| -> Vec<f32> {
+            (0..len).map(|i| (((i as f32 + seed) * 0.137).sin()) * scale).collect()
+        };
+        let to_bytes = |values: &[f32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(values.len() * 4);
+            for &value in values {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+            out
+        };
+        let write_dir = |dir: &Path, cfg: &serde_json::Value, mut tensors: Vec<(String, Vec<usize>, Vec<u8>)>| {
+            fs::write(dir.join("config.json"), serde_json::to_string_pretty(cfg).unwrap()).unwrap();
+            tensors.sort_by(|left, right| left.0.cmp(&right.0));
+            let views: Vec<(&str, TensorView<'_>)> = tensors
+                .iter()
+                .map(|(name, shape, data)| (name.as_str(), TensorView::new(Dtype::F32, shape.clone(), data).unwrap()))
+                .collect();
+            fs::write(dir.join("model.safetensors"), serialize(views, &None).unwrap()).unwrap();
+        };
+
+        let build_moe_tensors = |include_qk_norm: bool, include_sinks: bool| -> Vec<(String, Vec<usize>, Vec<u8>)> {
+            let mut tensors = vec![
+                ("model.embed_tokens.weight".into(), vec![vocab, hidden], to_bytes(&make_vals(vocab * hidden, 1.0, 0.08))),
+                ("model.norm.weight".into(), vec![hidden], to_bytes(&vec![1.0f32; hidden])),
+            ];
+            for layer in 0..2 {
+                let prefix = format!("model.layers.{layer}");
+                tensors.push((format!("{prefix}.input_layernorm.weight"), vec![hidden], to_bytes(&vec![1.0f32; hidden])));
+                tensors.push((format!("{prefix}.post_attention_layernorm.weight"), vec![hidden], to_bytes(&vec![1.0f32; hidden])));
+                tensors.push((format!("{prefix}.self_attn.q_proj.weight"), vec![q_dim, hidden], to_bytes(&make_vals(q_dim * hidden, 2.0 + layer as f32, 0.05))));
+                tensors.push((format!("{prefix}.self_attn.k_proj.weight"), vec![kv_dim, hidden], to_bytes(&make_vals(kv_dim * hidden, 3.0 + layer as f32, 0.05))));
+                tensors.push((format!("{prefix}.self_attn.v_proj.weight"), vec![kv_dim, hidden], to_bytes(&make_vals(kv_dim * hidden, 4.0 + layer as f32, 0.05))));
+                tensors.push((format!("{prefix}.self_attn.o_proj.weight"), vec![hidden, q_dim], to_bytes(&make_vals(hidden * q_dim, 5.0 + layer as f32, 0.05))));
+                if include_qk_norm {
+                    tensors.push((format!("{prefix}.self_attn.q_norm.weight"), vec![head_dim], to_bytes(&vec![1.0f32; head_dim])));
+                    tensors.push((format!("{prefix}.self_attn.k_norm.weight"), vec![head_dim], to_bytes(&vec![1.0f32; head_dim])));
+                }
+                if include_sinks {
+                    tensors.push((format!("{prefix}.self_attn.sinks"), vec![heads], to_bytes(&vec![0.1f32, -0.2, 0.3, 0.0])));
+                }
+                tensors.push((format!("{prefix}.mlp.gate.weight"), vec![num_experts, hidden], to_bytes(&make_vals(num_experts * hidden, 6.0 + layer as f32, 0.08))));
+                for expert in 0..num_experts {
+                    tensors.push((format!("{prefix}.mlp.experts.{expert}.gate_proj.weight"), vec![moe_ff, hidden], to_bytes(&make_vals(moe_ff * hidden, 10.0 + expert as f32 + layer as f32 * 5.0, 0.04))));
+                    tensors.push((format!("{prefix}.mlp.experts.{expert}.up_proj.weight"), vec![moe_ff, hidden], to_bytes(&make_vals(moe_ff * hidden, 20.0 + expert as f32 + layer as f32 * 5.0, 0.04))));
+                    tensors.push((format!("{prefix}.mlp.experts.{expert}.down_proj.weight"), vec![hidden, moe_ff], to_bytes(&make_vals(hidden * moe_ff, 30.0 + expert as f32 + layer as f32 * 5.0, 0.04))));
+                }
+            }
+            tensors
+        };
+
+        // 1. Qwen3-MoE (per-expert safetensors, non-gated Q, QK-norm, no shared expert).
+        let q3_cfg_val = json!({
+            "model_type": "qwen3_moe",
+            "tie_word_embeddings": true,
+            "hidden_size": hidden,
+            "num_attention_heads": heads,
+            "num_key_value_heads": kv_heads,
+            "head_dim": head_dim,
+            "num_hidden_layers": 2,
+            "vocab_size": vocab,
+            "max_position_embeddings": 32,
+            "rms_norm_eps": 1e-6,
+            "num_experts": num_experts,
+            "num_experts_per_tok": top_k,
+            "moe_intermediate_size": moe_ff
+        });
+        write_dir(&q3_dir, &q3_cfg_val, build_moe_tensors(true, false));
+        let q3_cfg = crate::config::parse_qwen35_config(q3_cfg_val).unwrap();
+        let q3_gpu = Qwen35Model::load_with_moe_offload(&q3_dir, &q3_cfg, 32, false, false, false, false, 0, 0, None).unwrap();
+        let q3_hyb = Qwen35Model::load_with_moe_offload(&q3_dir, &q3_cfg, 32, false, false, false, false, 0, 4, None).unwrap();
+        q3_hyb.set_cpu_moe_layers(2).unwrap();
+        let pre_gpu = q3_gpu.prefill(&[1, 3, 5, 7]).unwrap();
+        let pre_hyb = q3_hyb.prefill(&[1, 3, 5, 7]).unwrap();
+        let hyb_diff = pre_gpu.iter().zip(&pre_hyb).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(hyb_diff < 1e-4, "qwen3_moe CPU+GPU hybrid vs GPU diff={hyb_diff}");
+
+        let dec_gpu = q3_gpu.decode_step(9).unwrap();
+        let dec_hyb = q3_hyb.decode_step(9).unwrap();
+        let hyb_dec_diff = dec_gpu.iter().zip(&dec_hyb).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(hyb_dec_diff < 1e-4, "qwen3_moe CPU+GPU hybrid decode diff={hyb_dec_diff}");
+
+        // 2. gpt-oss (clamped SwiGLU + attn sinks + alternating sliding window, no QK-norm).
+        let gpt_cfg_val = json!({
+            "model_type": "gpt_oss",
+            "tie_word_embeddings": true,
+            "hidden_size": hidden,
+            "num_attention_heads": heads,
+            "num_key_value_heads": kv_heads,
+            "head_dim": head_dim,
+            "num_hidden_layers": 2,
+            "vocab_size": vocab,
+            "max_position_embeddings": 32,
+            "rms_norm_eps": 1e-5,
+            "num_local_experts": num_experts,
+            "num_experts_per_tok": top_k,
+            "intermediate_size": moe_ff,
+            "sliding_window": 4
+        });
+        write_dir(&gpt_dir, &gpt_cfg_val, build_moe_tensors(false, true));
+        let gpt_cfg = crate::config::parse_qwen35_config(gpt_cfg_val).unwrap();
+        let gpt_model = Qwen35Model::load_with_moe_offload(&gpt_dir, &gpt_cfg, 32, false, false, false, false, 0, 0, None).unwrap();
+        let gpt_pre = gpt_model.prefill(&[1, 2, 3, 4, 5, 6]).unwrap();
+        let gpt_dec = gpt_model.decode_step(7).unwrap();
+        assert!(gpt_pre.iter().all(|v| v.is_finite()) && gpt_dec.iter().all(|v| v.is_finite()));
+
+        // 3. MoE QLoRA training convergence through routed experts + attention LoRA.
+        let target_mask = resolve_qwen35_lora_targets(Some("q_proj,k_proj,v_proj,o_proj")).unwrap().1;
+        q3_gpu.init_lora(4, 4.0, target_mask, 42).unwrap();
+        let inputs: Vec<i32> = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        let labels: Vec<i32> = vec![-100, 2, 3, 4, 5, 6, 7, 8];
+        q3_gpu.zero_grad().unwrap();
+        let (first_loss, valid) = q3_gpu.train_sft_step(&inputs, &labels, 1.0, true).unwrap();
+        assert!(valid > 0 && first_loss.is_finite());
+        q3_gpu.optimizer_step(5e-3, 0.0, 1.0).unwrap();
+        let mut last_loss = first_loss;
+        for _step in 2..=6 {
+            q3_gpu.zero_grad().unwrap();
+            let (loss, _) = q3_gpu.train_sft_step(&inputs, &labels, 1.0, true).unwrap();
+            q3_gpu.optimizer_step(5e-3, 0.0, 1.0).unwrap();
+            last_loss = loss;
+        }
+        assert!(last_loss.is_finite() && last_loss < first_loss, "MoE QLoRA SFT loss did not drop: {first_loss} -> {last_loss}");
+
+        // 4. Verify hidden_state returns [count, hidden] finite values.
+        let h_out = gpt_model.hidden_state(&[1, 2, 3], hidden).unwrap();
+        assert_eq!(h_out.len(), 3 * hidden);
+        assert!(h_out.iter().all(|v| v.is_finite()));
 
         let _ = fs::remove_dir_all(&root);
     }

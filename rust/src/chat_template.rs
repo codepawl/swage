@@ -58,7 +58,10 @@ pub fn detect_chat_template(
     {
         return Ok("llama3".to_string());
     }
-    if matches!(model_type, "qwen2" | "qwen3" | "qwen3_5" | "qwen3_5_text")
+    if matches!(
+        model_type,
+        "qwen2" | "qwen3" | "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen3_moe"
+    )
         || (tokenizer.token_to_id("<|im_start|>").is_some()
             && tokenizer.token_to_id("<|im_end|>").is_some())
         || template_text.contains("<|im_start|>")

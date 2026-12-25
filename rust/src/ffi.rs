@@ -617,6 +617,54 @@ pub type FnLmGrpoGroupV2 = unsafe extern "C" fn(
 ) -> *const c_char;
 pub type FnLmSetKvQuant = unsafe extern "C" fn(*mut c_void, i32) -> *const c_char;
 pub type FnLmSetOptimizerMode = unsafe extern "C" fn(*mut c_void, i32) -> *const c_char;
+pub type FnLmSetArchOptions = unsafe extern "C" fn(
+    *mut c_void,
+    i32,
+    i32,
+    f32,
+    i32,
+    *const i32,
+    *const f32,
+    i32,
+    i32,
+) -> *const c_char;
+pub type FnLmSetGemmaPostNorms =
+    unsafe extern "C" fn(*mut c_void, i32, *const f32, *const f32, i32) -> *const c_char;
+pub type FnLmSetQatMode = unsafe extern "C" fn(*mut c_void, i32) -> *const c_char;
+pub type FnLmHiddenState =
+    unsafe extern "C" fn(*mut c_void, *const i32, i32, *mut f32) -> *const c_char;
+pub type FnLmPrefillEmbeds =
+    unsafe extern "C" fn(*mut c_void, *const f32, i32, *mut f32) -> *const c_char;
+pub type FnQwen35CreateV4 = unsafe extern "C" fn(
+    *mut *mut c_void,
+    *const i32,
+    *const i32,
+    *const f32,
+    f32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    *const i32,
+) -> *const c_char;
+pub type FnQwen35SetCpuMoeLayers = unsafe extern "C" fn(*mut c_void, i32) -> *const c_char;
+pub type FnQwen35SetQatMode = unsafe extern "C" fn(*mut c_void, i32) -> *const c_char;
+pub type FnQwen35HiddenState =
+    unsafe extern "C" fn(*mut c_void, *const i32, i32, *mut f32) -> *const c_char;
+pub type FnQwen35PrefillEmbeds =
+    unsafe extern "C" fn(*mut c_void, *const f32, i32, *mut f32) -> *const c_char;
 pub type FnLmWriteGgml =
     unsafe extern "C" fn(*mut c_void, i32, i32, *const c_void, usize) -> *const c_char;
 pub type FnLmPagedKvInit = unsafe extern "C" fn(*mut c_void, i32, i32) -> *const c_char;
@@ -1027,6 +1075,11 @@ pub struct NativeLib {
     pub lm_kv_len: Option<FnLmKvLen>,
     pub lm_set_kv_quant: Option<FnLmSetKvQuant>,
     pub lm_set_optimizer_mode: Option<FnLmSetOptimizerMode>,
+    pub lm_set_arch_options: Option<FnLmSetArchOptions>,
+    pub lm_set_gemma_post_norms: Option<FnLmSetGemmaPostNorms>,
+    pub lm_set_qat_mode: Option<FnLmSetQatMode>,
+    pub lm_hidden_state: Option<FnLmHiddenState>,
+    pub lm_prefill_embeds: Option<FnLmPrefillEmbeds>,
     pub lm_write_ggml: Option<FnLmWriteGgml>,
     pub lm_paged_kv_init: Option<FnLmPagedKvInit>,
     pub lm_paged_kv_set_table: Option<FnLmPagedKvSetTable>,
@@ -1054,6 +1107,11 @@ pub struct NativeLib {
     pub qwen35_create: Option<FnQwen35Create>,
     pub qwen35_create_v2: Option<FnQwen35CreateV2>,
     pub qwen35_create_v3: Option<FnQwen35CreateV3>,
+    pub qwen35_create_v4: Option<FnQwen35CreateV4>,
+    pub qwen35_set_cpu_moe_layers: Option<FnQwen35SetCpuMoeLayers>,
+    pub qwen35_set_qat_mode: Option<FnQwen35SetQatMode>,
+    pub qwen35_hidden_state: Option<FnQwen35HiddenState>,
+    pub qwen35_prefill_embeds: Option<FnQwen35PrefillEmbeds>,
     pub qwen35_load_expert_tensor: Option<FnQwen35LoadExpertTensor>,
     pub qwen35_load_expert_batch: Option<FnQwen35LoadExpertBatch>,
     pub qwen35_moe_cache_stats: Option<FnQwen35MoeCacheStats>,
@@ -1206,6 +1264,19 @@ impl NativeLib {
                     "lm_set_optimizer_mode",
                     FnLmSetOptimizerMode
                 ),
+                lm_set_arch_options: load_opt!(
+                    library,
+                    "lm_set_arch_options",
+                    FnLmSetArchOptions
+                ),
+                lm_set_gemma_post_norms: load_opt!(
+                    library,
+                    "lm_set_gemma_post_norms",
+                    FnLmSetGemmaPostNorms
+                ),
+                lm_set_qat_mode: load_opt!(library, "lm_set_qat_mode", FnLmSetQatMode),
+                lm_hidden_state: load_opt!(library, "lm_hidden_state", FnLmHiddenState),
+                lm_prefill_embeds: load_opt!(library, "lm_prefill_embeds", FnLmPrefillEmbeds),
                 lm_write_ggml: load_opt!(library, "lm_write_ggml", FnLmWriteGgml),
                 lm_paged_kv_init: load_opt!(library, "lm_paged_kv_init", FnLmPagedKvInit),
                 lm_paged_kv_set_table: load_opt!(
@@ -1263,6 +1334,19 @@ impl NativeLib {
                     library,
                     "qwen35_load_expert_tensor",
                     FnQwen35LoadExpertTensor
+                ),
+                qwen35_create_v4: load_opt!(library, "qwen35_create_v4", FnQwen35CreateV4),
+                qwen35_set_cpu_moe_layers: load_opt!(
+                    library,
+                    "qwen35_set_cpu_moe_layers",
+                    FnQwen35SetCpuMoeLayers
+                ),
+                qwen35_set_qat_mode: load_opt!(library, "qwen35_set_qat_mode", FnQwen35SetQatMode),
+                qwen35_hidden_state: load_opt!(library, "qwen35_hidden_state", FnQwen35HiddenState),
+                qwen35_prefill_embeds: load_opt!(
+                    library,
+                    "qwen35_prefill_embeds",
+                    FnQwen35PrefillEmbeds
                 ),
                 qwen35_load_expert_batch: load_opt!(
                     library,

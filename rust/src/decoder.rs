@@ -363,6 +363,28 @@ fn compute_rope(
                 inv_freqs.push(inter * (1.0 - extrapolation) + pos_freq * extrapolation);
             }
         }
+        RopeScaling::LongRope {
+            factor,
+            ref short_factor,
+            ref long_factor,
+            original_max_position_embeddings,
+        } => {
+            let ext_factors = if length > original_max_position_embeddings {
+                long_factor
+            } else {
+                short_factor
+            };
+            attention_factor = if factor <= 1.0 {
+                1.0
+            } else {
+                (1.0 + factor.ln() / (original_max_position_embeddings as f64).max(2.0).ln()).sqrt()
+            };
+            for pair in 0..half_dim {
+                let exponent = -((pair * 2) as f64) / (head_dim as f64);
+                let ext = ext_factors.get(pair).copied().unwrap_or(1.0);
+                inv_freqs.push(theta.powf(exponent) / ext);
+            }
+        }
     }
     let mut rope = vec![0.0f32; length * head_dim];
     for pos in 0..length {
@@ -506,7 +528,10 @@ impl Decoder {
             bail!("Dense tensor too large. Use BF16 LoRA with FlashAttention.");
         }
         let qkv_bias = config.model_type == "qwen2";
-        let qk_norm = config.model_type == "qwen3";
+        let qk_norm = matches!(
+            config.model_type.as_str(),
+            "qwen3" | "gemma3" | "gemma3_text" | "gemma4"
+        );
         let spec_list = specs(
             &dims,
             config.tie_word_embeddings,
@@ -537,7 +562,12 @@ impl Decoder {
         if !config.rope_theta.is_finite() || config.rope_theta <= 0.0 {
             bail!("Invalid rope_theta");
         }
-        let rope = compute_rope(dims.length, head_dim, config.rope_theta, &config.rope_scaling);
+        let rope_dim = config.rotary_dim.unwrap_or(head_dim);
+        let mut rope = compute_rope(dims.length, rope_dim, config.rope_theta, &config.rope_scaling);
+        if rope_dim < head_dim {
+            // Decoder::init copies time * head_dim floats; keep the [0..time * rope_dim] prefix intact.
+            rope.resize(dims.length * head_dim, 0.0);
+        }
         let storage_idx = storage_index(options.activation_storage)? as i32;
         let mut layout = vec![
             dims.batch as i32,
@@ -770,6 +800,47 @@ impl Decoder {
                 )
             };
             check_status(status)?;
+        }
+
+        let needs_arch_opts = config.mlp_act != crate::config::MlpActivation::Silu
+            || config.rms_unit_offset
+            || (config.embed_scale - 1.0).abs() > 1e-6
+            || config.sliding_window.is_some()
+            || config.rotary_dim.is_some();
+        if needs_arch_opts {
+            let set_arch = library
+                .lm_set_arch_options
+                .context("Rebuild the native library for Gemma3/4 / Mistral3 / Phi3 support")?;
+            let sliding_flags: Vec<i32> = config
+                .sliding_window_pattern
+                .iter()
+                .map(|&flag| i32::from(flag))
+                .collect();
+            let local_rope_vec = config.rope_local_theta.map(|local_theta| {
+                compute_rope(dims.length, rope_dim, local_theta, &RopeScaling::None)
+            });
+            let (local_ptr, local_len) = match local_rope_vec.as_ref() {
+                Some(values) => (values.as_ptr(), values.len() as i32),
+                None => (std::ptr::null(), 0),
+            };
+            let flags_ptr = if sliding_flags.len() == dims.layers {
+                sliding_flags.as_ptr()
+            } else {
+                std::ptr::null()
+            };
+            unsafe {
+                check_status(set_arch(
+                    raw_handle,
+                    config.mlp_act as i32,
+                    i32::from(config.rms_unit_offset),
+                    config.embed_scale,
+                    config.sliding_window.unwrap_or(0) as i32,
+                    flags_ptr,
+                    local_ptr,
+                    local_len,
+                    config.rotary_dim.unwrap_or(0) as i32,
+                ))?;
+            }
         }
 
         let mut decoder = Self {
@@ -1019,6 +1090,175 @@ impl Decoder {
         }
     }
 
+    fn upload_tensor_f32_or_bf16(&mut self, key: &str, values: &[f32]) -> Result<()> {
+        let spec_idx = *self
+            .spec_index
+            .get(key)
+            .with_context(|| format!("Unknown target tensor `{key}`"))?;
+        let spec = &self.specs[spec_idx];
+        let is_compact_2d = self.compact
+            && spec.shape.len() == 2
+            && !self.trainable_names.iter().any(|name| name == key);
+        if is_compact_2d {
+            let mut raw_bf16 = Vec::with_capacity(values.len() * 2);
+            for &value in values {
+                raw_bf16.extend_from_slice(&bf16::from_f32(value).to_le_bytes());
+            }
+            self.transfer_raw_bf16(spec_idx as i32, &raw_bf16)?;
+        } else {
+            self.write_f32(key, values)?;
+        }
+        Ok(())
+    }
+
+    fn initialize_from_frontier_safetensors(
+        &mut self,
+        config: &ModelConfig,
+        base_dir: &Path,
+    ) -> Result<()> {
+        let (paths, _) = weight_files(base_dir)?;
+        let q_dim = self.dims.q_dim();
+        let kv_dim = self.dims.kv_dim();
+        let hidden = self.dims.hidden;
+        let intermediate = self.dims.intermediate;
+        let mut pre_ffn_norms: BTreeMap<usize, Vec<f32>> = BTreeMap::new();
+        let mut post_ffn_norms: BTreeMap<usize, Vec<f32>> = BTreeMap::new();
+        let mut loaded_keys: BTreeSet<String> = BTreeSet::new();
+
+        for path in &paths {
+            let file = File::open(path)?;
+            let mmap = unsafe { Mmap::map(&file)? };
+            let tensors = SafeTensors::deserialize(&mmap)?;
+            for raw_key in tensors.names() {
+                if raw_key.starts_with("vision_tower.")
+                    || raw_key.starts_with("multi_modal_projector.")
+                    || raw_key.starts_with("model.visual.")
+                {
+                    continue;
+                }
+                let normalized = if let Some(rest) = raw_key.strip_prefix("language_model.") {
+                    rest.to_string()
+                } else if let Some(rest) = raw_key.strip_prefix("model.language_model.") {
+                    format!("model.{rest}")
+                } else {
+                    raw_key.to_string()
+                };
+                if normalized.contains("pre_feedforward_layernorm.weight") {
+                    if let Some(layer_str) = normalized
+                        .strip_prefix("model.layers.")
+                        .and_then(|rest| rest.split('.').next())
+                    {
+                        let layer_index: usize = layer_str.parse()?;
+                        let view = tensors.tensor(raw_key)?;
+                        pre_ffn_norms.insert(layer_index, tensor_to_f32_vec(&view)?);
+                    }
+                    continue;
+                }
+                if normalized.contains("post_feedforward_layernorm.weight") {
+                    if let Some(layer_str) = normalized
+                        .strip_prefix("model.layers.")
+                        .and_then(|rest| rest.split('.').next())
+                    {
+                        let layer_index: usize = layer_str.parse()?;
+                        let view = tensors.tensor(raw_key)?;
+                        post_ffn_norms.insert(layer_index, tensor_to_f32_vec(&view)?);
+                    }
+                    continue;
+                }
+                // Split fused Phi-3 / Phi-4 qkv_proj -> q_proj, k_proj, v_proj.
+                if let Some(prefix) = normalized.strip_suffix(".self_attn.qkv_proj.weight") {
+                    let view = tensors.tensor(raw_key)?;
+                    let expected = [q_dim + 2 * kv_dim, hidden];
+                    if view.shape() != expected {
+                        bail!("Unexpected shape for fused `{raw_key}`: expected {expected:?}, got {:?}", view.shape());
+                    }
+                    let values = tensor_to_f32_vec(&view)?;
+                    let q_end = q_dim * hidden;
+                    let k_end = (q_dim + kv_dim) * hidden;
+                    let q_key = format!("{prefix}.self_attn.q_proj.weight");
+                    let k_key = format!("{prefix}.self_attn.k_proj.weight");
+                    let v_key = format!("{prefix}.self_attn.v_proj.weight");
+                    self.upload_tensor_f32_or_bf16(&q_key, &values[..q_end])?;
+                    self.upload_tensor_f32_or_bf16(&k_key, &values[q_end..k_end])?;
+                    self.upload_tensor_f32_or_bf16(&v_key, &values[k_end..])?;
+                    loaded_keys.insert(q_key);
+                    loaded_keys.insert(k_key);
+                    loaded_keys.insert(v_key);
+                    continue;
+                }
+                // Split fused Phi-3 / Phi-4 gate_up_proj -> gate_proj, up_proj.
+                if let Some(prefix) = normalized.strip_suffix(".mlp.gate_up_proj.weight") {
+                    let view = tensors.tensor(raw_key)?;
+                    let expected = [2 * intermediate, hidden];
+                    if view.shape() != expected {
+                        bail!("Unexpected shape for fused `{raw_key}`: expected {expected:?}, got {:?}", view.shape());
+                    }
+                    let values = tensor_to_f32_vec(&view)?;
+                    let split = intermediate * hidden;
+                    let gate_key = format!("{prefix}.mlp.gate_proj.weight");
+                    let up_key = format!("{prefix}.mlp.up_proj.weight");
+                    self.upload_tensor_f32_or_bf16(&gate_key, &values[..split])?;
+                    self.upload_tensor_f32_or_bf16(&up_key, &values[split..])?;
+                    loaded_keys.insert(gate_key);
+                    loaded_keys.insert(up_key);
+                    continue;
+                }
+                if !self.spec_index.contains_key(&normalized) {
+                    if config.tie_word_embeddings && normalized == "lm_head.weight" {
+                        continue;
+                    }
+                    continue;
+                }
+                let view = tensors.tensor(raw_key)?;
+                let spec_idx = self.spec_index[&normalized];
+                if view.shape() != self.specs[spec_idx].shape.as_slice() {
+                    bail!(
+                        "Unexpected shape for `{raw_key}`: expected {:?}, got {:?}",
+                        self.specs[spec_idx].shape,
+                        view.shape()
+                    );
+                }
+                let values = tensor_to_f32_vec(&view)?;
+                self.upload_tensor_f32_or_bf16(&normalized, &values)?;
+                loaded_keys.insert(normalized);
+            }
+        }
+        for spec in &self.specs {
+            if !spec.name.contains(".lora_") && !loaded_keys.contains(&spec.name) {
+                bail!("Missing required weight tensor `{}` in {}", spec.name, base_dir.display());
+            }
+        }
+        if config.post_norms {
+            let set_norms = self
+                .library
+                .lm_set_gemma_post_norms
+                .context("Rebuild the native library for Gemma 3/4 post-norms")?;
+            for layer_index in 0..self.dims.layers {
+                let pre = pre_ffn_norms
+                    .get(&layer_index)
+                    .with_context(|| format!("Missing Gemma pre_feedforward_layernorm for layer {layer_index}"))?;
+                let post = post_ffn_norms
+                    .get(&layer_index)
+                    .with_context(|| format!("Missing Gemma post_feedforward_layernorm for layer {layer_index}"))?;
+                unsafe {
+                    check_status(set_norms(
+                        self.handle,
+                        layer_index as i32,
+                        pre.as_ptr(),
+                        post.as_ptr(),
+                        hidden as i32,
+                    ))?;
+                }
+            }
+        }
+        if self.compact {
+            unsafe {
+                check_status((self.library.lm_check_base)(self.handle))?;
+            }
+        }
+        Ok(())
+    }
+
     fn initialize_from_gguf(&mut self, config: &ModelConfig, base_path: &Path) -> Result<()> {
         if self.stream_embeddings {
             bail!("--stream-embeddings requires an all-BF16 safetensors shard, not GGUF");
@@ -1154,6 +1394,14 @@ impl Decoder {
         if let Some(base_dir) = base {
             if crate::gguf::is_gguf_path(base_dir) {
                 self.initialize_from_gguf(config, base_dir)?;
+            } else if config.post_norms
+                || config.model_type == "phi3"
+                || matches!(
+                    config.model_type.as_str(),
+                    "mistral3" | "ministral3" | "ministral"
+                )
+            {
+                self.initialize_from_frontier_safetensors(config, base_dir)?;
             } else {
             let disk_config = read_config_value(base_dir)?;
             if disk_config != config.raw {
@@ -2563,6 +2811,61 @@ impl Decoder {
             check_status(func(self.handle, mode))?;
         }
         Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn set_qat_mode(&self, mode: i32) -> Result<()> {
+        let func = self
+            .library
+            .lm_set_qat_mode
+            .context("Rebuild the native library for QAT")?;
+        unsafe {
+            check_status(func(self.handle, mode))?;
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn hidden_state(&self, tokens: &[i32]) -> Result<Vec<f32>> {
+        let func = self
+            .library
+            .lm_hidden_state
+            .context("Rebuild the native library for embeddings / hidden states")?;
+        let mut out = vec![0.0f32; tokens.len() * self.dims.hidden];
+        unsafe {
+            check_status(func(
+                self.handle,
+                tokens.as_ptr(),
+                tokens.len() as i32,
+                out.as_mut_ptr(),
+            ))?;
+        }
+        Ok(out)
+    }
+
+    #[allow(dead_code)]
+    pub fn prefill_embeds(&self, embeds: &[f32], seq_len: usize) -> Result<Vec<f32>> {
+        let func = self
+            .library
+            .lm_prefill_embeds
+            .context("Rebuild the native library for multimodal prefill_embeds")?;
+        if embeds.len() != seq_len * self.dims.hidden {
+            bail!(
+                "prefill_embeds size mismatch: expected {}, got {}",
+                seq_len * self.dims.hidden,
+                embeds.len()
+            );
+        }
+        let mut logits = vec![0.0f32; self.vocab];
+        unsafe {
+            check_status(func(
+                self.handle,
+                embeds.as_ptr(),
+                seq_len as i32,
+                logits.as_mut_ptr(),
+            ))?;
+        }
+        Ok(logits)
     }
 
     pub fn has_paged_kv(&self) -> bool {
@@ -4873,5 +5176,218 @@ mod tests {
             last_8bit < first_8bit,
             "adamw8bit LoRA loss did not drop: {first_8bit} -> {last_8bit}"
         );
+    }
+
+    #[test]
+    fn phase5_phi3_fused_split_gemma3_4norm_and_qat_convergence() {
+        use safetensors::tensor::{serialize, TensorView};
+        use safetensors::Dtype;
+        use serde_json::json;
+
+        let root = std::env::temp_dir().join(format!("swage_phase5_dense_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let phi_fused = root.join("phi_fused");
+        let phi_unfused = root.join("phi_unfused");
+        let gemma_dir = root.join("gemma3");
+        fs::create_dir_all(&phi_fused).unwrap();
+        fs::create_dir_all(&phi_unfused).unwrap();
+        fs::create_dir_all(&gemma_dir).unwrap();
+
+        let hidden = 64usize;
+        let heads = 4usize;
+        let kv_heads = 2usize;
+        let head_dim = hidden / heads;
+        let q_dim = heads * head_dim;
+        let kv_dim = kv_heads * head_dim;
+        let intermediate = 128usize;
+        let vocab = 32usize;
+
+        let make_vals = |len: usize, seed: f32, scale: f32| -> Vec<f32> {
+            (0..len).map(|i| (((i as f32 + seed) * 0.173).sin()) * scale).collect()
+        };
+        let to_bytes = |values: &[f32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(values.len() * 4);
+            for &value in values {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+            out
+        };
+
+        let embed = make_vals(vocab * hidden, 1.0, 0.08);
+        let norm_one = vec![1.0f32; hidden];
+        let q_w = make_vals(q_dim * hidden, 2.0, 0.05);
+        let k_w = make_vals(kv_dim * hidden, 3.0, 0.05);
+        let v_w = make_vals(kv_dim * hidden, 4.0, 0.05);
+        let o_w = make_vals(hidden * q_dim, 5.0, 0.05);
+        let gate_w = make_vals(intermediate * hidden, 6.0, 0.05);
+        let up_w = make_vals(intermediate * hidden, 7.0, 0.05);
+        let down_w = make_vals(hidden * intermediate, 8.0, 0.05);
+
+        let mut qkv_fused = Vec::with_capacity((q_dim + 2 * kv_dim) * hidden);
+        qkv_fused.extend_from_slice(&q_w);
+        qkv_fused.extend_from_slice(&k_w);
+        qkv_fused.extend_from_slice(&v_w);
+        let mut gate_up_fused = Vec::with_capacity(2 * intermediate * hidden);
+        gate_up_fused.extend_from_slice(&gate_w);
+        gate_up_fused.extend_from_slice(&up_w);
+
+        let write_model = |dir: &Path, cfg: &serde_json::Value, mut tensors: Vec<(String, Vec<usize>, Vec<u8>)>| {
+            fs::write(dir.join("config.json"), serde_json::to_string_pretty(cfg).unwrap()).unwrap();
+            tensors.sort_by(|left, right| left.0.cmp(&right.0));
+            let views: Vec<(&str, TensorView<'_>)> = tensors
+                .iter()
+                .map(|(name, shape, data)| (name.as_str(), TensorView::new(Dtype::F32, shape.clone(), data).unwrap()))
+                .collect();
+            fs::write(dir.join("model.safetensors"), serialize(views, &None).unwrap()).unwrap();
+        };
+
+        let phi_cfg = json!({
+            "model_type": "phi3",
+            "tie_word_embeddings": true,
+            "hidden_act": "silu",
+            "hidden_size": hidden,
+            "num_attention_heads": heads,
+            "num_key_value_heads": kv_heads,
+            "intermediate_size": intermediate,
+            "num_hidden_layers": 1,
+            "vocab_size": vocab,
+            "rms_norm_eps": 1e-5,
+            "max_position_embeddings": 64,
+            "rope_theta": 10000.0,
+            "rope_scaling": {
+                "rope_type": "longrope",
+                "factor": 2.0,
+                "original_max_position_embeddings": 32,
+                "short_factor": vec![1.0; head_dim / 2],
+                "long_factor": vec![1.25; head_dim / 2]
+            }
+        });
+        write_model(
+            &phi_fused,
+            &phi_cfg,
+            vec![
+                ("model.embed_tokens.weight".into(), vec![vocab, hidden], to_bytes(&embed)),
+                ("model.norm.weight".into(), vec![hidden], to_bytes(&norm_one)),
+                ("model.layers.0.input_layernorm.weight".into(), vec![hidden], to_bytes(&norm_one)),
+                ("model.layers.0.post_attention_layernorm.weight".into(), vec![hidden], to_bytes(&norm_one)),
+                ("model.layers.0.self_attn.qkv_proj.weight".into(), vec![q_dim + 2 * kv_dim, hidden], to_bytes(&qkv_fused)),
+                ("model.layers.0.self_attn.o_proj.weight".into(), vec![hidden, q_dim], to_bytes(&o_w)),
+                ("model.layers.0.mlp.gate_up_proj.weight".into(), vec![2 * intermediate, hidden], to_bytes(&gate_up_fused)),
+                ("model.layers.0.mlp.down_proj.weight".into(), vec![hidden, intermediate], to_bytes(&down_w)),
+            ],
+        );
+        write_model(
+            &phi_unfused,
+            &phi_cfg,
+            vec![
+                ("model.embed_tokens.weight".into(), vec![vocab, hidden], to_bytes(&embed)),
+                ("model.norm.weight".into(), vec![hidden], to_bytes(&norm_one)),
+                ("model.layers.0.input_layernorm.weight".into(), vec![hidden], to_bytes(&norm_one)),
+                ("model.layers.0.post_attention_layernorm.weight".into(), vec![hidden], to_bytes(&norm_one)),
+                ("model.layers.0.self_attn.q_proj.weight".into(), vec![q_dim, hidden], to_bytes(&q_w)),
+                ("model.layers.0.self_attn.k_proj.weight".into(), vec![kv_dim, hidden], to_bytes(&k_w)),
+                ("model.layers.0.self_attn.v_proj.weight".into(), vec![kv_dim, hidden], to_bytes(&v_w)),
+                ("model.layers.0.self_attn.o_proj.weight".into(), vec![hidden, q_dim], to_bytes(&o_w)),
+                ("model.layers.0.mlp.gate_proj.weight".into(), vec![intermediate, hidden], to_bytes(&gate_w)),
+                ("model.layers.0.mlp.up_proj.weight".into(), vec![intermediate, hidden], to_bytes(&up_w)),
+                ("model.layers.0.mlp.down_proj.weight".into(), vec![hidden, intermediate], to_bytes(&down_w)),
+            ],
+        );
+        let parsed_phi = crate::config::parse_config(phi_cfg).unwrap();
+        let dec_fused = Decoder::new(
+            &parsed_phi, 1, 32,
+            DecoderOptions { base: Some(&phi_fused), bf16: false, flash: false, nf4: false, graph: false, backend: "native", ..Default::default() },
+            None,
+        ).unwrap();
+        let dec_unfused = Decoder::new(
+            &parsed_phi, 1, 32,
+            DecoderOptions { base: Some(&phi_unfused), bf16: false, flash: false, nf4: false, graph: false, backend: "native", ..Default::default() },
+            None,
+        ).unwrap();
+        let logits_fused = dec_fused.prefill(&[1, 3, 5, 7]).unwrap();
+        let logits_unfused = dec_unfused.prefill(&[1, 3, 5, 7]).unwrap();
+        let phi_diff = logits_fused.iter().zip(&logits_unfused).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(phi_diff < 1e-5, "phi3 fused vs unfused diff={phi_diff}");
+
+        // Gemma 3 / 4: GeGLU + 4-norm + rms_unit_offset + embed_scale + sliding window + partial RoPE.
+        let gemma_cfg = json!({
+            "model_type": "gemma3_text",
+            "tie_word_embeddings": true,
+            "hidden_activation": "gelu_pytorch_tanh",
+            "hidden_size": hidden,
+            "num_attention_heads": heads,
+            "num_key_value_heads": kv_heads,
+            "head_dim": head_dim,
+            "intermediate_size": intermediate,
+            "num_hidden_layers": 2,
+            "vocab_size": vocab,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 32,
+            "sliding_window": 4,
+            "sliding_window_pattern": 2,
+            "rope_theta": 1000000.0,
+            "rope_local_base_freq": 10000.0,
+            "partial_rotary_factor": 0.5
+        });
+        let qk_one = vec![0.0f32; head_dim];
+        let zero_norm = vec![0.0f32; hidden];
+        let mut gemma_tensors = vec![
+            ("model.embed_tokens.weight".into(), vec![vocab, hidden], to_bytes(&embed)),
+            ("model.norm.weight".into(), vec![hidden], to_bytes(&zero_norm)),
+        ];
+        for layer in 0..2 {
+            let prefix = format!("model.layers.{layer}");
+            gemma_tensors.extend([
+                (format!("{prefix}.input_layernorm.weight"), vec![hidden], to_bytes(&zero_norm)),
+                (format!("{prefix}.post_attention_layernorm.weight"), vec![hidden], to_bytes(&zero_norm)),
+                (format!("{prefix}.pre_feedforward_layernorm.weight"), vec![hidden], to_bytes(&zero_norm)),
+                (format!("{prefix}.post_feedforward_layernorm.weight"), vec![hidden], to_bytes(&zero_norm)),
+                (format!("{prefix}.self_attn.q_proj.weight"), vec![q_dim, hidden], to_bytes(&q_w)),
+                (format!("{prefix}.self_attn.q_norm.weight"), vec![head_dim], to_bytes(&qk_one)),
+                (format!("{prefix}.self_attn.k_proj.weight"), vec![kv_dim, hidden], to_bytes(&k_w)),
+                (format!("{prefix}.self_attn.k_norm.weight"), vec![head_dim], to_bytes(&qk_one)),
+                (format!("{prefix}.self_attn.v_proj.weight"), vec![kv_dim, hidden], to_bytes(&v_w)),
+                (format!("{prefix}.self_attn.o_proj.weight"), vec![hidden, q_dim], to_bytes(&o_w)),
+                (format!("{prefix}.mlp.gate_proj.weight"), vec![intermediate, hidden], to_bytes(&gate_w)),
+                (format!("{prefix}.mlp.up_proj.weight"), vec![intermediate, hidden], to_bytes(&up_w)),
+                (format!("{prefix}.mlp.down_proj.weight"), vec![hidden, intermediate], to_bytes(&down_w)),
+            ]);
+        }
+        write_model(&gemma_dir, &gemma_cfg, gemma_tensors);
+        let parsed_gemma = crate::config::parse_config(gemma_cfg).unwrap();
+        let dec_gemma = Decoder::new(
+            &parsed_gemma, 1, 32,
+            DecoderOptions { base: Some(&gemma_dir), bf16: false, flash: false, nf4: false, graph: false, backend: "native", ..Default::default() },
+            None,
+        ).unwrap();
+        let gemma_pre = dec_gemma.prefill(&[1, 2, 3, 4, 5, 6]).unwrap();
+        let gemma_dec = dec_gemma.decode_step(7).unwrap();
+        assert!(gemma_pre.iter().all(|v| v.is_finite()) && gemma_dec.iter().all(|v| v.is_finite()));
+
+        // Verify hidden_state returns [count, hidden] finite values matching embeddings API.
+        let hidden_out = dec_gemma.hidden_state(&[1, 2, 3]).unwrap();
+        assert_eq!(hidden_out.len(), 3 * hidden);
+        assert!(hidden_out.iter().all(|v| v.is_finite()));
+
+        // QAT int4 (1) and fp8 (2) STE training must run cleanly and reduce loss.
+        let tokens: Vec<i32> = (0..16).map(|i| (i * 3) % vocab as i32).collect();
+        let targets: Vec<i32> = (0..16).map(|i| ((i + 1) * 3) % vocab as i32).collect();
+        for qat_mode in [1i32, 2i32] {
+            let mut trainer = Decoder::new(
+                &parsed_phi, 1, 16,
+                DecoderOptions { rank: 4, bf16: false, flash: false, nf4: false, lr: 5e-3, backend: "native", graph: false, seed: 77 + qat_mode as u64, ..Default::default() },
+                None,
+            ).unwrap();
+            trainer.set_qat_mode(qat_mode).unwrap();
+            let first = trainer.update(&[(tokens.clone(), targets.clone())], None, 1.0).unwrap();
+            let mut last = first;
+            for _ in 0..6 {
+                last = trainer.update(&[(tokens.clone(), targets.clone())], None, 1.0).unwrap();
+            }
+            assert!(first.is_finite() && last.is_finite());
+            assert!(last < first, "QAT mode={qat_mode} loss did not decrease: {first} -> {last}");
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

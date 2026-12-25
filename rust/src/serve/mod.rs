@@ -76,6 +76,7 @@ pub struct ServeArgs {
     pub nf4: bool,
     pub quantize_lm_head: bool,
     pub kv_cache_quant: String,
+    pub cpu_moe_layers: usize,
     pub paged_kv_pages: usize,
     pub prefill_chunk_tokens: usize,
     pub speculative: String,
@@ -4403,6 +4404,9 @@ fn load_qwen35_backend(
             args.kv_cache_quant
         );
     }
+    if config.is_moe() && args.cpu_moe_layers > 0 {
+        model.set_cpu_moe_layers(args.cpu_moe_layers.min(config.num_hidden_layers))?;
+    }
     if use_mtp && !model.has_mtp() {
         bail!("This Qwen 3.5 checkpoint does not contain complete built-in mtp.* tensors");
     }
@@ -5464,6 +5468,7 @@ mod tests {
             nf4: false,
             quantize_lm_head: false,
             kv_cache_quant: "bf16".into(),
+            cpu_moe_layers: 0,
             paged_kv_pages: 0,
             prefill_chunk_tokens: 512,
             speculative: "none".into(),

@@ -91,6 +91,7 @@ pub struct TrainArgs {
     pub lr: f64,
     pub wd: f64,
     pub optim: String,
+    pub qat: String,
     pub lib_override: Option<PathBuf>,
 }
 
@@ -907,11 +908,6 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
         bail!("Qwen 3.5 Dense training requires QLoRA/LoRA with a positive --rank");
     }
     let config = parse_qwen35_config(raw_cfg)?;
-    if config.is_moe() {
-        bail!(
-            "Qwen 3.5 MoE currently supports plan, generate, chat, and serve (training/GRPO/pack planned for Phase 2)"
-        );
-    }
     let (target_names, target_mask) = resolve_qwen35_lora_targets(args.targets.as_deref())?;
     let alpha = resolve_lora_alpha(args.alpha, args.rank)?;
     let use_nf4 = args.nf4 || args.fit;
@@ -963,6 +959,14 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
         effective_host_layers,
         args.lib_override.as_deref(),
     )?;
+    if !args.qat.eq_ignore_ascii_case("none") {
+        let qat_code = match args.qat.to_ascii_lowercase().as_str() {
+            "int4" => 1,
+            "fp8" => 2,
+            other => bail!("Unsupported --qat mode `{other}` (expected none, int4, or fp8)"),
+        };
+        model.set_qat_mode(qat_code)?;
+    }
     let effective_alpha = if args.rslora {
         alpha * (args.rank as f64).sqrt()
     } else {
@@ -2095,6 +2099,14 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         decoder_options,
         weight_source.as_ref(),
     )?;
+    if !args.qat.eq_ignore_ascii_case("none") {
+        let qat_code = match args.qat.to_ascii_lowercase().as_str() {
+            "int4" => 1,
+            "fp8" => 2,
+            other => bail!("Unsupported --qat mode `{other}` (expected none, int4, or fp8)"),
+        };
+        decoder.set_qat_mode(qat_code)?;
+    }
     if let Some(ref source) = weight_source {
         source.verify(&base_path)?;
     }

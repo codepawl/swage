@@ -21,6 +21,18 @@ pub const MLP_LORA_TARGETS: [&str; 3] = ["gate_proj", "up_proj", "down_proj"];
 pub const BACKENDS: [&str; 4] = ["native", "cudnn", "cutlass", "auto"];
 pub const ACTIVATION_STORAGE: [&str; 4] = ["gpu", "host", "bf16", "bf16-host"];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MlpActivation {
+    Silu = 0,
+    GeluTanh = 1,
+}
+
+impl Default for MlpActivation {
+    fn default() -> Self {
+        Self::Silu
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum RopeScaling {
     None,
@@ -39,6 +51,12 @@ pub enum RopeScaling {
         beta_fast: f64,
         beta_slow: f64,
         attention_factor: f64,
+    },
+    LongRope {
+        factor: f64,
+        short_factor: Vec<f64>,
+        long_factor: Vec<f64>,
+        original_max_position_embeddings: usize,
     },
 }
 
@@ -68,6 +86,15 @@ pub struct ModelConfig {
     pub eos_token_id: Option<usize>,
     pub eos_token_ids: Vec<usize>,
     pub sliding_window: Option<usize>,
+    pub mlp_act: MlpActivation,
+    pub rms_unit_offset: bool,
+    pub embed_scale: f32,
+    pub post_norms: bool,
+    pub sliding_window_pattern: Vec<bool>,
+    pub rope_local_theta: Option<f64>,
+    pub rotary_dim: Option<usize>,
+    #[allow(dead_code)]
+    pub ple_dim: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -96,6 +123,14 @@ pub struct Qwen35Config {
     pub num_experts_per_tok: usize,
     pub moe_intermediate_size: usize,
     pub shared_expert_intermediate_size: usize,
+    pub gated_q_proj: bool,
+    pub rms_unit_offset: bool,
+    pub has_shared_expert: bool,
+    pub mlp_act_mode: i32,
+    pub has_attn_sinks: bool,
+    pub qk_norm: bool,
+    pub sliding_window: usize,
+    pub layer_is_sliding: Vec<bool>,
 }
 
 impl Qwen35Config {
@@ -107,20 +142,36 @@ impl Qwen35Config {
 pub fn is_qwen35_raw_config(raw: &Value) -> bool {
     matches!(
         raw.get("model_type").and_then(Value::as_str),
-        Some("qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text")
+        Some(
+            "qwen3_5"
+                | "qwen3_5_text"
+                | "qwen3_5_moe"
+                | "qwen3_5_moe_text"
+                | "qwen3_moe"
+                | "gpt_oss"
+        )
     )
 }
 
 pub fn parse_qwen35_config(raw: Value) -> Result<Qwen35Config> {
     let text = raw.get("text_config").unwrap_or(&raw);
     let text_model_type = text.get("model_type").and_then(Value::as_str).unwrap_or("");
-    let is_moe = match text_model_type {
-        "qwen3_5" | "qwen3_5_text" => false,
-        "qwen3_5_moe" | "qwen3_5_moe_text" => true,
+    let (is_moe, is_qwen3_moe, is_gpt_oss) = match text_model_type {
+        "qwen3_5" | "qwen3_5_text" => (false, false, false),
+        "qwen3_5_moe" | "qwen3_5_moe_text" => (true, false, false),
+        "qwen3_moe" => (true, true, false),
+        "gpt_oss" => (true, false, true),
         _ => bail!(
-            "Expected Qwen 3.5 config (model_type qwen3_5, qwen3_5_text, qwen3_5_moe, or qwen3_5_moe_text)"
+            "Expected Qwen 3.5 / Qwen3-MoE / gpt-oss config (qwen3_5, qwen3_5_text, qwen3_5_moe, qwen3_5_moe_text, qwen3_moe, or gpt_oss)"
         ),
     };
+    let is_hybrid_linear = !is_qwen3_moe && !is_gpt_oss;
+    let gated_q_proj = is_hybrid_linear;
+    let rms_unit_offset = is_hybrid_linear;
+    let has_shared_expert = is_moe && is_hybrid_linear;
+    let mlp_act_mode = if is_gpt_oss { 1 } else { 0 };
+    let has_attn_sinks = is_gpt_oss;
+    let qk_norm = !is_gpt_oss;
     let tie_word_embeddings = text
         .get("tie_word_embeddings")
         .and_then(Value::as_bool)
@@ -134,25 +185,43 @@ pub fn parse_qwen35_config(raw: Value) -> Result<Qwen35Config> {
         shared_expert_intermediate_size,
         intermediate_size,
     ) = if is_moe {
-        let num_experts = req_usize(text, "num_experts")?;
+        let num_experts = text
+            .get("num_experts")
+            .or_else(|| text.get("num_local_experts"))
+            .and_then(Value::as_u64)
+            .map(|value| value as usize)
+            .context("Missing `num_experts` / `num_local_experts` in MoE config")?;
         let num_experts_per_tok = req_usize(text, "num_experts_per_tok")?;
-        let moe_intermediate_size = req_usize(text, "moe_intermediate_size")?;
-        let shared_expert_intermediate_size = req_usize(text, "shared_expert_intermediate_size")?;
+        let moe_intermediate_size = text
+            .get("moe_intermediate_size")
+            .or_else(|| text.get("intermediate_size"))
+            .and_then(Value::as_u64)
+            .map(|value| value as usize)
+            .context("Missing `moe_intermediate_size` / `intermediate_size` in MoE config")?;
+        let shared_expert_intermediate_size = if has_shared_expert {
+            req_usize(text, "shared_expert_intermediate_size")?
+        } else {
+            text.get("shared_expert_intermediate_size")
+                .and_then(Value::as_u64)
+                .map(|value| value as usize)
+                .unwrap_or(moe_intermediate_size)
+        };
         if num_experts == 0 || num_experts > 1024 {
-            bail!("Invalid Qwen 3.5 MoE num_experts ({num_experts}); expected 1..=1024");
+            bail!("Invalid MoE num_experts ({num_experts}); expected 1..=1024");
         }
         if num_experts_per_tok == 0 || num_experts_per_tok > num_experts {
             bail!(
-                "Invalid Qwen 3.5 MoE num_experts_per_tok ({num_experts_per_tok}) for num_experts={num_experts}"
+                "Invalid MoE num_experts_per_tok ({num_experts_per_tok}) for num_experts={num_experts}"
             );
         }
         if moe_intermediate_size == 0 || shared_expert_intermediate_size == 0 {
-            bail!("Qwen 3.5 MoE intermediate sizes must be positive");
+            bail!("MoE intermediate sizes must be positive");
         }
-        if text
-            .get("mlp_only_layers")
-            .and_then(Value::as_array)
-            .is_some_and(|items| !items.is_empty())
+        if is_hybrid_linear
+            && text
+                .get("mlp_only_layers")
+                .and_then(Value::as_array)
+                .is_some_and(|items| !items.is_empty())
         {
             bail!("Non-empty mlp_only_layers is not yet supported for Qwen 3.5 MoE");
         }
@@ -169,64 +238,100 @@ pub fn parse_qwen35_config(raw: Value) -> Result<Qwen35Config> {
     };
     let num_hidden_layers = req_usize(text, "num_hidden_layers")?;
     let num_attention_heads = req_usize(text, "num_attention_heads")?;
-    let num_key_value_heads = req_usize(text, "num_key_value_heads")?;
-    let head_dim = req_usize(text, "head_dim")?;
+    let num_key_value_heads = text
+        .get("num_key_value_heads")
+        .and_then(Value::as_u64)
+        .map(|value| value as usize)
+        .unwrap_or(num_attention_heads);
+    let head_dim = text
+        .get("head_dim")
+        .and_then(Value::as_u64)
+        .map(|value| value as usize)
+        .unwrap_or(hidden_size / num_attention_heads);
     let vocab_size = req_usize(text, "vocab_size")?;
     let max_position_embeddings = req_usize(text, "max_position_embeddings")?;
     let rms_norm_eps = text
         .get("rms_norm_eps")
         .and_then(Value::as_f64)
-        .context("Missing numeric `rms_norm_eps` in Qwen 3.5 config")? as f32;
+        .context("Missing numeric `rms_norm_eps` in config")? as f32;
     let rope_params = text.get("rope_parameters").unwrap_or(text);
     let rope_theta = rope_params
         .get("rope_theta")
         .and_then(Value::as_f64)
-        .unwrap_or(10_000_000.0);
+        .unwrap_or(if is_hybrid_linear { 10_000_000.0 } else { 150_000.0 });
     let partial_rotary_factor = rope_params
         .get("partial_rotary_factor")
         .and_then(Value::as_f64)
-        .unwrap_or(0.25);
+        .unwrap_or(if is_hybrid_linear { 0.25 } else { 1.0 });
     let rotary_dim = ((head_dim as f64) * partial_rotary_factor).round() as usize;
     if rotary_dim == 0 || rotary_dim > head_dim || rotary_dim % 2 != 0 {
-        bail!("Invalid Qwen 3.5 rotary_dim ({rotary_dim}) for head_dim {head_dim}");
+        bail!("Invalid rotary_dim ({rotary_dim}) for head_dim {head_dim}");
     }
-    let linear_conv_kernel_dim = text
-        .get("linear_conv_kernel_dim")
+    let (
+        linear_conv_kernel_dim,
+        linear_num_key_heads,
+        linear_num_value_heads,
+        linear_key_head_dim,
+        linear_value_head_dim,
+        layer_is_linear,
+    ) = if is_hybrid_linear {
+        let conv_k = text
+            .get("linear_conv_kernel_dim")
+            .and_then(Value::as_u64)
+            .map(|value| value as usize)
+            .unwrap_or(4);
+        let lin_k_heads = req_usize(text, "linear_num_key_heads")?;
+        let lin_v_heads = req_usize(text, "linear_num_value_heads")?;
+        let lin_kd = req_usize(text, "linear_key_head_dim")?;
+        let lin_vd = req_usize(text, "linear_value_head_dim")?;
+        let flags = match text.get("layer_types").and_then(Value::as_array) {
+            Some(entries) => {
+                if entries.len() != num_hidden_layers {
+                    bail!(
+                        "Qwen 3.5 layer_types length ({}) does not match num_hidden_layers ({num_hidden_layers})",
+                        entries.len()
+                    );
+                }
+                let mut out_flags = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    match entry.as_str() {
+                        Some("linear_attention") => out_flags.push(true),
+                        Some("full_attention") => out_flags.push(false),
+                        other => bail!("Unsupported Qwen 3.5 layer type: {other:?}"),
+                    }
+                }
+                out_flags
+            }
+            None => {
+                let interval = text
+                    .get("full_attention_interval")
+                    .and_then(Value::as_u64)
+                    .map(|value| value as usize)
+                    .unwrap_or(4);
+                (0..num_hidden_layers)
+                    .map(|layer_index| (layer_index + 1) % interval != 0)
+                    .collect()
+            }
+        };
+        (conv_k, lin_k_heads, lin_v_heads, lin_kd, lin_vd, flags)
+    } else {
+        (4, 1, 1, 1, 1, vec![false; num_hidden_layers])
+    };
+    let sliding_window = text
+        .get("sliding_window")
         .and_then(Value::as_u64)
         .map(|value| value as usize)
-        .unwrap_or(4);
-    let linear_num_key_heads = req_usize(text, "linear_num_key_heads")?;
-    let linear_num_value_heads = req_usize(text, "linear_num_value_heads")?;
-    let linear_key_head_dim = req_usize(text, "linear_key_head_dim")?;
-    let linear_value_head_dim = req_usize(text, "linear_value_head_dim")?;
-    let layer_is_linear = match text.get("layer_types").and_then(Value::as_array) {
-        Some(entries) => {
-            if entries.len() != num_hidden_layers {
-                bail!(
-                    "Qwen 3.5 layer_types length ({}) does not match num_hidden_layers ({num_hidden_layers})",
-                    entries.len()
-                );
-            }
-            let mut flags = Vec::with_capacity(entries.len());
-            for entry in entries {
-                match entry.as_str() {
-                    Some("linear_attention") => flags.push(true),
-                    Some("full_attention") => flags.push(false),
-                    other => bail!("Unsupported Qwen 3.5 layer type: {other:?}"),
-                }
-            }
-            flags
+        .unwrap_or(0);
+    let layer_is_sliding = if is_gpt_oss && sliding_window > 0 {
+        match text.get("layer_types").and_then(Value::as_array) {
+            Some(entries) if entries.len() == num_hidden_layers => entries
+                .iter()
+                .map(|entry| entry.as_str() == Some("sliding_attention"))
+                .collect(),
+            _ => (0..num_hidden_layers).map(|layer_index| layer_index % 2 == 0).collect(),
         }
-        None => {
-            let interval = text
-                .get("full_attention_interval")
-                .and_then(Value::as_u64)
-                .map(|value| value as usize)
-                .unwrap_or(4);
-            (0..num_hidden_layers)
-                .map(|layer_index| (layer_index + 1) % interval != 0)
-                .collect()
-        }
+    } else {
+        vec![false; num_hidden_layers]
     };
     let eos_token_ids: Vec<usize> = match text
         .get("eos_token_id")
@@ -278,6 +383,14 @@ pub fn parse_qwen35_config(raw: Value) -> Result<Qwen35Config> {
         num_experts_per_tok,
         moe_intermediate_size,
         shared_expert_intermediate_size,
+        gated_q_proj,
+        rms_unit_offset,
+        has_shared_expert,
+        mlp_act_mode,
+        has_attn_sinks,
+        qk_norm,
+        sliding_window,
+        layer_is_sliding,
     })
 }
 
@@ -483,95 +596,209 @@ pub fn parse_rope_scaling(
                 attention_factor,
             })
         }
+        "longrope" | "su" => {
+            let original_max_position_embeddings = object
+                .get("original_max_position_embeddings")
+                .and_then(Value::as_u64)
+                .map(|value| value as usize)
+                .unwrap_or(default_max_position_embeddings);
+            let read_factors = |key: &str| -> Result<Vec<f64>> {
+                let items = object
+                    .get(key)
+                    .and_then(Value::as_array)
+                    .with_context(|| format!("longrope scaling requires `{key}` array"))?;
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let value = item
+                        .as_f64()
+                        .with_context(|| format!("longrope `{key}` entries must be numeric"))?;
+                    if !(value.is_finite() && value > 0.0) {
+                        bail!("longrope `{key}` entries must be finite and positive");
+                    }
+                    out.push(value);
+                }
+                Ok(out)
+            };
+            let short_factor = read_factors("short_factor")?;
+            let long_factor = read_factors("long_factor")?;
+            if short_factor.is_empty() || short_factor.len() != long_factor.len() {
+                bail!("longrope short_factor and long_factor must be non-empty and equal length");
+            }
+            Ok(RopeScaling::LongRope {
+                factor,
+                short_factor,
+                long_factor,
+                original_max_position_embeddings,
+            })
+        }
         other => bail!(
-            "Unsupported rope_scaling type `{other}` (supported: linear, llama3, yarn)"
+            "Unsupported rope_scaling type `{other}` (supported: linear, llama3, yarn, longrope)"
         ),
     }
 }
 
 pub fn parse_config(raw: Value) -> Result<ModelConfig> {
-    let model_type = raw
+    let text = raw
+        .get("text_config")
+        .filter(|value| value.is_object())
+        .unwrap_or(&raw);
+    let model_type = text
         .get("model_type")
+        .or_else(|| raw.get("model_type"))
         .and_then(Value::as_str)
         .context("Missing config field `model_type`")?
         .to_string();
-    let tie_word_embeddings = raw
+    let is_gemma = matches!(model_type.as_str(), "gemma3" | "gemma3_text" | "gemma4");
+    let is_mistral_family = matches!(
+        model_type.as_str(),
+        "mistral" | "mistral3" | "ministral3" | "ministral"
+    );
+    let is_phi3 = model_type == "phi3";
+    let tie_word_embeddings = text
         .get("tie_word_embeddings")
+        .or_else(|| raw.get("tie_word_embeddings"))
         .and_then(Value::as_bool)
-        .context("Config field `tie_word_embeddings` must be a boolean")?;
-    let hidden_act = raw.get("hidden_act").and_then(Value::as_str);
-    let bad_layer = raw
+        .unwrap_or(is_gemma);
+    let hidden_act_raw = text
+        .get("hidden_activation")
+        .or_else(|| text.get("hidden_act"))
+        .and_then(Value::as_str)
+        .unwrap_or(if is_gemma { "gelu_pytorch_tanh" } else { "silu" });
+    let mlp_act = match hidden_act_raw {
+        "silu" => MlpActivation::Silu,
+        "gelu_pytorch_tanh" | "gelu_approx" | "gelu" if is_gemma => MlpActivation::GeluTanh,
+        _ => bail!(
+            "Expected Llama, Qwen2, Qwen3, Mistral, Mistral3, Phi3, or Gemma3/4 with supported activation"
+        ),
+    };
+    let bad_layer = text
         .get("layer_types")
         .and_then(Value::as_array)
-        .map(|items| items.iter().any(|t| t.as_str() != Some("full_attention")))
+        .map(|items| {
+            items.iter().any(|layer_type| {
+                !matches!(
+                    layer_type.as_str(),
+                    Some("full_attention") | Some("sliding_attention")
+                )
+            })
+        })
         .unwrap_or(false);
-    let sliding_window = match raw.get("sliding_window") {
+    let sliding_window = match text.get("sliding_window") {
         Some(Value::Number(num)) => num
             .as_u64()
             .and_then(|value| usize::try_from(value).ok())
             .filter(|&value| value > 0),
         _ => None,
     };
-    let use_sliding_window = raw.get("use_sliding_window").and_then(Value::as_bool);
-    let sliding_window_bad = model_type != "mistral"
-        && is_truthy(raw.get("sliding_window"))
+    let use_sliding_window = text.get("use_sliding_window").and_then(Value::as_bool);
+    let sliding_window_bad = !is_mistral_family
+        && !is_gemma
+        && !is_phi3
+        && is_truthy(text.get("sliding_window"))
         && use_sliding_window != Some(false);
-    if !matches!(model_type.as_str(), "llama" | "qwen2" | "qwen3" | "mistral")
-        || hidden_act != Some("silu")
-        || is_truthy(raw.get("attention_bias"))
-        || is_truthy(raw.get("mlp_bias"))
-        || is_truthy(raw.get("rope_interleaved"))
-        || is_truthy(raw.get("attention_dropout"))
-        || is_truthy(raw.get("use_sliding_window"))
-        || is_truthy(raw.get("use_mrope"))
+    if !matches!(
+        model_type.as_str(),
+        "llama" | "qwen2" | "qwen3" | "mistral" | "mistral3" | "ministral3" | "ministral" | "phi3" | "gemma3" | "gemma3_text" | "gemma4"
+    ) || is_truthy(text.get("attention_bias"))
+        || is_truthy(text.get("mlp_bias"))
+        || is_truthy(text.get("rope_interleaved"))
+        || is_truthy(text.get("attention_dropout"))
+        || (is_truthy(text.get("use_sliding_window")) && !is_gemma && !is_mistral_family)
+        || is_truthy(text.get("use_mrope"))
         || sliding_window_bad
         || bad_layer
     {
-        bail!("Expected Llama, Qwen2, Qwen3 or Mistral with standard RoPE, SiLU and no dropout");
+        bail!("Expected Llama, Qwen2, Qwen3, Mistral, Mistral3, Phi3, or Gemma3/4 with standard RoPE, SiLU/GeGLU and no dropout");
     }
-    let hidden_size = req_usize(&raw, "hidden_size")?;
-    let num_attention_heads = req_usize(&raw, "num_attention_heads")?;
-    let num_key_value_heads = if raw.get("num_key_value_heads").is_some() {
-        req_usize(&raw, "num_key_value_heads")?
+    let hidden_size = req_usize(text, "hidden_size")?;
+    let num_attention_heads = req_usize(text, "num_attention_heads")?;
+    let num_key_value_heads = if text.get("num_key_value_heads").is_some() {
+        req_usize(text, "num_key_value_heads")?
     } else {
         num_attention_heads
     };
-    let head_dim = match raw.get("head_dim") {
+    let head_dim = match text.get("head_dim") {
         None | Some(Value::Null) => None,
-        Some(_) => Some(req_usize(&raw, "head_dim")?),
+        Some(_) => Some(req_usize(text, "head_dim")?),
     };
-    let intermediate_size = req_usize(&raw, "intermediate_size")?;
-    let vocab_size = req_usize(&raw, "vocab_size")?;
-    let num_hidden_layers = req_usize(&raw, "num_hidden_layers")?;
-    let max_position_embeddings = req_usize(&raw, "max_position_embeddings")?;
-    let rope_scaling = parse_rope_scaling(&raw, max_position_embeddings)?;
-    let rms_norm_eps = raw
+    let intermediate_size = req_usize(text, "intermediate_size")?;
+    let vocab_size = req_usize(text, "vocab_size")?;
+    let num_hidden_layers = req_usize(text, "num_hidden_layers")?;
+    let max_position_embeddings = req_usize(text, "max_position_embeddings")?;
+    let rope_scaling = parse_rope_scaling(text, max_position_embeddings)?;
+    let rms_norm_eps = text
         .get("rms_norm_eps")
         .and_then(Value::as_f64)
         .context("Missing numeric `rms_norm_eps`")? as f32;
-    let rope_theta = raw
+    let rope_theta = text
         .get("rope_theta")
         .and_then(Value::as_f64)
         .or_else(|| {
-            raw.get("rope_parameters")
+            text.get("rope_parameters")
                 .and_then(|params| params.get("rope_theta"))
                 .and_then(Value::as_f64)
         })
         .unwrap_or(10000.0);
-    let initializer_range = raw
+    let rope_local_theta = text
+        .get("rope_local_base_freq")
+        .and_then(Value::as_f64)
+        .or_else(|| if is_gemma { Some(10000.0) } else { None });
+    let resolved_head_dim = head_dim.unwrap_or(hidden_size / num_attention_heads);
+    let rotary_dim = text
+        .get("partial_rotary_factor")
+        .and_then(Value::as_f64)
+        .or_else(|| {
+            text.get("rope_parameters")
+                .and_then(|params| params.get("partial_rotary_factor"))
+                .and_then(Value::as_f64)
+        })
+        .map(|factor| ((resolved_head_dim as f64) * factor).round() as usize)
+        .filter(|&dim| dim > 0 && dim < resolved_head_dim && dim % 2 == 0);
+    let sliding_window_pattern: Vec<bool> = if is_gemma && sliding_window.is_some() {
+        match text.get("layer_types").and_then(Value::as_array) {
+            Some(items) if items.len() == num_hidden_layers => items
+                .iter()
+                .map(|item| item.as_str() == Some("sliding_attention"))
+                .collect(),
+            _ => {
+                let pattern = text
+                    .get("sliding_window_pattern")
+                    .and_then(Value::as_u64)
+                    .map(|value| value as usize)
+                    .unwrap_or(6);
+                (0..num_hidden_layers)
+                    .map(|layer_index| pattern > 0 && (layer_index + 1) % pattern != 0)
+                    .collect()
+            }
+        }
+    } else if is_mistral_family && sliding_window.is_some() {
+        vec![true; num_hidden_layers]
+    } else {
+        vec![false; num_hidden_layers]
+    };
+    let ple_dim = text
+        .get("hidden_size_per_layer_input")
+        .and_then(Value::as_u64)
+        .map(|value| value as usize)
+        .filter(|&value| value > 0);
+    let initializer_range = text
         .get("initializer_range")
         .and_then(Value::as_f64)
         .unwrap_or(0.02) as f32;
-    let eos_token_ids: Vec<usize> = match raw.get("eos_token_id") {
+    let eos_token_ids: Vec<usize> = match text
+        .get("eos_token_id")
+        .or_else(|| raw.get("eos_token_id"))
+    {
         Some(Value::Number(num)) => num
             .as_u64()
-            .and_then(|v| usize::try_from(v).ok())
+            .and_then(|value| usize::try_from(value).ok())
             .into_iter()
             .collect(),
         Some(Value::Array(items)) => {
             let mut ids = Vec::new();
             for item in items {
-                let Some(token_id) = item.as_u64().and_then(|v| usize::try_from(v).ok()) else {
+                let Some(token_id) = item.as_u64().and_then(|value| usize::try_from(value).ok())
+                else {
                     bail!("Expected integer EOS token IDs");
                 };
                 if !ids.contains(&token_id) {
@@ -583,6 +810,11 @@ pub fn parse_config(raw: Value) -> Result<ModelConfig> {
         _ => Vec::new(),
     };
     let eos_token_id = eos_token_ids.first().copied();
+    let embed_scale = if is_gemma {
+        (hidden_size as f64).sqrt() as f32
+    } else {
+        1.0
+    };
     Ok(ModelConfig {
         raw,
         model_type: model_type.clone(),
@@ -601,11 +833,19 @@ pub fn parse_config(raw: Value) -> Result<ModelConfig> {
         initializer_range,
         eos_token_id,
         eos_token_ids,
-        sliding_window: if model_type == "mistral" {
+        sliding_window: if is_mistral_family || is_gemma || is_phi3 {
             sliding_window
         } else {
             None
         },
+        mlp_act,
+        rms_unit_offset: is_gemma,
+        embed_scale,
+        post_norms: is_gemma,
+        sliding_window_pattern,
+        rope_local_theta,
+        rotary_dim,
+        ple_dim,
     })
 }
 
@@ -720,11 +960,13 @@ pub fn read_config(folder: &Path) -> Result<ModelConfig> {
 }
 
 pub fn shape(config: &ModelConfig, batch: usize, length: usize, rank: usize) -> Result<Dims> {
-    if let Some(window) = config.sliding_window {
-        if length > window {
-            bail!(
-                "Mistral sliding_window ({window}) is smaller than --length {length}; use --length <= {window}"
-            );
+    if config.model_type == "mistral" {
+        if let Some(window) = config.sliding_window {
+            if length > window {
+                bail!(
+                    "Mistral sliding_window ({window}) is smaller than --length {length}; use --length <= {window}"
+                );
+            }
         }
     }
     let mut dims = Dims {
@@ -1402,10 +1644,94 @@ mod tests {
             "vocab_size": 64,
             "max_position_embeddings": 1024,
             "rms_norm_eps": 1e-5,
-            "rope_scaling": { "rope_type": "longrope", "factor": 4.0 }
+            "rope_scaling": { "rope_type": "unknown_rope", "factor": 4.0 }
         }))
         .unwrap_err()
         .to_string();
-        assert!(bad.contains("longrope"), "unexpected error: {bad}");
+        assert!(bad.contains("unknown_rope"), "unexpected error: {bad}");
+
+        let phi = parse_config(serde_json::json!({
+            "model_type": "phi3",
+            "tie_word_embeddings": false,
+            "hidden_act": "silu",
+            "hidden_size": 128,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "intermediate_size": 256,
+            "num_hidden_layers": 2,
+            "vocab_size": 64,
+            "max_position_embeddings": 2048,
+            "rms_norm_eps": 1e-5,
+            "rope_scaling": {
+                "rope_type": "longrope",
+                "factor": 2.0,
+                "original_max_position_embeddings": 1024,
+                "short_factor": vec![1.0; 16],
+                "long_factor": vec![1.5; 16]
+            }
+        }))
+        .unwrap();
+        assert!(matches!(phi.rope_scaling, RopeScaling::LongRope { .. }));
+
+        let gemma = parse_config(serde_json::json!({
+            "model_type": "gemma3",
+            "text_config": {
+                "model_type": "gemma3_text",
+                "hidden_size": 256,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 64,
+                "intermediate_size": 512,
+                "num_hidden_layers": 6,
+                "vocab_size": 128,
+                "max_position_embeddings": 4096,
+                "rms_norm_eps": 1e-6,
+                "sliding_window": 1024,
+                "sliding_window_pattern": 6,
+                "rope_local_base_freq": 10000.0,
+                "partial_rotary_factor": 0.5
+            }
+        }))
+        .unwrap();
+        assert_eq!(gemma.mlp_act, MlpActivation::GeluTanh);
+        assert!(gemma.rms_unit_offset && gemma.post_norms);
+        assert_eq!(gemma.rotary_dim, Some(32));
+        assert_eq!(gemma.sliding_window_pattern, vec![true, true, true, true, true, false]);
+
+        let qwen3_moe = parse_qwen35_config(serde_json::json!({
+            "model_type": "qwen3_moe",
+            "hidden_size": 128,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "num_hidden_layers": 2,
+            "vocab_size": 64,
+            "max_position_embeddings": 512,
+            "rms_norm_eps": 1e-6,
+            "num_experts": 8,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": 64
+        }))
+        .unwrap();
+        assert!(qwen3_moe.is_moe() && !qwen3_moe.gated_q_proj && !qwen3_moe.has_shared_expert);
+
+        let gpt_oss = parse_qwen35_config(serde_json::json!({
+            "model_type": "gpt_oss",
+            "hidden_size": 128,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "num_hidden_layers": 2,
+            "vocab_size": 64,
+            "max_position_embeddings": 512,
+            "rms_norm_eps": 1e-5,
+            "num_local_experts": 8,
+            "num_experts_per_tok": 2,
+            "intermediate_size": 64,
+            "sliding_window": 128
+        }))
+        .unwrap();
+        assert!(gpt_oss.is_moe() && gpt_oss.has_attn_sinks && gpt_oss.mlp_act_mode == 1);
+        assert_eq!(gpt_oss.layer_is_sliding, vec![true, false]);
     }
 }
