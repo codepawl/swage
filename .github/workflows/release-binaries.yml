@@ -25,8 +25,17 @@ jobs:
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
       - name: Build multi-arch CUDA library and inspect ABI symbols
         run: |
-          bash native/build.sh --arch sm_80,sm_86,sm_89,compute_89
-          nm -D build/native/libswage_native.so | grep -E ' (sw_create|lm_create_v9|lm_create_v10|lm_batch_packed|lm_group_packed|lm_logits_at|lm_prefill|lm_decode_step|lm_gpu_memory)$'
+          cuda_rel=$(nvcc --version | grep -oE 'release [0-9]+\.[0-9]+' | awk '{print $2}')
+          cuda_major=$(echo "$cuda_rel" | cut -d. -f1)
+          cuda_minor=$(echo "$cuda_rel" | cut -d. -f2)
+          if [ "$cuda_major" -gt 12 ] || { [ "$cuda_major" -eq 12 ] && [ "$cuda_minor" -ge 8 ]; }; then
+            arches="sm_80,sm_86,sm_89,sm_90,sm_100,sm_120,compute_120"
+          else
+            arches="sm_80,sm_86,sm_89,sm_90,compute_90"
+          fi
+          echo "Building Linux CUDA arches: ${arches} (nvcc ${cuda_rel})"
+          bash native/build.sh --arch "${arches}"
+          nm -D build/native/libswage_native.so | grep -E ' (sw_create|lm_create_v9|lm_create_v10|lm_grpo_group_v2|qwen35_train_grpo_seq_v2|lm_batch_packed|lm_group_packed|lm_logits_at|lm_prefill|lm_decode_step|lm_gpu_memory)$'
       - name: Build Rust release binary
         run: cargo build --release --manifest-path rust/Cargo.toml
       - name: Package and smoke-test Linux bundle without Python
@@ -72,7 +81,7 @@ jobs:
         shell: pwsh
         run: |
           nvcc --version
-          pwsh -NoProfile -File native/build.ps1 -Arch sm_80,sm_86,sm_89,compute_89
+          pwsh -NoProfile -File native/build.ps1 -Arch sm_80,sm_86,sm_89,sm_90,sm_100,sm_120,compute_120
       - name: Build Rust release binary
         shell: pwsh
         run: cargo build --release --manifest-path rust/Cargo.toml

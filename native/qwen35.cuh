@@ -5096,10 +5096,12 @@ struct Qwen35Engine {
         check(cudaStreamSynchronize(stream));
     }
 
-    void train_grpo_seq(const int* inputs, const int* labels,
-                        const float* ref_logp, const float* old_logp, int len,
-                        float advantage, float clip_eps, float beta, float inv_norm,
-                        float* out_loss, float* out_kl, float* out_clipped) {
+    void train_grpo_seq_v2(const int* inputs, const int* labels,
+                           const float* ref_logp, const float* old_logp, int len,
+                           float advantage, float clip_eps_low, float clip_eps_high,
+                           int loss_mode, int is_sequence, float seq_log_ratio,
+                           float beta, float inv_norm,
+                           float* out_loss, float* out_kl, float* out_clipped) {
         require(train.initialized, "Qwen 3.5 LoRA not initialized");
         require(inputs && labels && len > 0 && len <= max_time,
                 "Invalid Qwen 3.5 train_grpo_seq arguments");
@@ -5157,7 +5159,8 @@ struct Qwen35Engine {
             chunk_lm_head_fwd(train.final_h.p + size_t(off) * h, c, train.chunk_logits.p);
             grpo_loss_grad<<<c, threads, 0, stream>>>(
                 train.chunk_logits.p, train.chunk_labels_dev.p, ref_ptr, old_ptr,
-                advantage, clip_eps, beta, inv_norm, vocab,
+                advantage, clip_eps_low, clip_eps_high, loss_mode, is_sequence, seq_log_ratio,
+                beta, inv_norm, vocab,
                 fp32_head ? train.chunk_dlogits_f32.p : nullptr,
                 fp32_head ? nullptr : train.chunk_dlogits16.p,
                 train.chunk_loss.p, train.chunk_kl.p, train.chunk_clipped.p);

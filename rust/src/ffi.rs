@@ -539,6 +539,25 @@ pub type FnQwen35TrainGrpoSeq = unsafe extern "C" fn(
     *mut f32,
     *mut f32,
 ) -> *const c_char;
+pub type FnQwen35TrainGrpoSeqV2 = unsafe extern "C" fn(
+    *mut c_void,
+    *const i32,
+    *const i32,
+    *const f32,
+    *const f32,
+    i32,
+    f32,
+    f32,
+    f32,
+    i32,
+    i32,
+    f32,
+    f32,
+    f32,
+    *mut f32,
+    *mut f32,
+    *mut f32,
+) -> *const c_char;
 pub type FnQwen35OptimizerStep =
     unsafe extern "C" fn(*mut c_void, f32, f32, f32, *mut f32) -> *const c_char;
 pub type FnQwen35Close = unsafe extern "C" fn(*mut c_void);
@@ -568,6 +587,27 @@ pub type FnLmGrpoGroup = unsafe extern "C" fn(
     i32,
     f32,
     f32,
+    f32,
+    f32,
+    i32,
+    *mut f64,
+    *mut f32,
+    *mut f32,
+) -> *const c_char;
+pub type FnLmGrpoGroupV2 = unsafe extern "C" fn(
+    *mut c_void,
+    *const i32,
+    *const f32,
+    *const f32,
+    *const f32,
+    i32,
+    f32,
+    f32,
+    f32,
+    i32,
+    i32,
+    *const f32,
+    *const f32,
     f32,
     f32,
     i32,
@@ -1027,12 +1067,14 @@ pub struct NativeLib {
     pub qwen35_optim_state: Option<FnQwen35OptimState>,
     pub qwen35_token_logprobs: Option<FnQwen35TokenLogprobs>,
     pub qwen35_train_grpo_seq: Option<FnQwen35TrainGrpoSeq>,
+    pub qwen35_train_grpo_seq_v2: Option<FnQwen35TrainGrpoSeqV2>,
     pub qwen35_optimizer_step: Option<FnQwen35OptimizerStep>,
     pub qwen35_close: Option<FnQwen35Close>,
     pub lm_logprob: Option<FnLmLogprob>,
     pub lm_token_logprobs: Option<FnLmTokenLogprobs>,
     pub lm_dpo_group: Option<FnLmDpoGroup>,
     pub lm_grpo_group: Option<FnLmGrpoGroup>,
+    pub lm_grpo_group_v2: Option<FnLmGrpoGroupV2>,
     pub lm_trainable_slice: Option<FnLmTrainableSlice>,
     pub lm_close: FnLmClose,
 }
@@ -1294,6 +1336,11 @@ impl NativeLib {
                     "qwen35_train_grpo_seq",
                     FnQwen35TrainGrpoSeq
                 ),
+                qwen35_train_grpo_seq_v2: load_opt!(
+                    library,
+                    "qwen35_train_grpo_seq_v2",
+                    FnQwen35TrainGrpoSeqV2
+                ),
                 qwen35_optimizer_step: load_opt!(
                     library,
                     "qwen35_optimizer_step",
@@ -1304,6 +1351,7 @@ impl NativeLib {
                 lm_token_logprobs: load_opt!(library, "lm_token_logprobs", FnLmTokenLogprobs),
                 lm_dpo_group: load_opt!(library, "lm_dpo_group", FnLmDpoGroup),
                 lm_grpo_group: load_opt!(library, "lm_grpo_group", FnLmGrpoGroup),
+                lm_grpo_group_v2: load_opt!(library, "lm_grpo_group_v2", FnLmGrpoGroupV2),
                 lm_trainable_slice: load_opt!(library, "lm_trainable_slice", FnLmTrainableSlice),
                 lm_close: load_req!(library, "lm_close", FnLmClose),
                 path,

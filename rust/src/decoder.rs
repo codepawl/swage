@@ -99,6 +99,7 @@ pub struct GrpoGroupMetrics {
 pub struct DecoderOptions<'a> {
     pub rank: usize,
     pub alpha: Option<f64>,
+    pub rslora: bool,
     pub targets: Option<&'a [String]>,
     pub base: Option<&'a Path>,
     pub lr: f32,
@@ -131,6 +132,7 @@ impl Default for DecoderOptions<'_> {
         Self {
             rank: 0,
             alpha: None,
+            rslora: false,
             targets: None,
             base: None,
             lr: 1e-4,
@@ -166,6 +168,7 @@ pub struct Decoder {
     pub dims: Dims,
     pub targets: Vec<String>,
     pub alpha: f64,
+    pub rslora: bool,
     pub nf4: bool,
     pub compact: bool,
     pub stream_embeddings: bool,
@@ -332,7 +335,11 @@ impl Decoder {
         let alpha = resolve_lora_alpha(options.alpha, options.rank)?;
         let target_mask = lora_target_mask(&targets);
         let lora_scale = if options.rank > 0 {
-            (alpha / (options.rank as f64)) as f32
+            if options.rslora {
+                (alpha / (options.rank as f64).sqrt()) as f32
+            } else {
+                (alpha / (options.rank as f64)) as f32
+            }
         } else {
             1.0
         };
@@ -692,6 +699,7 @@ impl Decoder {
             dims,
             targets,
             alpha,
+            rslora: options.rslora,
             nf4: options.nf4,
             compact,
             stream_embeddings: options.stream_embeddings,
@@ -1855,6 +1863,147 @@ impl Decoder {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn grpo_group_v2(
+        &mut self,
+        sequences: &[(Vec<i32>, Vec<i32>)],
+        ref_logprobs: Option<&[Vec<f32>]>,
+        old_logprobs: Option<&[Vec<f32>]>,
+        advantages: &[f32],
+        beta: f32,
+        clip_eps_low: f32,
+        clip_eps_high: f32,
+        loss_mode: i32,
+        is_sequence: bool,
+        seq_log_ratios: Option<&[f32]>,
+        per_seq_inv_norm: Option<&[f32]>,
+        lr: Option<f32>,
+        max_grad_norm: f32,
+        do_step: bool,
+        mut out_grad: Option<&mut [f32]>,
+    ) -> Result<GrpoGroupMetrics> {
+        let grpo_fn = self
+            .library
+            .lm_grpo_group_v2
+            .context("Rebuild native library for GRPO v2 training (Dr.GRPO/DAPO/CISPO/GSPO)")?;
+        if self.dims.batch != 1 || self.dims.rank == 0 || self.packed {
+            bail!("GRPO requires LoRA, batch=1, and unpacked sequences");
+        }
+        if sequences.is_empty() || sequences.len() != advantages.len() {
+            bail!("Provide non-empty sequences matching advantages");
+        }
+        if let Some(refs) = ref_logprobs {
+            if refs.len() != sequences.len() || refs.iter().any(|row| row.len() != self.rows) {
+                bail!("ref_logprobs shape mismatch");
+            }
+        } else if beta > 0.0 {
+            bail!("GRPO beta > 0 requires ref_logprobs");
+        }
+        if let Some(olds) = old_logprobs {
+            if olds.len() != sequences.len() || olds.iter().any(|row| row.len() != self.rows) {
+                bail!("old_logprobs shape mismatch");
+            }
+        }
+        if let Some(ratios) = seq_log_ratios {
+            if ratios.len() != sequences.len() {
+                bail!("seq_log_ratios length mismatch");
+            }
+        }
+        if let Some(norms) = per_seq_inv_norm {
+            if norms.len() != sequences.len() {
+                bail!("per_seq_inv_norm length mismatch");
+            }
+        }
+        let rate = lr.unwrap_or(self.lr);
+        if !(beta >= 0.0
+            && beta.is_finite()
+            && clip_eps_low >= 0.0
+            && clip_eps_low.is_finite()
+            && clip_eps_high >= 0.0
+            && clip_eps_high.is_finite()
+            && rate >= 0.0
+            && rate.is_finite()
+            && max_grad_norm >= 0.0
+            && max_grad_norm.is_finite())
+        {
+            bail!("Invalid GRPO hyperparameters");
+        }
+        if do_step && !(rate > 0.0) {
+            bail!("GRPO optimizer step requires positive lr");
+        }
+        if let Some(ref grad) = out_grad {
+            if grad.len() != self.trainable_count {
+                bail!("out_grad length must equal trainable_count");
+            }
+        }
+        let stride = 2 * self.rows + 1;
+        let mut seq_data = Vec::with_capacity(sequences.len() * stride);
+        for (tokens, targets) in sequences {
+            let (packed, _) = self.pack_batch(tokens, targets)?;
+            seq_data.extend_from_slice(&packed);
+        }
+        let ref_flat: Option<Vec<f32>> = ref_logprobs.map(|rows| {
+            let mut flat = Vec::with_capacity(rows.len() * self.rows);
+            for row in rows {
+                flat.extend_from_slice(row);
+            }
+            flat
+        });
+        let old_flat: Option<Vec<f32>> = old_logprobs.map(|rows| {
+            let mut flat = Vec::with_capacity(rows.len() * self.rows);
+            for row in rows {
+                flat.extend_from_slice(row);
+            }
+            flat
+        });
+        let mut metrics = [0.0f64; 4];
+        let mut grad_norm = 0.0f32;
+        let grad_ptr = out_grad
+            .as_deref_mut()
+            .map_or(std::ptr::null_mut(), |slice| slice.as_mut_ptr());
+        unsafe {
+            check_status(grpo_fn(
+                self.handle,
+                seq_data.as_ptr(),
+                ref_flat.as_ref().map_or(std::ptr::null(), Vec::as_ptr),
+                old_flat.as_ref().map_or(std::ptr::null(), Vec::as_ptr),
+                advantages.as_ptr(),
+                sequences.len() as i32,
+                beta,
+                clip_eps_low,
+                clip_eps_high,
+                loss_mode,
+                i32::from(is_sequence),
+                seq_log_ratios.map_or(std::ptr::null(), |slice| slice.as_ptr()),
+                per_seq_inv_norm.map_or(std::ptr::null(), |slice| slice.as_ptr()),
+                rate,
+                max_grad_norm,
+                i32::from(do_step),
+                metrics.as_mut_ptr(),
+                &mut grad_norm,
+                grad_ptr,
+            ))?;
+        }
+        if !metrics.iter().all(|v| v.is_finite()) || !grad_norm.is_finite() {
+            bail!("Nonfinite GRPO metrics");
+        }
+        if do_step {
+            self.last_grad_norm = if max_grad_norm > 0.0 {
+                Some(grad_norm)
+            } else {
+                None
+            };
+            self.step += 1;
+        }
+        Ok(GrpoGroupMetrics {
+            loss: metrics[0],
+            mean_kl: metrics[1],
+            clip_fraction: metrics[2],
+            mean_abs_advantage: metrics[3],
+            grad_norm,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn grpo_group(
         &mut self,
         sequences: &[(Vec<i32>, Vec<i32>)],
@@ -2348,6 +2497,7 @@ impl Decoder {
                 "base_model_name_or_path": base_id,
                 "r": self.dims.rank,
                 "lora_alpha": alpha_json,
+                "use_rslora": self.rslora,
                 "lora_dropout": 0.0,
                 "bias": "none",
                 "target_modules": self.targets,

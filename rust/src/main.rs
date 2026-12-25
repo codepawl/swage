@@ -13,6 +13,7 @@ mod gguf;
 mod grpo;
 mod hub;
 mod memory_plan;
+mod merge;
 mod pack;
 mod qwen35;
 mod serve;
@@ -39,6 +40,7 @@ use crate::generate::{generate_text, GenerateArgs};
 use crate::grpo::{run_grpo, GrpoArgs};
 use crate::hub::{download_model, fetch_config_value};
 use crate::memory_plan::{auto_fit, plan, PlanOptions};
+use crate::merge::{run_merge, MergeArgs};
 use crate::serve::{run_serve, ServeArgs};
 use crate::train::{run_training, TrainArgs};
 use crate::train_draft::{run_train_draft, TrainDraftArgs};
@@ -73,6 +75,8 @@ enum Commands {
     },
     /// Pre-pack a safetensors or GGUF model into NF4-64 safetensors for train and inference
     Pack(PackCmd),
+    /// Merge a PEFT/swage LoRA or rsLoRA adapter into standalone BF16/FP16/FP32 safetensors
+    Merge(MergeCmd),
     /// Estimate NF4 memory for a local model config or HuggingFace repo ID
     Plan(PlanCmd),
     /// Train a local decoder or HuggingFace repo ID
@@ -89,6 +93,30 @@ enum Commands {
     Chat(ChatCmd),
     /// Run an OpenAI-compatible HTTP server with streaming SSE, tool calls, and prefix cache reuse
     Serve(ServeCmd),
+}
+
+#[derive(Args)]
+struct MergeCmd {
+    /// Base model local folder, packed NF4 folder, or HuggingFace repo ID
+    model: String,
+    /// Path to LoRA adapter directory containing adapter_config.json and adapter_model.safetensors
+    #[arg(long)]
+    adapter: PathBuf,
+    /// Output directory for merged safetensors checkpoint
+    #[arg(long)]
+    output: PathBuf,
+    /// Output tensor dtype: bf16, f16, or f32
+    #[arg(long, default_value = "bf16")]
+    dtype: String,
+    /// Maximum shard size in GiB before splitting into model-00001-of-0000N.safetensors
+    #[arg(long, default_value_t = 4.5)]
+    max_shard_gb: f64,
+    #[arg(long)]
+    revision: Option<String>,
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -275,10 +303,21 @@ struct GrpoCmd {
     beta: f64,
     #[arg(long, default_value_t = 0.2)]
     clip_eps: f64,
+    #[arg(long)]
+    clip_eps_low: Option<f64>,
+    #[arg(long)]
+    clip_eps_high: Option<f64>,
+    #[arg(long, default_value = "grpo")]
+    loss_type: String,
+    #[arg(long, default_value = "token")]
+    is_level: String,
     #[arg(long, default_value_t = 8)]
     rank: usize,
     #[arg(long)]
     alpha: Option<f64>,
+    /// Use Rank-Stabilized LoRA scaling (alpha / sqrt(rank))
+    #[arg(long)]
+    rslora: bool,
     #[arg(long)]
     targets: Option<String>,
     #[arg(long, default_value_t = 1e-5)]
@@ -291,6 +330,12 @@ struct GrpoCmd {
     warmup_steps: usize,
     #[arg(long, default_value_t = 0)]
     decay_steps: usize,
+    #[arg(long, default_value = "linear")]
+    lr_schedule: String,
+    #[arg(long, default_value_t = 0.1)]
+    min_lr_ratio: f64,
+    #[arg(long, default_value_t = 0.7)]
+    stable_ratio: f64,
     #[arg(long, default_value_t = 5)]
     eval_every: usize,
     #[arg(long, default_value_t = 42)]
@@ -389,6 +434,9 @@ struct TrainCmd {
     rank: usize,
     #[arg(long)]
     alpha: Option<f64>,
+    /// Use Rank-Stabilized LoRA scaling (alpha / sqrt(rank))
+    #[arg(long)]
+    rslora: bool,
     #[arg(long)]
     targets: Option<String>,
     #[arg(long)]
@@ -459,6 +507,15 @@ struct TrainCmd {
     warmup_steps: usize,
     #[arg(long, default_value_t = 0)]
     decay_steps: usize,
+    /// Learning rate schedule: linear, cosine, or wsd
+    #[arg(long, default_value = "linear")]
+    lr_schedule: String,
+    /// Minimum LR ratio at the end of decay (0..=1)
+    #[arg(long, default_value_t = 0.1)]
+    min_lr_ratio: f64,
+    /// Stable plateau fraction for WSD schedule (0..1)
+    #[arg(long, default_value_t = 0.7)]
+    stable_ratio: f64,
     #[arg(long, default_value_t = 0)]
     checkpoint_every: usize,
     #[arg(long, default_value_t = 0)]
@@ -938,6 +995,31 @@ fn dispatch(cli: Cli) -> Result<()> {
                 }
             }
         }
+        Commands::Merge(cmd) => {
+            let report = run_merge(MergeArgs {
+                model: cmd.model,
+                adapter: cmd.adapter,
+                output: cmd.output,
+                dtype: cmd.dtype,
+                max_shard_gb: cmd.max_shard_gb,
+                revision: cmd.revision,
+                cache_dir: cmd.cache_dir,
+            })?;
+            if cmd.json || !ui::ui_enabled() {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                eprintln!(
+                    "Merged {} layers ({}, r={}, rslora={}) into {} ({} shard(s)) in {:.2}s",
+                    report.merged_layers,
+                    report.dtype,
+                    report.rank,
+                    report.rslora,
+                    report.output,
+                    report.shards,
+                    report.seconds
+                );
+            }
+        }
         Commands::Train(cmd) => {
             let kernel_cache = if cmd.no_kernel_cache {
                 None
@@ -962,6 +1044,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                 nf4: cmd.nf4,
                 rank: cmd.rank,
                 alpha: cmd.alpha,
+                rslora: cmd.rslora,
                 targets: cmd.targets,
                 base_id: cmd.base_id,
                 revision: cmd.revision,
@@ -996,6 +1079,9 @@ fn dispatch(cli: Cli) -> Result<()> {
                 max_grad_norm: cmd.max_grad_norm,
                 warmup_steps: cmd.warmup_steps,
                 decay_steps: cmd.decay_steps,
+                lr_schedule: cmd.lr_schedule,
+                min_lr_ratio: cmd.min_lr_ratio,
+                stable_ratio: cmd.stable_ratio,
                 checkpoint_every: cmd.checkpoint_every,
                 stop_after: cmd.stop_after,
                 epochs: cmd.epochs,
@@ -1074,14 +1160,22 @@ fn dispatch(cli: Cli) -> Result<()> {
                 repeat_penalty: cmd.repeat_penalty,
                 beta: cmd.beta,
                 clip_eps: cmd.clip_eps,
+                clip_eps_low: cmd.clip_eps_low,
+                clip_eps_high: cmd.clip_eps_high,
+                loss_type: cmd.loss_type,
+                is_level: cmd.is_level,
                 rank: cmd.rank,
                 alpha: cmd.alpha,
+                rslora: cmd.rslora,
                 targets: cmd.targets,
                 lr: cmd.lr,
                 wd: cmd.wd,
                 max_grad_norm: cmd.max_grad_norm,
                 warmup_steps: cmd.warmup_steps,
                 decay_steps: cmd.decay_steps,
+                lr_schedule: cmd.lr_schedule,
+                min_lr_ratio: cmd.min_lr_ratio,
+                stable_ratio: cmd.stable_ratio,
                 eval_every: cmd.eval_every,
                 seed: cmd.seed,
                 nf4: !cmd.no_nf4,

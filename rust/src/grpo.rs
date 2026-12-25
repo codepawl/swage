@@ -30,7 +30,7 @@ use crate::hub::resolve_model;
 use crate::memory_plan::auto_fit;
 use crate::qwen35::{resolve_qwen35_lora_targets, Qwen35Model};
 use crate::speculative::{DFlashDrafter, Drafter, SamplingParams};
-use crate::train::{epoch_order, rate_at};
+use crate::train::epoch_order;
 
 const VALID_VERIFIERS: [&str; 6] = ["math", "json", "exact", "contains", "cmd", "http"];
 
@@ -84,14 +84,22 @@ pub struct GrpoArgs {
     pub repeat_penalty: f64,
     pub beta: f64,
     pub clip_eps: f64,
+    pub clip_eps_low: Option<f64>,
+    pub clip_eps_high: Option<f64>,
+    pub loss_type: String,
+    pub is_level: String,
     pub rank: usize,
     pub alpha: Option<f64>,
+    pub rslora: bool,
     pub targets: Option<String>,
     pub lr: f64,
     pub wd: f64,
     pub max_grad_norm: f64,
     pub warmup_steps: usize,
     pub decay_steps: usize,
+    pub lr_schedule: String,
+    pub min_lr_ratio: f64,
+    pub stable_ratio: f64,
     pub eval_every: usize,
     pub seed: u64,
     pub nf4: bool,
@@ -841,12 +849,140 @@ pub fn score_completion(completion: &str, record: &GrpoRecord, format_bonus: f32
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrpoLossType {
+    Grpo,
+    DrGrpo,
+    Dapo,
+    Cispo,
+}
+
+impl GrpoLossType {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "grpo" => Ok(Self::Grpo),
+            "dr_grpo" | "dr-grpo" => Ok(Self::DrGrpo),
+            "dapo" => Ok(Self::Dapo),
+            "cispo" => Ok(Self::Cispo),
+            other => bail!("Unsupported --loss-type `{other}` (expected grpo, dr_grpo, dapo, or cispo)"),
+        }
+    }
+
+    pub fn kernel_loss_mode(self) -> i32 {
+        match self {
+            Self::Cispo => 1,
+            _ => 0,
+        }
+    }
+
+    pub fn divide_by_std(self) -> bool {
+        !matches!(self, Self::DrGrpo)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IsLevel {
+    Token,
+    Sequence,
+}
+
+impl IsLevel {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "token" => Ok(Self::Token),
+            "sequence" | "gspo" => Ok(Self::Sequence),
+            other => bail!("Unsupported --is-level `{other}` (expected token or sequence)"),
+        }
+    }
+
+    pub fn is_sequence(self) -> bool {
+        matches!(self, Self::Sequence)
+    }
+}
+
+fn score_completions_concurrently(
+    completions: &[String],
+    record: &GrpoRecord,
+    format_bonus: f32,
+    external_verifier: &ExternalVerifierConfig,
+) -> Vec<(f32, bool)> {
+    if completions.len() <= 1
+        || (external_verifier.command.is_none() && external_verifier.url.is_none())
+    {
+        return completions
+            .iter()
+            .map(|text| score_completion_with_external(text, record, format_bonus, external_verifier))
+            .collect();
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = completions
+            .iter()
+            .map(|text| {
+                let text_ref = text.as_str();
+                scope.spawn(move || {
+                    score_completion_with_external(
+                        text_ref,
+                        record,
+                        format_bonus,
+                        external_verifier,
+                    )
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap_or((0.0, false)))
+            .collect()
+    })
+}
+
+fn resolve_clip_bounds(args: &GrpoArgs, loss_type: GrpoLossType) -> Result<(f32, f32)> {
+    let low = args.clip_eps_low.unwrap_or(args.clip_eps);
+    let high = args.clip_eps_high.unwrap_or(if matches!(loss_type, GrpoLossType::Dapo) {
+        0.28f64.max(args.clip_eps)
+    } else {
+        args.clip_eps
+    });
+    if !(low >= 0.0 && low.is_finite() && high >= 0.0 && high.is_finite()) {
+        bail!("--clip-eps-low and --clip-eps-high must be finite and non-negative");
+    }
+    Ok((low as f32, high as f32))
+}
+
+fn mean_valid_log_ratio(cur_logp: &[f32], old_logp: &[f32], labels: &[i32]) -> f32 {
+    let mut sum = 0.0f64;
+    let mut count = 0usize;
+    for ((&cur, &old), &label) in cur_logp.iter().zip(old_logp.iter()).zip(labels.iter()) {
+        if label >= 0 && cur.is_finite() && old.is_finite() {
+            sum += f64::from(cur - old);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        0.0
+    } else {
+        (sum / count as f64) as f32
+    }
+}
+
 pub fn compute_group_advantages(rewards: &[f32]) -> (Vec<f32>, bool) {
+    compute_group_advantages_with_mode(rewards, true)
+}
+
+pub fn compute_group_advantages_with_mode(rewards: &[f32], divide_by_std: bool) -> (Vec<f32>, bool) {
     if rewards.is_empty() {
         return (Vec::new(), true);
     }
     let count = rewards.len() as f64;
     let mean = rewards.iter().map(|&r| f64::from(r)).sum::<f64>() / count;
+    if !divide_by_std {
+        let centered: Vec<f32> = rewards.iter().map(|&r| (f64::from(r) - mean) as f32).collect();
+        let max_abs = centered.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        if max_abs < 1e-6 || !max_abs.is_finite() {
+            return (vec![0.0; rewards.len()], true);
+        }
+        return (centered, false);
+    }
     let var = rewards
         .iter()
         .map(|&reward| {
@@ -2067,7 +2203,12 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
     if let Some(ref adapter_dir) = adapter_path_opt {
         let _ = model.load_lora_adapter(adapter_dir, &config)?;
     } else {
-        model.init_lora(rank, alpha, target_mask, args.seed)?;
+        let effective_alpha = if args.rslora {
+            alpha * (rank as f64).sqrt()
+        } else {
+            alpha
+        };
+        model.init_lora(rank, effective_alpha, target_mask, args.seed)?;
     }
     let rollout_mode = if env_enabled && use_batch_multi_turn {
         format!("multi_turn({max_turns})+ragged_batch(B={})", args.group_size)
@@ -2484,6 +2625,7 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
                         }
                     }
                 } else {
+                    let mut outcomes = Vec::with_capacity(args.group_size);
                     for _ in 0..args.group_size {
                         let initial_logits = model.prefill(&record.prompt_ids)?;
                         let mut ids = record.prompt_ids.clone();
@@ -2506,13 +2648,17 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
                         total_rollout_seconds += outcome.decode_seconds;
                         total_verify_steps += outcome.verify_steps;
                         total_accepted += outcome.total_accepted;
-
-                        let (reward, passed) = score_completion_with_external(
-                            &outcome.completion,
-                            record,
-                            args.format_bonus,
-                            &external_verifier,
-                        );
+                        outcomes.push(outcome);
+                    }
+                    let completions: Vec<String> =
+                        outcomes.iter().map(|item| item.completion.clone()).collect();
+                    let scored = score_completions_concurrently(
+                        &completions,
+                        record,
+                        args.format_bonus,
+                        &external_verifier,
+                    );
+                    for (outcome, (reward, passed)) in outcomes.into_iter().zip(scored) {
                         step_reward_sum += reward as f64;
                         step_reward_count += 1;
                         if passed {
@@ -2539,7 +2685,9 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
                         }
                     }
                 }
-                let (advantages, zero_variance) = compute_group_advantages(&group_rewards);
+                let loss_type = GrpoLossType::parse(&args.loss_type)?;
+                let (advantages, zero_variance) =
+                    compute_group_advantages_with_mode(&group_rewards, loss_type.divide_by_std());
                 if !zero_variance {
                     chosen_group = Some((group_seqs, advantages));
                     break;
@@ -2591,27 +2739,59 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
                 );
             }
         } else {
+            let loss_type = GrpoLossType::parse(&args.loss_type)?;
+            let is_level = IsLevel::parse(&args.is_level)?;
+            let (clip_eps_low, clip_eps_high) = resolve_clip_bounds(&args, loss_type)?;
+            let lr_schedule = crate::train::LrSchedule::parse(&args.lr_schedule)?;
             let total_resp_tokens: usize = active_samples
                 .iter()
                 .map(|(_, labels, _, _, _)| labels.iter().filter(|&&label| label >= 0).count())
                 .sum();
-            let inv_norm = 1.0f32 / (total_resp_tokens.max(1) as f32);
-            let lr = rate_at(args.lr, args.warmup_steps, args.decay_steps, step);
+            let base_inv_norm = if matches!(loss_type, GrpoLossType::DrGrpo) {
+                1.0f32 / ((active_samples.len() * args.max_new_tokens.max(1)).max(1) as f32)
+            } else {
+                1.0f32 / (total_resp_tokens.max(1) as f32)
+            };
+            let lr = crate::train::rate_at_scheduled(
+                args.lr,
+                args.warmup_steps,
+                args.decay_steps,
+                step + 1,
+                lr_schedule,
+                args.min_lr_ratio,
+                args.stable_ratio,
+            );
             let mut mean_kl = 0.0f64;
             let mut last_grad_norm = 0.0f32;
-            for _ in 0..args.grpo_epochs {
+            for grpo_epoch in 0..args.grpo_epochs {
                 model.zero_grad()?;
                 let mut kl_acc = 0.0f64;
                 for (inputs, labels, ref_logp, old_logp, advantage) in &active_samples {
-                    let (_, kl, _) = model.train_grpo_seq(
+                    let valid_count = labels.iter().filter(|&&label| label >= 0).count().max(1);
+                    let seq_inv_norm = if is_level.is_sequence() {
+                        1.0f32 / ((active_samples.len() * valid_count).max(1) as f32)
+                    } else {
+                        base_inv_norm
+                    };
+                    let seq_log_ratio = if is_level.is_sequence() && grpo_epoch > 0 {
+                        let cur_logp = model.token_logprobs(inputs, labels)?;
+                        mean_valid_log_ratio(&cur_logp, old_logp, labels)
+                    } else {
+                        0.0f32
+                    };
+                    let (_, kl, _) = model.train_grpo_seq_v2(
                         inputs,
                         labels,
                         if args.beta > 0.0 { Some(ref_logp.as_slice()) } else { None },
                         Some(old_logp.as_slice()),
                         *advantage,
-                        args.clip_eps as f32,
+                        clip_eps_low,
+                        clip_eps_high,
+                        loss_type.kernel_loss_mode(),
+                        is_level.is_sequence(),
+                        seq_log_ratio,
                         args.beta as f32,
-                        inv_norm,
+                        seq_inv_norm,
                     )?;
                     kl_acc += kl as f64;
                 }
@@ -2659,13 +2839,14 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
                 if improved {
                     best_reward = reward;
                     best_pass = pass_rate;
-                    model.save_lora_adapter(
+                    model.save_lora_adapter_with_rslora(
                         &args.output.join("best"),
                         &config,
                         &base_label,
                         rank,
                         alpha,
                         &target_names,
+                        args.rslora,
                     )?;
                 }
             }
@@ -2708,13 +2889,14 @@ fn run_grpo_qwen35(args: GrpoArgs, base_path: &Path, raw_cfg: Value) -> Result<G
         },
     );
     if !args.output.join("best").join("adapter_model.safetensors").is_file() {
-        model.save_lora_adapter(
+        model.save_lora_adapter_with_rslora(
             &args.output.join("best"),
             &config,
             &base_label,
             rank,
             alpha,
             &target_names,
+            args.rslora,
         )?;
     }
 
@@ -3008,6 +3190,7 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
         DecoderOptions {
             rank,
             alpha: Some(alpha),
+            rslora: args.rslora,
             targets: Some(&targets),
             base: Some(&base_path),
             adapter: adapter_weights.as_deref(),
@@ -3153,6 +3336,7 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
                 let mut rollouts = Vec::with_capacity(args.group_size);
                 let limit = args.max_new_tokens.min(args.length - rec.prompt_ids.len());
 
+                let mut pending_single_turn: Vec<crate::generate::TurnOutcome> = Vec::new();
                 for sample_slot in 0..args.group_size {
                     let rollout_seed = args
                         .seed
@@ -3228,12 +3412,27 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
                             false,
                             &mut rng,
                         )?;
-                        let (reward, passed) = score_completion_with_external(
-                            &outcome.completion,
-                            rec,
-                            args.format_bonus,
-                            &external_verifier,
-                        );
+                        step_gen_tokens += outcome.generated.len();
+                        step_decode_seconds += outcome.decode_seconds;
+                        step_verify_steps += outcome.verify_steps;
+                        step_accepted += outcome.total_accepted;
+                        pending_single_turn.push(outcome);
+                    }
+                }
+                if !pending_single_turn.is_empty() {
+                    let completions: Vec<String> = pending_single_turn
+                        .iter()
+                        .map(|item| item.completion.clone())
+                        .collect();
+                    let scored = score_completions_concurrently(
+                        &completions,
+                        rec,
+                        args.format_bonus,
+                        &external_verifier,
+                    );
+                    for (outcome, (reward, passed)) in
+                        pending_single_turn.into_iter().zip(scored)
+                    {
                         rewards.push(reward);
                         step_reward_sum += f64::from(reward);
                         if passed {
@@ -3242,10 +3441,6 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
                         step_rollout_count += 1;
                         total_turns_sum += 1;
                         total_rollout_count += 1;
-                        step_gen_tokens += outcome.generated.len();
-                        step_decode_seconds += outcome.decode_seconds;
-                        step_verify_steps += outcome.verify_steps;
-                        step_accepted += outcome.total_accepted;
 
                         let mut traj_tokens = rec.prompt_ids.clone();
                         let mut assistant_mask = vec![false; rec.prompt_ids.len()];
@@ -3261,7 +3456,9 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
                     }
                 }
 
-                let (advs, zero_var) = compute_group_advantages(&rewards);
+                let loss_type = GrpoLossType::parse(&args.loss_type)?;
+                let (advs, zero_var) =
+                    compute_group_advantages_with_mode(&rewards, loss_type.divide_by_std());
                 if !zero_var {
                     chosen_group = Some((rec, rollouts, advs));
                     break;
@@ -3291,7 +3488,19 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
         total_verify_steps += step_verify_steps;
         total_accepted_tokens += step_accepted;
 
-        let step_lr = rate_at(args.lr, args.warmup_steps, args.decay_steps, step_idx);
+        let loss_type = GrpoLossType::parse(&args.loss_type)?;
+        let is_level = IsLevel::parse(&args.is_level)?;
+        let (clip_eps_low, clip_eps_high) = resolve_clip_bounds(&args, loss_type)?;
+        let lr_schedule = crate::train::LrSchedule::parse(&args.lr_schedule)?;
+        let step_lr = crate::train::rate_at_scheduled(
+            args.lr,
+            args.warmup_steps,
+            args.decay_steps,
+            step_idx + 1,
+            lr_schedule,
+            args.min_lr_ratio,
+            args.stable_ratio,
+        );
         let mut last_loss = 0.0f64;
         let mut last_kl = 0.0f64;
         let mut last_clip = 0.0f64;
@@ -3319,14 +3528,47 @@ pub fn run_grpo(mut args: GrpoArgs) -> Result<GrpoReport> {
             } else {
                 None
             };
-            for _ in 0..args.grpo_epochs {
-                let metrics = decoder.grpo_group(
+            let per_seq_inv_norm: Option<Vec<f32>> = if matches!(loss_type, GrpoLossType::DrGrpo) {
+                let constant =
+                    1.0f32 / ((step_seqs.len() * args.max_new_tokens.max(1)).max(1) as f32);
+                Some(vec![constant; step_seqs.len()])
+            } else if is_level.is_sequence() {
+                Some(
+                    step_seqs
+                        .iter()
+                        .map(|(_, targets)| {
+                            let valid = targets.iter().filter(|&&t| t >= 0).count().max(1);
+                            1.0f32 / ((step_seqs.len() * valid).max(1) as f32)
+                        })
+                        .collect(),
+                )
+            } else {
+                None
+            };
+            for grpo_epoch in 0..args.grpo_epochs {
+                let seq_log_ratios: Option<Vec<f32>> = if is_level.is_sequence() && grpo_epoch > 0 {
+                    let olds = old_logprobs.as_ref().unwrap();
+                    let mut ratios = Vec::with_capacity(step_seqs.len());
+                    for ((tokens, targets), old_lp) in step_seqs.iter().zip(olds.iter()) {
+                        let cur_lp = decoder.token_logprobs(tokens, targets, true)?;
+                        ratios.push(mean_valid_log_ratio(&cur_lp, old_lp, targets));
+                    }
+                    Some(ratios)
+                } else {
+                    None
+                };
+                let metrics = decoder.grpo_group_v2(
                     &step_seqs,
                     ref_logprobs.as_deref(),
                     old_logprobs.as_deref(),
                     &step_advs,
                     args.beta as f32,
-                    args.clip_eps as f32,
+                    clip_eps_low,
+                    clip_eps_high,
+                    loss_type.kernel_loss_mode(),
+                    is_level.is_sequence(),
+                    seq_log_ratios.as_deref(),
+                    per_seq_inv_norm.as_deref(),
                     Some(step_lr as f32),
                     args.max_grad_norm as f32,
                     true,
@@ -3785,14 +4027,22 @@ mod tests {
             repeat_penalty: 1.0,
             beta: 0.04,
             clip_eps: 0.2,
+            clip_eps_low: None,
+            clip_eps_high: None,
+            loss_type: "grpo".into(),
+            is_level: "token".into(),
             rank: 4,
             alpha: Some(8.0),
+            rslora: false,
             targets: None,
             lr: 5e-4,
             wd: 0.0,
             max_grad_norm: 1.0,
             warmup_steps: 0,
             decay_steps: 0,
+            lr_schedule: "linear".into(),
+            min_lr_ratio: 0.1,
+            stable_ratio: 0.7,
             eval_every: 3,
             seed: 42,
             nf4: true,
@@ -4178,14 +4428,22 @@ mod tests {
             repeat_penalty: 1.0,
             beta: 0.04,
             clip_eps: 0.2,
+            clip_eps_low: None,
+            clip_eps_high: None,
+            loss_type: "grpo".into(),
+            is_level: "token".into(),
             rank: 2,
             alpha: Some(4.0),
+            rslora: false,
             targets: Some("all".into()),
             lr: 1e-3,
             wd: 0.0,
             max_grad_norm: 1.0,
             warmup_steps: 0,
             decay_steps: 0,
+            lr_schedule: "linear".into(),
+            min_lr_ratio: 0.1,
+            stable_ratio: 0.7,
             eval_every: 2,
             seed: 23,
             nf4: true,
@@ -4500,14 +4758,22 @@ mod tests {
             repeat_penalty: 1.0,
             beta: 0.04,
             clip_eps: 0.2,
+            clip_eps_low: None,
+            clip_eps_high: None,
+            loss_type: "grpo".into(),
+            is_level: "token".into(),
             rank: 2,
             alpha: Some(4.0),
+            rslora: false,
             targets: Some("all".into()),
             lr: 1e-3,
             wd: 0.0,
             max_grad_norm: 1.0,
             warmup_steps: 0,
             decay_steps: 0,
+            lr_schedule: "linear".into(),
+            min_lr_ratio: 0.1,
+            stable_ratio: 0.7,
             eval_every: 2,
             seed: 23,
             nf4: false,
@@ -4664,5 +4930,24 @@ mod tests {
         stop_flag.store(true, Ordering::Relaxed);
         env_server.join().unwrap();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn grpo_v2_loss_modes_dr_grpo_dapo_cispo_and_gspo_parse_and_compute_cleanly() {
+        assert_eq!(GrpoLossType::parse("grpo").unwrap().kernel_loss_mode(), 0);
+        assert!(!GrpoLossType::parse("dr_grpo").unwrap().divide_by_std());
+        assert_eq!(GrpoLossType::parse("cispo").unwrap().kernel_loss_mode(), 1);
+        assert!(IsLevel::parse("sequence").unwrap().is_sequence());
+        assert!(IsLevel::parse("gspo").unwrap().is_sequence());
+        assert!(!IsLevel::parse("token").unwrap().is_sequence());
+
+        let (centered, zero_var) = compute_group_advantages_with_mode(&[0.0, 2.0, 4.0], false);
+        assert!(!zero_var);
+        assert!((centered[0] + 2.0).abs() < 1e-6);
+        assert!((centered[1]).abs() < 1e-6);
+        assert!((centered[2] - 2.0).abs() < 1e-6);
+
+        let mean_lr = mean_valid_log_ratio(&[-1.0, -2.0, 0.0], &[-1.5, -1.0, -5.0], &[1, 2, -100]);
+        assert!((mean_lr + 0.25).abs() < 1e-6);
     }
 }

@@ -1675,6 +1675,58 @@ impl Qwen35Model {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn train_grpo_seq_v2(
+        &self,
+        inputs: &[i32],
+        labels: &[i32],
+        ref_logp: Option<&[f32]>,
+        old_logp: Option<&[f32]>,
+        advantage: f32,
+        clip_eps_low: f32,
+        clip_eps_high: f32,
+        loss_mode: i32,
+        is_sequence: bool,
+        seq_log_ratio: f32,
+        beta: f32,
+        inv_norm: f32,
+    ) -> Result<(f32, f32, f32)> {
+        let grpo_fn = self
+            .library
+            .qwen35_train_grpo_seq_v2
+            .context("Rebuild the native library for Qwen 3.5 GRPO v2 support")?;
+        if inputs.is_empty() || inputs.len() != labels.len() || inputs.len() > self.max_time {
+            bail!("Invalid Qwen 3.5 train_grpo_seq_v2 lengths");
+        }
+        let ref_raw = ref_logp.map(|slice| slice.as_ptr()).unwrap_or(std::ptr::null());
+        let old_raw = old_logp.map(|slice| slice.as_ptr()).unwrap_or(std::ptr::null());
+        let mut loss = 0.0f32;
+        let mut kl = 0.0f32;
+        let mut clipped = 0.0f32;
+        unsafe {
+            check_status(grpo_fn(
+                self.handle,
+                inputs.as_ptr(),
+                labels.as_ptr(),
+                ref_raw,
+                old_raw,
+                inputs.len() as i32,
+                advantage,
+                clip_eps_low,
+                clip_eps_high,
+                loss_mode,
+                i32::from(is_sequence),
+                seq_log_ratio,
+                beta,
+                inv_norm,
+                &mut loss,
+                &mut kl,
+                &mut clipped,
+            ))?;
+        }
+        Ok((loss, kl, clipped))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn train_grpo_seq(
         &self,
         inputs: &[i32],
@@ -1739,6 +1791,28 @@ impl Qwen35Model {
         alpha: f64,
         target_names: &[String],
     ) -> Result<()> {
+        self.save_lora_adapter_with_rslora(
+            adapter_dir,
+            config,
+            base_id,
+            rank,
+            alpha,
+            target_names,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_lora_adapter_with_rslora(
+        &self,
+        adapter_dir: &Path,
+        config: &Qwen35Config,
+        base_id: &str,
+        rank: usize,
+        alpha: f64,
+        target_names: &[String],
+        use_rslora: bool,
+    ) -> Result<()> {
         fs::create_dir_all(adapter_dir)?;
         let (_, mask) = resolve_qwen35_lora_targets(Some(&target_names.join(",")))?;
         let weights = self.read_lora_weights()?;
@@ -1781,7 +1855,7 @@ impl Qwen35Model {
             "lora_dropout": 0.0,
             "bias": "none",
             "target_modules": target_names,
-            "use_rslora": false,
+            "use_rslora": use_rslora,
         });
         fs::write(
             adapter_dir.join("adapter_config.json"),
@@ -1806,6 +1880,15 @@ impl Qwen35Model {
         let parsed: Value = serde_json::from_str(&cfg_text)?;
         let rank = parsed["r"].as_u64().context("Missing `r` in adapter_config.json")? as usize;
         let alpha = parsed["lora_alpha"].as_f64().unwrap_or(rank as f64);
+        let use_rslora = parsed
+            .get("use_rslora")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let effective_alpha = if use_rslora {
+            alpha * (rank as f64).sqrt()
+        } else {
+            alpha
+        };
         let target_names: Vec<String> = parsed["target_modules"]
             .as_array()
             .context("Missing `target_modules` in adapter_config.json")?
@@ -1814,7 +1897,7 @@ impl Qwen35Model {
             .map(String::from)
             .collect();
         let (_, mask) = resolve_qwen35_lora_targets(Some(&target_names.join(",")))?;
-        self.init_lora(rank, alpha, mask, 0)?;
+        self.init_lora(rank, effective_alpha, mask, 0)?;
 
         let file = File::open(resolved_dir.join("adapter_model.safetensors"))?;
         let mmap = unsafe { Mmap::map(&file)? };
@@ -3185,14 +3268,22 @@ pub(crate) mod tests {
             repeat_penalty: 1.0,
             beta: 0.04,
             clip_eps: 0.2,
+            clip_eps_low: None,
+            clip_eps_high: None,
+            loss_type: "grpo".into(),
+            is_level: "token".into(),
             rank: 2,
             alpha: Some(4.0),
+            rslora: false,
             targets: Some("all".into()),
             lr: 1e-3,
             wd: 0.0,
             max_grad_norm: 1.0,
             warmup_steps: 0,
             decay_steps: 0,
+            lr_schedule: "linear".into(),
+            min_lr_ratio: 0.1,
+            stable_ratio: 0.7,
             eval_every: 2,
             seed: 19,
             nf4: true,
@@ -3406,6 +3497,7 @@ pub(crate) mod tests {
             nf4: false,
             rank: 4,
             alpha: Some(8.0),
+            rslora: false,
             targets: Some("all".into()),
             base_id: None,
             revision: None,
@@ -3441,6 +3533,9 @@ pub(crate) mod tests {
             max_grad_norm: 1.0,
             warmup_steps: 0,
             decay_steps: 0,
+            lr_schedule: "linear".into(),
+            min_lr_ratio: 0.1,
+            stable_ratio: 0.7,
             checkpoint_every: 0,
             stop_after: 0,
             epochs: 2,

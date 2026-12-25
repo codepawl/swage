@@ -1,5 +1,18 @@
-param([ValidatePattern('^(sm|compute)_[0-9]+[a-z]?(,\s*(sm|compute)_[0-9]+[a-z]?)*$')][string]$Arch='sm_86', [switch]$BenchFlash, [switch]$Vendor, [switch]$ExperimentalNF4, [string]$WheelOutput)
+param([ValidatePattern('^((sm|compute)_[0-9]+[a-z]?(,\s*(sm|compute)_[0-9]+[a-z]?)*)?$')][string]$Arch='', [switch]$BenchFlash, [switch]$Vendor, [switch]$ExperimentalNF4, [string]$WheelOutput)
 $ErrorActionPreference='Stop'
+if ([string]::IsNullOrWhiteSpace($Arch)) {
+    try {
+        $detected = (nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>$null | Select-Object -First 1).Trim()
+        if ($detected -match '^([0-9]+)\.([0-9]+)$') {
+            $Arch = "sm_$($Matches[1])$($Matches[2])"
+        } else {
+            $Arch = 'sm_86'
+        }
+    } catch {
+        $Arch = 'sm_86'
+    }
+    Write-Host "Auto-detected CUDA arch: $Arch"
+}
 $gencodeFlags = @()
 foreach ($rawArch in ($Arch -split ',')) {
     $entry = $rawArch.Trim()

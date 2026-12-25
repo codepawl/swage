@@ -866,10 +866,19 @@ pub fn load_adapter_metadata(adapter_path: &Path) -> Result<(PathBuf, usize, f64
         .get("r")
         .and_then(Value::as_u64)
         .context("Missing integer `r` in adapter_config.json")? as usize;
-    let alpha = metadata
+    let raw_alpha = metadata
         .get("lora_alpha")
         .and_then(Value::as_f64)
         .unwrap_or(rank as f64);
+    let use_rslora = metadata
+        .get("use_rslora")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let alpha = if use_rslora && rank > 0 {
+        raw_alpha * (rank as f64).sqrt()
+    } else {
+        raw_alpha
+    };
     let targets = match metadata.get("target_modules").and_then(Value::as_array) {
         Some(list) => list
             .iter()

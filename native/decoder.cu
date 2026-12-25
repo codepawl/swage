@@ -608,7 +608,9 @@ __global__ void cross_entropy(const float* logits, const int* labels, const int*
 __global__ void grpo_loss_grad(
     const float* logits, const int* labels,
     const float* ref_logp, const float* old_logp,
-    float advantage, float clip_eps, float beta, float inv_norm, int vocab,
+    float advantage, float clip_eps_low, float clip_eps_high,
+    int loss_mode, int is_sequence, float seq_log_ratio,
+    float beta, float inv_norm, int vocab,
     float* grad, BF* compact_grad,
     float* out_loss, float* out_kl, float* out_clipped) {
     int row = blockIdx.x, y = labels[row];
@@ -638,16 +640,29 @@ __global__ void grpo_loss_grad(
     z = reduce(z);
     float cur_logp = logits[y] - hi - logf(z);
     float ratio = 1.f;
-    if (old_logp) {
+    if (is_sequence) {
+        float lr_diff = fminf(fmaxf(seq_log_ratio, -10.f), 10.f);
+        ratio = expf(lr_diff);
+    } else if (old_logp) {
         float lr_diff = fminf(fmaxf(cur_logp - old_logp[row], -10.f), 10.f);
         ratio = expf(lr_diff);
     }
-    float clipped_ratio = fminf(fmaxf(ratio, 1.f - clip_eps), 1.f + clip_eps);
-    float surr1 = ratio * advantage;
-    float surr2 = clipped_ratio * advantage;
-    bool is_clipped = old_logp && (surr2 < surr1);
-    float surr_loss = -fminf(surr1, surr2);
-    float d_surr_d_nll = is_clipped ? 0.f : (ratio * advantage);
+    float clipped_ratio = fminf(fmaxf(ratio, 1.f - clip_eps_low), 1.f + clip_eps_high);
+    bool is_clipped = false;
+    float surr_loss = 0.f;
+    float d_surr_d_nll = 0.f;
+    if (loss_mode == 1) {
+        // CISPO: clip importance weight with stop-gradient, preserve gradient flow on rare tokens.
+        is_clipped = (ratio < 1.f - clip_eps_low) || (ratio > 1.f + clip_eps_high);
+        surr_loss = -(clipped_ratio * advantage);
+        d_surr_d_nll = clipped_ratio * advantage;
+    } else {
+        float surr1 = ratio * advantage;
+        float surr2 = clipped_ratio * advantage;
+        is_clipped = (old_logp || is_sequence) && (surr2 < surr1);
+        surr_loss = -fminf(surr1, surr2);
+        d_surr_d_nll = is_clipped ? 0.f : (ratio * advantage);
+    }
     float kl = 0.f;
     float d_kl_d_nll = 0.f;
     if (beta > 0.f && ref_logp) {
@@ -3034,17 +3049,21 @@ struct Decoder {
         }
     }
 
-    void update_grpo_group(const int* seq_data, const float* ref_logprobs,
-                           const float* old_logprobs, const float* advantages,
-                           int count, float beta, float clip_eps, float rate,
-                           float clip, bool do_step, double* out_metrics,
-                           float* out_norm, float* out_grad) {
+    void update_grpo_group_v2(const int* seq_data, const float* ref_logprobs,
+                              const float* old_logprobs, const float* advantages,
+                              int count, float beta, float clip_eps_low, float clip_eps_high,
+                              int loss_mode, int is_sequence,
+                              const float* seq_log_ratios, const float* per_seq_inv_norm,
+                              float rate, float clip, bool do_step, double* out_metrics,
+                              float* out_norm, float* out_grad) {
         require(rank > 0 && batch == 1 && !packed_seq && !quantize_lm_head,
                 "GRPO requires LoRA, batch=1, unpacked sequences, and BF16 lm_head");
         require(seq_data && advantages && out_metrics && out_norm, "Invalid GRPO pointers");
         require(beta == 0.f || ref_logprobs != nullptr, "GRPO beta > 0 requires ref_logprobs");
         require(count > 0 && std::isfinite(beta) && beta >= 0.f &&
-                std::isfinite(clip_eps) && clip_eps >= 0.f &&
+                std::isfinite(clip_eps_low) && clip_eps_low >= 0.f &&
+                std::isfinite(clip_eps_high) && clip_eps_high >= 0.f &&
+                (loss_mode == 0 || loss_mode == 1) &&
                 std::isfinite(rate) && rate >= 0.f &&
                 std::isfinite(clip) && clip >= 0.f,
                 "Invalid GRPO hyperparameters");
@@ -3054,6 +3073,8 @@ struct Decoder {
         for (int k = 0; k < count; ++k) {
             const int* seq_k = seq_data + size_t(k) * stride;
             require(std::isfinite(advantages[k]), "Nonfinite GRPO advantage");
+            if (seq_log_ratios) require(std::isfinite(seq_log_ratios[k]), "Nonfinite seq_log_ratio");
+            if (per_seq_inv_norm) require(std::isfinite(per_seq_inv_norm[k]) && per_seq_inv_norm[k] >= 0.f, "Invalid per_seq_inv_norm");
             for (int i = 0; i < rows; ++i) {
                 const int x = seq_k[i];
                 const int y = seq_k[rows + i];
@@ -3063,7 +3084,7 @@ struct Decoder {
             }
         }
         require(total_resp_tokens > 0, "GRPO group has no supervised completion tokens");
-        const float inv_norm = 1.f / float(total_resp_tokens);
+        const float default_inv_norm = 1.f / float(total_resp_tokens);
         accumulated.reserve(train_count);
         grpo_ref_buf.reserve(rows);
         grpo_old_buf.reserve(rows);
@@ -3083,6 +3104,8 @@ struct Decoder {
         const float one = 1.f;
         for (int k = 0; k < count; ++k) {
             const int* seq_k = seq_data + size_t(k) * stride;
+            const float inv_norm = per_seq_inv_norm ? per_seq_inv_norm[k] : default_inv_norm;
+            const float seq_lr = seq_log_ratios ? seq_log_ratios[k] : 0.f;
             check(cudaMemcpyAsync(tokens.p, seq_k, stride * sizeof(int), cudaMemcpyHostToDevice, stream));
             if (packed_input) gather_input_rows(seq_k);
             const float* ref_ptr = nullptr;
@@ -3110,7 +3133,8 @@ struct Decoder {
                     logits.x, tokens.p + rows + start,
                     ref_ptr ? ref_ptr + start : nullptr,
                     old_ptr ? old_ptr + start : nullptr,
-                    advantages[k], clip_eps, beta, inv_norm, vocab,
+                    advantages[k], clip_eps_low, clip_eps_high, loss_mode, is_sequence, seq_lr,
+                    beta, inv_norm, vocab,
                     logits.g, head_dy,
                     loss.p + start, grpo_kl_buf.p + start, grpo_clip_buf.p + start);
                 if (compact_head()) {
@@ -3621,13 +3645,28 @@ API const char* lm_token_logprobs(void* handle,const int* input,int use_lora,flo
         static_cast<Decoder*>(handle)->eval_token_logprobs(input,use_lora!=0,out_logprobs);
     });
 }
+API const char* lm_grpo_group_v2(void* handle,const int* seq_data,const float* ref_logprobs,
+                                 const float* old_logprobs,const float* advantages,int count,
+                                 float beta,float clip_eps_low,float clip_eps_high,
+                                 int loss_mode,int is_sequence,
+                                 const float* seq_log_ratios,const float* per_seq_inv_norm,
+                                 float rate,float clip,int do_step,
+                                 double* out_metrics,float* out_norm,float* out_grad) {
+    return guarded([&] {
+        static_cast<Decoder*>(handle)->update_grpo_group_v2(
+            seq_data,ref_logprobs,old_logprobs,advantages,count,beta,clip_eps_low,clip_eps_high,
+            loss_mode,is_sequence,seq_log_ratios,per_seq_inv_norm,rate,clip,
+            do_step!=0,out_metrics,out_norm,out_grad);
+    });
+}
 API const char* lm_grpo_group(void* handle,const int* seq_data,const float* ref_logprobs,
                               const float* old_logprobs,const float* advantages,int count,
                               float beta,float clip_eps,float rate,float clip,int do_step,
                               double* out_metrics,float* out_norm,float* out_grad) {
     return guarded([&] {
-        static_cast<Decoder*>(handle)->update_grpo_group(
-            seq_data,ref_logprobs,old_logprobs,advantages,count,beta,clip_eps,rate,clip,
+        static_cast<Decoder*>(handle)->update_grpo_group_v2(
+            seq_data,ref_logprobs,old_logprobs,advantages,count,beta,clip_eps,clip_eps,
+            0,0,nullptr,nullptr,rate,clip,
             do_step!=0,out_metrics,out_norm,out_grad);
     });
 }
@@ -3992,13 +4031,27 @@ API const char* qwen35_token_logprobs(void* handle,const int* inputs,const int* 
         static_cast<Qwen35Engine*>(handle)->token_logprobs(inputs,labels,len,out_logprobs);
     });
 }
+API const char* qwen35_train_grpo_seq_v2(void* handle,const int* inputs,const int* labels,
+                                         const float* ref_logp,const float* old_logp,int len,
+                                         float advantage,float clip_eps_low,float clip_eps_high,
+                                         int loss_mode,int is_sequence,float seq_log_ratio,
+                                         float beta,float inv_norm,
+                                         float* out_loss,float* out_kl,float* out_clipped) {
+    return guarded([&] {
+        static_cast<Qwen35Engine*>(handle)->train_grpo_seq_v2(
+            inputs,labels,ref_logp,old_logp,len,advantage,clip_eps_low,clip_eps_high,
+            loss_mode,is_sequence,seq_log_ratio,beta,inv_norm,
+            out_loss,out_kl,out_clipped);
+    });
+}
 API const char* qwen35_train_grpo_seq(void* handle,const int* inputs,const int* labels,
                                       const float* ref_logp,const float* old_logp,int len,
                                       float advantage,float clip_eps,float beta,float inv_norm,
                                       float* out_loss,float* out_kl,float* out_clipped) {
     return guarded([&] {
-        static_cast<Qwen35Engine*>(handle)->train_grpo_seq(
-            inputs,labels,ref_logp,old_logp,len,advantage,clip_eps,beta,inv_norm,
+        static_cast<Qwen35Engine*>(handle)->train_grpo_seq_v2(
+            inputs,labels,ref_logp,old_logp,len,advantage,clip_eps,clip_eps,
+            0,0,0.f,beta,inv_norm,
             out_loss,out_kl,out_clipped);
     });
 }
