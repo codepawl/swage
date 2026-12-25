@@ -36,7 +36,7 @@ swage serve Qwen/Qwen3.5-4B --speculative mtp --no-think \
 | `GET /ui/runs` | Lists training runs inside `--runs-dir <dir>` (requires Bearer auth when `--api-key` is set) |
 | `GET /ui/runs/{id}` | Returns normalized curves and summary JSON for one run inside `--runs-dir` (rejects traversal and requires Bearer auth when set) |
 | `OPTIONS *` | Returns `204` CORS preflight headers without waiting on the GPU worker |
-| `GET /health` | Returns `status`, `model`, `backend`, `template`, `tool_format`, `speculative`, `structured_outputs`, `context_length`, `kv_len`, `active_requests`, and `queued_requests` without blocking |
+| `GET /health` | Returns model metadata, `kv_len`, `active_requests`, `queued_requests`, `prefix_cache_slots_used`, `prefix_cache_slots_max`, and `max_batch_size` without blocking |
 | `GET /v1/models` | Lists the active `--model-name` (or repo ID) without blocking |
 | `GET /v1/models/{id}` | Returns `200` for the active model ID or `404` otherwise |
 | `POST /v1/completions` | Supports `stream: false` JSON, `stream: true` SSE with `stream_options.include_usage`, `stop`, and `cached_tokens` |
@@ -59,3 +59,6 @@ swage serve Qwen/Qwen3.5-4B --speculative mtp --no-think \
 - Set `--api-key` or `SWAGE_API_KEY` to require `Authorization: Bearer <key>` on `/v1/*` and `/ui/runs*`.
 - Tool calls parse both `qwen35_xml` (`<function=...><parameter=...>`) and `hermes_json` (`{"name":...,"arguments":...}`).
 - Prefix cache hits appear in `usage.prompt_tokens_details.cached_tokens`. On `Qwen 3.5`, the server preserves raw multi-parameter tool-call order across turns so Turn 2+ reuses the cached prefix.
+- Host-RAM KV and SSM prefix cache: pass `--prefix-cache-slots <N>` (default `8`, `0` disables) and `--prefix-cache-ram-mb <M>` (default `4096`, clamped to `25%` of available RAM).
+- Coalesced ragged micro-batching on `Qwen 3.5`: pass `--max-batch-size <B>` (default `4`, max `8`, `1` disables) and `--batch-wait-ms <MS>` (default `5`).
+- Adapter `lm_head` precision: `serve` keeps `lm_head` in BF16 by default when `--adapter` is set. Pass `--quantize-lm-head` to force NF4 `lm_head`, or `--no-quantize-lm-head` to keep BF16 without an adapter.

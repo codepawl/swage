@@ -43,6 +43,15 @@ Non-zero exit codes, HTTP errors, invalid output, or timeouts score `(0.0, false
 - `Qwen3` / `Llama` / `Qwen2` / `Mistral`: pass `--draft-model <path-or-repo>` (and optional `--draft-adapter`) to run DFlash speculative rollouts.
 - DAPO resampling: `--resample-max-tries 3` (default) draws up to three extra prompts when a group hits zero reward variance. Pass `0` to disable resampling.
 
+## Multi-turn environment rollouts
+
+Pass `--env-cmd "<command>"` or `--env-url "<url>"` to run multi-turn RL episodes with masked observations. Training loss applies only to model-generated tokens.
+
+- `--env-timeout-ms <MS>`: per-step timeout in milliseconds (default `15000`).
+- `--max-turns <N>`: maximum turns per rollout (default `4` when an environment is set, else `1`).
+- `--max-turn-tokens <N>`: token limit per turn (default equals `--max-new-tokens`).
+- Reference scripts: `examples/rlm/rlm_env_server.py` and `examples/rlm/rlm_client.py` (standard library only).
+
 ## Example commands
 
 ```sh

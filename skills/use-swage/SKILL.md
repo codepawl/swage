@@ -34,7 +34,7 @@ license: MIT
 
 ## Hard rules
 
-- Require Ampere or newer GPUs (`sm_80`, `sm_86`, `sm_89`). Support HuggingFace safetensors, `swage_nf4_v1` packed checkpoints, and GGUF (Llama, Qwen2, Qwen3, Mistral with 15 GGML quant types). Reject MoE and external AWQ/GPTQ/FP8 safetensors.
+- Require Ampere or newer GPUs (`sm_80`, `sm_86`, `sm_89`). Support HuggingFace safetensors, `swage_nf4_v1` packed checkpoints, and GGUF (Llama, Qwen2, Qwen3, `Qwen 3.5`, and Mistral with 15 GGML quant types). Reject MoE and external AWQ/GPTQ/FP8 safetensors.
 - On `mistral`, keep `--length` less than or equal to `sliding_window`.
 - Keep `--batch 1` with `--dpo`. Do not combine `--dpo` with `--pack` or `--target-tokens-per-step`.
 - Do not combine `--target-tokens-per-step` with `--accumulate-steps` greater than `1`.
@@ -49,6 +49,6 @@ license: MIT
 | Task | Read |
 | --- | --- |
 | SFT, packing, DPO, DiLoCo, resume, `train-draft`, JSONL schemas, LoRA targets | [references/training.md](references/training.md) |
-| GRPO, built-in and external verifiers (`cmd` / `http`), resampling, batched rollouts | [references/grpo.md](references/grpo.md) |
-| `generate`, `chat`, `serve`, endpoints, SSE, tool calls, prefix caching | [references/serving-and-inference.md](references/serving-and-inference.md) |
+| GRPO, built-in and external verifiers (`cmd` / `http`), multi-turn env rollouts, resampling | [references/grpo.md](references/grpo.md) |
+| `generate`, `chat`, `serve`, endpoints, SSE, tool calls, prefix caching, micro-batching, adapter `lm_head` | [references/serving-and-inference.md](references/serving-and-inference.md) |
 | CUDA auto-fetch, WDDM VRAM, manual offload flags, Windows quoting | [references/troubleshooting.md](references/troubleshooting.md) |
