@@ -1,8 +1,10 @@
 //! OpenAI-compatible HTTP server (`swage serve`) with streaming SSE, dual tool-call support,
 //! and KV / DeltaNet prefix cache reuse.
 
+pub mod compat;
 pub mod http;
 pub mod openai;
+pub mod phase6;
 pub mod ui;
 
 use std::io::Write;
@@ -26,16 +28,22 @@ use crate::config::{
 };
 use crate::decoder::{DFlashModel, Decoder, DecoderOptions};
 use crate::generate::{
-    emit_decoded_delta, load_adapter_metadata, run_generation_turn_with_constraint,
-    run_qwen35_turn_with_constraint, sample_next_token_with_history,
+    emit_decoded_delta, load_adapter_metadata, run_generation_turn_with_options,
+    run_qwen35_turn_with_options, sample_next_token_with_history, TokenLogprobItem,
 };
 use crate::hub::resolve_model;
 use crate::memory_plan::auto_fit;
 use crate::qwen35::Qwen35Model;
+use crate::serve::compat::{
+    anthropic_to_chat_request, build_anthropic_content_blocks, build_anthropic_response,
+    build_openai_response_object, format_prometheus_metrics, map_anthropic_stop_reason,
+    responses_to_chat_request, AnthropicMessagesRequest, DetokenizeRequest,
+    OpenAiResponsesRequest, PrometheusSnapshot, TokenizeRequest,
+};
 use crate::serve::http::{
-    check_bearer_auth, read_http_request, write_cors_preflight, write_json_response,
-    write_openai_error, write_sse_data, write_sse_done, write_sse_headers, write_static_response,
-    HttpRequest,
+    check_anthropic_or_bearer_auth, check_bearer_auth, read_http_request, write_cors_preflight,
+    write_json_response, write_openai_error, write_sse_data, write_sse_done, write_sse_event,
+    write_sse_headers, write_static_response, write_text_response, HttpRequest,
 };
 use crate::serve::openai::{
     canonicalize_parsed_tool_calls_key, detect_tool_format, encode_openai_prompt_with_override,
@@ -62,9 +70,16 @@ pub struct ServeArgs {
     pub top_k: usize,
     pub top_p: f64,
     pub repeat_penalty: f64,
+    pub min_p: f64,
+    pub presence_penalty: f64,
+    pub frequency_penalty: f64,
     pub seed: u64,
     pub nf4: bool,
     pub quantize_lm_head: bool,
+    pub kv_cache_quant: String,
+    pub cpu_moe_layers: usize,
+    pub paged_kv_pages: usize,
+    pub prefill_chunk_tokens: usize,
     pub speculative: String,
     pub draft_model: Option<String>,
     pub draft_adapter: Option<PathBuf>,
@@ -77,6 +92,13 @@ pub struct ServeArgs {
     pub runs_dir: Option<PathBuf>,
     pub prefix_cache_slots: usize,
     pub prefix_cache_ram_mb: usize,
+    pub prefix_cache_dir: Option<PathBuf>,
+    pub prefix_cache_disk_gb: f64,
+    pub adapter_specs: Vec<String>,
+    pub adapters_dir: Option<PathBuf>,
+    pub models_dir: Option<PathBuf>,
+    pub keep_alive: u64,
+    pub mmproj: Option<PathBuf>,
     pub max_batch_size: usize,
     pub batch_wait_ms: u64,
     pub host_embeddings: bool,
@@ -107,6 +129,7 @@ pub struct CompletionResult {
     pub stop_reason: String,
     pub expect_think_open: bool,
     pub decode_seconds: f64,
+    pub logprobs: Vec<Value>,
 }
 
 pub struct ServeLiveStats {
@@ -115,6 +138,8 @@ pub struct ServeLiveStats {
     pub prefix_cache_hits: u64,
     pub prefix_cache_saves: u64,
     pub batched_requests: u64,
+    pub paged_kv_pages_used: usize,
+    pub gpu_radix_hits: u64,
 }
 
 pub enum BatchRequest {
@@ -147,10 +172,44 @@ pub trait ServeBackend {
             prefix_cache_hits: 0,
             prefix_cache_saves: 0,
             batched_requests: 0,
+            paged_kv_pages_used: 0,
+            gpu_radix_hits: 0,
         }
     }
     fn expects_open_think(&self, _request: &ChatCompletionRequest) -> bool {
         false
+    }
+    fn tokenize_text(
+        &self,
+        _text: &str,
+        _add_special_tokens: bool,
+    ) -> std::result::Result<Vec<u32>, (u16, &'static str, String)> {
+        Err((
+            501,
+            "Not Implemented",
+            "Tokenization endpoint is not implemented for this backend".to_string(),
+        ))
+    }
+    fn detokenize_ids(
+        &self,
+        _tokens: &[u32],
+        _skip_special_tokens: bool,
+    ) -> std::result::Result<String, (u16, &'static str, String)> {
+        Err((
+            501,
+            "Not Implemented",
+            "Detokenization endpoint is not implemented for this backend".to_string(),
+        ))
+    }
+    fn hidden_embeddings(
+        &mut self,
+        _text: &str,
+    ) -> std::result::Result<(Vec<f32>, usize), (u16, &'static str, String)> {
+        Err((
+            501,
+            "Not Implemented",
+            "Embeddings endpoint is not implemented for this backend".to_string(),
+        ))
     }
     fn complete(
         &mut self,
@@ -211,12 +270,19 @@ struct ServerMeta {
     kv_len: AtomicUsize,
     active_requests: AtomicUsize,
     queued_requests: AtomicUsize,
+    total_requests: AtomicU64,
+    total_prompt_tokens: AtomicU64,
+    total_completion_tokens: AtomicU64,
+    total_cached_tokens: AtomicU64,
     prefix_cache_slots_used: AtomicUsize,
     prefix_cache_ram_bytes: AtomicUsize,
     prefix_cache_hits: AtomicU64,
     prefix_cache_saves: AtomicU64,
     max_batch_size: usize,
     batched_requests: AtomicU64,
+    paged_kv_pages_used: AtomicUsize,
+    gpu_radix_hits: AtomicU64,
+    started_at: std::time::Instant,
 }
 
 impl ServerMeta {
@@ -228,13 +294,51 @@ impl ServerMeta {
             kv_len: AtomicUsize::new(backend.kv_len()),
             active_requests: AtomicUsize::new(0),
             queued_requests: AtomicUsize::new(0),
+            total_requests: AtomicU64::new(0),
+            total_prompt_tokens: AtomicU64::new(0),
+            total_completion_tokens: AtomicU64::new(0),
+            total_cached_tokens: AtomicU64::new(0),
             prefix_cache_slots_used: AtomicUsize::new(stats.prefix_cache_slots_used),
             prefix_cache_ram_bytes: AtomicUsize::new(stats.prefix_cache_ram_bytes),
             prefix_cache_hits: AtomicU64::new(stats.prefix_cache_hits),
             prefix_cache_saves: AtomicU64::new(stats.prefix_cache_saves),
             max_batch_size: backend.max_batch_size(),
             batched_requests: AtomicU64::new(stats.batched_requests),
+            paged_kv_pages_used: AtomicUsize::new(stats.paged_kv_pages_used),
+            gpu_radix_hits: AtomicU64::new(stats.gpu_radix_hits),
+            started_at: std::time::Instant::now(),
         }
+    }
+
+    fn record_completion(&self, result: &CompletionResult) {
+        self.total_requests.fetch_add(1, Ordering::Relaxed);
+        self.total_prompt_tokens
+            .fetch_add(result.prompt_tokens as u64, Ordering::Relaxed);
+        self.total_completion_tokens
+            .fetch_add(result.completion_tokens as u64, Ordering::Relaxed);
+        self.total_cached_tokens
+            .fetch_add(result.cached_tokens as u64, Ordering::Relaxed);
+    }
+
+    fn prometheus_text(&self) -> String {
+        format_prometheus_metrics(&PrometheusSnapshot {
+            model_id: &self.model_id,
+            total_requests: self.total_requests.load(Ordering::Relaxed),
+            active_requests: self.active_requests.load(Ordering::Relaxed),
+            queued_requests: self.queued_requests.load(Ordering::Relaxed),
+            prompt_tokens: self.total_prompt_tokens.load(Ordering::Relaxed),
+            completion_tokens: self.total_completion_tokens.load(Ordering::Relaxed),
+            cached_tokens: self.total_cached_tokens.load(Ordering::Relaxed),
+            prefix_cache_slots_used: self.prefix_cache_slots_used.load(Ordering::Relaxed),
+            prefix_cache_ram_bytes: self.prefix_cache_ram_bytes.load(Ordering::Relaxed),
+            prefix_cache_hits: self.prefix_cache_hits.load(Ordering::Relaxed),
+            prefix_cache_saves: self.prefix_cache_saves.load(Ordering::Relaxed),
+            batched_requests: self.batched_requests.load(Ordering::Relaxed),
+            paged_kv_pages_used: self.paged_kv_pages_used.load(Ordering::Relaxed),
+            gpu_radix_hits: self.gpu_radix_hits.load(Ordering::Relaxed),
+            kv_len: self.kv_len.load(Ordering::Relaxed),
+            uptime_seconds: self.started_at.elapsed().as_secs_f64(),
+        })
     }
 
     fn sync_from_backend<B: ServeBackend>(&self, backend: &B) {
@@ -250,6 +354,10 @@ impl ServerMeta {
             .store(stats.prefix_cache_saves, Ordering::Relaxed);
         self.batched_requests
             .store(stats.batched_requests, Ordering::Relaxed);
+        self.paged_kv_pages_used
+            .store(stats.paged_kv_pages_used, Ordering::Relaxed);
+        self.gpu_radix_hits
+            .store(stats.gpu_radix_hits, Ordering::Relaxed);
     }
 
     fn health_json(&self) -> Value {
@@ -290,6 +398,14 @@ impl ServerMeta {
         object.insert(
             "batched_requests".to_string(),
             json!(self.batched_requests.load(Ordering::Relaxed)),
+        );
+        object.insert(
+            "paged_kv_pages_used".to_string(),
+            json!(self.paged_kv_pages_used.load(Ordering::Relaxed)),
+        );
+        object.insert(
+            "gpu_radix_hits".to_string(),
+            json!(self.gpu_radix_hits.load(Ordering::Relaxed)),
         );
         Value::Object(object)
     }
@@ -359,6 +475,20 @@ enum WorkerJob {
         request_tag: String,
         event_tx: mpsc::SyncSender<WorkerEvent>,
     },
+    Tokenize {
+        text: String,
+        add_special_tokens: bool,
+        reply_tx: mpsc::SyncSender<std::result::Result<Vec<u32>, (u16, &'static str, String)>>,
+    },
+    Detokenize {
+        tokens: Vec<u32>,
+        skip_special_tokens: bool,
+        reply_tx: mpsc::SyncSender<std::result::Result<String, (u16, &'static str, String)>>,
+    },
+    Embed {
+        text: String,
+        reply_tx: mpsc::SyncSender<std::result::Result<(Vec<f32>, usize), (u16, &'static str, String)>>,
+    },
     Shutdown,
 }
 
@@ -420,6 +550,357 @@ fn handle_request(
 
     if request.method == "GET" && request.path == "/health" {
         return write_json_response(stream, 200, "OK", &state.meta.health_json());
+    }
+
+    if request.method == "GET" && request.path == "/metrics" {
+        if !check_bearer_auth(&request.headers, api_key) {
+            return write_openai_error(
+                stream,
+                401,
+                "Unauthorized",
+                "Missing or invalid Bearer API key",
+                "authentication_error",
+            );
+        }
+        return write_text_response(
+            stream,
+            200,
+            "OK",
+            "text/plain; version=0.0.4; charset=utf-8",
+            &state.meta.prometheus_text(),
+        );
+    }
+
+    if request.method == "POST" && request.path == "/v1/embeddings" {
+        if !check_bearer_auth(&request.headers, api_key) {
+            return write_openai_error(
+                stream,
+                401,
+                "Unauthorized",
+                "Missing or invalid Bearer API key",
+                "authentication_error",
+            );
+        }
+        let body_val: Value = match serde_json::from_slice(&request.body) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                return write_openai_error(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &format!("Invalid JSON body: {error}"),
+                    "invalid_request_error",
+                );
+            }
+        };
+        let inputs: Vec<String> = match body_val.get("input") {
+            Some(Value::String(text)) => vec![text.clone()],
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(|item| item.as_str().map(String::from))
+                .collect(),
+            _ => {
+                return write_openai_error(
+                    stream,
+                    400,
+                    "Bad Request",
+                    "Expected `input` string or array of strings",
+                    "invalid_request_error",
+                );
+            }
+        };
+        if inputs.is_empty() {
+            return write_openai_error(
+                stream,
+                400,
+                "Bad Request",
+                "`input` cannot be empty",
+                "invalid_request_error",
+            );
+        }
+        let mut data = Vec::with_capacity(inputs.len());
+        let mut total_tokens = 0usize;
+        for (index, text) in inputs.into_iter().enumerate() {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            if state
+                .job_tx
+                .send(WorkerJob::Embed { text, reply_tx })
+                .is_err()
+            {
+                return write_openai_error(
+                    stream,
+                    503,
+                    "Service Unavailable",
+                    "Server worker stopped",
+                    "server_error",
+                );
+            }
+            match reply_rx.recv() {
+                Ok(Ok((embedding, token_count))) => {
+                    total_tokens += token_count;
+                    data.push(json!({
+                        "object": "embedding",
+                        "index": index,
+                        "embedding": embedding,
+                    }));
+                }
+                Ok(Err((status, reason, message))) => {
+                    return write_openai_error(stream, status, reason, &message, "server_error");
+                }
+                Err(_) => {
+                    return write_openai_error(
+                        stream,
+                        503,
+                        "Service Unavailable",
+                        "Embedding worker dropped response",
+                        "server_error",
+                    );
+                }
+            }
+        }
+        let payload = json!({
+            "object": "list",
+            "data": data,
+            "model": state.meta.model_id,
+            "usage": {
+                "prompt_tokens": total_tokens,
+                "total_tokens": total_tokens,
+            }
+        });
+        return write_json_response(stream, 200, "OK", &payload);
+    }
+
+    if request.method == "POST" && request.path == "/v1/rerank" {
+        if !check_bearer_auth(&request.headers, api_key) {
+            return write_openai_error(
+                stream,
+                401,
+                "Unauthorized",
+                "Missing or invalid Bearer API key",
+                "authentication_error",
+            );
+        }
+        let body_val: Value = match serde_json::from_slice(&request.body) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                return write_openai_error(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &format!("Invalid JSON body: {error}"),
+                    "invalid_request_error",
+                );
+            }
+        };
+        let Some(query) = body_val.get("query").and_then(Value::as_str) else {
+            return write_openai_error(
+                stream,
+                400,
+                "Bad Request",
+                "Missing `query` string",
+                "invalid_request_error",
+            );
+        };
+        let Some(doc_items) = body_val.get("documents").and_then(Value::as_array) else {
+            return write_openai_error(
+                stream,
+                400,
+                "Bad Request",
+                "Missing `documents` array",
+                "invalid_request_error",
+            );
+        };
+        let documents: Vec<String> = doc_items
+            .iter()
+            .filter_map(|item| {
+                item.as_str()
+                    .map(String::from)
+                    .or_else(|| item.get("text").and_then(Value::as_str).map(String::from))
+            })
+            .collect();
+        if documents.is_empty() {
+            return write_openai_error(
+                stream,
+                400,
+                "Bad Request",
+                "`documents` cannot be empty",
+                "invalid_request_error",
+            );
+        }
+        let top_n = body_val
+            .get("top_n")
+            .and_then(Value::as_u64)
+            .map(|value| value as usize);
+        let embed_one = |text: String| -> std::result::Result<(Vec<f32>, usize), (u16, &'static str, String)> {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            state
+                .job_tx
+                .send(WorkerJob::Embed { text, reply_tx })
+                .map_err(|_| (503, "Service Unavailable", "Server worker stopped".to_string()))?;
+            reply_rx
+                .recv()
+                .map_err(|_| (503, "Service Unavailable", "Embedding worker dropped response".to_string()))?
+        };
+        let (query_vec, mut total_tokens) = match embed_one(query.to_string()) {
+            Ok(pair) => pair,
+            Err((status, reason, message)) => {
+                return write_openai_error(stream, status, reason, &message, "server_error");
+            }
+        };
+        let mut doc_vecs = Vec::with_capacity(documents.len());
+        for doc in &documents {
+            match embed_one(doc.clone()) {
+                Ok((vec_out, count)) => {
+                    total_tokens += count;
+                    doc_vecs.push(vec_out);
+                }
+                Err((status, reason, message)) => {
+                    return write_openai_error(stream, status, reason, &message, "server_error");
+                }
+            }
+        }
+        let ranked = phase6::rank_documents(&query_vec, &doc_vecs, top_n);
+        let results: Vec<Value> = ranked
+            .into_iter()
+            .map(|(doc_index, score)| {
+                json!({
+                    "index": doc_index,
+                    "relevance_score": score,
+                    "document": { "text": documents[doc_index] },
+                })
+            })
+            .collect();
+        let payload = json!({
+            "model": state.meta.model_id,
+            "results": results,
+            "usage": { "total_tokens": total_tokens },
+        });
+        return write_json_response(stream, 200, "OK", &payload);
+    }
+
+    if request.method == "POST"
+        && matches!(request.path.as_str(), "/tokenize" | "/v1/tokenize")
+    {
+        if !check_bearer_auth(&request.headers, api_key) {
+            return write_openai_error(
+                stream,
+                401,
+                "Unauthorized",
+                "Missing or invalid Bearer API key",
+                "authentication_error",
+            );
+        }
+        let parsed: TokenizeRequest = match serde_json::from_slice(&request.body) {
+            Ok(value) => value,
+            Err(error) => {
+                return write_openai_error(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &format!("Invalid JSON body: {error}"),
+                    "invalid_request_error",
+                );
+            }
+        };
+        let text = parsed.content.or(parsed.text).unwrap_or_default();
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if state
+            .job_tx
+            .send(WorkerJob::Tokenize {
+                text,
+                add_special_tokens: parsed.add_special_tokens.unwrap_or(false),
+                reply_tx,
+            })
+            .is_err()
+        {
+            return write_openai_error(
+                stream,
+                500,
+                "Internal Server Error",
+                "Inference worker stopped",
+                "server_error",
+            );
+        }
+        return match reply_rx.recv() {
+            Ok(Ok(tokens)) => write_json_response(
+                stream,
+                200,
+                "OK",
+                &json!({"tokens": tokens, "count": tokens.len()}),
+            ),
+            Ok(Err((code, status, message))) => {
+                write_openai_error(stream, code, status, &message, "invalid_request_error")
+            }
+            Err(_) => write_openai_error(
+                stream,
+                500,
+                "Internal Server Error",
+                "Inference worker exited unexpectedly",
+                "server_error",
+            ),
+        };
+    }
+
+    if request.method == "POST"
+        && matches!(request.path.as_str(), "/detokenize" | "/v1/detokenize")
+    {
+        if !check_bearer_auth(&request.headers, api_key) {
+            return write_openai_error(
+                stream,
+                401,
+                "Unauthorized",
+                "Missing or invalid Bearer API key",
+                "authentication_error",
+            );
+        }
+        let parsed: DetokenizeRequest = match serde_json::from_slice(&request.body) {
+            Ok(value) => value,
+            Err(error) => {
+                return write_openai_error(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &format!("Invalid JSON body: {error}"),
+                    "invalid_request_error",
+                );
+            }
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if state
+            .job_tx
+            .send(WorkerJob::Detokenize {
+                tokens: parsed.tokens,
+                skip_special_tokens: parsed.skip_special_tokens.unwrap_or(true),
+                reply_tx,
+            })
+            .is_err()
+        {
+            return write_openai_error(
+                stream,
+                500,
+                "Internal Server Error",
+                "Inference worker stopped",
+                "server_error",
+            );
+        }
+        return match reply_rx.recv() {
+            Ok(Ok(text)) => write_json_response(
+                stream,
+                200,
+                "OK",
+                &json!({"content": text, "text": text}),
+            ),
+            Ok(Err((code, status, message))) => {
+                write_openai_error(stream, code, status, &message, "invalid_request_error")
+            }
+            Err(_) => write_openai_error(
+                stream,
+                500,
+                "Internal Server Error",
+                "Inference worker exited unexpectedly",
+                "server_error",
+            ),
+        };
     }
 
     if state.ui_enabled && request.method == "GET" {
@@ -503,14 +984,570 @@ fn handle_request(
         }
     }
 
-    if request.path.starts_with("/v1/") && !check_bearer_auth(&request.headers, api_key) {
-        return write_openai_error(
-            stream,
-            401,
-            "Unauthorized",
-            "Missing or invalid Bearer API key",
-            "authentication_error",
+    if request.path.starts_with("/v1/") {
+        let authorized = if request.path == "/v1/messages" {
+            check_anthropic_or_bearer_auth(&request.headers, api_key)
+        } else {
+            check_bearer_auth(&request.headers, api_key)
+        };
+        if !authorized {
+            return write_openai_error(
+                stream,
+                401,
+                "Unauthorized",
+                "Missing or invalid API key",
+                "authentication_error",
+            );
+        }
+    }
+
+    if request.method == "POST" && request.path == "/v1/messages" {
+        let anthropic_request: AnthropicMessagesRequest =
+            match serde_json::from_slice(&request.body) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    return write_openai_error(
+                        stream,
+                        400,
+                        "Bad Request",
+                        &format!("Invalid JSON body: {error}"),
+                        "invalid_request_error",
+                    );
+                }
+            };
+        if anthropic_request.messages.is_empty() {
+            return write_openai_error(
+                stream,
+                400,
+                "Bad Request",
+                "messages must be a non-empty array",
+                "invalid_request_error",
+            );
+        }
+        let chat_request = anthropic_to_chat_request(&anthropic_request);
+        let is_streaming = chat_request.stream.unwrap_or(false);
+        let model_label = chat_request
+            .model
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| state.meta.model_id.clone());
+        let sequence = counter.fetch_add(1, Ordering::Relaxed);
+        let msg_id = format!("msg_swage_{sequence}");
+        let request_tag = format!("{sequence}");
+        if !try_acquire_queue_slot(&state.meta.queued_requests, state.max_queue) {
+            return write_openai_error(
+                stream,
+                503,
+                "Service Unavailable",
+                "Server request queue is full; try again shortly",
+                "server_error",
+            );
+        }
+        let (event_tx, event_rx) = mpsc::sync_channel::<WorkerEvent>(64);
+        if state
+            .job_tx
+            .send(WorkerJob::Chat {
+                request: chat_request,
+                request_tag: request_tag.clone(),
+                event_tx,
+            })
+            .is_err()
+        {
+            state.meta.queued_requests.fetch_sub(1, Ordering::AcqRel);
+            return write_openai_error(
+                stream,
+                500,
+                "Internal Server Error",
+                "Inference worker stopped",
+                "server_error",
+            );
+        }
+        if is_streaming {
+            write_sse_headers(stream)?;
+            let mut client_alive = write_sse_event(
+                stream,
+                "message_start",
+                &json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": msg_id,
+                        "type": "message",
+                        "role": "assistant",
+                        "model": model_label,
+                        "content": [],
+                        "stop_reason": Value::Null,
+                        "stop_sequence": Value::Null,
+                        "usage": {"input_tokens": 0, "output_tokens": 0}
+                    }
+                }),
+            )?;
+            let mut filter = SseChunkFilter::new(false);
+            let mut open_block: Option<(usize, &'static str)> = None;
+            let mut next_block_index = 0usize;
+            let mut done_result = None;
+            let emit_block_delta = |stream_out: &mut TcpStream,
+                                        kind: &'static str,
+                                        text: &str,
+                                        open_block_ref: &mut Option<(usize, &'static str)>,
+                                        next_idx: &mut usize|
+             -> Result<bool> {
+                if text.is_empty() {
+                    return Ok(true);
+                }
+                if open_block_ref.map(|(_, active)| active) != Some(kind) {
+                    if let Some((prev_idx, _)) = open_block_ref.take() {
+                        if !write_sse_event(
+                            stream_out,
+                            "content_block_stop",
+                            &json!({"type": "content_block_stop", "index": prev_idx}),
+                        )? {
+                            return Ok(false);
+                        }
+                    }
+                    let block_index = *next_idx;
+                    *next_idx += 1;
+                    let start_block = if kind == "thinking" {
+                        json!({"type": "thinking", "thinking": ""})
+                    } else {
+                        json!({"type": "text", "text": ""})
+                    };
+                    if !write_sse_event(
+                        stream_out,
+                        "content_block_start",
+                        &json!({"type": "content_block_start", "index": block_index, "content_block": start_block}),
+                    )? {
+                        return Ok(false);
+                    }
+                    *open_block_ref = Some((block_index, kind));
+                }
+                let (block_index, _) = open_block_ref.unwrap();
+                let delta_obj = if kind == "thinking" {
+                    json!({"type": "thinking_delta", "thinking": text})
+                } else {
+                    json!({"type": "text_delta", "text": text})
+                };
+                write_sse_event(
+                    stream_out,
+                    "content_block_delta",
+                    &json!({"type": "content_block_delta", "index": block_index, "delta": delta_obj}),
+                )
+            };
+            while let Ok(event) = event_rx.recv() {
+                match event {
+                    WorkerEvent::Started { expect_think_open } => {
+                        filter = SseChunkFilter::new(expect_think_open);
+                    }
+                    WorkerEvent::Delta(delta) => {
+                        if !client_alive {
+                            continue;
+                        }
+                        let filtered = filter.push(&delta);
+                        if !filtered.reasoning_content.is_empty() {
+                            client_alive = emit_block_delta(
+                                stream,
+                                "thinking",
+                                &filtered.reasoning_content,
+                                &mut open_block,
+                                &mut next_block_index,
+                            )?;
+                        }
+                        if client_alive && !filtered.content.is_empty() {
+                            client_alive = emit_block_delta(
+                                stream,
+                                "text",
+                                &filtered.content,
+                                &mut open_block,
+                                &mut next_block_index,
+                            )?;
+                        }
+                    }
+                    WorkerEvent::Done { result, kv_len } => {
+                        state.meta.kv_len.store(kv_len, Ordering::Relaxed);
+                        done_result = Some(result);
+                        break;
+                    }
+                }
+            }
+            let result = match done_result {
+                Some(Ok(done)) => {
+                    state.meta.record_completion(&done);
+                    done
+                }
+                Some(Err((_, _, message))) => {
+                    let _ = write_sse_event(
+                        stream,
+                        "error",
+                        &json!({"type": "error", "error": {"type": "api_error", "message": message}}),
+                    );
+                    return Ok(());
+                }
+                None => {
+                    let _ = write_sse_event(
+                        stream,
+                        "error",
+                        &json!({"type": "error", "error": {"type": "api_error", "message": "Inference worker exited unexpectedly"}}),
+                    );
+                    return Ok(());
+                }
+            };
+            if client_alive {
+                let tail = filter.flush();
+                if !tail.reasoning_content.is_empty() {
+                    client_alive = emit_block_delta(
+                        stream,
+                        "thinking",
+                        &tail.reasoning_content,
+                        &mut open_block,
+                        &mut next_block_index,
+                    )?;
+                }
+                if client_alive && !tail.content.is_empty() {
+                    client_alive = emit_block_delta(
+                        stream,
+                        "text",
+                        &tail.content,
+                        &mut open_block,
+                        &mut next_block_index,
+                    )?;
+                }
+                if client_alive {
+                    if let Some((prev_idx, _)) = open_block.take() {
+                        client_alive = write_sse_event(
+                            stream,
+                            "content_block_stop",
+                            &json!({"type": "content_block_stop", "index": prev_idx}),
+                        )?;
+                    }
+                }
+            }
+            let parsed = parse_assistant_output(
+                &result.raw_completion,
+                result.expect_think_open,
+                &request_tag,
+            );
+            if client_alive {
+                for call in &parsed.tool_calls {
+                    let block_index = next_block_index;
+                    next_block_index += 1;
+                    client_alive = write_sse_event(
+                        stream,
+                        "content_block_start",
+                        &json!({
+                            "type": "content_block_start",
+                            "index": block_index,
+                            "content_block": {"type": "tool_use", "id": call.id, "name": call.name, "input": {}}
+                        }),
+                    )?;
+                    if !client_alive {
+                        break;
+                    }
+                    client_alive = write_sse_event(
+                        stream,
+                        "content_block_delta",
+                        &json!({
+                            "type": "content_block_delta",
+                            "index": block_index,
+                            "delta": {"type": "input_json_delta", "partial_json": call.arguments}
+                        }),
+                    )?;
+                    if !client_alive {
+                        break;
+                    }
+                    client_alive = write_sse_event(
+                        stream,
+                        "content_block_stop",
+                        &json!({"type": "content_block_stop", "index": block_index}),
+                    )?;
+                    if !client_alive {
+                        break;
+                    }
+                }
+            }
+            let stop_reason =
+                map_anthropic_stop_reason(&result.stop_reason, !parsed.tool_calls.is_empty());
+            if client_alive {
+                client_alive = write_sse_event(
+                    stream,
+                    "message_delta",
+                    &json!({
+                        "type": "message_delta",
+                        "delta": {"stop_reason": stop_reason, "stop_sequence": Value::Null},
+                        "usage": {"output_tokens": result.completion_tokens}
+                    }),
+                )?;
+            }
+            if client_alive {
+                let _ = write_sse_event(stream, "message_stop", &json!({"type": "message_stop"}));
+            }
+            return Ok(());
+        }
+        let mut done_result = None;
+        while let Ok(event) = event_rx.recv() {
+            if let WorkerEvent::Done { result, kv_len } = event {
+                state.meta.kv_len.store(kv_len, Ordering::Relaxed);
+                done_result = Some(result);
+                break;
+            }
+        }
+        let result = match done_result {
+            Some(Ok(done)) => {
+                state.meta.record_completion(&done);
+                done
+            }
+            Some(Err((code, status, message))) => {
+                return write_openai_error(stream, code, status, &message, "invalid_request_error");
+            }
+            None => {
+                return write_openai_error(
+                    stream,
+                    500,
+                    "Internal Server Error",
+                    "Inference worker exited unexpectedly",
+                    "server_error",
+                );
+            }
+        };
+        let parsed = parse_assistant_output(
+            &result.raw_completion,
+            result.expect_think_open,
+            &request_tag,
         );
+        let _ = build_anthropic_content_blocks(&parsed);
+        let response = build_anthropic_response(&msg_id, &model_label, &parsed, &result);
+        return write_json_response(stream, 200, "OK", &response);
+    }
+
+    if request.method == "POST" && request.path == "/v1/responses" {
+        let responses_request: OpenAiResponsesRequest =
+            match serde_json::from_slice(&request.body) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    return write_openai_error(
+                        stream,
+                        400,
+                        "Bad Request",
+                        &format!("Invalid JSON body: {error}"),
+                        "invalid_request_error",
+                    );
+                }
+            };
+        let chat_request = responses_to_chat_request(&responses_request);
+        if let Err(error) = parse_response_format(chat_request.response_format.as_ref()) {
+            return write_openai_error(
+                stream,
+                400,
+                "Bad Request",
+                &error.to_string(),
+                "invalid_request_error",
+            );
+        }
+        let is_streaming = chat_request.stream.unwrap_or(false);
+        let model_label = chat_request
+            .model
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| state.meta.model_id.clone());
+        let sequence = counter.fetch_add(1, Ordering::Relaxed);
+        let resp_id = format!("resp_swage_{sequence}");
+        let msg_id = format!("msg_swage_{sequence}");
+        let request_tag = format!("{sequence}");
+        if !try_acquire_queue_slot(&state.meta.queued_requests, state.max_queue) {
+            return write_openai_error(
+                stream,
+                503,
+                "Service Unavailable",
+                "Server request queue is full; try again shortly",
+                "server_error",
+            );
+        }
+        let (event_tx, event_rx) = mpsc::sync_channel::<WorkerEvent>(64);
+        if state
+            .job_tx
+            .send(WorkerJob::Chat {
+                request: chat_request,
+                request_tag: request_tag.clone(),
+                event_tx,
+            })
+            .is_err()
+        {
+            state.meta.queued_requests.fetch_sub(1, Ordering::AcqRel);
+            return write_openai_error(
+                stream,
+                500,
+                "Internal Server Error",
+                "Inference worker stopped",
+                "server_error",
+            );
+        }
+        if is_streaming {
+            write_sse_headers(stream)?;
+            let mut client_alive = write_sse_event(
+                stream,
+                "response.created",
+                &json!({
+                    "type": "response.created",
+                    "response": {"id": resp_id, "object": "response", "created_at": created_at, "status": "in_progress", "model": model_label}
+                }),
+            )?;
+            if client_alive {
+                client_alive = write_sse_event(
+                    stream,
+                    "response.output_item.added",
+                    &json!({
+                        "type": "response.output_item.added",
+                        "output_index": 0,
+                        "item": {"id": msg_id, "type": "message", "status": "in_progress", "role": "assistant", "content": []}
+                    }),
+                )?;
+            }
+            let mut filter = SseChunkFilter::new(false);
+            let mut full_text = String::new();
+            let mut done_result = None;
+            while let Ok(event) = event_rx.recv() {
+                match event {
+                    WorkerEvent::Started { expect_think_open } => {
+                        filter = SseChunkFilter::new(expect_think_open);
+                    }
+                    WorkerEvent::Delta(delta) => {
+                        let filtered = filter.push(&delta);
+                        if !filtered.content.is_empty() {
+                            full_text.push_str(&filtered.content);
+                            if client_alive {
+                                client_alive = write_sse_event(
+                                    stream,
+                                    "response.output_text.delta",
+                                    &json!({
+                                        "type": "response.output_text.delta",
+                                        "item_id": msg_id,
+                                        "output_index": 0,
+                                        "content_index": 0,
+                                        "delta": filtered.content,
+                                    }),
+                                )?;
+                            }
+                        }
+                    }
+                    WorkerEvent::Done { result, kv_len } => {
+                        state.meta.kv_len.store(kv_len, Ordering::Relaxed);
+                        done_result = Some(result);
+                        break;
+                    }
+                }
+            }
+            let result = match done_result {
+                Some(Ok(done)) => {
+                    state.meta.record_completion(&done);
+                    done
+                }
+                Some(Err((_, _, message))) => {
+                    let _ = write_sse_event(
+                        stream,
+                        "error",
+                        &json!({"type": "error", "message": message}),
+                    );
+                    return Ok(());
+                }
+                None => {
+                    let _ = write_sse_event(
+                        stream,
+                        "error",
+                        &json!({"type": "error", "message": "Inference worker exited unexpectedly"}),
+                    );
+                    return Ok(());
+                }
+            };
+            let tail = filter.flush();
+            if !tail.content.is_empty() {
+                full_text.push_str(&tail.content);
+                if client_alive {
+                    client_alive = write_sse_event(
+                        stream,
+                        "response.output_text.delta",
+                        &json!({
+                            "type": "response.output_text.delta",
+                            "item_id": msg_id,
+                            "output_index": 0,
+                            "content_index": 0,
+                            "delta": tail.content,
+                        }),
+                    )?;
+                }
+            }
+            let parsed = parse_assistant_output(
+                &result.raw_completion,
+                result.expect_think_open,
+                &request_tag,
+            );
+            let final_obj = build_openai_response_object(
+                &resp_id,
+                &msg_id,
+                created_at,
+                &model_label,
+                &parsed,
+                &result,
+            );
+            if client_alive {
+                client_alive = write_sse_event(
+                    stream,
+                    "response.output_text.done",
+                    &json!({
+                        "type": "response.output_text.done",
+                        "item_id": msg_id,
+                        "output_index": 0,
+                        "content_index": 0,
+                        "text": parsed.content.clone().unwrap_or(full_text),
+                    }),
+                )?;
+            }
+            if client_alive {
+                let _ = write_sse_event(
+                    stream,
+                    "response.completed",
+                    &json!({"type": "response.completed", "response": final_obj}),
+                );
+            }
+            return Ok(());
+        }
+        let mut done_result = None;
+        while let Ok(event) = event_rx.recv() {
+            if let WorkerEvent::Done { result, kv_len } = event {
+                state.meta.kv_len.store(kv_len, Ordering::Relaxed);
+                done_result = Some(result);
+                break;
+            }
+        }
+        let result = match done_result {
+            Some(Ok(done)) => {
+                state.meta.record_completion(&done);
+                done
+            }
+            Some(Err((code, status, message))) => {
+                return write_openai_error(stream, code, status, &message, "invalid_request_error");
+            }
+            None => {
+                return write_openai_error(
+                    stream,
+                    500,
+                    "Internal Server Error",
+                    "Inference worker exited unexpectedly",
+                    "server_error",
+                );
+            }
+        };
+        let parsed = parse_assistant_output(
+            &result.raw_completion,
+            result.expect_think_open,
+            &request_tag,
+        );
+        let response = build_openai_response_object(
+            &resp_id,
+            &msg_id,
+            created_at,
+            &model_label,
+            &parsed,
+            &result,
+        );
+        return write_json_response(stream, 200, "OK", &response);
     }
 
     if request.method == "GET" && request.path == "/v1/models" {
@@ -577,6 +1614,25 @@ fn handle_request(
                 "invalid_request_error",
             );
         }
+        let requested_n = completion_request.n.unwrap_or(1);
+        if !(1..=16).contains(&requested_n) {
+            return write_openai_error(
+                stream,
+                400,
+                "Bad Request",
+                "n must be between 1 and 16",
+                "invalid_request_error",
+            );
+        }
+        if completion_request.logprobs.unwrap_or(0) > 20 {
+            return write_openai_error(
+                stream,
+                400,
+                "Bad Request",
+                "logprobs must be between 0 and 20",
+                "invalid_request_error",
+            );
+        }
         if !try_acquire_queue_slot(&state.meta.queued_requests, state.max_queue) {
             return write_openai_error(
                 stream,
@@ -601,6 +1657,11 @@ fn handle_request(
             .map(|options| options.include_usage)
             .unwrap_or(false);
 
+        let extra_template = if requested_n > 1 {
+            Some(completion_request.clone())
+        } else {
+            None
+        };
         let (event_tx, event_rx) = mpsc::sync_channel::<WorkerEvent>(64);
         if state
             .job_tx
@@ -653,7 +1714,10 @@ fn handle_request(
                 }
             }
             let result = match done_result {
-                Some(Ok(done)) => done,
+                Some(Ok(done)) => {
+                    state.meta.record_completion(&done);
+                    done
+                }
                 Some(Err((_, _, message))) => {
                     let error_payload = json!({
                         "error": {"message": message, "type": "server_error"}
@@ -727,7 +1791,10 @@ fn handle_request(
             }
         }
         let result = match done_result {
-            Some(Ok(done)) => done,
+            Some(Ok(done)) => {
+                state.meta.record_completion(&done);
+                done
+            }
             Some(Err((status_code, status_text, message))) => {
                 return write_openai_error(
                     stream,
@@ -748,21 +1815,102 @@ fn handle_request(
             }
         };
         let finish_reason = map_finish_reason(&result.stop_reason, false);
+        let text_logprobs = if result.logprobs.is_empty() {
+            Value::Null
+        } else {
+            let mut tokens = Vec::with_capacity(result.logprobs.len());
+            let mut token_logprobs = Vec::with_capacity(result.logprobs.len());
+            let mut top_logprobs_out = Vec::with_capacity(result.logprobs.len());
+            let mut text_offsets = Vec::with_capacity(result.logprobs.len());
+            let mut running_offset = 0usize;
+            for item in &result.logprobs {
+                let token_str = item.get("token").and_then(Value::as_str).unwrap_or("");
+                tokens.push(json!(token_str));
+                token_logprobs.push(item.get("logprob").cloned().unwrap_or(Value::Null));
+                let mut top_map = serde_json::Map::new();
+                if let Some(list) = item.get("top_logprobs").and_then(Value::as_array) {
+                    for candidate in list {
+                        if let Some(cand_tok) = candidate.get("token").and_then(Value::as_str) {
+                            top_map.insert(
+                                cand_tok.to_string(),
+                                candidate.get("logprob").cloned().unwrap_or(Value::Null),
+                            );
+                        }
+                    }
+                }
+                top_logprobs_out.push(Value::Object(top_map));
+                text_offsets.push(json!(running_offset));
+                running_offset += token_str.len();
+            }
+            json!({
+                "tokens": tokens,
+                "token_logprobs": token_logprobs,
+                "top_logprobs": top_logprobs_out,
+                "text_offset": text_offsets,
+            })
+        };
+        let mut choices = vec![json!({
+            "index": 0,
+            "text": result.raw_completion,
+            "logprobs": text_logprobs,
+            "finish_reason": finish_reason,
+        })];
+        let mut total_completion_tokens = result.completion_tokens;
+        if let Some(base_request) = extra_template {
+            let base_seed = base_request.seed.unwrap_or(0);
+            for extra_index in 1..requested_n {
+                if !try_acquire_queue_slot(&state.meta.queued_requests, state.max_queue) {
+                    break;
+                }
+                let mut extra_request = base_request.clone();
+                extra_request.n = Some(1);
+                extra_request.stream = Some(false);
+                if base_request.seed.is_some() {
+                    extra_request.seed = Some(base_seed.wrapping_add(extra_index as u64));
+                }
+                let extra_seq = counter.fetch_add(1, Ordering::Relaxed);
+                let (extra_tx, extra_rx) = mpsc::sync_channel::<WorkerEvent>(16);
+                if state
+                    .job_tx
+                    .send(WorkerJob::Text {
+                        request: extra_request,
+                        request_tag: format!("{extra_seq}"),
+                        event_tx: extra_tx,
+                    })
+                    .is_err()
+                {
+                    state.meta.queued_requests.fetch_sub(1, Ordering::AcqRel);
+                    break;
+                }
+                while let Ok(event) = extra_rx.recv() {
+                    if let WorkerEvent::Done { result: extra_res, kv_len } = event {
+                        state.meta.kv_len.store(kv_len, Ordering::Relaxed);
+                        if let Ok(done) = extra_res {
+                            state.meta.record_completion(&done);
+                            total_completion_tokens += done.completion_tokens;
+                            let extra_finish = map_finish_reason(&done.stop_reason, false);
+                            choices.push(json!({
+                                "index": extra_index,
+                                "text": done.raw_completion,
+                                "logprobs": Value::Null,
+                                "finish_reason": extra_finish,
+                            }));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
         let response = json!({
             "id": completion_id,
             "object": "text_completion",
             "created": created_at,
             "model": model_label,
-            "choices": [{
-                "index": 0,
-                "text": result.raw_completion,
-                "logprobs": null,
-                "finish_reason": finish_reason,
-            }],
+            "choices": choices,
             "usage": {
                 "prompt_tokens": result.prompt_tokens,
-                "completion_tokens": result.completion_tokens,
-                "total_tokens": result.prompt_tokens + result.completion_tokens,
+                "completion_tokens": total_completion_tokens,
+                "total_tokens": result.prompt_tokens + total_completion_tokens,
                 "prompt_tokens_details": {
                     "cached_tokens": result.cached_tokens,
                 }
@@ -811,6 +1959,25 @@ fn handle_request(
                 "invalid_request_error",
             );
         }
+        let requested_n = completion_request.n.unwrap_or(1);
+        if !(1..=16).contains(&requested_n) {
+            return write_openai_error(
+                stream,
+                400,
+                "Bad Request",
+                "n must be between 1 and 16",
+                "invalid_request_error",
+            );
+        }
+        if completion_request.top_logprobs.unwrap_or(0) > 20 {
+            return write_openai_error(
+                stream,
+                400,
+                "Bad Request",
+                "top_logprobs must be between 0 and 20",
+                "invalid_request_error",
+            );
+        }
         if !try_acquire_queue_slot(&state.meta.queued_requests, state.max_queue) {
             return write_openai_error(
                 stream,
@@ -836,6 +2003,11 @@ fn handle_request(
             .map(|options| options.include_usage)
             .unwrap_or(false);
 
+        let extra_template = if requested_n > 1 {
+            Some(completion_request.clone())
+        } else {
+            None
+        };
         let (event_tx, event_rx) = mpsc::sync_channel::<WorkerEvent>(64);
         if state
             .job_tx
@@ -919,7 +2091,10 @@ fn handle_request(
                 }
             }
             let result = match done_result {
-                Some(Ok(done)) => done,
+                Some(Ok(done)) => {
+                    state.meta.record_completion(&done);
+                    done
+                }
                 Some(Err((_, _, message))) => {
                     let error_payload = json!({
                         "error": {"message": message, "type": "server_error"}
@@ -1063,7 +2238,10 @@ fn handle_request(
             }
         }
         let result = match done_result {
-            Some(Ok(done)) => done,
+            Some(Ok(done)) => {
+                state.meta.record_completion(&done);
+                done
+            }
             Some(Err((status_code, status_text, message))) => {
                 return write_openai_error(
                     stream,
@@ -1111,20 +2289,109 @@ fn handle_request(
             message.insert("tool_calls".to_string(), Value::Array(calls));
         }
 
+        let choice_logprobs = if result.logprobs.is_empty() {
+            Value::Null
+        } else {
+            json!({ "content": result.logprobs })
+        };
+        let mut choices = vec![json!({
+            "index": 0,
+            "message": Value::Object(message),
+            "logprobs": choice_logprobs,
+            "finish_reason": finish_reason,
+        })];
+        let mut total_completion_tokens = result.completion_tokens;
+        if let Some(base_request) = extra_template {
+            let base_seed = base_request.seed.unwrap_or(0);
+            for extra_index in 1..requested_n {
+                if !try_acquire_queue_slot(&state.meta.queued_requests, state.max_queue) {
+                    break;
+                }
+                let mut extra_request = base_request.clone();
+                extra_request.n = Some(1);
+                extra_request.stream = Some(false);
+                if base_request.seed.is_some() {
+                    extra_request.seed = Some(base_seed.wrapping_add(extra_index as u64));
+                }
+                let extra_seq = counter.fetch_add(1, Ordering::Relaxed);
+                let extra_tag = format!("{extra_seq}");
+                let (extra_tx, extra_rx) = mpsc::sync_channel::<WorkerEvent>(16);
+                if state
+                    .job_tx
+                    .send(WorkerJob::Chat {
+                        request: extra_request,
+                        request_tag: extra_tag.clone(),
+                        event_tx: extra_tx,
+                    })
+                    .is_err()
+                {
+                    state.meta.queued_requests.fetch_sub(1, Ordering::AcqRel);
+                    break;
+                }
+                while let Ok(event) = extra_rx.recv() {
+                    if let WorkerEvent::Done { result: extra_res, kv_len } = event {
+                        state.meta.kv_len.store(kv_len, Ordering::Relaxed);
+                        if let Ok(done) = extra_res {
+                            state.meta.record_completion(&done);
+                            total_completion_tokens += done.completion_tokens;
+                            let extra_parsed = parse_assistant_output(
+                                &done.raw_completion,
+                                done.expect_think_open,
+                                &extra_tag,
+                            );
+                            let extra_finish = map_finish_reason(
+                                &done.stop_reason,
+                                !extra_parsed.tool_calls.is_empty(),
+                            );
+                            let mut extra_msg = serde_json::Map::new();
+                            extra_msg.insert("role".to_string(), json!("assistant"));
+                            extra_msg.insert(
+                                "content".to_string(),
+                                extra_parsed.content.map(|text| json!(text)).unwrap_or(Value::Null),
+                            );
+                            if let Some(reasoning) = extra_parsed.reasoning_content {
+                                extra_msg.insert("reasoning_content".to_string(), json!(reasoning));
+                            }
+                            if !extra_parsed.tool_calls.is_empty() {
+                                extra_msg.insert(
+                                    "tool_calls".to_string(),
+                                    Value::Array(
+                                        extra_parsed
+                                            .tool_calls
+                                            .iter()
+                                            .map(|call| call.to_openai_value())
+                                            .collect(),
+                                    ),
+                                );
+                            }
+                            let extra_lp = if done.logprobs.is_empty() {
+                                Value::Null
+                            } else {
+                                json!({ "content": done.logprobs })
+                            };
+                            choices.push(json!({
+                                "index": extra_index,
+                                "message": Value::Object(extra_msg),
+                                "logprobs": extra_lp,
+                                "finish_reason": extra_finish,
+                            }));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
         let response = json!({
             "id": completion_id,
             "object": "chat.completion",
             "created": created_at,
             "model": model_label,
-            "choices": [{
-                "index": 0,
-                "message": Value::Object(message),
-                "finish_reason": finish_reason,
-            }],
+            "choices": choices,
             "usage": {
                 "prompt_tokens": result.prompt_tokens,
-                "completion_tokens": result.completion_tokens,
-                "total_tokens": result.prompt_tokens + result.completion_tokens,
+                "completion_tokens": total_completion_tokens,
+                "total_tokens": result.prompt_tokens + total_completion_tokens,
                 "prompt_tokens_details": {
                     "cached_tokens": result.cached_tokens,
                 }
@@ -1149,6 +2416,20 @@ fn handle_request(
         &format!("No route for {} {}", request.method, request.path),
         "invalid_request_error",
     )
+}
+
+fn is_client_disconnect_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io_err| {
+            matches!(
+                io_err.kind(),
+                std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+            )
+        })
+    })
 }
 
 #[cfg(test)]
@@ -1228,6 +2509,26 @@ where
             };
             let first_item = match first_job {
                 WorkerJob::Shutdown => break,
+                WorkerJob::Tokenize {
+                    text,
+                    add_special_tokens,
+                    reply_tx,
+                } => {
+                    let _ = reply_tx.send(backend.tokenize_text(&text, add_special_tokens));
+                    continue;
+                }
+                WorkerJob::Detokenize {
+                    tokens,
+                    skip_special_tokens,
+                    reply_tx,
+                } => {
+                    let _ = reply_tx.send(backend.detokenize_ids(&tokens, skip_special_tokens));
+                    continue;
+                }
+                WorkerJob::Embed { text, reply_tx } => {
+                    let _ = reply_tx.send(backend.hidden_embeddings(&text));
+                    continue;
+                }
                 WorkerJob::Chat {
                     request,
                     request_tag,
@@ -1256,6 +2557,26 @@ where
                         Ok(WorkerJob::Shutdown) => {
                             shutdown_pending = true;
                             break;
+                        }
+                        Ok(WorkerJob::Tokenize {
+                            text,
+                            add_special_tokens,
+                            reply_tx,
+                        }) => {
+                            let _ = reply_tx.send(backend.tokenize_text(&text, add_special_tokens));
+                            continue;
+                        }
+                        Ok(WorkerJob::Detokenize {
+                            tokens,
+                            skip_special_tokens,
+                            reply_tx,
+                        }) => {
+                            let _ = reply_tx.send(backend.detokenize_ids(&tokens, skip_special_tokens));
+                            continue;
+                        }
+                        Ok(WorkerJob::Embed { text, reply_tx }) => {
+                            let _ = reply_tx.send(backend.hidden_embeddings(&text));
+                            continue;
                         }
                         Ok(WorkerJob::Chat {
                             request,
@@ -1291,6 +2612,26 @@ where
                             Ok(WorkerJob::Shutdown) => {
                                 shutdown_pending = true;
                                 break;
+                            }
+                            Ok(WorkerJob::Tokenize {
+                                text,
+                                add_special_tokens,
+                                reply_tx,
+                            }) => {
+                                let _ = reply_tx.send(backend.tokenize_text(&text, add_special_tokens));
+                                continue;
+                            }
+                            Ok(WorkerJob::Detokenize {
+                                tokens,
+                                skip_special_tokens,
+                                reply_tx,
+                            }) => {
+                                let _ = reply_tx.send(backend.detokenize_ids(&tokens, skip_special_tokens));
+                                continue;
+                            }
+                            Ok(WorkerJob::Embed { text, reply_tx }) => {
+                                let _ = reply_tx.send(backend.hidden_embeddings(&text));
+                                continue;
                             }
                             Ok(WorkerJob::Chat {
                                 request,
@@ -1409,7 +2750,9 @@ where
                 }
             };
             if let Err(error) = handle_request(&mut stream, &parsed, &shared) {
-                eprintln!("[serve] request error: {error}");
+                if !is_client_disconnect_error(&error) {
+                    eprintln!("[serve] request error: {error}");
+                }
             }
             let _ = stream.flush();
         });
@@ -1474,6 +2817,8 @@ struct PrefixCachePool {
     hits: u64,
     saves: u64,
     entries: Vec<PrefixCacheEntry>,
+    disk_cache: Option<phase6::DiskPrefixCache>,
+    adapter_tag: String,
 }
 
 impl PrefixCachePool {
@@ -1486,7 +2831,15 @@ impl PrefixCachePool {
             hits: 0,
             saves: 0,
             entries: Vec::new(),
+            disk_cache: None,
+            adapter_tag: "base".to_string(),
         }
+    }
+
+    fn with_disk_cache(mut self, disk_cache: Option<phase6::DiskPrefixCache>, adapter_tag: String) -> Self {
+        self.disk_cache = disk_cache;
+        self.adapter_tag = adapter_tag;
+        self
     }
 
     fn enabled(&self) -> bool {
@@ -1532,6 +2885,15 @@ impl PrefixCachePool {
         if self.entries.len() < self.max_slots
             && self.used_bytes.saturating_add(entry.bytes.len()) <= self.max_bytes
         {
+            if let Some(ref disk) = self.disk_cache {
+                let _ = disk.save(
+                    &self.adapter_tag,
+                    &entry.tokens,
+                    &entry.bytes,
+                    entry.kv_len,
+                    entry.mtp_kv_len,
+                );
+            }
             entry.last_used = self.tick();
             self.used_bytes = self.used_bytes.saturating_add(entry.bytes.len());
             self.entries.push(entry);
@@ -1559,7 +2921,30 @@ impl PrefixCachePool {
                 best = Some((index, len));
             }
         }
-        let (hit_index, _) = best?;
+        let (hit_index, _) = match best {
+            Some(found) => found,
+            None => {
+                if let Some(ref disk) = self.disk_cache {
+                    if let Ok(Some((loaded, _))) =
+                        disk.load_best_prefix(&self.adapter_tag, prompt_ids, true)
+                    {
+                        if !require_mtp || loaded.aux_len > 0 {
+                            let entry = PrefixCacheEntry {
+                                tokens: loaded.tokens,
+                                bytes: loaded.snapshot,
+                                kv_len: loaded.kv_len,
+                                mtp_kv_len: loaded.aux_len,
+                                has_mtp: loaded.aux_len > 0,
+                                last_used: self.tick(),
+                            };
+                            self.hits = self.hits.saturating_add(1);
+                            return Some(entry);
+                        }
+                    }
+                }
+                return None;
+            }
+        };
         let now = self.tick();
         self.entries[hit_index].last_used = now;
         self.hits = self.hits.saturating_add(1);
@@ -1581,7 +2966,28 @@ impl PrefixCachePool {
                 best = Some((index, common));
             }
         }
-        let (hit_index, common) = best?;
+        let (hit_index, common) = match best {
+            Some(found) => found,
+            None => {
+                if let Some(ref disk) = self.disk_cache {
+                    if let Ok(Some((loaded, common))) =
+                        disk.load_best_prefix(&self.adapter_tag, prompt_ids, false)
+                    {
+                        let entry = PrefixCacheEntry {
+                            tokens: loaded.tokens,
+                            bytes: loaded.snapshot,
+                            kv_len: loaded.kv_len,
+                            mtp_kv_len: loaded.aux_len,
+                            has_mtp: loaded.aux_len > 0,
+                            last_used: self.tick(),
+                        };
+                        self.hits = self.hits.saturating_add(1);
+                        return Some((entry, common));
+                    }
+                }
+                return None;
+            }
+        };
         let now = self.tick();
         self.entries[hit_index].last_used = now;
         self.hits = self.hits.saturating_add(1);
@@ -1589,13 +2995,155 @@ impl PrefixCachePool {
     }
 }
 
+/// Block-level GPU Radix prefix page allocator for zero-copy VRAM prefix reuse on `Decoder`.
+pub(crate) struct GpuRadixPageAllocator {
+    max_pages: usize,
+    page_size: usize,
+    clock: u64,
+    pub hits: u64,
+    /// Maps `(parent_page_or_usize_max, block_tokens)` -> physical page id.
+    block_map: std::collections::HashMap<(usize, Vec<i32>), usize>,
+    page_key: Vec<Option<(usize, Vec<i32>)>>,
+    page_children: Vec<usize>,
+    page_last_used: Vec<u64>,
+    page_allocated: Vec<bool>,
+}
+
+impl GpuRadixPageAllocator {
+    pub fn new(max_pages: usize, page_size: usize) -> Self {
+        Self {
+            max_pages,
+            page_size,
+            clock: 0,
+            hits: 0,
+            block_map: std::collections::HashMap::new(),
+            page_key: vec![None; max_pages],
+            page_children: vec![0; max_pages],
+            page_last_used: vec![0; max_pages],
+            page_allocated: vec![false; max_pages],
+        }
+    }
+
+    pub fn used_pages(&self) -> usize {
+        self.page_allocated.iter().filter(|flag| **flag).count()
+    }
+
+    fn tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    /// Walks full `page_size`-token blocks from the root and returns reused physical pages + cached tokens.
+    pub fn match_prefix(&mut self, tokens: &[i32]) -> (Vec<i32>, usize) {
+        let mut matched = Vec::new();
+        let mut parent = usize::MAX;
+        let max_full_blocks = tokens.len().saturating_sub(1) / self.page_size;
+        let now = self.tick();
+        for block_index in 0..max_full_blocks {
+            let start = block_index * self.page_size;
+            let key = (parent, tokens[start..start + self.page_size].to_vec());
+            let Some(&phys_page) = self.block_map.get(&key) else {
+                break;
+            };
+            self.page_last_used[phys_page] = now;
+            matched.push(phys_page as i32);
+            parent = phys_page;
+        }
+        let cached_tokens = matched.len() * self.page_size;
+        if cached_tokens > 0 {
+            self.hits = self.hits.saturating_add(1);
+        }
+        (matched, cached_tokens)
+    }
+
+    fn alloc_one(&mut self, pinned: &[i32]) -> Result<usize> {
+        let now = self.tick();
+        if let Some(free_page) = self.page_allocated.iter().position(|flag| !*flag) {
+            self.page_allocated[free_page] = true;
+            self.page_last_used[free_page] = now;
+            return Ok(free_page);
+        }
+        let mut victim: Option<(u64, usize)> = None;
+        for page_index in 0..self.max_pages {
+            if self.page_children[page_index] > 0 || pinned.contains(&(page_index as i32)) {
+                continue;
+            }
+            let stamp = self.page_last_used[page_index];
+            if victim.is_none_or(|(best_stamp, _)| stamp < best_stamp) {
+                victim = Some((stamp, page_index));
+            }
+        }
+        let (_, victim_page) = victim.ok_or_else(|| {
+            anyhow::anyhow!("GPU paged KV block pool exhausted ({} pages)", self.max_pages)
+        })?;
+        if let Some(old_key) = self.page_key[victim_page].take() {
+            self.block_map.remove(&old_key);
+            if old_key.0 != usize::MAX {
+                self.page_children[old_key.0] = self.page_children[old_key.0].saturating_sub(1);
+            }
+        }
+        self.page_last_used[victim_page] = now;
+        Ok(victim_page)
+    }
+
+    /// Extends `existing_pages` with freshly allocated/evicted pages covering `total_tokens`.
+    pub fn allocate_suffix(&mut self, existing_pages: &[i32], total_tokens: usize) -> Result<Vec<i32>> {
+        let needed_pages = (total_tokens + self.page_size - 1) / self.page_size;
+        if needed_pages > self.max_pages {
+            bail!(
+                "Sequence needs {needed_pages} KV pages, pool only has {}",
+                self.max_pages
+            );
+        }
+        let mut table = existing_pages.to_vec();
+        while table.len() < needed_pages {
+            let page = self.alloc_one(&table)?;
+            table.push(page as i32);
+        }
+        Ok(table)
+    }
+
+    /// Registers every complete `page_size`-token block in `tokens` into the GPU radix index.
+    pub fn commit_blocks(&mut self, page_ids: &[i32], tokens: &[i32]) {
+        let full_blocks = (tokens.len() / self.page_size).min(page_ids.len());
+        let mut parent = usize::MAX;
+        let now = self.tick();
+        for block_index in 0..full_blocks {
+            let phys_page = page_ids[block_index] as usize;
+            let start = block_index * self.page_size;
+            let key = (parent, tokens[start..start + self.page_size].to_vec());
+            if let Some(existing_key) = self.page_key[phys_page].clone() {
+                if existing_key != key {
+                    self.block_map.remove(&existing_key);
+                    if existing_key.0 != usize::MAX {
+                        self.page_children[existing_key.0] =
+                            self.page_children[existing_key.0].saturating_sub(1);
+                    }
+                    self.page_key[phys_page] = None;
+                }
+            }
+            if self.page_key[phys_page].is_none() {
+                if parent != usize::MAX {
+                    self.page_children[parent] = self.page_children[parent].saturating_add(1);
+                }
+                self.block_map.insert(key.clone(), phys_page);
+                self.page_key[phys_page] = Some(key);
+            }
+            self.page_last_used[phys_page] = now;
+            parent = phys_page;
+        }
+    }
+}
+
 struct LiveServeBackend {
     model: ServeModel,
     tokenizer: Tokenizer,
     model_id: String,
+    hidden_size: usize,
     template_name: String,
     tool_format: ToolFormat,
     backend_name: String,
+    kv_cache_quant: String,
     speculative_name: String,
     total_length: usize,
     primary_eos: usize,
@@ -1608,11 +3156,19 @@ struct LiveServeBackend {
     cached_token_ids: Vec<i32>,
     live_has_mtp: bool,
     prefix_cache: PrefixCachePool,
+    gpu_radix_pages: Option<GpuRadixPageAllocator>,
+    prefill_chunk_tokens: usize,
     max_batch_size: usize,
     batch_wait_ms: u64,
     batched_requests: u64,
     last_tool_turn: Option<(Vec<(String, String)>, String)>,
     structured_engine: Option<StructuredEngine>,
+    #[allow(dead_code)]
+    multi_lora: phase6::MultiLoraRegistry,
+    #[allow(dead_code)]
+    model_router: phase6::ModelRouterState,
+    #[allow(dead_code)]
+    vision_projector: Option<crate::vision::VisionProjector>,
 }
 
 impl LiveServeBackend {
@@ -1686,6 +3242,41 @@ impl LiveServeBackend {
             .map_err(|error| (400, "Bad Request", error.to_string()))
     }
 
+    fn format_token_logprobs(&self, items: &[TokenLogprobItem]) -> Vec<Value> {
+        items
+            .iter()
+            .map(|item| {
+                let token_text = self
+                    .tokenizer
+                    .decode(&[item.token_id], false)
+                    .unwrap_or_default();
+                let bytes: Vec<u8> = token_text.as_bytes().to_vec();
+                let top_entries: Vec<Value> = item
+                    .top_logprobs
+                    .iter()
+                    .map(|candidate| {
+                        let cand_text = self
+                            .tokenizer
+                            .decode(&[candidate.token_id], false)
+                            .unwrap_or_default();
+                        let cand_bytes: Vec<u8> = cand_text.as_bytes().to_vec();
+                        json!({
+                            "token": cand_text,
+                            "logprob": candidate.logprob,
+                            "bytes": cand_bytes,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "token": token_text,
+                    "logprob": item.logprob,
+                    "bytes": bytes,
+                    "top_logprobs": top_entries,
+                })
+            })
+            .collect()
+    }
+
     fn generate_with_prefix_cache(
         &mut self,
         prompt_ids: &[i32],
@@ -1696,6 +3287,7 @@ impl LiveServeBackend {
         is_streaming: bool,
         expect_think_open: bool,
         response_format: &ResponseFormatSpec,
+        collect_top_logprobs: Option<usize>,
         on_delta: &mut dyn FnMut(&str) -> Result<bool>,
     ) -> std::result::Result<CompletionResult, (u16, &'static str, String)> {
         if prompt_ids.len() >= self.total_length {
@@ -1908,7 +3500,7 @@ impl LiveServeBackend {
                 if limit == 0 {
                     return Err((400, "Bad Request", "Context window exhausted".to_string()));
                 }
-                let outcome = run_qwen35_turn_with_constraint(
+                let outcome = run_qwen35_turn_with_options(
                     model,
                     &self.tokenizer,
                     initial_logits,
@@ -1923,6 +3515,7 @@ impl LiveServeBackend {
                     is_streaming,
                     stop_strings,
                     active_constraint.as_mut(),
+                    collect_top_logprobs,
                     |delta| on_delta(delta),
                     &mut rng,
                 )
@@ -1940,7 +3533,35 @@ impl LiveServeBackend {
                     .as_ref()
                     .map(|active| !active.uses_target_taps() && active.mode_name() == "suffix")
                     .unwrap_or(true);
-                let (initial_logits, cached) = if common == usable_kv
+                let remaining_cap = self.total_length;
+                let (initial_logits, cached, active_paged_table) = if let Some(ref mut allocator) =
+                    self.gpu_radix_pages
+                {
+                    let (matched_pages, matched_tokens) = allocator.match_prefix(prompt_ids);
+                    let table = allocator
+                        .allocate_suffix(&matched_pages, remaining_cap)
+                        .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                    decoder
+                        .paged_kv_set_table(&table, matched_tokens)
+                        .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                    let suffix = &prompt_ids[matched_tokens..];
+                    let chunk_step = self.prefill_chunk_tokens.max(64);
+                    let mut last_logits = Vec::new();
+                    let mut offset = 0usize;
+                    while offset < suffix.len() {
+                        let end = (offset + chunk_step).min(suffix.len());
+                        let slice = &suffix[offset..end];
+                        let logits = if matched_tokens == 0 && offset == 0 {
+                            decoder.prefill(slice)
+                        } else {
+                            decoder.prefill_append(slice)
+                        }
+                        .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                        last_logits = logits;
+                        offset = end;
+                    }
+                    (last_logits, matched_tokens, Some(table))
+                } else if common == usable_kv
                     && common > 0
                     && common < prompt_ids.len()
                 {
@@ -1957,7 +3578,7 @@ impl LiveServeBackend {
                             .on_target_appended(&prompt_ids[common..])
                             .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
                     }
-                    (logits, common)
+                    (logits, common, None)
                 } else if common > 0
                     && common < usable_kv
                     && common < prompt_ids.len()
@@ -1969,7 +3590,7 @@ impl LiveServeBackend {
                     let logits = decoder
                         .prefill_append(&prompt_ids[common..])
                         .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
-                    (logits, common)
+                    (logits, common, None)
                 } else {
                     if usable_kv > 0
                         && snapshot_safe
@@ -2005,7 +3626,7 @@ impl LiveServeBackend {
                             let logits = decoder
                                 .prefill_append(&prompt_ids[entry_common..])
                                 .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
-                            (logits, entry_common)
+                            (logits, entry_common, None)
                         } else {
                             let logits = decoder
                                 .prefill(prompt_ids)
@@ -2015,7 +3636,7 @@ impl LiveServeBackend {
                                     .prefill(prompt_ids)
                                     .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
                             }
-                            (logits, 0)
+                            (logits, 0, None)
                         }
                     } else {
                         let logits = decoder
@@ -2026,7 +3647,7 @@ impl LiveServeBackend {
                                 .prefill(prompt_ids)
                                 .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
                         }
-                        (logits, 0)
+                        (logits, 0, None)
                     }
                 };
                 let remaining = self.total_length.saturating_sub(decoder.kv_len());
@@ -2034,7 +3655,7 @@ impl LiveServeBackend {
                 if limit == 0 {
                     return Err((400, "Bad Request", "Context window exhausted".to_string()));
                 }
-                let outcome = run_generation_turn_with_constraint(
+                let outcome = run_generation_turn_with_options(
                     decoder,
                     drafter.as_mut(),
                     &self.tokenizer,
@@ -2049,14 +3670,25 @@ impl LiveServeBackend {
                     is_streaming,
                     stop_strings,
                     active_constraint.as_mut(),
+                    collect_top_logprobs,
                     |delta| on_delta(delta),
                     &mut rng,
                 )
                 .map_err(|error| (500, "Internal Server Error", error.to_string()))?;
+                if let (Some(ref mut allocator), Some(ref table)) =
+                    (&mut self.gpu_radix_pages, &active_paged_table)
+                {
+                    allocator.commit_blocks(table, &active_tokens);
+                }
                 (outcome, cached)
             }
         };
 
+        let formatted_logprobs = if collect_top_logprobs.is_some() {
+            self.format_token_logprobs(&turn_outcome.logprobs)
+        } else {
+            Vec::new()
+        };
         self.cached_token_ids = active_tokens;
         Ok(CompletionResult {
             prompt_tokens: prompt_ids.len(),
@@ -2066,6 +3698,7 @@ impl LiveServeBackend {
             stop_reason: turn_outcome.stop_reason,
             expect_think_open,
             decode_seconds: turn_outcome.decode_seconds,
+            logprobs: formatted_logprobs,
         })
     }
 }
@@ -2096,12 +3729,18 @@ impl ServeBackend for LiveServeBackend {
     }
 
     fn live_stats(&self) -> ServeLiveStats {
+        let (paged_kv_pages_used, gpu_radix_hits) = match &self.gpu_radix_pages {
+            Some(allocator) => (allocator.used_pages(), allocator.hits),
+            None => (0, 0),
+        };
         ServeLiveStats {
             prefix_cache_slots_used: self.prefix_cache.entries.len(),
             prefix_cache_ram_bytes: self.prefix_cache.used_bytes,
             prefix_cache_hits: self.prefix_cache.hits,
             prefix_cache_saves: self.prefix_cache.saves,
             batched_requests: self.batched_requests,
+            paged_kv_pages_used,
+            gpu_radix_hits,
         }
     }
 
@@ -2110,6 +3749,10 @@ impl ServeBackend for LiveServeBackend {
             "status": "ok",
             "model": self.model_id,
             "backend": self.backend_name,
+            "kv_cache_quant": self.kv_cache_quant,
+            "paged_kv_enabled": self.gpu_radix_pages.is_some(),
+            "paged_kv_pages_total": self.gpu_radix_pages.as_ref().map(|alloc| alloc.max_pages).unwrap_or(0),
+            "prefill_chunk_tokens": self.prefill_chunk_tokens,
             "template": self.template_name,
             "tool_format": self.tool_format.name(),
             "speculative": self.speculative_name,
@@ -2197,6 +3840,13 @@ impl ServeBackend for LiveServeBackend {
                         repeat_penalty: request
                             .repetition_penalty
                             .unwrap_or(self.default_sampling.repeat_penalty),
+                        min_p: request.min_p.unwrap_or(self.default_sampling.min_p),
+                        presence_penalty: request
+                            .presence_penalty
+                            .unwrap_or(self.default_sampling.presence_penalty),
+                        frequency_penalty: request
+                            .frequency_penalty
+                            .unwrap_or(self.default_sampling.frequency_penalty),
                     };
                     let prep = (|| -> std::result::Result<_, (u16, &'static str, String)> {
                         sampling
@@ -2276,6 +3926,13 @@ impl ServeBackend for LiveServeBackend {
                         repeat_penalty: request
                             .repetition_penalty
                             .unwrap_or(self.default_sampling.repeat_penalty),
+                        min_p: request.min_p.unwrap_or(self.default_sampling.min_p),
+                        presence_penalty: request
+                            .presence_penalty
+                            .unwrap_or(self.default_sampling.presence_penalty),
+                        frequency_penalty: request
+                            .frequency_penalty
+                            .unwrap_or(self.default_sampling.frequency_penalty),
                     };
                     let prep = (|| -> std::result::Result<_, (u16, &'static str, String)> {
                         sampling
@@ -2732,6 +4389,7 @@ impl ServeBackend for LiveServeBackend {
                 stop_reason: slot.stop_reason,
                 expect_think_open: slot.expect_think_open,
                 decode_seconds: slot.decode_seconds,
+                logprobs: Vec::new(),
             };
             let _ = slot.event_tx.send(WorkerEvent::Done {
                 result: Ok(result),
@@ -2757,6 +4415,58 @@ impl ServeBackend for LiveServeBackend {
         self.template_name == "chatml" && !no_think && self.tool_format == ToolFormat::Qwen35Xml
     }
 
+    fn tokenize_text(
+        &self,
+        text: &str,
+        add_special_tokens: bool,
+    ) -> std::result::Result<Vec<u32>, (u16, &'static str, String)> {
+        let encoded = self
+            .tokenizer
+            .encode(text, add_special_tokens)
+            .map_err(|error| (400, "Bad Request", format!("Tokenize error: {error}")))?;
+        Ok(encoded.get_ids().to_vec())
+    }
+
+    fn detokenize_ids(
+        &self,
+        tokens: &[u32],
+        skip_special_tokens: bool,
+    ) -> std::result::Result<String, (u16, &'static str, String)> {
+        self.tokenizer
+            .decode(tokens, skip_special_tokens)
+            .map_err(|error| (400, "Bad Request", format!("Detokenize error: {error}")))
+    }
+
+    fn hidden_embeddings(
+        &mut self,
+        text: &str,
+    ) -> std::result::Result<(Vec<f32>, usize), (u16, &'static str, String)> {
+        let encoded = self
+            .tokenizer
+            .encode(text, true)
+            .map_err(|error| (400, "Bad Request", format!("Tokenize error: {error}")))?;
+        let token_ids: Vec<i32> = encoded
+            .get_ids()
+            .iter()
+            .take(self.total_length)
+            .map(|&id| id as i32)
+            .collect();
+        if token_ids.is_empty() {
+            return Err((400, "Bad Request", "Input tokenized to 0 tokens".to_string()));
+        }
+        let hidden = match &mut self.model {
+            ServeModel::Qwen35 { model, .. } => model
+                .hidden_state(&token_ids, self.hidden_size)
+                .map_err(|error| (500, "Internal Server Error", error.to_string()))?,
+            ServeModel::Decoder { decoder, .. } => decoder
+                .hidden_state(&token_ids)
+                .map_err(|error| (500, "Internal Server Error", error.to_string()))?,
+        };
+        let pooled = phase6::mean_pool_and_l2_normalize(&hidden, token_ids.len(), self.hidden_size);
+        self.cached_token_ids.clear();
+        Ok((pooled, token_ids.len()))
+    }
+
     fn complete(
         &mut self,
         request: &ChatCompletionRequest,
@@ -2770,10 +4480,30 @@ impl ServeBackend for LiveServeBackend {
             repeat_penalty: request
                 .repetition_penalty
                 .unwrap_or(self.default_sampling.repeat_penalty),
+            min_p: request.min_p.unwrap_or(self.default_sampling.min_p),
+            presence_penalty: request
+                .presence_penalty
+                .unwrap_or(self.default_sampling.presence_penalty),
+            frequency_penalty: request
+                .frequency_penalty
+                .unwrap_or(self.default_sampling.frequency_penalty),
         };
         if let Err(error) = sampling.validate() {
             return Err((400, "Bad Request", error.to_string()));
         }
+        let collect_top_logprobs = if request.logprobs.unwrap_or(false) || request.top_logprobs.is_some() {
+            let count = request.top_logprobs.unwrap_or(0);
+            if count > 20 {
+                return Err((
+                    400,
+                    "Bad Request",
+                    "top_logprobs must be between 0 and 20".to_string(),
+                ));
+            }
+            Some(count)
+        } else {
+            None
+        };
         let response_format = parse_response_format(request.response_format.as_ref())
             .map_err(|error| (400, "Bad Request", error.to_string()))?;
         let no_think = match request.resolved_enable_thinking() {
@@ -2813,6 +4543,7 @@ impl ServeBackend for LiveServeBackend {
             request.stream.unwrap_or(false),
             expect_think_open,
             &response_format,
+            collect_top_logprobs,
             on_delta,
         )?;
         let parsed = parse_assistant_output(
@@ -2844,10 +4575,28 @@ impl ServeBackend for LiveServeBackend {
             repeat_penalty: request
                 .repetition_penalty
                 .unwrap_or(self.default_sampling.repeat_penalty),
+            min_p: request.min_p.unwrap_or(self.default_sampling.min_p),
+            presence_penalty: request
+                .presence_penalty
+                .unwrap_or(self.default_sampling.presence_penalty),
+            frequency_penalty: request
+                .frequency_penalty
+                .unwrap_or(self.default_sampling.frequency_penalty),
         };
         if let Err(error) = sampling.validate() {
             return Err((400, "Bad Request", error.to_string()));
         }
+        let collect_top_logprobs = match request.logprobs {
+            Some(count) if count > 20 => {
+                return Err((
+                    400,
+                    "Bad Request",
+                    "logprobs must be between 0 and 20".to_string(),
+                ));
+            }
+            Some(count) => Some(count),
+            None => None,
+        };
         let encoded = self
             .tokenizer
             .encode(request.prompt.as_str(), false)
@@ -2873,6 +4622,7 @@ impl ServeBackend for LiveServeBackend {
             request.stream.unwrap_or(false),
             false,
             &response_format,
+            collect_top_logprobs,
             on_delta,
         )
     }
@@ -2900,6 +4650,9 @@ fn load_qwen35_backend(
         0
     };
     let config = parse_qwen35_config(raw_config)?;
+    if config.is_moe() && use_mtp {
+        bail!("--speculative mtp is not yet supported for Qwen 3.5 MoE (Phase 1)");
+    }
     let mut tokenizer = crate::gguf::load_tokenizer_from_base(resolved_base)?;
     let _ = tokenizer.with_truncation(None);
     tokenizer.with_padding(None);
@@ -2915,49 +4668,115 @@ fn load_qwen35_backend(
     }
     let total_length = args.length.min(config.max_position_embeddings).max(64);
     let auto_host_embed = !config.tie_word_embeddings
-        && config.vocab_size * config.hidden_size * 2 > 1_500_000_000;
+        && (config.is_moe() || config.vocab_size * config.hidden_size * 2 > 1_500_000_000);
     let use_host_embed = args.host_embeddings || auto_host_embed;
-    let effective_host_layers = match args.host_layers {
-        Some(value) => value,
-        None if args.nf4 => crate::memory_plan::detect_gpu_memory(args.lib_override.as_deref())
+    let use_quant_head = args.nf4 && (args.quantize_lm_head || config.is_moe());
+    let (effective_host_layers, expert_cache_slots) = if config.is_moe() {
+        let slots = crate::memory_plan::detect_gpu_memory(args.lib_override.as_deref())
             .map(|(free, _)| {
-                crate::memory_plan::qwen35_inference_host_layers(
+                crate::memory_plan::qwen35_inference_expert_cache_slots(
                     &config,
                     total_length,
                     args.nf4,
-                    args.nf4 && args.quantize_lm_head,
+                    use_quant_head,
                     use_host_embed,
-                    use_mtp,
                     free,
                     1152,
                 )
             })
-            .unwrap_or(0),
-        None => 0,
-    };
-    if effective_host_layers > 0 {
+            .unwrap_or(0);
+        let pinned_mb = if slots > 0 {
+            (config.num_hidden_layers as u64)
+                * (config.num_experts as u64)
+                * crate::memory_plan::qwen35_expert_slot_bytes(&config, args.nf4)
+                / (1 << 20)
+        } else {
+            0
+        };
         eprintln!(
-            "[qwen35] offload host_embeddings={use_host_embed} host_layers={effective_host_layers}/{}",
-            config.num_hidden_layers
+            "[qwen35-moe] host_embeddings={use_host_embed} expert_cache_slots={slots}/{} pinned_experts={pinned_mb}MiB",
+            config.num_hidden_layers * config.num_experts
         );
-    }
-    let model = Qwen35Model::load_with_offload(
+        (0, slots)
+    } else {
+        let hl = match args.host_layers {
+            Some(value) => value,
+            None if args.nf4 => crate::memory_plan::detect_gpu_memory(args.lib_override.as_deref())
+                .map(|(free, _)| {
+                    crate::memory_plan::qwen35_inference_host_layers(
+                        &config,
+                        total_length,
+                        args.nf4,
+                        use_quant_head,
+                        use_host_embed,
+                        use_mtp,
+                        free,
+                        1152,
+                    )
+                })
+                .unwrap_or(0),
+            None => 0,
+        };
+        if hl > 0 {
+            eprintln!(
+                "[qwen35] offload host_embeddings={use_host_embed} host_layers={hl}/{}",
+                config.num_hidden_layers
+            );
+        }
+        (hl, 0)
+    };
+    let model = Qwen35Model::load_with_moe_offload(
         resolved_base,
         &config,
         total_length,
         args.nf4,
-        args.nf4 && args.quantize_lm_head,
+        use_quant_head,
         use_host_embed,
         use_mtp,
         effective_host_layers,
+        expert_cache_slots,
         args.lib_override.as_deref(),
     )?;
+    if args.kv_cache_quant.eq_ignore_ascii_case("q8_0") {
+        model.set_kv_quant(1)?;
+    } else if !args.kv_cache_quant.eq_ignore_ascii_case("bf16") {
+        bail!(
+            "Unsupported --kv-cache-quant `{}` (expected bf16 or q8_0)",
+            args.kv_cache_quant
+        );
+    }
+    if config.is_moe() && args.cpu_moe_layers > 0 {
+        model.set_cpu_moe_layers(args.cpu_moe_layers.min(config.num_hidden_layers))?;
+    }
     if use_mtp && !model.has_mtp() {
         bail!("This Qwen 3.5 checkpoint does not contain complete built-in mtp.* tensors");
     }
     if let Some(ref adapter_path) = args.adapter {
         let _ = model.load_lora_adapter(adapter_path, &config)?;
     }
+    let disk_cache = if let Some(ref cache_dir) = args.prefix_cache_dir {
+        let max_disk_bytes = (args.prefix_cache_disk_gb.max(0.0) * 1e9) as u64;
+        Some(phase6::DiskPrefixCache::open(
+            cache_dir.clone(),
+            max_disk_bytes,
+            &model_id,
+            &args.kv_cache_quant,
+        )?)
+    } else {
+        None
+    };
+    let multi_lora = phase6::MultiLoraRegistry::from_cli(&args.adapter_specs, args.adapters_dir.as_deref())?;
+    let model_router = phase6::ModelRouterState::scan_models_dir(args.models_dir.as_deref(), args.keep_alive)?;
+    let vision_projector = match args.mmproj.as_ref() {
+        Some(path) => Some(crate::vision::VisionProjector::load_mmproj_gguf(path, config.hidden_size)?),
+        None => None,
+    };
+    let adapter_tag = args
+        .adapter
+        .as_ref()
+        .and_then(|path| path.file_name().and_then(|os_str| os_str.to_str()))
+        .unwrap_or("base")
+        .to_string();
     Ok(LiveServeBackend {
         model: ServeModel::Qwen35 {
             model,
@@ -2966,9 +4785,11 @@ fn load_qwen35_backend(
         },
         tokenizer,
         model_id,
+        hidden_size: config.hidden_size,
         template_name,
         tool_format,
         backend_name: "qwen3_5".to_string(),
+        kv_cache_quant: args.kv_cache_quant.to_ascii_lowercase(),
         speculative_name: if use_mtp { "mtp".to_string() } else { "none".to_string() },
         total_length,
         primary_eos,
@@ -2983,12 +4804,22 @@ fn load_qwen35_backend(
         prefix_cache: PrefixCachePool::new(
             args.prefix_cache_slots,
             resolve_prefix_cache_budget_bytes(args.prefix_cache_ram_mb),
-        ),
-        max_batch_size: args.max_batch_size.clamp(1, 8),
+        )
+        .with_disk_cache(disk_cache, adapter_tag),
+        gpu_radix_pages: None,
+        prefill_chunk_tokens: args.prefill_chunk_tokens.max(64),
+        max_batch_size: if config.is_moe() {
+            1
+        } else {
+            args.max_batch_size.clamp(1, 8)
+        },
         batch_wait_ms: args.batch_wait_ms,
         batched_requests: 0,
         last_tool_turn: None,
         structured_engine: None,
+        multi_lora,
+        model_router,
+        vision_projector,
     })
 }
 
@@ -3131,6 +4962,7 @@ fn load_decoder_backend(
             backend: &args.backend,
             graph: false,
             quantize_lm_head: args.nf4 && args.quantize_lm_head,
+            kv_cache_quant: &args.kv_cache_quant,
             lib_override: args.lib_override.as_deref(),
             ..Default::default()
         },
@@ -3191,6 +5023,36 @@ fn load_decoder_backend(
         .as_ref()
         .map(|active| active.mode_name().to_string())
         .unwrap_or_else(|| "none".to_string());
+    let gpu_radix_pages = if args.paged_kv_pages > 0 && decoder.has_paged_kv() && drafter.is_none() {
+        let page_size = 16usize;
+        decoder.paged_kv_init(args.paged_kv_pages, page_size)?;
+        Some(GpuRadixPageAllocator::new(args.paged_kv_pages, page_size))
+    } else {
+        None
+    };
+    let disk_cache = if let Some(ref cache_dir) = args.prefix_cache_dir {
+        let max_disk_bytes = (args.prefix_cache_disk_gb.max(0.0) * 1e9) as u64;
+        Some(phase6::DiskPrefixCache::open(
+            cache_dir.clone(),
+            max_disk_bytes,
+            &model_id,
+            &args.kv_cache_quant,
+        )?)
+    } else {
+        None
+    };
+    let multi_lora = phase6::MultiLoraRegistry::from_cli(&args.adapter_specs, args.adapters_dir.as_deref())?;
+    let model_router = phase6::ModelRouterState::scan_models_dir(args.models_dir.as_deref(), args.keep_alive)?;
+    let vision_projector = match args.mmproj.as_ref() {
+        Some(path) => Some(crate::vision::VisionProjector::load_mmproj_gguf(path, config.hidden_size)?),
+        None => None,
+    };
+    let adapter_tag = args
+        .adapter
+        .as_ref()
+        .and_then(|path| path.file_name().and_then(|os_str| os_str.to_str()))
+        .unwrap_or("base")
+        .to_string();
     Ok(LiveServeBackend {
         model: ServeModel::Decoder {
             decoder,
@@ -3199,9 +5061,11 @@ fn load_decoder_backend(
         },
         tokenizer,
         model_id,
+        hidden_size: config.hidden_size,
         template_name,
         tool_format,
         backend_name: "decoder".to_string(),
+        kv_cache_quant: args.kv_cache_quant.to_ascii_lowercase(),
         speculative_name,
         total_length,
         primary_eos,
@@ -3216,12 +5080,18 @@ fn load_decoder_backend(
         prefix_cache: PrefixCachePool::new(
             args.prefix_cache_slots,
             resolve_prefix_cache_budget_bytes(args.prefix_cache_ram_mb),
-        ),
+        )
+        .with_disk_cache(disk_cache, adapter_tag),
+        gpu_radix_pages,
+        prefill_chunk_tokens: args.prefill_chunk_tokens.max(64),
         max_batch_size: 1,
         batch_wait_ms: 0,
         batched_requests: 0,
         last_tool_turn: None,
         structured_engine: None,
+        multi_lora,
+        model_router,
+        vision_projector,
     })
 }
 
@@ -3246,6 +5116,9 @@ pub fn run_serve(args: ServeArgs) -> Result<()> {
         top_k: args.top_k,
         top_p: args.top_p,
         repeat_penalty: args.repeat_penalty,
+        min_p: args.min_p,
+        presence_penalty: args.presence_penalty,
+        frequency_penalty: args.frequency_penalty,
     };
     default_sampling.validate()?;
     let effective_api_key = resolve_effective_api_key(args.api_key.clone());
@@ -3390,6 +5263,7 @@ mod tests {
                 stop_reason: "eos".to_string(),
                 expect_think_open: false,
                 decode_seconds: 0.1,
+                logprobs: Vec::new(),
             })
         }
 
@@ -3428,6 +5302,7 @@ mod tests {
                 stop_reason: "eos".to_string(),
                 expect_think_open: false,
                 decode_seconds: 0.05,
+                logprobs: Vec::new(),
             })
         }
     }
@@ -3983,9 +5858,16 @@ mod tests {
             top_k: 0,
             top_p: 1.0,
             repeat_penalty: 1.0,
+            min_p: 0.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
             seed: 7,
             nf4: false,
             quantize_lm_head: false,
+            kv_cache_quant: "bf16".into(),
+            cpu_moe_layers: 0,
+            paged_kv_pages: 0,
+            prefill_chunk_tokens: 512,
             speculative: "none".into(),
             draft_model: None,
             draft_adapter: None,
@@ -3998,6 +5880,13 @@ mod tests {
             runs_dir: None,
             prefix_cache_slots: 4,
             prefix_cache_ram_mb: 64,
+            prefix_cache_dir: None,
+            prefix_cache_disk_gb: 0.0,
+            adapter_specs: Vec::new(),
+            adapters_dir: None,
+            models_dir: None,
+            keep_alive: 0,
+            mmproj: None,
             max_batch_size: 1,
             batch_wait_ms: 0,
             host_embeddings: false,
@@ -4014,6 +5903,7 @@ mod tests {
                 top_k: 0,
                 top_p: 1.0,
                 repeat_penalty: 1.0,
+                ..SamplingParams::default()
             },
         )
         .unwrap();
@@ -4079,6 +5969,8 @@ mod tests {
                     prefix_cache_hits: 0,
                     prefix_cache_saves: 0,
                     batched_requests: self.batched as u64,
+                    paged_kv_pages_used: 0,
+                    gpu_radix_hits: 0,
                 }
             }
             fn health_details(&self) -> Value {
@@ -4098,6 +5990,7 @@ mod tests {
                     stop_reason: "eos".into(),
                     expect_think_open: false,
                     decode_seconds: 0.01,
+                    logprobs: Vec::new(),
                 })
             }
             fn complete_batch(&mut self, items: Vec<BatchRequest>) {
@@ -4116,6 +6009,7 @@ mod tests {
                                 stop_reason: "eos".into(),
                                 expect_think_open: false,
                                 decode_seconds: 0.01,
+                                logprobs: Vec::new(),
                             }),
                             kv_len: 6,
                         });
@@ -4173,5 +6067,141 @@ mod tests {
         assert!(!resolve_serve_quantize_lm_head(true, true, false, false));
         assert!(resolve_serve_quantize_lm_head(true, true, false, true));
         assert!(!resolve_serve_quantize_lm_head(false, true, false, true));
+    }
+
+    #[test]
+    fn client_disconnect_errors_are_classified_cleanly() {
+        for kind in [
+            std::io::ErrorKind::ConnectionAborted,
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::UnexpectedEof,
+        ] {
+            let err: anyhow::Error = std::io::Error::new(kind, "peer gone").into();
+            assert!(is_client_disconnect_error(&err.context("writing response")));
+        }
+        let invalid: anyhow::Error =
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "bad frame").into();
+        assert!(!is_client_disconnect_error(&invalid));
+        assert!(!is_client_disconnect_error(&anyhow::anyhow!("internal failure")));
+    }
+
+    #[test]
+    fn compat_endpoints_messages_responses_metrics_tokenize_and_multi_n_work() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            serve_listener(
+                listener,
+                MockBackend {
+                    model: "mock".to_string(),
+                    cached_prompt: Vec::new(),
+                    delay_ms: 0,
+                },
+                Some("secret-key"),
+                8,
+                Some(9),
+            )
+            .unwrap();
+        });
+
+        let anth_body = json!({
+            "model": "mock",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}]
+        })
+        .to_string();
+        let anth_req = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nx-api-key: secret-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            anth_body.len(),
+            anth_body
+        );
+        let anth_reply = send_raw_http(port, &anth_req);
+        assert!(anth_reply.starts_with("HTTP/1.1 200 OK"), "{anth_reply}");
+        assert!(anth_reply.contains("\"type\":\"message\""), "{anth_reply}");
+
+        let anth_sse_body = json!({
+            "model": "mock",
+            "max_tokens": 16,
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        })
+        .to_string();
+        let anth_sse_req = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nx-api-key: secret-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            anth_sse_body.len(),
+            anth_sse_body
+        );
+        let anth_sse = send_raw_http(port, &anth_sse_req);
+        assert!(anth_sse.contains("event: message_start"), "{anth_sse}");
+        assert!(anth_sse.contains("event: content_block_delta"), "{anth_sse}");
+        assert!(anth_sse.contains("event: message_stop"), "{anth_sse}");
+
+        let resp_body = json!({
+            "model": "mock",
+            "input": "hello"
+        })
+        .to_string();
+        let resp_req = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            resp_body.len(),
+            resp_body
+        );
+        let resp_reply = send_raw_http(port, &resp_req);
+        assert!(resp_reply.contains("\"object\":\"response\""), "{resp_reply}");
+
+        let multi_body = json!({
+            "model": "mock",
+            "n": 2,
+            "messages": [{"role": "user", "content": "hi"}]
+        })
+        .to_string();
+        let multi_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            multi_body.len(),
+            multi_body
+        );
+        let multi_reply = send_raw_http(port, &multi_req);
+        assert!(multi_reply.contains("\"index\":0"), "{multi_reply}");
+        assert!(multi_reply.contains("\"index\":1"), "{multi_reply}");
+
+        let bad_auth = send_raw_http(port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(bad_auth.starts_with("HTTP/1.1 401"), "{bad_auth}");
+
+        let metrics = send_raw_http(
+            port,
+            "GET /metrics HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-key\r\n\r\n",
+        );
+        assert!(metrics.starts_with("HTTP/1.1 200 OK"), "{metrics}");
+        assert!(metrics.contains("swage_requests_total"), "{metrics}");
+
+        let tok_body = json!({"content": "hi"}).to_string();
+        let tok_req = format!(
+            "POST /tokenize HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            tok_body.len(),
+            tok_body
+        );
+        let tok_reply = send_raw_http(port, &tok_req);
+        assert!(tok_reply.starts_with("HTTP/1.1 501"), "{tok_reply}");
+
+        let emb_body = json!({"input": ["hello", "world"]}).to_string();
+        let emb_req = format!(
+            "POST /v1/embeddings HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            emb_body.len(),
+            emb_body
+        );
+        let emb_reply = send_raw_http(port, &emb_req);
+        assert!(emb_reply.starts_with("HTTP/1.1 501"), "{emb_reply}");
+
+        let rerank_body = json!({"query": "rust", "documents": ["a", "b"]}).to_string();
+        let rerank_req = format!(
+            "POST /v1/rerank HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-key\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            rerank_body.len(),
+            rerank_body
+        );
+        let rerank_reply = send_raw_http(port, &rerank_req);
+        assert!(rerank_reply.starts_with("HTTP/1.1 501"), "{rerank_reply}");
+
+        server.join().unwrap();
     }
 }

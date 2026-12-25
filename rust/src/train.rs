@@ -43,6 +43,7 @@ pub struct TrainArgs {
     pub nf4: bool,
     pub rank: usize,
     pub alpha: Option<f64>,
+    pub rslora: bool,
     pub targets: Option<String>,
     pub base_id: Option<String>,
     pub revision: Option<String>,
@@ -78,6 +79,9 @@ pub struct TrainArgs {
     pub max_grad_norm: f64,
     pub warmup_steps: usize,
     pub decay_steps: usize,
+    pub lr_schedule: String,
+    pub min_lr_ratio: f64,
+    pub stable_ratio: f64,
     pub checkpoint_every: usize,
     pub stop_after: usize,
     pub epochs: usize,
@@ -86,6 +90,11 @@ pub struct TrainArgs {
     pub seed: u64,
     pub lr: f64,
     pub wd: f64,
+    pub optim: String,
+    pub qat: String,
+    pub tensorboard_dir: Option<PathBuf>,
+    pub wandb_project: Option<String>,
+    pub wandb_run: Option<String>,
     pub lib_override: Option<PathBuf>,
 }
 
@@ -611,15 +620,60 @@ pub fn epoch_order(seed: u64, epoch: usize, length: usize) -> Vec<usize> {
     order
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LrSchedule {
+    Linear,
+    Cosine,
+    Wsd,
+}
+
+impl LrSchedule {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "linear" => Ok(Self::Linear),
+            "cosine" => Ok(Self::Cosine),
+            "wsd" => Ok(Self::Wsd),
+            other => bail!("Unsupported --lr-schedule `{other}` (expected linear, cosine, or wsd)"),
+        }
+    }
+}
+
 pub fn rate_at(lr: f64, warmup_steps: usize, decay_steps: usize, step: usize) -> f64 {
+    rate_at_scheduled(lr, warmup_steps, decay_steps, step, LrSchedule::Linear, 0.1, 0.7)
+}
+
+pub fn rate_at_scheduled(
+    lr: f64,
+    warmup_steps: usize,
+    decay_steps: usize,
+    step: usize,
+    schedule: LrSchedule,
+    min_lr_ratio: f64,
+    stable_ratio: f64,
+) -> f64 {
+    let floor = min_lr_ratio.clamp(0.0, 1.0);
     if step <= warmup_steps && warmup_steps > 0 {
         return lr * (step as f64) / (warmup_steps as f64);
     }
-    if decay_steps > 0 {
-        let fraction = (((step.saturating_sub(warmup_steps)) as f64) / (decay_steps as f64)).min(1.0);
-        return lr * (1.0 - 0.9 * fraction);
+    if decay_steps == 0 {
+        return lr;
     }
-    lr
+    let progress = (((step.saturating_sub(warmup_steps)) as f64) / (decay_steps as f64)).min(1.0);
+    match schedule {
+        LrSchedule::Linear => lr * (1.0 - (1.0 - floor) * progress),
+        LrSchedule::Cosine => {
+            lr * (floor + 0.5 * (1.0 - floor) * (1.0 + (std::f64::consts::PI * progress).cos()))
+        }
+        LrSchedule::Wsd => {
+            let plateau = stable_ratio.clamp(0.0, 0.999);
+            if progress <= plateau {
+                lr
+            } else {
+                let decay_fraction = ((progress - plateau) / (1.0 - plateau)).min(1.0);
+                lr * (1.0 - (1.0 - floor) * decay_fraction)
+            }
+        }
+    }
 }
 
 fn signatures_match(saved: &BTreeMap<String, Value>, expected: &BTreeMap<String, Value>) -> bool {
@@ -908,7 +962,28 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
         effective_host_layers,
         args.lib_override.as_deref(),
     )?;
-    model.init_lora(args.rank, alpha, target_mask, args.seed)?;
+    if !args.qat.eq_ignore_ascii_case("none") {
+        let qat_code = match args.qat.to_ascii_lowercase().as_str() {
+            "int4" => 1,
+            "fp8" => 2,
+            other => bail!("Unsupported --qat mode `{other}` (expected none, int4, or fp8)"),
+        };
+        model.set_qat_mode(qat_code)?;
+    }
+    let effective_alpha = if args.rslora {
+        alpha * (args.rank as f64).sqrt()
+    } else {
+        alpha
+    };
+    model.init_lora(args.rank, effective_alpha, target_mask, args.seed)?;
+    if args.optim.eq_ignore_ascii_case("adamw8bit") {
+        model.set_optimizer_mode(1)?;
+    } else if !args.optim.eq_ignore_ascii_case("adamw") {
+        bail!(
+            "Unsupported --optim `{}` (expected adamw or adamw8bit)",
+            args.optim
+        );
+    }
     let base_label = args.base_id.clone().unwrap_or_else(|| args.base.clone());
     let lora_count = model.lora_count();
 
@@ -1003,6 +1078,17 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
     let started = Instant::now();
     let mut final_train_loss = 0.0f64;
     let init_valid: f64;
+    let mut telemetry = if args.tensorboard_dir.is_some() || args.wandb_project.is_some() {
+        crate::telemetry::TelemetryLogger::open(
+            args.tensorboard_dir.as_deref(),
+            args.wandb_project.as_deref(),
+            args.wandb_run.as_deref(),
+            &args.output,
+        )
+        .ok()
+    } else {
+        None
+    };
 
     if args.dpo {
         let mut dpo_train = read_dpo_records(&args.train, &tokenizer, primary_eos, length, &template_name)?;
@@ -1106,7 +1192,16 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
                     batch_tokens += chosen_valid + rejected_valid;
                 }
                 if batch_tokens > 0 {
-                    let lr = rate_at(args.lr, args.warmup_steps, args.decay_steps, global_step);
+                    let schedule = LrSchedule::parse(&args.lr_schedule)?;
+                    let lr = rate_at_scheduled(
+                        args.lr,
+                        args.warmup_steps,
+                        args.decay_steps,
+                        global_step + 1,
+                        schedule,
+                        args.min_lr_ratio,
+                        args.stable_ratio,
+                    );
                     let _ = model.optimizer_step(lr as f32, args.wd as f32, args.max_grad_norm as f32)?;
                     global_step += 1;
                     total_tokens += batch_tokens;
@@ -1138,13 +1233,14 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
             ));
             if improved {
                 best_valid = valid_loss;
-                model.save_lora_adapter(
+                model.save_lora_adapter_with_rslora(
                     &args.output.join("best"),
                     &config,
                     &base_label,
                     args.rank,
                     alpha,
                     &target_names,
+                    args.rslora,
                 )?;
             }
             let elapsed = started.elapsed().as_secs_f64();
@@ -1167,6 +1263,17 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
                     "ts_ms": crate::ui::unix_timestamp_ms(),
                 }),
             );
+            if let Some(ref mut logger) = telemetry {
+                let _ = logger.log_scalars(
+                    global_step as u64,
+                    &[
+                        ("train/loss", train_loss),
+                        ("valid/loss", valid_loss),
+                        ("valid/dpo_acc", valid_acc),
+                        ("train/lr", args.lr),
+                    ],
+                );
+            }
             if args.diloco.is_none() {
                 qwen35_save_checkpoint(
                     &args.output,
@@ -1314,7 +1421,16 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
                     step_tokens += valid_count;
                 }
                 if step_tokens > 0 {
-                    let lr = rate_at(args.lr, args.warmup_steps, args.decay_steps, global_step);
+                    let schedule = LrSchedule::parse(&args.lr_schedule)?;
+                    let lr = rate_at_scheduled(
+                        args.lr,
+                        args.warmup_steps,
+                        args.decay_steps,
+                        global_step + 1,
+                        schedule,
+                        args.min_lr_ratio,
+                        args.stable_ratio,
+                    );
                     let _ = model.optimizer_step(lr as f32, args.wd as f32, args.max_grad_norm as f32)?;
                     epoch_loss_sum += step_loss;
                     epoch_tokens += step_tokens;
@@ -1365,13 +1481,14 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
             ));
             if improved {
                 best_valid = valid_loss;
-                model.save_lora_adapter(
+                model.save_lora_adapter_with_rslora(
                     &args.output.join("best"),
                     &config,
                     &base_label,
                     args.rank,
                     alpha,
                     &target_names,
+                    args.rslora,
                 )?;
             }
             crate::ui::append_metric_jsonl(
@@ -1387,6 +1504,16 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
                     "ts_ms": crate::ui::unix_timestamp_ms(),
                 }),
             );
+            if let Some(ref mut logger) = telemetry {
+                let _ = logger.log_scalars(
+                    global_step as u64,
+                    &[
+                        ("train/loss", train_loss),
+                        ("valid/loss", valid_loss),
+                        ("train/lr", args.lr),
+                    ],
+                );
+            }
             if args.diloco.is_none() {
                 qwen35_save_checkpoint(
                     &args.output,
@@ -1410,13 +1537,14 @@ fn run_train_qwen35(args: TrainArgs, base_path: &Path, raw_cfg: Value) -> Result
         None => None,
     };
     if !args.output.join("best").join("adapter_model.safetensors").is_file() {
-        model.save_lora_adapter(
+        model.save_lora_adapter_with_rslora(
             &args.output.join("best"),
             &config,
             &base_label,
             args.rank,
             alpha,
             &target_names,
+            args.rslora,
         )?;
     }
     let elapsed = started.elapsed().as_secs_f64();
@@ -1845,6 +1973,17 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
     let checkpoint_path = args.output.join("last.safetensors");
     let mut step = 0usize;
     let mut history: Vec<Value> = Vec::new();
+    let mut telemetry = if args.tensorboard_dir.is_some() || args.wandb_project.is_some() {
+        crate::telemetry::TelemetryLogger::open(
+            args.tensorboard_dir.as_deref(),
+            args.wandb_project.as_deref(),
+            args.wandb_run.as_deref(),
+            &args.output,
+        )
+        .ok()
+    } else {
+        None
+    };
     let mut progress = EpochProgress {
         position: 0,
         loss_sum: 0.0,
@@ -1966,6 +2105,7 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
     let decoder_options = DecoderOptions {
         rank: args.rank,
         alpha: if args.rank > 0 { Some(alpha) } else { None },
+        rslora: args.rslora,
         targets: if args.rank > 0 { Some(&targets) } else { None },
         base: if args.scratch {
             None
@@ -1994,6 +2134,8 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         async_checkpoints: args.async_checkpoints,
         packed: args.pack,
         quantize_lm_head: false,
+        kv_cache_quant: "bf16",
+        optim_mode: &args.optim,
         lib_override: args.lib_override.as_deref(),
     };
     let mut decoder = Decoder::new(
@@ -2003,6 +2145,14 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         decoder_options,
         weight_source.as_ref(),
     )?;
+    if !args.qat.eq_ignore_ascii_case("none") {
+        let qat_code = match args.qat.to_ascii_lowercase().as_str() {
+            "int4" => 1,
+            "fp8" => 2,
+            other => bail!("Unsupported --qat mode `{other}` (expected none, int4, or fp8)"),
+        };
+        decoder.set_qat_mode(qat_code)?;
+    }
     if let Some(ref source) = weight_source {
         source.verify(&base_path)?;
     }
@@ -2143,7 +2293,16 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
                     .collect();
                 let group_refs: Vec<(f64, f64)> =
                     slice.iter().map(|&pair_index| train_refs[pair_index]).collect();
-                let rate = rate_at(args.lr, args.warmup_steps, args.decay_steps, decoder.step + 1);
+                let schedule = LrSchedule::parse(&args.lr_schedule)?;
+            let rate = rate_at_scheduled(
+                args.lr,
+                args.warmup_steps,
+                args.decay_steps,
+                decoder.step + 1,
+                schedule,
+                args.min_lr_ratio,
+                args.stable_ratio,
+            );
                 let stats = decoder.update_dpo_group(
                     &group_pairs,
                     &group_refs,
@@ -2290,6 +2449,17 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
             let metrics_tmp = args.output.join("metrics.tmp");
             fs::write(&metrics_tmp, serde_json::to_string_pretty(&history)?)?;
             fs::rename(&metrics_tmp, args.output.join("metrics.json"))?;
+            if let Some(ref mut logger) = telemetry {
+                let mut scalars = Vec::new();
+                if let Some(loss_val) = row.get("loss").and_then(Value::as_f64) {
+                    scalars.push(("train/loss", loss_val));
+                }
+                if let Some(valid_val) = row.get("valid_loss").and_then(Value::as_f64) {
+                    scalars.push(("valid/loss", valid_val));
+                }
+                scalars.push(("train/lr", args.lr));
+                let _ = logger.log_scalars(decoder.step as u64, &scalars);
+            }
             println!("{}", serde_json::to_string(&row)?);
             if args.stop_after > 0 && decoder.step == args.stop_after {
                 progress.finish_summary(
@@ -2356,7 +2526,16 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         let mut stopped_early = false;
 
         while position < order.len() {
-            let rate = rate_at(args.lr, args.warmup_steps, args.decay_steps, decoder.step + 1);
+            let schedule = LrSchedule::parse(&args.lr_schedule)?;
+            let rate = rate_at_scheduled(
+                args.lr,
+                args.warmup_steps,
+                args.decay_steps,
+                decoder.step + 1,
+                schedule,
+                args.min_lr_ratio,
+                args.stable_ratio,
+            );
             let mut group_supervised = 0usize;
             let mut cursor = position;
             let target_budget = args.target_tokens_per_step;
@@ -2579,6 +2758,17 @@ pub fn run_training(mut args: TrainArgs) -> Result<()> {
         let temp_metrics = args.output.join("metrics.tmp");
         fs::write(&temp_metrics, serde_json::to_string_pretty(&history)?)?;
         fs::rename(&temp_metrics, args.output.join("metrics.json"))?;
+        if let Some(ref mut logger) = telemetry {
+            let mut scalars = Vec::new();
+            if let Some(loss_val) = row.get("loss").and_then(Value::as_f64) {
+                scalars.push(("train/loss", loss_val));
+            }
+            if let Some(valid_val) = row.get("valid_loss").and_then(Value::as_f64) {
+                scalars.push(("valid/loss", valid_val));
+            }
+            scalars.push(("train/lr", args.lr));
+            let _ = logger.log_scalars(decoder.step as u64, &scalars);
+        }
         println!("{}", row);
         if args.stop_after > 0 && decoder.step == args.stop_after {
             sft_progress.finish_summary(
@@ -2605,6 +2795,17 @@ mod tests {
         assert!((rate_at(1e-3, 4, 10, 4) - 1e-3).abs() < 1e-7);
         assert!((rate_at(1e-3, 4, 10, 14) - 1e-4).abs() < 1e-7);
         assert!((rate_at(1e-3, 0, 0, 5) - 1e-3).abs() < 1e-7);
+
+        let cos_mid = rate_at_scheduled(1e-3, 2, 10, 7, LrSchedule::Cosine, 0.1, 0.7);
+        assert!((cos_mid - 5.5e-4).abs() < 1e-7);
+        let cos_end = rate_at_scheduled(1e-3, 2, 10, 12, LrSchedule::Cosine, 0.1, 0.7);
+        assert!((cos_end - 1e-4).abs() < 1e-7);
+
+        let wsd_plateau = rate_at_scheduled(1e-3, 2, 10, 8, LrSchedule::Wsd, 0.1, 0.7);
+        assert!((wsd_plateau - 1e-3).abs() < 1e-7);
+        let wsd_mid = rate_at_scheduled(1e-3, 2, 10, 11, LrSchedule::Wsd, 0.1, 0.7);
+        assert!(wsd_mid < 1e-3 && wsd_mid > 1e-4);
+        assert!(rate_at_scheduled(1e-3, 4, 10, 1, LrSchedule::Linear, 0.1, 0.7) > 0.0);
     }
 
     #[test]

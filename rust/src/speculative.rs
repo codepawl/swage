@@ -17,6 +17,9 @@ pub struct SamplingParams {
     pub top_k: usize,
     pub top_p: f64,
     pub repeat_penalty: f64,
+    pub min_p: f64,
+    pub presence_penalty: f64,
+    pub frequency_penalty: f64,
 }
 
 impl Default for SamplingParams {
@@ -26,6 +29,9 @@ impl Default for SamplingParams {
             top_k: 40,
             top_p: 0.95,
             repeat_penalty: 1.0,
+            min_p: 0.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
         }
     }
 }
@@ -37,10 +43,22 @@ impl SamplingParams {
             || !(self.top_p > 0.0 && self.top_p <= 1.0)
             || !self.repeat_penalty.is_finite()
             || self.repeat_penalty < 1.0
+            || !self.min_p.is_finite()
+            || !(0.0..=1.0).contains(&self.min_p)
+            || !self.presence_penalty.is_finite()
+            || !(-2.0..=2.0).contains(&self.presence_penalty)
+            || !self.frequency_penalty.is_finite()
+            || !(-2.0..=2.0).contains(&self.frequency_penalty)
         {
-            bail!("Use nonnegative temperature/top_k, 0 < top_p <= 1, and repeat_penalty >= 1.0");
+            bail!(
+                "Use nonnegative temperature/top_k, 0 < top_p <= 1, 0 <= min_p <= 1, repeat_penalty >= 1.0, and presence/frequency penalties in [-2, 2]"
+            );
         }
         Ok(())
+    }
+
+    pub fn has_penalties(self) -> bool {
+        self.repeat_penalty > 1.0 || self.presence_penalty != 0.0 || self.frequency_penalty != 0.0
     }
 
     pub fn is_greedy(self) -> bool {
@@ -110,6 +128,29 @@ pub fn apply_repeat_penalty(logits: &mut [f32], history: &[i32], penalty: f64) {
         } else {
             *entry /= penalty_f32;
         }
+    }
+}
+
+/// Apply repetition, presence, and frequency penalties over the recent lookback window.
+pub fn apply_sampling_penalties(logits: &mut [f32], history: &[i32], sampling: SamplingParams) {
+    apply_repeat_penalty(logits, history, sampling.repeat_penalty);
+    if (sampling.presence_penalty == 0.0 && sampling.frequency_penalty == 0.0)
+        || history.is_empty()
+    {
+        return;
+    }
+    let start = history.len().saturating_sub(REPEAT_PENALTY_WINDOW);
+    let vocab_len = logits.len();
+    let mut counts: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for &token_id in &history[start..] {
+        if token_id >= 0 && (token_id as usize) < vocab_len {
+            *counts.entry(token_id as usize).or_insert(0) += 1;
+        }
+    }
+    for (token_idx, count) in counts {
+        let penalty =
+            sampling.presence_penalty + sampling.frequency_penalty * (count as f64);
+        logits[token_idx] -= penalty as f32;
     }
 }
 
@@ -370,7 +411,7 @@ impl Drafter for ModelDrafter {
         } else {
             Some(Vec::with_capacity(max_tokens))
         };
-        let mut local_history: Vec<i32> = if sampling.repeat_penalty > 1.0 {
+        let mut local_history: Vec<i32> = if sampling.has_penalties() {
             let start = history.len().saturating_sub(REPEAT_PENALTY_WINDOW);
             history[start..].to_vec()
         } else {
@@ -379,8 +420,8 @@ impl Drafter for ModelDrafter {
         let mut feed_token = *history.last().unwrap();
         for _ in 0..max_tokens {
             let mut logits = self.decoder.decode_step(feed_token)?;
-            if sampling.repeat_penalty > 1.0 {
-                apply_repeat_penalty(&mut logits, &local_history, sampling.repeat_penalty);
+            if sampling.has_penalties() {
+                apply_sampling_penalties(&mut logits, &local_history, sampling);
             }
             let next_token = if sampling.is_greedy() {
                 argmax(&logits)? as i32
@@ -393,7 +434,7 @@ impl Drafter for ModelDrafter {
                 drawn
             };
             tokens.push(next_token);
-            if sampling.repeat_penalty > 1.0 {
+            if sampling.has_penalties() {
                 local_history.push(next_token);
             }
             feed_token = next_token;
@@ -526,7 +567,7 @@ impl Drafter for DFlashDrafter {
             let mut logits = self.model.step_logits(target, ctx_len, &block_ids)?;
             let draft_n = block_size - 1;
             let vocab = self.model.vocab;
-            let mut local_history: Vec<i32> = if sampling.repeat_penalty > 1.0 {
+            let mut local_history: Vec<i32> = if sampling.has_penalties() {
                 let start = history.len().saturating_sub(REPEAT_PENALTY_WINDOW);
                 history[start..].to_vec()
             } else {
@@ -540,8 +581,8 @@ impl Drafter for DFlashDrafter {
             };
             for step_index in 0..draft_n {
                 let row = &mut logits[step_index * vocab..(step_index + 1) * vocab];
-                if sampling.repeat_penalty > 1.0 {
-                    apply_repeat_penalty(row, &local_history, sampling.repeat_penalty);
+                if sampling.has_penalties() {
+                    apply_sampling_penalties(row, &local_history, sampling);
                 }
                 let drawn = if sampling.is_greedy() {
                     argmax(row)? as i32
@@ -554,7 +595,7 @@ impl Drafter for DFlashDrafter {
                     picked
                 };
                 tokens.push(drawn);
-                if sampling.repeat_penalty > 1.0 {
+                if sampling.has_penalties() {
                     local_history.push(drawn);
                 }
             }
@@ -732,6 +773,22 @@ pub fn sampling_sparse(logits: &[f32], sampling: SamplingParams) -> Result<Spars
     for pair in &mut pairs {
         pair.1 /= total_weight;
     }
+    if sampling.min_p > 0.0 && !pairs.is_empty() {
+        let threshold = sampling.min_p * pairs[0].1;
+        let mut keep = 0usize;
+        for &(_, weight) in &pairs {
+            if weight >= threshold {
+                keep += 1;
+            } else {
+                break;
+            }
+        }
+        pairs.truncate(keep.max(1));
+        let renorm: f64 = pairs.iter().map(|(_, weight)| *weight).sum();
+        for pair in &mut pairs {
+            pair.1 /= renorm;
+        }
+    }
     if sampling.top_p < 1.0 {
         let mut cumulative = 0.0f64;
         let mut keep = 0usize;
@@ -805,7 +862,7 @@ pub fn verify_proposal(
             all_target_logits.len()
         );
     }
-    let use_penalty = sampling.repeat_penalty > 1.0;
+    let use_penalty = sampling.has_penalties();
     let mut local_history: Vec<i32> = if use_penalty {
         let start = history.len().saturating_sub(REPEAT_PENALTY_WINDOW);
         history[start..].to_vec()
@@ -825,7 +882,7 @@ pub fn verify_proposal(
         if use_penalty {
             let row_start = step_index * vocab;
             scratch.copy_from_slice(&all_target_logits[row_start..row_start + vocab]);
-            apply_repeat_penalty(scratch, local_history, sampling.repeat_penalty);
+            apply_sampling_penalties(scratch, local_history, sampling);
         }
         Ok(())
     };
@@ -977,6 +1034,7 @@ mod tests {
                 top_k,
                 top_p,
                 repeat_penalty: 1.0,
+                ..SamplingParams::default()
             };
             let sparse = sampling_sparse(&logits, params).unwrap().to_dense(logits.len());
             let mut pairs: Vec<(usize, f64)> = logits
@@ -1054,6 +1112,7 @@ mod tests {
             top_k: 0,
             top_p: 1.0,
             repeat_penalty: 1.0,
+            ..SamplingParams::default()
         };
         let vocab = 4usize;
         let all_logits = vec![
@@ -1096,6 +1155,7 @@ mod tests {
             top_k: 0,
             top_p: 1.0,
             repeat_penalty: 1.0,
+            ..SamplingParams::default()
         };
         let target_probs = sampling_probs(&target_logits, sampling).unwrap();
         let draft_dist = sampling_sparse(&draft_logits, sampling).unwrap();
@@ -1140,5 +1200,32 @@ mod tests {
             let error = (empirical - target_probs[token_index]).abs();
             assert!(error < 0.015, "one-hot q token={token_index} err={error}");
         }
+    }
+
+    #[test]
+    fn min_p_and_openai_penalties_behave_as_specified() {
+        let logits = vec![4.0f32, 3.0, 0.0, -5.0];
+        let params = SamplingParams {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.1,
+            ..SamplingParams::default()
+        };
+        let dist = sampling_sparse(&logits, params).unwrap();
+        assert_eq!(dist.entries.len(), 2);
+        assert_eq!(dist.entries[0].0, 0);
+        assert_eq!(dist.entries[1].0, 1);
+
+        let mut penalized = vec![2.0f32, 2.0, 2.0];
+        let pen_params = SamplingParams {
+            presence_penalty: 0.5,
+            frequency_penalty: 0.25,
+            ..SamplingParams::default()
+        };
+        apply_sampling_penalties(&mut penalized, &[0, 0, 1], pen_params);
+        assert!((penalized[0] - 1.0).abs() < 1e-6);
+        assert!((penalized[1] - 1.25).abs() < 1e-6);
+        assert!((penalized[2] - 2.0).abs() < 1e-6);
     }
 }

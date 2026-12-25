@@ -24,7 +24,7 @@ use crate::hub::resolve_model;
 use crate::memory_plan::auto_fit;
 use crate::qwen35::Qwen35Model;
 use crate::speculative::{
-    apply_repeat_penalty, sampling_sparse, verify_proposal, AdaptiveFallback, DFlashDrafter,
+    apply_sampling_penalties, sampling_sparse, verify_proposal, AdaptiveFallback, DFlashDrafter,
     DraftProposal, Drafter, ModelDrafter, SamplingParams, SuffixDrafter,
 };
 use crate::structured::{
@@ -44,6 +44,9 @@ pub struct GenerateArgs {
     pub top_k: usize,
     pub top_p: f64,
     pub repeat_penalty: f64,
+    pub min_p: f64,
+    pub presence_penalty: f64,
+    pub frequency_penalty: f64,
     pub seed: u64,
     pub nf4: bool,
     pub bf16: bool,
@@ -64,6 +67,8 @@ pub struct GenerateArgs {
     pub system: Option<String>,
     pub chat_template: String,
     pub quantize_lm_head: bool,
+    pub kv_cache_quant: String,
+    pub cpu_moe_layers: usize,
     pub speculative: String,
     pub draft_model: Option<String>,
     pub draft_adapter: Option<PathBuf>,
@@ -102,6 +107,82 @@ pub struct GenerateReport {
     pub tokens_per_verify: f64,
     pub fallback_decode_tokens: usize,
     pub torch_imported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moe_cache_hits: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moe_cache_misses: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moe_cache_hit_rate: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TopLogprobItem {
+    pub token_id: u32,
+    pub logprob: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct TokenLogprobItem {
+    pub token_id: u32,
+    pub logprob: f32,
+    pub top_logprobs: Vec<TopLogprobItem>,
+}
+
+/// Compute exact log-softmax logprob for `chosen` plus the top `top_k` entries.
+pub fn compute_token_logprob(logits: &[f32], chosen: usize, top_k: usize) -> TokenLogprobItem {
+    if logits.is_empty() {
+        return TokenLogprobItem {
+            token_id: chosen as u32,
+            logprob: f32::NEG_INFINITY,
+            top_logprobs: Vec::new(),
+        };
+    }
+    let mut max_logit = f32::NEG_INFINITY;
+    for &value in logits {
+        if value.is_finite() && value > max_logit {
+            max_logit = value;
+        }
+    }
+    let mut sum_exp = 0.0f64;
+    for &value in logits {
+        if value.is_finite() {
+            sum_exp += f64::from(value - max_logit).exp();
+        }
+    }
+    let log_z = f64::from(max_logit) + sum_exp.ln();
+    let chosen_val = logits.get(chosen).copied().unwrap_or(f32::NEG_INFINITY);
+    let chosen_logprob = if chosen_val.is_finite() {
+        (f64::from(chosen_val) - log_z) as f32
+    } else {
+        f32::NEG_INFINITY
+    };
+    let mut top_logprobs = Vec::new();
+    if top_k > 0 {
+        let mut pairs: Vec<(usize, f32)> = logits
+            .iter()
+            .enumerate()
+            .filter(|(_, &value)| value.is_finite())
+            .map(|(idx, &value)| (idx, value))
+            .collect();
+        let keep = top_k.min(pairs.len());
+        pairs.select_nth_unstable_by(keep.saturating_sub(1), |left, right| {
+            right.1.total_cmp(&left.1).then_with(|| left.0.cmp(&right.0))
+        });
+        pairs.truncate(keep);
+        pairs.sort_by(|left, right| right.1.total_cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+        top_logprobs = pairs
+            .into_iter()
+            .map(|(idx, value)| TopLogprobItem {
+                token_id: idx as u32,
+                logprob: (f64::from(value) - log_z) as f32,
+            })
+            .collect();
+    }
+    TokenLogprobItem {
+        token_id: chosen as u32,
+        logprob: chosen_logprob,
+        top_logprobs,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -114,6 +195,7 @@ pub struct TurnOutcome {
     pub total_drafted: usize,
     pub total_accepted: usize,
     pub fallback_decode_tokens: usize,
+    pub logprobs: Vec<TokenLogprobItem>,
 }
 
 #[cfg(test)]
@@ -129,6 +211,7 @@ pub fn sample_next_token(
         top_k,
         top_p,
         repeat_penalty: 1.0,
+        ..SamplingParams::default()
     };
     Ok(sampling_sparse(logits, sampling)?.sample(rng))
 }
@@ -139,9 +222,9 @@ pub fn sample_next_token_with_history(
     sampling: SamplingParams,
     rng: &mut ChaCha8Rng,
 ) -> Result<usize> {
-    if sampling.repeat_penalty > 1.0 {
+    if sampling.has_penalties() {
         let mut adjusted = logits.to_vec();
-        apply_repeat_penalty(&mut adjusted, history, sampling.repeat_penalty);
+        apply_sampling_penalties(&mut adjusted, history, sampling);
         Ok(sampling_sparse(&adjusted, sampling)?.sample(rng))
     } else {
         Ok(sampling_sparse(logits, sampling)?.sample(rng))
@@ -315,6 +398,50 @@ pub fn run_generation_turn_with_constraint<F>(
     stream: bool,
     stop_strings: &[String],
     constraint: Option<&mut StructuredConstraint>,
+    on_delta: F,
+    rng: &mut ChaCha8Rng,
+) -> Result<TurnOutcome>
+where
+    F: FnMut(&str) -> Result<bool>,
+{
+    run_generation_turn_with_options(
+        decoder,
+        drafter,
+        tokenizer,
+        initial_logits,
+        token_ids,
+        limit,
+        total_length,
+        draft_tokens,
+        sampling,
+        stop_tokens,
+        stop_on_eos,
+        stream,
+        stop_strings,
+        constraint,
+        None,
+        on_delta,
+        rng,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_generation_turn_with_options<F>(
+    decoder: &Decoder,
+    drafter: Option<&mut Box<dyn Drafter>>,
+    tokenizer: &Tokenizer,
+    initial_logits: Vec<f32>,
+    token_ids: &mut Vec<i32>,
+    limit: usize,
+    total_length: usize,
+    draft_tokens: usize,
+    sampling: SamplingParams,
+    stop_tokens: &[usize],
+    stop_on_eos: bool,
+    stream: bool,
+    stop_strings: &[String],
+    constraint: Option<&mut StructuredConstraint>,
+    collect_top_logprobs: Option<usize>,
     mut on_delta: F,
     rng: &mut ChaCha8Rng,
 ) -> Result<TurnOutcome>
@@ -324,12 +451,18 @@ where
     sampling.validate()?;
     let vocab_size = decoder.vocab;
     let mut generated: Vec<u32> = Vec::new();
+    let mut logprobs: Vec<TokenLogprobItem> = Vec::new();
     let mut emitted_text = String::new();
     let mut stop_reason = "length".to_string();
     let mut verify_steps = 0usize;
     let mut total_drafted = 0usize;
     let mut total_accepted = 0usize;
     let mut fallback_decode_tokens = 0usize;
+    let effective_drafter = if collect_top_logprobs.is_some() {
+        None
+    } else {
+        drafter
+    };
 
     let mut emit_token = |token_id: usize,
                           token_ids: &mut Vec<i32>,
@@ -361,7 +494,7 @@ where
     let decode_started = Instant::now();
     if let Some(active_constraint) = constraint {
         let mut logits = initial_logits;
-        let mut active_drafter = drafter;
+        let mut active_drafter = effective_drafter;
         for step_index in 0..limit {
             let Some(next_token) = active_constraint.sample_next(
                 &logits,
@@ -379,6 +512,9 @@ where
             {
                 stop_reason = "eos".into();
                 break;
+            }
+            if let Some(top_k) = collect_top_logprobs {
+                logprobs.push(compute_token_logprob(&logits, next_token, top_k));
             }
             let stopped = emit_token(
                 next_token,
@@ -419,7 +555,7 @@ where
                 }
             }
         }
-    } else if let Some(active_drafter) = drafter {
+    } else if let Some(active_drafter) = effective_drafter {
         let mut fallback = AdaptiveFallback::new(active_drafter.supports_adaptive_fallback());
         let first_token =
             sample_next_token_with_history(&initial_logits, token_ids, sampling, rng)?;
@@ -643,6 +779,12 @@ where
         let mut logits = initial_logits;
         for step_index in 0..limit {
             let next_token = sample_next_token_with_history(&logits, token_ids, sampling, rng)?;
+            let is_eos = stop_on_eos && stop_tokens.contains(&next_token);
+            if !is_eos {
+                if let Some(top_k) = collect_top_logprobs {
+                    logprobs.push(compute_token_logprob(&logits, next_token, top_k));
+                }
+            }
             let stopped = emit_token(
                 next_token,
                 token_ids,
@@ -687,6 +829,7 @@ where
         total_drafted,
         total_accepted,
         fallback_decode_tokens,
+        logprobs,
     })
 }
 
@@ -725,10 +868,19 @@ pub fn load_adapter_metadata(adapter_path: &Path) -> Result<(PathBuf, usize, f64
         .get("r")
         .and_then(Value::as_u64)
         .context("Missing integer `r` in adapter_config.json")? as usize;
-    let alpha = metadata
+    let raw_alpha = metadata
         .get("lora_alpha")
         .and_then(Value::as_f64)
         .unwrap_or(rank as f64);
+    let use_rslora = metadata
+        .get("use_rslora")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let alpha = if use_rslora && rank > 0 {
+        raw_alpha * (rank as f64).sqrt()
+    } else {
+        raw_alpha
+    };
     let targets = match metadata.get("target_modules").and_then(Value::as_array) {
         Some(list) => list
             .iter()
@@ -836,6 +988,50 @@ pub fn run_qwen35_turn_with_constraint<F>(
     stream: bool,
     stop_strings: &[String],
     constraint: Option<&mut StructuredConstraint>,
+    on_delta: F,
+    rng: &mut ChaCha8Rng,
+) -> Result<TurnOutcome>
+where
+    F: FnMut(&str) -> Result<bool>,
+{
+    run_qwen35_turn_with_options(
+        model,
+        tokenizer,
+        initial_logits,
+        token_ids,
+        limit,
+        total_length,
+        use_mtp,
+        draft_tokens,
+        sampling,
+        stop_tokens,
+        stop_on_eos,
+        stream,
+        stop_strings,
+        constraint,
+        None,
+        on_delta,
+        rng,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_qwen35_turn_with_options<F>(
+    model: &Qwen35Model,
+    tokenizer: &Tokenizer,
+    initial_logits: Vec<f32>,
+    token_ids: &mut Vec<i32>,
+    limit: usize,
+    total_length: usize,
+    use_mtp: bool,
+    draft_tokens: usize,
+    sampling: SamplingParams,
+    stop_tokens: &[usize],
+    stop_on_eos: bool,
+    stream: bool,
+    stop_strings: &[String],
+    constraint: Option<&mut StructuredConstraint>,
+    collect_top_logprobs: Option<usize>,
     mut on_delta: F,
     rng: &mut ChaCha8Rng,
 ) -> Result<TurnOutcome>
@@ -844,11 +1040,13 @@ where
 {
     sampling.validate()?;
     let mut generated: Vec<u32> = Vec::new();
+    let mut logprobs: Vec<TokenLogprobItem> = Vec::new();
     let mut emitted_text = String::new();
     let mut stop_reason = "length".to_string();
     let mut verify_steps = 0usize;
     let mut total_drafted = 0usize;
     let mut total_accepted = 0usize;
+    let effective_mtp = use_mtp && collect_top_logprobs.is_none();
 
     let mut emit_token = |token_id: usize,
                           token_ids: &mut Vec<i32>,
@@ -898,6 +1096,9 @@ where
                 stop_reason = "eos".into();
                 break;
             }
+            if let Some(top_k) = collect_top_logprobs {
+                logprobs.push(compute_token_logprob(&logits, next_token, top_k));
+            }
             let stopped = emit_token(
                 next_token,
                 token_ids,
@@ -926,7 +1127,7 @@ where
                 logits = model.decode_step(next_token as i32)?;
             }
         }
-    } else if use_mtp {
+    } else if effective_mtp {
         let first_token =
             sample_next_token_with_history(&initial_logits, token_ids, sampling, rng)?;
         let mut stopped = emit_token(
@@ -937,8 +1138,7 @@ where
             &mut stop_reason,
         )?;
         let mut current_token = first_token as i32;
-        let greedy_no_penalty =
-            sampling.is_greedy() && (sampling.repeat_penalty - 1.0).abs() <= 1e-6;
+        let greedy_no_penalty = sampling.is_greedy() && !sampling.has_penalties();
 
         while !stopped {
             let remaining = limit - generated.len();
@@ -966,9 +1166,9 @@ where
                 let mut prev_token = current_token;
                 for step_index in 0..max_k {
                     let draft_logits = model.mtp_draft_logits(prev_token, step_index)?;
-                    let dist = if sampling.repeat_penalty > 1.0 {
+                    let dist = if sampling.has_penalties() {
                         let mut adjusted = draft_logits;
-                        apply_repeat_penalty(&mut adjusted, &draft_history, sampling.repeat_penalty);
+                        apply_sampling_penalties(&mut adjusted, &draft_history, sampling);
                         sampling_sparse(&adjusted, sampling)?
                     } else {
                         sampling_sparse(&draft_logits, sampling)?
@@ -1029,6 +1229,12 @@ where
         let mut logits = initial_logits;
         for step_index in 0..limit {
             let next_token = sample_next_token_with_history(&logits, token_ids, sampling, rng)?;
+            let is_eos = stop_on_eos && stop_tokens.contains(&next_token);
+            if !is_eos {
+                if let Some(top_k) = collect_top_logprobs {
+                    logprobs.push(compute_token_logprob(&logits, next_token, top_k));
+                }
+            }
             let stopped = emit_token(
                 next_token,
                 token_ids,
@@ -1073,6 +1279,7 @@ where
         total_drafted,
         total_accepted,
         fallback_decode_tokens: 0,
+        logprobs,
     })
 }
 
@@ -1094,6 +1301,9 @@ fn generate_qwen35(args: GenerateArgs, resolved_base: &Path, raw_cfg: Value) -> 
         0
     };
     let config = parse_qwen35_config(raw_cfg)?;
+    if config.is_moe() && use_mtp {
+        bail!("--speculative mtp is not yet supported for Qwen 3.5 MoE (Phase 1)");
+    }
     let mut tokenizer = crate::gguf::load_tokenizer_from_base(resolved_base)?;
     let _ = tokenizer.with_truncation(None);
     tokenizer.with_padding(None);
@@ -1149,42 +1359,76 @@ fn generate_qwen35(args: GenerateArgs, resolved_base: &Path, raw_cfg: Value) -> 
         );
     }
     let use_nf4 = args.nf4 || args.fit;
-    let use_quant_head = use_nf4 && args.quantize_lm_head;
+    let use_quant_head = use_nf4 && (args.quantize_lm_head || config.is_moe());
     let auto_host_embed = use_nf4
         && !config.tie_word_embeddings
-        && config.vocab_size * config.hidden_size * 2 > 1_500_000_000;
+        && (config.is_moe() || config.vocab_size * config.hidden_size * 2 > 1_500_000_000);
     let use_host_embed = args.host_embeddings || auto_host_embed;
-    let effective_host_layers = if args.host_layers > 0 {
-        args.host_layers
-    } else if use_nf4 {
+    let (effective_host_layers, expert_cache_slots) = if config.is_moe() {
         let free_vram = args
             .vram_gb
             .map(|gb| (gb * 1e9) as u64)
             .or_else(|| crate::memory_plan::detect_gpu_memory(args.lib_override.as_deref()).map(|(free, _)| free));
-        free_vram
+        let slots = free_vram
             .map(|vram| {
-                crate::memory_plan::qwen35_inference_host_layers(
+                crate::memory_plan::qwen35_inference_expert_cache_slots(
                     &config,
                     total_length,
                     use_nf4,
                     use_quant_head,
                     use_host_embed,
-                    use_mtp,
                     vram,
                     1152,
                 )
             })
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    if effective_host_layers > 0 {
+            .unwrap_or(0);
+        let pinned_mb = if slots > 0 {
+            (config.num_hidden_layers as u64)
+                * (config.num_experts as u64)
+                * crate::memory_plan::qwen35_expert_slot_bytes(&config, use_nf4)
+                / (1 << 20)
+        } else {
+            0
+        };
         eprintln!(
-            "[qwen35] offload host_embeddings={use_host_embed} host_layers={effective_host_layers}/{}",
-            config.num_hidden_layers
+            "[qwen35-moe] host_embeddings={use_host_embed} expert_cache_slots={slots}/{} pinned_experts={pinned_mb}MiB",
+            config.num_hidden_layers * config.num_experts
         );
-    }
-    let model = Qwen35Model::load_with_offload(
+        (0, slots)
+    } else {
+        let hl = if args.host_layers > 0 {
+            args.host_layers
+        } else if use_nf4 {
+            let free_vram = args
+                .vram_gb
+                .map(|gb| (gb * 1e9) as u64)
+                .or_else(|| crate::memory_plan::detect_gpu_memory(args.lib_override.as_deref()).map(|(free, _)| free));
+            free_vram
+                .map(|vram| {
+                    crate::memory_plan::qwen35_inference_host_layers(
+                        &config,
+                        total_length,
+                        use_nf4,
+                        use_quant_head,
+                        use_host_embed,
+                        use_mtp,
+                        vram,
+                        1152,
+                    )
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        if hl > 0 {
+            eprintln!(
+                "[qwen35] offload host_embeddings={use_host_embed} host_layers={hl}/{}",
+                config.num_hidden_layers
+            );
+        }
+        (hl, 0)
+    };
+    let model = Qwen35Model::load_with_moe_offload(
         resolved_base,
         &config,
         total_length,
@@ -1193,8 +1437,20 @@ fn generate_qwen35(args: GenerateArgs, resolved_base: &Path, raw_cfg: Value) -> 
         use_host_embed,
         use_mtp,
         effective_host_layers,
+        expert_cache_slots,
         args.lib_override.as_deref(),
     )?;
+    if args.kv_cache_quant.eq_ignore_ascii_case("q8_0") {
+        model.set_kv_quant(1)?;
+    } else if !args.kv_cache_quant.eq_ignore_ascii_case("bf16") {
+        bail!(
+            "Unsupported --kv-cache-quant `{}` (expected bf16 or q8_0)",
+            args.kv_cache_quant
+        );
+    }
+    if config.is_moe() && args.cpu_moe_layers > 0 {
+        model.set_cpu_moe_layers(args.cpu_moe_layers.min(config.num_hidden_layers))?;
+    }
     if use_mtp && !model.has_mtp() {
         bail!("This Qwen 3.5 checkpoint does not contain complete built-in mtp.* tensors");
     }
@@ -1210,6 +1466,9 @@ fn generate_qwen35(args: GenerateArgs, resolved_base: &Path, raw_cfg: Value) -> 
         top_k: args.top_k,
         top_p: args.top_p,
         repeat_penalty: args.repeat_penalty,
+        min_p: args.min_p,
+        presence_penalty: args.presence_penalty,
+        frequency_penalty: args.frequency_penalty,
     };
     sampling.validate()?;
 
@@ -1269,6 +1528,22 @@ fn generate_qwen35(args: GenerateArgs, resolved_base: &Path, raw_cfg: Value) -> 
     } else {
         0.0
     };
+    let (moe_cache_hits, moe_cache_misses, moe_cache_hit_rate) = if config.is_moe() {
+        match model.moe_cache_stats() {
+            Some((hits, misses, _)) => {
+                let total = hits + misses;
+                let rate = if total > 0 {
+                    hits as f64 / total as f64
+                } else {
+                    0.0
+                };
+                (Some(hits), Some(misses), Some(rate))
+            }
+            None => (None, None, None),
+        }
+    } else {
+        (None, None, None)
+    };
     Ok(GenerateReport {
         ok: true,
         base: args.base,
@@ -1305,6 +1580,9 @@ fn generate_qwen35(args: GenerateArgs, resolved_base: &Path, raw_cfg: Value) -> 
         tokens_per_verify,
         fallback_decode_tokens: 0,
         torch_imported: false,
+        moe_cache_hits,
+        moe_cache_misses,
+        moe_cache_hit_rate,
     })
 }
 
@@ -1558,6 +1836,7 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
             backend: &args.backend,
             graph: false,
             quantize_lm_head: args.quantize_lm_head,
+            kv_cache_quant: &args.kv_cache_quant,
             lib_override: args.lib_override.as_deref(),
             ..Default::default()
         },
@@ -1635,6 +1914,9 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
         top_k: args.top_k,
         top_p: args.top_p,
         repeat_penalty: args.repeat_penalty,
+        min_p: args.min_p,
+        presence_penalty: args.presence_penalty,
+        frequency_penalty: args.frequency_penalty,
     };
 
     let outcome = run_generation_turn_with_constraint(
@@ -1718,6 +2000,9 @@ pub fn generate_text(args: GenerateArgs) -> Result<GenerateReport> {
         tokens_per_verify,
         fallback_decode_tokens: outcome.fallback_decode_tokens,
         torch_imported: false,
+        moe_cache_hits: None,
+        moe_cache_misses: None,
+        moe_cache_hit_rate: None,
     })
 }
 
@@ -1824,6 +2109,9 @@ mod tests {
             top_k: 40,
             top_p: 0.95,
             repeat_penalty: 1.0,
+            min_p: 0.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
             seed: 42,
             nf4: true,
             bf16: true,
@@ -1844,6 +2132,8 @@ mod tests {
             system: None,
             chat_template: "auto".to_string(),
             quantize_lm_head: true,
+            kv_cache_quant: "bf16".to_string(),
+            cpu_moe_layers: 0,
             speculative: speculative.to_string(),
             draft_model,
             draft_adapter: None,
@@ -2033,6 +2323,9 @@ mod tests {
             top_k: 40,
             top_p: 0.95,
             repeat_penalty: 1.0,
+            min_p: 0.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
             seed: 42,
             nf4: true,
             bf16: true,
@@ -2053,6 +2346,8 @@ mod tests {
             system: None,
             chat_template: "auto".to_string(),
             quantize_lm_head: true,
+            kv_cache_quant: "bf16".to_string(),
+            cpu_moe_layers: 0,
             speculative: speculative.to_string(),
             draft_model,
             draft_adapter: None,

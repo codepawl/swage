@@ -126,6 +126,18 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub repetition_penalty: Option<f64>,
     #[serde(default)]
+    pub min_p: Option<f64>,
+    #[serde(default)]
+    pub presence_penalty: Option<f64>,
+    #[serde(default)]
+    pub frequency_penalty: Option<f64>,
+    #[serde(default)]
+    pub n: Option<usize>,
+    #[serde(default)]
+    pub logprobs: Option<bool>,
+    #[serde(default)]
+    pub top_logprobs: Option<usize>,
+    #[serde(default)]
     pub stream: Option<bool>,
     #[serde(default)]
     pub stream_options: Option<StreamOptions>,
@@ -167,6 +179,16 @@ pub struct TextCompletionRequest {
     pub top_k: Option<usize>,
     #[serde(default)]
     pub repetition_penalty: Option<f64>,
+    #[serde(default)]
+    pub min_p: Option<f64>,
+    #[serde(default)]
+    pub presence_penalty: Option<f64>,
+    #[serde(default)]
+    pub frequency_penalty: Option<f64>,
+    #[serde(default)]
+    pub n: Option<usize>,
+    #[serde(default)]
+    pub logprobs: Option<usize>,
     #[serde(default)]
     pub stream: Option<bool>,
     #[serde(default)]
@@ -270,6 +292,29 @@ pub fn extract_text_content(content: Option<&Value>) -> String {
         Value::Null => String::new(),
         other => other.to_string(),
     }
+}
+
+/// Extracts `image_url.url` strings from OpenAI multipart chat message `content` arrays.
+#[allow(dead_code)]
+pub fn extract_image_urls(content: Option<&Value>) -> Vec<String> {
+    let Some(Value::Array(items)) = content else {
+        return Vec::new();
+    };
+    let mut urls = Vec::new();
+    for item in items {
+        if item.get("type").and_then(Value::as_str) == Some("image_url") {
+            if let Some(url) = item
+                .get("image_url")
+                .and_then(|image_obj| image_obj.get("url"))
+                .and_then(Value::as_str)
+            {
+                urls.push(url.to_string());
+            } else if let Some(url) = item.get("image_url").and_then(Value::as_str) {
+                urls.push(url.to_string());
+            }
+        }
+    }
+    urls
 }
 
 fn tool_choice_is_none(tool_choice: Option<&Value>) -> bool {

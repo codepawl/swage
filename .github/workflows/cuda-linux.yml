@@ -36,7 +36,7 @@ jobs:
       - name: Build shared library and inspect ABI symbols
         run: |
           bash native/build.sh --arch sm_86
-          nm -D build/native/libswage_native.so | grep -E ' (sw_create|lm_create_v9|lm_create_v10|lm_create_v11|lm_create_v12|lm_create_v13|lm_batch_packed|lm_group_packed|lm_logits_at|lm_prefill|lm_prefill_append|lm_decode_step|lm_decode_step_append_tap|lm_verify_step|lm_verify_step_greedy|lm_kv_truncate|lm_kv_snapshot_bytes|lm_kv_snapshot_save|lm_kv_snapshot_restore|lm_set_tap_layers|lm_logprob|lm_token_logprobs|lm_dpo_group|lm_grpo_group|lm_trainable_slice|lm_gpu_memory|dflash_create|dflash_load_tensor|dflash_load_tensor_merged|dflash_ingest_ctx|dflash_step|dflash_draft_and_verify_greedy|dflash_init_lora|dflash_lora_count|dflash_lora_slice|dflash_lora_grad_slice|dflash_zero_grad|dflash_train_step|dflash_optimizer_step|dflash_close|qwen35_create|qwen35_create_v2|qwen35_load_tensor|qwen35_prefill|qwen35_prefill_append|qwen35_prefill_snap|qwen35_prefill_append_snap|qwen35_decode_step|qwen35_batch_load_slot|qwen35_batch_save_slot|qwen35_decode_batch_ragged|qwen35_state_bytes|qwen35_state_save|qwen35_state_restore|qwen35_kv_len|qwen35_has_mtp|qwen35_mtp_step_greedy|qwen35_mtp_draft_logits|qwen35_verify_step_logits|qwen35_mtp_commit|qwen35_reset|qwen35_init_lora|qwen35_set_lora_enabled|qwen35_lora_count|qwen35_lora_slice|qwen35_lora_grad_slice|qwen35_zero_grad|qwen35_train_sft_step|qwen35_train_sft_step_packed|qwen35_optim_state|qwen35_token_logprobs|qwen35_train_grpo_seq|qwen35_optimizer_step|qwen35_close)$'
+          nm -D build/native/libswage_native.so | grep -E ' (sw_create|lm_create_v9|lm_create_v10|lm_create_v11|lm_create_v12|lm_create_v13|lm_batch_packed|lm_group_packed|lm_logits_at|lm_prefill|lm_prefill_append|lm_decode_step|lm_decode_step_append_tap|lm_verify_step|lm_verify_step_greedy|lm_kv_truncate|lm_kv_snapshot_bytes|lm_kv_snapshot_save|lm_kv_snapshot_restore|lm_set_tap_layers|lm_logprob|lm_token_logprobs|lm_dpo_group|lm_grpo_group|lm_grpo_group_v2|lm_trainable_slice|lm_gpu_memory|dflash_create|dflash_load_tensor|dflash_load_tensor_merged|dflash_ingest_ctx|dflash_step|dflash_draft_and_verify_greedy|dflash_init_lora|dflash_lora_count|dflash_lora_slice|dflash_lora_grad_slice|dflash_zero_grad|dflash_train_step|dflash_optimizer_step|dflash_close|qwen35_create|qwen35_create_v2|qwen35_create_v3|qwen35_load_tensor|qwen35_load_expert_tensor|qwen35_load_expert_batch|qwen35_moe_cache_stats|qwen35_prefill|qwen35_prefill_append|qwen35_prefill_snap|qwen35_prefill_append_snap|qwen35_decode_step|qwen35_batch_load_slot|qwen35_batch_save_slot|qwen35_decode_batch_ragged|qwen35_state_bytes|qwen35_state_save|qwen35_state_restore|qwen35_kv_len|qwen35_has_mtp|qwen35_mtp_step_greedy|qwen35_mtp_draft_logits|qwen35_verify_step_logits|qwen35_mtp_commit|qwen35_reset|qwen35_init_lora|qwen35_set_lora_enabled|qwen35_lora_count|qwen35_lora_slice|qwen35_lora_grad_slice|qwen35_zero_grad|qwen35_train_sft_step|qwen35_train_sft_step_packed|qwen35_optim_state|qwen35_token_logprobs|qwen35_train_grpo_seq|qwen35_train_grpo_seq_v2|qwen35_optimizer_step|qwen35_close)$'
       - name: Build and smoke-test swage-cuda wheel without PyTorch
         run: |
           SWAGE_CUDA_ARCH=sm_86 uv build --wheel native/ --out-dir dist-cuda
@@ -101,6 +101,10 @@ jobs:
             --skip qwen35_state_snapshot_roundtrip_with_and_without_mtp_parity \
             --skip serve_interleaved_root_and_subcalls_reuses_host_ram_prefix_cache \
             --skip qwen35_host_layers_matches_resident_gpu_parity \
-            --skip qwen35_single_pass_prefill_snapshot_matches_two_pass_parity
+            --skip qwen35_single_pass_prefill_snapshot_matches_two_pass_parity \
+            --skip qwen35_moe_gpu_matches_fp32_reference_prefill_and_decode \
+            --skip qwen35_moe_nf4_resident_matches_lru_offload \
+            --skip qwen35_moe_batch_load_matches_single_load \
+            --skip synthetic_qwen35_moe_gguf_loads_and_infers
           cargo build --release --manifest-path rust/Cargo.toml
           ./rust/target/release/swage plan /tmp/tiny-model --length 32 --rank 4 --targets all --fit --vram-gb 12 --ram-gb 32

@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
-const CORS_HEADERS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+const CORS_HEADERS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, x-api-key, anthropic-version, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
 
 #[derive(Debug, Clone)]
 pub struct HttpRequest {
@@ -264,6 +264,60 @@ pub fn write_sse_headers(stream: &mut TcpStream) -> Result<()> {
 pub fn write_sse_data(stream: &mut TcpStream, payload: &Value) -> Result<bool> {
     let encoded = serde_json::to_string(payload)?;
     let frame = format!("data: {encoded}\n\n");
+    match stream.write_all(frame.as_bytes()) {
+        Ok(()) => match stream.flush() {
+            Ok(()) => Ok(true),
+            Err(error) if is_disconnect_error(&error) => Ok(false),
+            Err(error) => Err(error.into()),
+        },
+        Err(error) if is_disconnect_error(&error) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub fn check_anthropic_or_bearer_auth(
+    headers: &HashMap<String, String>,
+    expected_key: Option<&str>,
+) -> bool {
+    let Some(expected) = expected_key else {
+        return true;
+    };
+    if expected.is_empty() {
+        return true;
+    }
+    if let Some(api_key) = headers.get("x-api-key") {
+        if constant_time_equal(api_key.trim().as_bytes(), expected.as_bytes()) {
+            return true;
+        }
+    }
+    check_bearer_auth(headers, Some(expected))
+}
+
+pub fn write_text_response(
+    stream: &mut TcpStream,
+    status_code: u16,
+    status_text: &str,
+    content_type: &str,
+    body: &str,
+) -> Result<()> {
+    let bytes = body.as_bytes();
+    let header = format!(
+        "HTTP/1.1 {status_code} {status_text}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{CORS_HEADERS}Connection: close\r\n\r\n",
+        bytes.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(bytes)?;
+    stream.flush()?;
+    Ok(())
+}
+
+pub fn write_sse_event(
+    stream: &mut TcpStream,
+    event_name: &str,
+    payload: &Value,
+) -> Result<bool> {
+    let encoded = serde_json::to_string(payload)?;
+    let frame = format!("event: {event_name}\ndata: {encoded}\n\n");
     match stream.write_all(frame.as_bytes()) {
         Ok(()) => match stream.flush() {
             Ok(()) => Ok(true),

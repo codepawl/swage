@@ -21,7 +21,7 @@ use crate::cache::{weight_files, KernelCache, PackedCache, WeightSource};
 use crate::config::{
     attention_budget, backend_index, has_mlp_lora, lora_target_mask, read_config_value,
     resolve_lora_alpha, resolve_lora_targets_slice, shape, specs, storage_index, validate_storage,
-    Dims, ModelConfig, ParamSpec, BACKENDS,
+    Dims, ModelConfig, ParamSpec, RopeScaling, BACKENDS,
 };
 use crate::ffi::{check_status, cstr_non_empty, NativeLib};
 
@@ -99,6 +99,7 @@ pub struct GrpoGroupMetrics {
 pub struct DecoderOptions<'a> {
     pub rank: usize,
     pub alpha: Option<f64>,
+    pub rslora: bool,
     pub targets: Option<&'a [String]>,
     pub base: Option<&'a Path>,
     pub lr: f32,
@@ -123,6 +124,8 @@ pub struct DecoderOptions<'a> {
     pub async_checkpoints: bool,
     pub packed: bool,
     pub quantize_lm_head: bool,
+    pub kv_cache_quant: &'a str,
+    pub optim_mode: &'a str,
     pub lib_override: Option<&'a Path>,
 }
 
@@ -131,6 +134,7 @@ impl Default for DecoderOptions<'_> {
         Self {
             rank: 0,
             alpha: None,
+            rslora: false,
             targets: None,
             base: None,
             lr: 1e-4,
@@ -155,6 +159,8 @@ impl Default for DecoderOptions<'_> {
             async_checkpoints: false,
             packed: false,
             quantize_lm_head: false,
+            kv_cache_quant: "bf16",
+            optim_mode: "adamw",
             lib_override: None,
         }
     }
@@ -166,6 +172,7 @@ pub struct Decoder {
     pub dims: Dims,
     pub targets: Vec<String>,
     pub alpha: f64,
+    pub rslora: bool,
     pub nf4: bool,
     pub compact: bool,
     pub stream_embeddings: bool,
@@ -279,16 +286,113 @@ fn initial_tensor(
         .collect()
 }
 
-fn compute_rope(length: usize, head_dim: usize, theta: f64) -> Vec<f32> {
+fn compute_rope(
+    length: usize,
+    head_dim: usize,
+    theta: f64,
+    scaling: &RopeScaling,
+) -> Vec<f32> {
     let half_dim = head_dim / 2;
+    let mut inv_freqs = Vec::with_capacity(half_dim);
+    let mut attention_factor = 1.0f64;
+    match *scaling {
+        RopeScaling::None => {
+            for pair in 0..half_dim {
+                let exponent = -((pair * 2) as f64) / (head_dim as f64);
+                inv_freqs.push(theta.powf(exponent));
+            }
+        }
+        RopeScaling::Linear { factor } => {
+            for pair in 0..half_dim {
+                let exponent = -((pair * 2) as f64) / (head_dim as f64);
+                inv_freqs.push(theta.powf(exponent) / factor);
+            }
+        }
+        RopeScaling::Llama3 {
+            factor,
+            low_freq_factor,
+            high_freq_factor,
+            original_max_position_embeddings,
+        } => {
+            let orig_ctx = original_max_position_embeddings as f64;
+            let low_freq_wavelen = orig_ctx / low_freq_factor;
+            let high_freq_wavelen = orig_ctx / high_freq_factor;
+            for pair in 0..half_dim {
+                let exponent = -((pair * 2) as f64) / (head_dim as f64);
+                let base_freq = theta.powf(exponent);
+                let wavelen = 2.0 * std::f64::consts::PI / base_freq;
+                let adjusted = if wavelen < high_freq_wavelen {
+                    base_freq
+                } else if wavelen > low_freq_wavelen {
+                    base_freq / factor
+                } else {
+                    let smooth = (orig_ctx / wavelen - low_freq_factor)
+                        / (high_freq_factor - low_freq_factor);
+                    (1.0 - smooth) * (base_freq / factor) + smooth * base_freq
+                };
+                inv_freqs.push(adjusted);
+            }
+        }
+        RopeScaling::Yarn {
+            factor,
+            original_max_position_embeddings,
+            beta_fast,
+            beta_slow,
+            attention_factor: attn_scale,
+        } => {
+            attention_factor = attn_scale;
+            let dim_f = head_dim as f64;
+            let max_pos = original_max_position_embeddings as f64;
+            let find_correction = |num_rotations: f64| -> f64 {
+                (dim_f * (max_pos / (num_rotations * 2.0 * std::f64::consts::PI)).ln())
+                    / (2.0 * theta.ln())
+            };
+            let low = find_correction(beta_fast).floor().max(0.0);
+            let high = find_correction(beta_slow).ceil().min((half_dim - 1) as f64);
+            let span = if (low - high).abs() < 1e-12 {
+                high + 0.001 - low
+            } else {
+                high - low
+            };
+            for pair in 0..half_dim {
+                let exponent = -((pair * 2) as f64) / dim_f;
+                let pos_freq = theta.powf(exponent);
+                let inter = pos_freq / factor;
+                let ramp = (((pair as f64) - low) / span).clamp(0.0, 1.0);
+                let extrapolation = 1.0 - ramp;
+                inv_freqs.push(inter * (1.0 - extrapolation) + pos_freq * extrapolation);
+            }
+        }
+        RopeScaling::LongRope {
+            factor,
+            ref short_factor,
+            ref long_factor,
+            original_max_position_embeddings,
+        } => {
+            let ext_factors = if length > original_max_position_embeddings {
+                long_factor
+            } else {
+                short_factor
+            };
+            attention_factor = if factor <= 1.0 {
+                1.0
+            } else {
+                (1.0 + factor.ln() / (original_max_position_embeddings as f64).max(2.0).ln()).sqrt()
+            };
+            for pair in 0..half_dim {
+                let exponent = -((pair * 2) as f64) / (head_dim as f64);
+                let ext = ext_factors.get(pair).copied().unwrap_or(1.0);
+                inv_freqs.push(theta.powf(exponent) / ext);
+            }
+        }
+    }
     let mut rope = vec![0.0f32; length * head_dim];
     for pos in 0..length {
         let row = &mut rope[pos * head_dim..(pos + 1) * head_dim];
         for pair in 0..half_dim {
-            let exponent = -((pair * 2) as f64) / (head_dim as f64);
-            let angle = (pos as f64) * theta.powf(exponent);
-            row[pair] = angle.cos() as f32;
-            row[pair + half_dim] = angle.sin() as f32;
+            let angle = (pos as f64) * inv_freqs[pair];
+            row[pair] = (angle.cos() * attention_factor) as f32;
+            row[pair + half_dim] = (angle.sin() * attention_factor) as f32;
         }
     }
     rope
@@ -332,7 +436,11 @@ impl Decoder {
         let alpha = resolve_lora_alpha(options.alpha, options.rank)?;
         let target_mask = lora_target_mask(&targets);
         let lora_scale = if options.rank > 0 {
-            (alpha / (options.rank as f64)) as f32
+            if options.rslora {
+                (alpha / (options.rank as f64).sqrt()) as f32
+            } else {
+                (alpha / (options.rank as f64)) as f32
+            }
         } else {
             1.0
         };
@@ -420,7 +528,10 @@ impl Decoder {
             bail!("Dense tensor too large. Use BF16 LoRA with FlashAttention.");
         }
         let qkv_bias = config.model_type == "qwen2";
-        let qk_norm = config.model_type == "qwen3";
+        let qk_norm = matches!(
+            config.model_type.as_str(),
+            "qwen3" | "gemma3" | "gemma3_text" | "gemma4"
+        );
         let spec_list = specs(
             &dims,
             config.tie_word_embeddings,
@@ -451,7 +562,12 @@ impl Decoder {
         if !config.rope_theta.is_finite() || config.rope_theta <= 0.0 {
             bail!("Invalid rope_theta");
         }
-        let rope = compute_rope(dims.length, head_dim, config.rope_theta);
+        let rope_dim = config.rotary_dim.unwrap_or(head_dim);
+        let mut rope = compute_rope(dims.length, rope_dim, config.rope_theta, &config.rope_scaling);
+        if rope_dim < head_dim {
+            // Decoder::init copies time * head_dim floats; keep the [0..time * rope_dim] prefix intact.
+            rope.resize(dims.length * head_dim, 0.0);
+        }
         let storage_idx = storage_index(options.activation_storage)? as i32;
         let mut layout = vec![
             dims.batch as i32,
@@ -686,12 +802,54 @@ impl Decoder {
             check_status(status)?;
         }
 
+        let needs_arch_opts = config.mlp_act != crate::config::MlpActivation::Silu
+            || config.rms_unit_offset
+            || (config.embed_scale - 1.0).abs() > 1e-6
+            || config.sliding_window.is_some()
+            || config.rotary_dim.is_some();
+        if needs_arch_opts {
+            let set_arch = library
+                .lm_set_arch_options
+                .context("Rebuild the native library for Gemma3/4 / Mistral3 / Phi3 support")?;
+            let sliding_flags: Vec<i32> = config
+                .sliding_window_pattern
+                .iter()
+                .map(|&flag| i32::from(flag))
+                .collect();
+            let local_rope_vec = config.rope_local_theta.map(|local_theta| {
+                compute_rope(dims.length, rope_dim, local_theta, &RopeScaling::None)
+            });
+            let (local_ptr, local_len) = match local_rope_vec.as_ref() {
+                Some(values) => (values.as_ptr(), values.len() as i32),
+                None => (std::ptr::null(), 0),
+            };
+            let flags_ptr = if sliding_flags.len() == dims.layers {
+                sliding_flags.as_ptr()
+            } else {
+                std::ptr::null()
+            };
+            unsafe {
+                check_status(set_arch(
+                    raw_handle,
+                    config.mlp_act as i32,
+                    i32::from(config.rms_unit_offset),
+                    config.embed_scale,
+                    config.sliding_window.unwrap_or(0) as i32,
+                    flags_ptr,
+                    local_ptr,
+                    local_len,
+                    config.rotary_dim.unwrap_or(0) as i32,
+                ))?;
+            }
+        }
+
         let mut decoder = Self {
             library,
             handle: raw_handle,
             dims,
             targets,
             alpha,
+            rslora: options.rslora,
             nf4: options.nf4,
             compact,
             stream_embeddings: options.stream_embeddings,
@@ -723,6 +881,22 @@ impl Decoder {
 
         if options.bf16 && options.flash {
             decoder.attention = Some(decoder.query_attention(workspace_mib)?);
+        }
+        if options.kv_cache_quant.eq_ignore_ascii_case("q8_0") {
+            decoder.set_kv_quant(1)?;
+        } else if !options.kv_cache_quant.eq_ignore_ascii_case("bf16") {
+            bail!(
+                "Unsupported kv_cache_quant `{}` (expected bf16 or q8_0)",
+                options.kv_cache_quant
+            );
+        }
+        if options.optim_mode.eq_ignore_ascii_case("adamw8bit") {
+            decoder.set_optimizer_mode(1)?;
+        } else if !options.optim_mode.eq_ignore_ascii_case("adamw") {
+            bail!(
+                "Unsupported optim_mode `{}` (expected adamw or adamw8bit)",
+                options.optim_mode
+            );
         }
         decoder.nf4_count = unsafe { (decoder.library.lm_nf4_count)(decoder.handle) };
         let mut sizes = [0usize; BUFFER_FIELDS.len()];
@@ -916,6 +1090,175 @@ impl Decoder {
         }
     }
 
+    fn upload_tensor_f32_or_bf16(&mut self, key: &str, values: &[f32]) -> Result<()> {
+        let spec_idx = *self
+            .spec_index
+            .get(key)
+            .with_context(|| format!("Unknown target tensor `{key}`"))?;
+        let spec = &self.specs[spec_idx];
+        let is_compact_2d = self.compact
+            && spec.shape.len() == 2
+            && !self.trainable_names.iter().any(|name| name == key);
+        if is_compact_2d {
+            let mut raw_bf16 = Vec::with_capacity(values.len() * 2);
+            for &value in values {
+                raw_bf16.extend_from_slice(&bf16::from_f32(value).to_le_bytes());
+            }
+            self.transfer_raw_bf16(spec_idx as i32, &raw_bf16)?;
+        } else {
+            self.write_f32(key, values)?;
+        }
+        Ok(())
+    }
+
+    fn initialize_from_frontier_safetensors(
+        &mut self,
+        config: &ModelConfig,
+        base_dir: &Path,
+    ) -> Result<()> {
+        let (paths, _) = weight_files(base_dir)?;
+        let q_dim = self.dims.q_dim();
+        let kv_dim = self.dims.kv_dim();
+        let hidden = self.dims.hidden;
+        let intermediate = self.dims.intermediate;
+        let mut pre_ffn_norms: BTreeMap<usize, Vec<f32>> = BTreeMap::new();
+        let mut post_ffn_norms: BTreeMap<usize, Vec<f32>> = BTreeMap::new();
+        let mut loaded_keys: BTreeSet<String> = BTreeSet::new();
+
+        for path in &paths {
+            let file = File::open(path)?;
+            let mmap = unsafe { Mmap::map(&file)? };
+            let tensors = SafeTensors::deserialize(&mmap)?;
+            for raw_key in tensors.names() {
+                if raw_key.starts_with("vision_tower.")
+                    || raw_key.starts_with("multi_modal_projector.")
+                    || raw_key.starts_with("model.visual.")
+                {
+                    continue;
+                }
+                let normalized = if let Some(rest) = raw_key.strip_prefix("language_model.") {
+                    rest.to_string()
+                } else if let Some(rest) = raw_key.strip_prefix("model.language_model.") {
+                    format!("model.{rest}")
+                } else {
+                    raw_key.to_string()
+                };
+                if normalized.contains("pre_feedforward_layernorm.weight") {
+                    if let Some(layer_str) = normalized
+                        .strip_prefix("model.layers.")
+                        .and_then(|rest| rest.split('.').next())
+                    {
+                        let layer_index: usize = layer_str.parse()?;
+                        let view = tensors.tensor(raw_key)?;
+                        pre_ffn_norms.insert(layer_index, tensor_to_f32_vec(&view)?);
+                    }
+                    continue;
+                }
+                if normalized.contains("post_feedforward_layernorm.weight") {
+                    if let Some(layer_str) = normalized
+                        .strip_prefix("model.layers.")
+                        .and_then(|rest| rest.split('.').next())
+                    {
+                        let layer_index: usize = layer_str.parse()?;
+                        let view = tensors.tensor(raw_key)?;
+                        post_ffn_norms.insert(layer_index, tensor_to_f32_vec(&view)?);
+                    }
+                    continue;
+                }
+                // Split fused Phi-3 / Phi-4 qkv_proj -> q_proj, k_proj, v_proj.
+                if let Some(prefix) = normalized.strip_suffix(".self_attn.qkv_proj.weight") {
+                    let view = tensors.tensor(raw_key)?;
+                    let expected = [q_dim + 2 * kv_dim, hidden];
+                    if view.shape() != expected {
+                        bail!("Unexpected shape for fused `{raw_key}`: expected {expected:?}, got {:?}", view.shape());
+                    }
+                    let values = tensor_to_f32_vec(&view)?;
+                    let q_end = q_dim * hidden;
+                    let k_end = (q_dim + kv_dim) * hidden;
+                    let q_key = format!("{prefix}.self_attn.q_proj.weight");
+                    let k_key = format!("{prefix}.self_attn.k_proj.weight");
+                    let v_key = format!("{prefix}.self_attn.v_proj.weight");
+                    self.upload_tensor_f32_or_bf16(&q_key, &values[..q_end])?;
+                    self.upload_tensor_f32_or_bf16(&k_key, &values[q_end..k_end])?;
+                    self.upload_tensor_f32_or_bf16(&v_key, &values[k_end..])?;
+                    loaded_keys.insert(q_key);
+                    loaded_keys.insert(k_key);
+                    loaded_keys.insert(v_key);
+                    continue;
+                }
+                // Split fused Phi-3 / Phi-4 gate_up_proj -> gate_proj, up_proj.
+                if let Some(prefix) = normalized.strip_suffix(".mlp.gate_up_proj.weight") {
+                    let view = tensors.tensor(raw_key)?;
+                    let expected = [2 * intermediate, hidden];
+                    if view.shape() != expected {
+                        bail!("Unexpected shape for fused `{raw_key}`: expected {expected:?}, got {:?}", view.shape());
+                    }
+                    let values = tensor_to_f32_vec(&view)?;
+                    let split = intermediate * hidden;
+                    let gate_key = format!("{prefix}.mlp.gate_proj.weight");
+                    let up_key = format!("{prefix}.mlp.up_proj.weight");
+                    self.upload_tensor_f32_or_bf16(&gate_key, &values[..split])?;
+                    self.upload_tensor_f32_or_bf16(&up_key, &values[split..])?;
+                    loaded_keys.insert(gate_key);
+                    loaded_keys.insert(up_key);
+                    continue;
+                }
+                if !self.spec_index.contains_key(&normalized) {
+                    if config.tie_word_embeddings && normalized == "lm_head.weight" {
+                        continue;
+                    }
+                    continue;
+                }
+                let view = tensors.tensor(raw_key)?;
+                let spec_idx = self.spec_index[&normalized];
+                if view.shape() != self.specs[spec_idx].shape.as_slice() {
+                    bail!(
+                        "Unexpected shape for `{raw_key}`: expected {:?}, got {:?}",
+                        self.specs[spec_idx].shape,
+                        view.shape()
+                    );
+                }
+                let values = tensor_to_f32_vec(&view)?;
+                self.upload_tensor_f32_or_bf16(&normalized, &values)?;
+                loaded_keys.insert(normalized);
+            }
+        }
+        for spec in &self.specs {
+            if !spec.name.contains(".lora_") && !loaded_keys.contains(&spec.name) {
+                bail!("Missing required weight tensor `{}` in {}", spec.name, base_dir.display());
+            }
+        }
+        if config.post_norms {
+            let set_norms = self
+                .library
+                .lm_set_gemma_post_norms
+                .context("Rebuild the native library for Gemma 3/4 post-norms")?;
+            for layer_index in 0..self.dims.layers {
+                let pre = pre_ffn_norms
+                    .get(&layer_index)
+                    .with_context(|| format!("Missing Gemma pre_feedforward_layernorm for layer {layer_index}"))?;
+                let post = post_ffn_norms
+                    .get(&layer_index)
+                    .with_context(|| format!("Missing Gemma post_feedforward_layernorm for layer {layer_index}"))?;
+                unsafe {
+                    check_status(set_norms(
+                        self.handle,
+                        layer_index as i32,
+                        pre.as_ptr(),
+                        post.as_ptr(),
+                        hidden as i32,
+                    ))?;
+                }
+            }
+        }
+        if self.compact {
+            unsafe {
+                check_status((self.library.lm_check_base)(self.handle))?;
+            }
+        }
+        Ok(())
+    }
+
     fn initialize_from_gguf(&mut self, config: &ModelConfig, base_path: &Path) -> Result<()> {
         if self.stream_embeddings {
             bail!("--stream-embeddings requires an all-BF16 safetensors shard, not GGUF");
@@ -950,7 +1293,37 @@ impl Decoder {
                 && expected_shape.len() == 2
                 && !self.trainable_names.iter().any(|name| name == &key);
             let unpermute = crate::gguf::needs_rope_unpermute(&arch, &key);
+            let can_use_native_ggml = self.trainable_names.is_empty()
+                && expected_shape.len() == 2
+                && !unpermute
+                && key != embed_name
+                && !(config.tie_word_embeddings && key == head_name)
+                && self.library.lm_write_ggml.is_some()
+                && matches!(
+                    info.ggml_type,
+                    crate::gguf::GGML_TYPE_Q8_0
+                        | crate::gguf::GGML_TYPE_Q4_K
+                        | crate::gguf::GGML_TYPE_Q6_K
+                );
             let started = Instant::now();
+            if can_use_native_ggml {
+                let (block_elems, _) = crate::gguf::ggml_type_geometry(info.ggml_type)?;
+                if expected_shape[1] % block_elems == 0 {
+                    let raw_bytes = gguf_file.tensor_bytes(info)?;
+                    let write_ggml = self.library.lm_write_ggml.unwrap();
+                    unsafe {
+                        check_status(write_ggml(
+                            self.handle,
+                            index as i32,
+                            info.ggml_type as i32,
+                            raw_bytes.as_ptr() as *const c_void,
+                            raw_bytes.len(),
+                        ))?;
+                    }
+                    self.base_transfer_s += started.elapsed().as_secs_f64();
+                    continue;
+                }
+            }
             if is_compact_2d {
                 let mut raw_bf16 = gguf_file.dequantize_to_bf16(info)?;
                 if unpermute {
@@ -1021,6 +1394,14 @@ impl Decoder {
         if let Some(base_dir) = base {
             if crate::gguf::is_gguf_path(base_dir) {
                 self.initialize_from_gguf(config, base_dir)?;
+            } else if config.post_norms
+                || config.model_type == "phi3"
+                || matches!(
+                    config.model_type.as_str(),
+                    "mistral3" | "ministral3" | "ministral"
+                )
+            {
+                self.initialize_from_frontier_safetensors(config, base_dir)?;
             } else {
             let disk_config = read_config_value(base_dir)?;
             if disk_config != config.raw {
@@ -1855,6 +2236,147 @@ impl Decoder {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn grpo_group_v2(
+        &mut self,
+        sequences: &[(Vec<i32>, Vec<i32>)],
+        ref_logprobs: Option<&[Vec<f32>]>,
+        old_logprobs: Option<&[Vec<f32>]>,
+        advantages: &[f32],
+        beta: f32,
+        clip_eps_low: f32,
+        clip_eps_high: f32,
+        loss_mode: i32,
+        is_sequence: bool,
+        seq_log_ratios: Option<&[f32]>,
+        per_seq_inv_norm: Option<&[f32]>,
+        lr: Option<f32>,
+        max_grad_norm: f32,
+        do_step: bool,
+        mut out_grad: Option<&mut [f32]>,
+    ) -> Result<GrpoGroupMetrics> {
+        let grpo_fn = self
+            .library
+            .lm_grpo_group_v2
+            .context("Rebuild native library for GRPO v2 training (Dr.GRPO/DAPO/CISPO/GSPO)")?;
+        if self.dims.batch != 1 || self.dims.rank == 0 || self.packed {
+            bail!("GRPO requires LoRA, batch=1, and unpacked sequences");
+        }
+        if sequences.is_empty() || sequences.len() != advantages.len() {
+            bail!("Provide non-empty sequences matching advantages");
+        }
+        if let Some(refs) = ref_logprobs {
+            if refs.len() != sequences.len() || refs.iter().any(|row| row.len() != self.rows) {
+                bail!("ref_logprobs shape mismatch");
+            }
+        } else if beta > 0.0 {
+            bail!("GRPO beta > 0 requires ref_logprobs");
+        }
+        if let Some(olds) = old_logprobs {
+            if olds.len() != sequences.len() || olds.iter().any(|row| row.len() != self.rows) {
+                bail!("old_logprobs shape mismatch");
+            }
+        }
+        if let Some(ratios) = seq_log_ratios {
+            if ratios.len() != sequences.len() {
+                bail!("seq_log_ratios length mismatch");
+            }
+        }
+        if let Some(norms) = per_seq_inv_norm {
+            if norms.len() != sequences.len() {
+                bail!("per_seq_inv_norm length mismatch");
+            }
+        }
+        let rate = lr.unwrap_or(self.lr);
+        if !(beta >= 0.0
+            && beta.is_finite()
+            && clip_eps_low >= 0.0
+            && clip_eps_low.is_finite()
+            && clip_eps_high >= 0.0
+            && clip_eps_high.is_finite()
+            && rate >= 0.0
+            && rate.is_finite()
+            && max_grad_norm >= 0.0
+            && max_grad_norm.is_finite())
+        {
+            bail!("Invalid GRPO hyperparameters");
+        }
+        if do_step && !(rate > 0.0) {
+            bail!("GRPO optimizer step requires positive lr");
+        }
+        if let Some(ref grad) = out_grad {
+            if grad.len() != self.trainable_count {
+                bail!("out_grad length must equal trainable_count");
+            }
+        }
+        let stride = 2 * self.rows + 1;
+        let mut seq_data = Vec::with_capacity(sequences.len() * stride);
+        for (tokens, targets) in sequences {
+            let (packed, _) = self.pack_batch(tokens, targets)?;
+            seq_data.extend_from_slice(&packed);
+        }
+        let ref_flat: Option<Vec<f32>> = ref_logprobs.map(|rows| {
+            let mut flat = Vec::with_capacity(rows.len() * self.rows);
+            for row in rows {
+                flat.extend_from_slice(row);
+            }
+            flat
+        });
+        let old_flat: Option<Vec<f32>> = old_logprobs.map(|rows| {
+            let mut flat = Vec::with_capacity(rows.len() * self.rows);
+            for row in rows {
+                flat.extend_from_slice(row);
+            }
+            flat
+        });
+        let mut metrics = [0.0f64; 4];
+        let mut grad_norm = 0.0f32;
+        let grad_ptr = out_grad
+            .as_deref_mut()
+            .map_or(std::ptr::null_mut(), |slice| slice.as_mut_ptr());
+        unsafe {
+            check_status(grpo_fn(
+                self.handle,
+                seq_data.as_ptr(),
+                ref_flat.as_ref().map_or(std::ptr::null(), Vec::as_ptr),
+                old_flat.as_ref().map_or(std::ptr::null(), Vec::as_ptr),
+                advantages.as_ptr(),
+                sequences.len() as i32,
+                beta,
+                clip_eps_low,
+                clip_eps_high,
+                loss_mode,
+                i32::from(is_sequence),
+                seq_log_ratios.map_or(std::ptr::null(), |slice| slice.as_ptr()),
+                per_seq_inv_norm.map_or(std::ptr::null(), |slice| slice.as_ptr()),
+                rate,
+                max_grad_norm,
+                i32::from(do_step),
+                metrics.as_mut_ptr(),
+                &mut grad_norm,
+                grad_ptr,
+            ))?;
+        }
+        if !metrics.iter().all(|v| v.is_finite()) || !grad_norm.is_finite() {
+            bail!("Nonfinite GRPO metrics");
+        }
+        if do_step {
+            self.last_grad_norm = if max_grad_norm > 0.0 {
+                Some(grad_norm)
+            } else {
+                None
+            };
+            self.step += 1;
+        }
+        Ok(GrpoGroupMetrics {
+            loss: metrics[0],
+            mean_kl: metrics[1],
+            clip_fraction: metrics[2],
+            mean_abs_advantage: metrics[3],
+            grad_norm,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub fn grpo_group(
         &mut self,
         sequences: &[(Vec<i32>, Vec<i32>)],
@@ -2269,6 +2791,128 @@ impl Decoder {
             && self.library.lm_kv_snapshot_restore.is_some()
     }
 
+    pub fn set_kv_quant(&self, mode: i32) -> Result<()> {
+        let func = self
+            .library
+            .lm_set_kv_quant
+            .context("Rebuild the native library for q8_0 KV cache")?;
+        unsafe {
+            check_status(func(self.handle, mode))?;
+        }
+        Ok(())
+    }
+
+    pub fn set_optimizer_mode(&self, mode: i32) -> Result<()> {
+        let func = self
+            .library
+            .lm_set_optimizer_mode
+            .context("Rebuild the native library for 8-bit AdamW")?;
+        unsafe {
+            check_status(func(self.handle, mode))?;
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn set_qat_mode(&self, mode: i32) -> Result<()> {
+        let func = self
+            .library
+            .lm_set_qat_mode
+            .context("Rebuild the native library for QAT")?;
+        unsafe {
+            check_status(func(self.handle, mode))?;
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn hidden_state(&self, tokens: &[i32]) -> Result<Vec<f32>> {
+        let func = self
+            .library
+            .lm_hidden_state
+            .context("Rebuild the native library for embeddings / hidden states")?;
+        let mut out = vec![0.0f32; tokens.len() * self.dims.hidden];
+        unsafe {
+            check_status(func(
+                self.handle,
+                tokens.as_ptr(),
+                tokens.len() as i32,
+                out.as_mut_ptr(),
+            ))?;
+        }
+        Ok(out)
+    }
+
+    #[allow(dead_code)]
+    pub fn prefill_embeds(&self, embeds: &[f32], seq_len: usize) -> Result<Vec<f32>> {
+        let func = self
+            .library
+            .lm_prefill_embeds
+            .context("Rebuild the native library for multimodal prefill_embeds")?;
+        if embeds.len() != seq_len * self.dims.hidden {
+            bail!(
+                "prefill_embeds size mismatch: expected {}, got {}",
+                seq_len * self.dims.hidden,
+                embeds.len()
+            );
+        }
+        let mut logits = vec![0.0f32; self.vocab];
+        unsafe {
+            check_status(func(
+                self.handle,
+                embeds.as_ptr(),
+                seq_len as i32,
+                logits.as_mut_ptr(),
+            ))?;
+        }
+        Ok(logits)
+    }
+
+    pub fn has_paged_kv(&self) -> bool {
+        self.library.lm_paged_kv_init.is_some()
+            && self.library.lm_paged_kv_set_table.is_some()
+            && self.library.lm_paged_kv_copy_page.is_some()
+    }
+
+    pub fn paged_kv_init(&self, max_pages: usize, page_size: usize) -> Result<()> {
+        let func = self
+            .library
+            .lm_paged_kv_init
+            .context("Rebuild the native library for paged KV cache")?;
+        unsafe {
+            check_status(func(self.handle, max_pages as i32, page_size as i32))?;
+        }
+        Ok(())
+    }
+
+    pub fn paged_kv_set_table(&self, page_ids: &[i32], logical_kv_len: usize) -> Result<()> {
+        let func = self
+            .library
+            .lm_paged_kv_set_table
+            .context("Rebuild the native library for paged KV cache")?;
+        unsafe {
+            check_status(func(
+                self.handle,
+                page_ids.as_ptr(),
+                page_ids.len() as i32,
+                logical_kv_len as i32,
+            ))?;
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn paged_kv_copy_page(&self, source_page: usize, target_page: usize) -> Result<()> {
+        let func = self
+            .library
+            .lm_paged_kv_copy_page
+            .context("Rebuild the native library for paged KV cache")?;
+        unsafe {
+            check_status(func(self.handle, source_page as i32, target_page as i32))?;
+        }
+        Ok(())
+    }
+
     pub fn kv_snapshot_save(&self) -> Result<(Vec<u8>, usize)> {
         let bytes_fn = self
             .library
@@ -2348,6 +2992,7 @@ impl Decoder {
                 "base_model_name_or_path": base_id,
                 "r": self.dims.rank,
                 "lora_alpha": alpha_json,
+                "use_rslora": self.rslora,
                 "lora_dropout": 0.0,
                 "bias": "none",
                 "target_modules": self.targets,
@@ -2716,7 +3361,12 @@ impl DFlashModel {
         let depth = draft_config.num_hidden_layers;
         let num_tap = dflash_cfg.target_layer_ids.len();
         let cache_time = max_time + 16;
-        let rope = compute_rope(cache_time, head_dim, draft_config.rope_theta);
+        let rope = compute_rope(
+            cache_time,
+            head_dim,
+            draft_config.rope_theta,
+            &draft_config.rope_scaling,
+        );
         let shape_arr: [i32; 8] = [
             max_time as i32,
             draft_config.hidden_size as i32,
@@ -4245,5 +4895,499 @@ mod tests {
             .map(|(left, right)| (left - right).abs())
             .fold(0.0f32, f32::max);
         assert!(max_diff < 1e-4, "decoder snapshot max_diff={max_diff}");
+    }
+
+    #[test]
+    fn kv_cache_q8_0_parity_and_memory_decoder() {
+        let config = parse_config(serde_json::json!({
+            "model_type": "llama",
+            "tie_word_embeddings": true,
+            "hidden_act": "silu",
+            "hidden_size": 128,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "intermediate_size": 192,
+            "num_hidden_layers": 2,
+            "vocab_size": 64,
+            "rms_norm_eps": 1e-5,
+            "max_position_embeddings": 64,
+        }))
+        .unwrap();
+        let prompt = [1i32, 5, 9, 13, 17, 21, 25, 29];
+        let bf16_engine = Decoder::new(
+            &config,
+            1,
+            48,
+            DecoderOptions {
+                bf16: true,
+                flash: false,
+                nf4: false,
+                checkpoint_blocks: false,
+                activation_storage: "gpu",
+                backend: "native",
+                graph: false,
+                seed: 77,
+                kv_cache_quant: "bf16",
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let q8_engine = Decoder::new(
+            &config,
+            1,
+            48,
+            DecoderOptions {
+                bf16: true,
+                flash: false,
+                nf4: false,
+                checkpoint_blocks: false,
+                activation_storage: "gpu",
+                backend: "native",
+                graph: false,
+                seed: 77,
+                kv_cache_quant: "q8_0",
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+
+        let ref_pre = bf16_engine.prefill(&prompt).unwrap();
+        let q8_pre = q8_engine.prefill(&prompt).unwrap();
+        let (bf16_snap, _) = bf16_engine.kv_snapshot_save().unwrap();
+        let (q8_snap, saved_len) = q8_engine.kv_snapshot_save().unwrap();
+        assert_eq!(saved_len, prompt.len());
+        assert!(
+            (q8_snap.len() as f64) < (bf16_snap.len() as f64) * 0.6,
+            "expected q8_0 snapshot < 0.6x bf16 ({} vs {})",
+            q8_snap.len(),
+            bf16_snap.len()
+        );
+        let pre_diff = ref_pre
+            .iter()
+            .zip(&q8_pre)
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        assert!(pre_diff < 0.15, "q8_0 prefill max_diff={pre_diff}");
+
+        let mut current_token = 3i32;
+        for step_index in 0..4 {
+            let ref_logits = bf16_engine.decode_step(current_token).unwrap();
+            let q8_logits = q8_engine.decode_step(current_token).unwrap();
+            let step_diff = ref_logits
+                .iter()
+                .zip(&q8_logits)
+                .map(|(left, right)| (left - right).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                step_diff < 0.25,
+                "q8_0 decode step {step_index} max_diff={step_diff}"
+            );
+            current_token = (current_token + 7) % 64;
+        }
+
+        // Snapshot restore round-trip on q8_0 must produce exact logits parity.
+        let suffix = [11i32, 19];
+        q8_engine.kv_snapshot_restore(&q8_snap, saved_len).unwrap();
+        let first_restore = q8_engine.prefill_append(&suffix).unwrap();
+        let _ = q8_engine.prefill(&[2i32, 4, 6, 8, 10]).unwrap();
+        q8_engine.kv_snapshot_restore(&q8_snap, saved_len).unwrap();
+        let second_restore = q8_engine.prefill_append(&suffix).unwrap();
+        let restore_diff = first_restore
+            .iter()
+            .zip(&second_restore)
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        assert!(restore_diff < 1e-5, "q8_0 restore diff={restore_diff}");
+    }
+
+    #[test]
+    fn paged_kv_and_gpu_radix_sharing_parity() {
+        let config = parse_config(serde_json::json!({
+            "model_type": "llama",
+            "tie_word_embeddings": true,
+            "hidden_act": "silu",
+            "hidden_size": 128,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "intermediate_size": 192,
+            "num_hidden_layers": 2,
+            "vocab_size": 64,
+            "rms_norm_eps": 1e-5,
+            "max_position_embeddings": 64,
+        }))
+        .unwrap();
+        let contiguous = Decoder::new(
+            &config,
+            1,
+            64,
+            DecoderOptions {
+                bf16: true,
+                flash: false,
+                nf4: false,
+                checkpoint_blocks: false,
+                activation_storage: "gpu",
+                backend: "native",
+                graph: false,
+                seed: 91,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let paged = Decoder::new(
+            &config,
+            1,
+            64,
+            DecoderOptions {
+                bf16: true,
+                flash: false,
+                nf4: false,
+                checkpoint_blocks: false,
+                activation_storage: "gpu",
+                backend: "native",
+                graph: false,
+                seed: 91,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        paged.paged_kv_init(16, 16).unwrap();
+
+        let prompt: Vec<i32> = (0..24).map(|index| (index * 3 + 1) % 64).collect();
+        // Deliberately non-sequential physical pages to verify indirection.
+        let page_table_a = [7i32, 3i32, 11i32, 1i32];
+        paged.paged_kv_set_table(&page_table_a, 0).unwrap();
+        let ref_pre = contiguous.prefill(&prompt).unwrap();
+        let paged_pre = paged.prefill(&prompt).unwrap();
+        let pre_diff = ref_pre
+            .iter()
+            .zip(&paged_pre)
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        assert!(pre_diff < 1e-4, "paged vs contiguous prefill diff={pre_diff}");
+
+        for token in [5i32, 12, 19, 27] {
+            let ref_dec = contiguous.decode_step(token).unwrap();
+            let paged_dec = paged.decode_step(token).unwrap();
+            let dec_diff = ref_dec
+                .iter()
+                .zip(&paged_dec)
+                .map(|(left, right)| (left - right).abs())
+                .fold(0.0f32, f32::max);
+            assert!(dec_diff < 1e-4, "paged vs contiguous decode diff={dec_diff}");
+        }
+
+        // Zero-copy prefix reuse: share physical page 7 (first 16 tokens), swap page 1 -> page 9.
+        let suffix_b = [2i32, 8, 14, 20, 26, 32];
+        let mut full_b = prompt[..16].to_vec();
+        full_b.extend_from_slice(&suffix_b);
+        let expected_b = contiguous.prefill(&full_b).unwrap();
+
+        paged.paged_kv_set_table(&[7i32, 9i32, 12i32, 13i32], 16).unwrap();
+        let reused_b = paged.prefill_append(&suffix_b).unwrap();
+        let reuse_diff = expected_b
+            .iter()
+            .zip(&reused_b)
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        assert!(reuse_diff < 1e-4, "paged zero-copy radix reuse diff={reuse_diff}");
+    }
+
+    #[test]
+    fn chunked_cross_entropy_full_ft_and_adamw8bit_training() {
+        let config = parse_config(serde_json::json!({
+            "model_type": "llama",
+            "tie_word_embeddings": true,
+            "hidden_act": "silu",
+            "hidden_size": 64,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "intermediate_size": 128,
+            "num_hidden_layers": 1,
+            "vocab_size": 64,
+            "rms_norm_eps": 1e-5,
+            "max_position_embeddings": 32,
+        }))
+        .unwrap();
+        let tokens: Vec<i32> = (0..16).map(|index| index % 32).collect();
+        let targets: Vec<i32> = (1..17).map(|index| index % 32).collect();
+
+        // Full fine-tune (rank == 0, FP32) exercises universal chunked linear cross-entropy.
+        let mut full_ft = Decoder::new(
+            &config,
+            1,
+            16,
+            DecoderOptions {
+                rank: 0,
+                bf16: false,
+                flash: false,
+                nf4: false,
+                lr: 5e-3,
+                backend: "native",
+                graph: false,
+                seed: 101,
+                optim_mode: "adamw",
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let first_full = full_ft.update(&[(tokens.clone(), targets.clone())], None, 1.0).unwrap();
+        let mut last_full = first_full;
+        for _ in 0..8 {
+            last_full = full_ft.update(&[(tokens.clone(), targets.clone())], None, 1.0).unwrap();
+        }
+        assert!(first_full.is_finite() && last_full.is_finite());
+        assert!(
+            last_full < first_full,
+            "full FT chunked CE loss did not drop: {first_full} -> {last_full}"
+        );
+
+        // 8-bit blockwise AdamW LoRA training must converge cleanly with finite loss.
+        let mut lora_8bit = Decoder::new(
+            &config,
+            1,
+            16,
+            DecoderOptions {
+                rank: 4,
+                bf16: true,
+                flash: false,
+                nf4: false,
+                lr: 5e-3,
+                backend: "native",
+                graph: false,
+                seed: 101,
+                optim_mode: "adamw8bit",
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let first_8bit = lora_8bit.update(&[(tokens.clone(), targets.clone())], None, 1.0).unwrap();
+        let mut last_8bit = first_8bit;
+        for _ in 0..8 {
+            last_8bit = lora_8bit.update(&[(tokens.clone(), targets.clone())], None, 1.0).unwrap();
+        }
+        assert!(first_8bit.is_finite() && last_8bit.is_finite());
+        assert!(
+            last_8bit < first_8bit,
+            "adamw8bit LoRA loss did not drop: {first_8bit} -> {last_8bit}"
+        );
+    }
+
+    #[test]
+    fn phase5_phi3_fused_split_gemma3_4norm_and_qat_convergence() {
+        use safetensors::tensor::{serialize, TensorView};
+        use safetensors::Dtype;
+        use serde_json::json;
+
+        let root = std::env::temp_dir().join(format!("swage_phase5_dense_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let phi_fused = root.join("phi_fused");
+        let phi_unfused = root.join("phi_unfused");
+        let gemma_dir = root.join("gemma3");
+        fs::create_dir_all(&phi_fused).unwrap();
+        fs::create_dir_all(&phi_unfused).unwrap();
+        fs::create_dir_all(&gemma_dir).unwrap();
+
+        let hidden = 64usize;
+        let heads = 4usize;
+        let kv_heads = 2usize;
+        let head_dim = hidden / heads;
+        let q_dim = heads * head_dim;
+        let kv_dim = kv_heads * head_dim;
+        let intermediate = 128usize;
+        let vocab = 32usize;
+
+        let make_vals = |len: usize, seed: f32, scale: f32| -> Vec<f32> {
+            (0..len).map(|i| (((i as f32 + seed) * 0.173).sin()) * scale).collect()
+        };
+        let to_bytes = |values: &[f32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(values.len() * 4);
+            for &value in values {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+            out
+        };
+
+        let embed = make_vals(vocab * hidden, 1.0, 0.08);
+        let norm_one = vec![1.0f32; hidden];
+        let q_w = make_vals(q_dim * hidden, 2.0, 0.05);
+        let k_w = make_vals(kv_dim * hidden, 3.0, 0.05);
+        let v_w = make_vals(kv_dim * hidden, 4.0, 0.05);
+        let o_w = make_vals(hidden * q_dim, 5.0, 0.05);
+        let gate_w = make_vals(intermediate * hidden, 6.0, 0.05);
+        let up_w = make_vals(intermediate * hidden, 7.0, 0.05);
+        let down_w = make_vals(hidden * intermediate, 8.0, 0.05);
+
+        let mut qkv_fused = Vec::with_capacity((q_dim + 2 * kv_dim) * hidden);
+        qkv_fused.extend_from_slice(&q_w);
+        qkv_fused.extend_from_slice(&k_w);
+        qkv_fused.extend_from_slice(&v_w);
+        let mut gate_up_fused = Vec::with_capacity(2 * intermediate * hidden);
+        gate_up_fused.extend_from_slice(&gate_w);
+        gate_up_fused.extend_from_slice(&up_w);
+
+        let write_model = |dir: &Path, cfg: &serde_json::Value, mut tensors: Vec<(String, Vec<usize>, Vec<u8>)>| {
+            fs::write(dir.join("config.json"), serde_json::to_string_pretty(cfg).unwrap()).unwrap();
+            tensors.sort_by(|left, right| left.0.cmp(&right.0));
+            let views: Vec<(&str, TensorView<'_>)> = tensors
+                .iter()
+                .map(|(name, shape, data)| (name.as_str(), TensorView::new(Dtype::F32, shape.clone(), data).unwrap()))
+                .collect();
+            fs::write(dir.join("model.safetensors"), serialize(views, &None).unwrap()).unwrap();
+        };
+
+        let phi_cfg = json!({
+            "model_type": "phi3",
+            "tie_word_embeddings": true,
+            "hidden_act": "silu",
+            "hidden_size": hidden,
+            "num_attention_heads": heads,
+            "num_key_value_heads": kv_heads,
+            "intermediate_size": intermediate,
+            "num_hidden_layers": 1,
+            "vocab_size": vocab,
+            "rms_norm_eps": 1e-5,
+            "max_position_embeddings": 64,
+            "rope_theta": 10000.0,
+            "rope_scaling": {
+                "rope_type": "longrope",
+                "factor": 2.0,
+                "original_max_position_embeddings": 32,
+                "short_factor": vec![1.0; head_dim / 2],
+                "long_factor": vec![1.25; head_dim / 2]
+            }
+        });
+        write_model(
+            &phi_fused,
+            &phi_cfg,
+            vec![
+                ("model.embed_tokens.weight".into(), vec![vocab, hidden], to_bytes(&embed)),
+                ("model.norm.weight".into(), vec![hidden], to_bytes(&norm_one)),
+                ("model.layers.0.input_layernorm.weight".into(), vec![hidden], to_bytes(&norm_one)),
+                ("model.layers.0.post_attention_layernorm.weight".into(), vec![hidden], to_bytes(&norm_one)),
+                ("model.layers.0.self_attn.qkv_proj.weight".into(), vec![q_dim + 2 * kv_dim, hidden], to_bytes(&qkv_fused)),
+                ("model.layers.0.self_attn.o_proj.weight".into(), vec![hidden, q_dim], to_bytes(&o_w)),
+                ("model.layers.0.mlp.gate_up_proj.weight".into(), vec![2 * intermediate, hidden], to_bytes(&gate_up_fused)),
+                ("model.layers.0.mlp.down_proj.weight".into(), vec![hidden, intermediate], to_bytes(&down_w)),
+            ],
+        );
+        write_model(
+            &phi_unfused,
+            &phi_cfg,
+            vec![
+                ("model.embed_tokens.weight".into(), vec![vocab, hidden], to_bytes(&embed)),
+                ("model.norm.weight".into(), vec![hidden], to_bytes(&norm_one)),
+                ("model.layers.0.input_layernorm.weight".into(), vec![hidden], to_bytes(&norm_one)),
+                ("model.layers.0.post_attention_layernorm.weight".into(), vec![hidden], to_bytes(&norm_one)),
+                ("model.layers.0.self_attn.q_proj.weight".into(), vec![q_dim, hidden], to_bytes(&q_w)),
+                ("model.layers.0.self_attn.k_proj.weight".into(), vec![kv_dim, hidden], to_bytes(&k_w)),
+                ("model.layers.0.self_attn.v_proj.weight".into(), vec![kv_dim, hidden], to_bytes(&v_w)),
+                ("model.layers.0.self_attn.o_proj.weight".into(), vec![hidden, q_dim], to_bytes(&o_w)),
+                ("model.layers.0.mlp.gate_proj.weight".into(), vec![intermediate, hidden], to_bytes(&gate_w)),
+                ("model.layers.0.mlp.up_proj.weight".into(), vec![intermediate, hidden], to_bytes(&up_w)),
+                ("model.layers.0.mlp.down_proj.weight".into(), vec![hidden, intermediate], to_bytes(&down_w)),
+            ],
+        );
+        let parsed_phi = crate::config::parse_config(phi_cfg).unwrap();
+        let dec_fused = Decoder::new(
+            &parsed_phi, 1, 32,
+            DecoderOptions { base: Some(&phi_fused), bf16: false, flash: false, nf4: false, graph: false, backend: "native", ..Default::default() },
+            None,
+        ).unwrap();
+        let dec_unfused = Decoder::new(
+            &parsed_phi, 1, 32,
+            DecoderOptions { base: Some(&phi_unfused), bf16: false, flash: false, nf4: false, graph: false, backend: "native", ..Default::default() },
+            None,
+        ).unwrap();
+        let logits_fused = dec_fused.prefill(&[1, 3, 5, 7]).unwrap();
+        let logits_unfused = dec_unfused.prefill(&[1, 3, 5, 7]).unwrap();
+        let phi_diff = logits_fused.iter().zip(&logits_unfused).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(phi_diff < 1e-5, "phi3 fused vs unfused diff={phi_diff}");
+
+        // Gemma 3 / 4: GeGLU + 4-norm + rms_unit_offset + embed_scale + sliding window + partial RoPE.
+        let gemma_cfg = json!({
+            "model_type": "gemma3_text",
+            "tie_word_embeddings": true,
+            "hidden_activation": "gelu_pytorch_tanh",
+            "hidden_size": hidden,
+            "num_attention_heads": heads,
+            "num_key_value_heads": kv_heads,
+            "head_dim": head_dim,
+            "intermediate_size": intermediate,
+            "num_hidden_layers": 2,
+            "vocab_size": vocab,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 32,
+            "sliding_window": 4,
+            "sliding_window_pattern": 2,
+            "rope_theta": 1000000.0,
+            "rope_local_base_freq": 10000.0,
+            "partial_rotary_factor": 0.5
+        });
+        let qk_one = vec![0.0f32; head_dim];
+        let zero_norm = vec![0.0f32; hidden];
+        let mut gemma_tensors = vec![
+            ("model.embed_tokens.weight".into(), vec![vocab, hidden], to_bytes(&embed)),
+            ("model.norm.weight".into(), vec![hidden], to_bytes(&zero_norm)),
+        ];
+        for layer in 0..2 {
+            let prefix = format!("model.layers.{layer}");
+            gemma_tensors.extend([
+                (format!("{prefix}.input_layernorm.weight"), vec![hidden], to_bytes(&zero_norm)),
+                (format!("{prefix}.post_attention_layernorm.weight"), vec![hidden], to_bytes(&zero_norm)),
+                (format!("{prefix}.pre_feedforward_layernorm.weight"), vec![hidden], to_bytes(&zero_norm)),
+                (format!("{prefix}.post_feedforward_layernorm.weight"), vec![hidden], to_bytes(&zero_norm)),
+                (format!("{prefix}.self_attn.q_proj.weight"), vec![q_dim, hidden], to_bytes(&q_w)),
+                (format!("{prefix}.self_attn.q_norm.weight"), vec![head_dim], to_bytes(&qk_one)),
+                (format!("{prefix}.self_attn.k_proj.weight"), vec![kv_dim, hidden], to_bytes(&k_w)),
+                (format!("{prefix}.self_attn.k_norm.weight"), vec![head_dim], to_bytes(&qk_one)),
+                (format!("{prefix}.self_attn.v_proj.weight"), vec![kv_dim, hidden], to_bytes(&v_w)),
+                (format!("{prefix}.self_attn.o_proj.weight"), vec![hidden, q_dim], to_bytes(&o_w)),
+                (format!("{prefix}.mlp.gate_proj.weight"), vec![intermediate, hidden], to_bytes(&gate_w)),
+                (format!("{prefix}.mlp.up_proj.weight"), vec![intermediate, hidden], to_bytes(&up_w)),
+                (format!("{prefix}.mlp.down_proj.weight"), vec![hidden, intermediate], to_bytes(&down_w)),
+            ]);
+        }
+        write_model(&gemma_dir, &gemma_cfg, gemma_tensors);
+        let parsed_gemma = crate::config::parse_config(gemma_cfg).unwrap();
+        let dec_gemma = Decoder::new(
+            &parsed_gemma, 1, 32,
+            DecoderOptions { base: Some(&gemma_dir), bf16: false, flash: false, nf4: false, graph: false, backend: "native", ..Default::default() },
+            None,
+        ).unwrap();
+        let gemma_pre = dec_gemma.prefill(&[1, 2, 3, 4, 5, 6]).unwrap();
+        let gemma_dec = dec_gemma.decode_step(7).unwrap();
+        assert!(gemma_pre.iter().all(|v| v.is_finite()) && gemma_dec.iter().all(|v| v.is_finite()));
+
+        // Verify hidden_state returns [count, hidden] finite values matching embeddings API.
+        let hidden_out = dec_gemma.hidden_state(&[1, 2, 3]).unwrap();
+        assert_eq!(hidden_out.len(), 3 * hidden);
+        assert!(hidden_out.iter().all(|v| v.is_finite()));
+
+        // QAT int4 (1) and fp8 (2) STE training must run cleanly and reduce loss.
+        let tokens: Vec<i32> = (0..16).map(|i| (i * 3) % vocab as i32).collect();
+        let targets: Vec<i32> = (0..16).map(|i| ((i + 1) * 3) % vocab as i32).collect();
+        for qat_mode in [1i32, 2i32] {
+            let mut trainer = Decoder::new(
+                &parsed_phi, 1, 16,
+                DecoderOptions { rank: 4, bf16: false, flash: false, nf4: false, lr: 5e-3, backend: "native", graph: false, seed: 77 + qat_mode as u64, ..Default::default() },
+                None,
+            ).unwrap();
+            trainer.set_qat_mode(qat_mode).unwrap();
+            let first = trainer.update(&[(tokens.clone(), targets.clone())], None, 1.0).unwrap();
+            let mut last = first;
+            for _ in 0..6 {
+                last = trainer.update(&[(tokens.clone(), targets.clone())], None, 1.0).unwrap();
+            }
+            assert!(first.is_finite() && last.is_finite());
+            assert!(last < first, "QAT mode={qat_mode} loss did not decrease: {first} -> {last}");
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
