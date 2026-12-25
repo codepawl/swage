@@ -11,7 +11,7 @@ uv pip install "git+https://github.com/codepawl/swage.git#subdirectory=python"
 Or install a platform wheel from [GitHub Releases](https://github.com/codepawl/swage/releases) with the native binary bundled inside:
 
 ```sh
-uv pip install swage_ai-0.8.0-py3-none-win_amd64.whl
+uv pip install swage_ai-0.9.0-py3-none-win_amd64.whl
 ```
 
 Quick check:

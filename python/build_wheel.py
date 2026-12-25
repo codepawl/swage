@@ -6,6 +6,7 @@ import argparse
 import base64
 import hashlib
 import pathlib
+import re
 import stat
 import sys
 import zipfile
@@ -14,7 +15,17 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 PACKAGE_ROOT = pathlib.Path(__file__).resolve().parent
 SOURCE_DIR = PACKAGE_ROOT / "swage_ai"
-VERSION = "0.8.0"
+
+
+def _read_version() -> str:
+    init_text = (SOURCE_DIR / "__init__.py").read_text(encoding="utf-8")
+    match = re.search(r'^__version__\s*=\s*"([^"]+)"', init_text, re.MULTILINE)
+    if not match:
+        raise RuntimeError("Could not find __version__ in swage_ai/__init__.py")
+    return match.group(1)
+
+
+VERSION = _read_version()
 DIST_NAME = "swage_ai"
 
 

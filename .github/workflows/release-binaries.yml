@@ -132,6 +132,10 @@ jobs:
         run: |
           python3 python/build_wheel.py --platform any --out release-assets
           cd release-assets
+          ver="${GITHUB_REF_NAME#v}"
+          for expected in "swage_ai-${ver}-py3-none-any.whl" "swage_ai-${ver}-py3-none-manylinux_2_28_x86_64.whl" "swage_ai-${ver}-py3-none-win_amd64.whl"; do
+            test -f "${expected}" || { echo "Missing expected wheel: ${expected}" >&2; exit 1; }
+          done
           sha256sum swage-linux-x64.tar.gz swage-windows-x64.zip swage_ai-*.whl > SHA256SUMS.txt
           gh release create "${GITHUB_REF_NAME}" \
             --repo "${GITHUB_REPOSITORY}" \

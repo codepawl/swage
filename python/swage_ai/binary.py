@@ -13,7 +13,7 @@ import tempfile
 import urllib.request
 import zipfile
 
-DEFAULT_VERSION = "0.8.0"
+from . import __version__ as DEFAULT_VERSION
 RELEASE_BASE_ENV = "SWAGE_RELEASE_BASE"
 BINARY_ENV = "SWAGE_BIN"
 INSTALL_DIR_ENV = "SWAGE_INSTALL_DIR"
