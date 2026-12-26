@@ -117,13 +117,13 @@ Context manager `Server` tự đợi `/health` lúc khởi động và tắt ti�
 
 ## Benchmark
 
-Toàn bộ số liệu bên dưới đo trên RTX 3060 12 GB (hoặc `2x NVIDIA L4 24 GB` khi ghi rõ). Xem bảng đầy đủ, giới hạn và script chạy lại tại [SWAGE-BENCH.md](SWAGE-BENCH.md) và [native/BENCHMARKS.md](native/BENCHMARKS.md).
+Toàn bộ số liệu bên dưới đo trên RTX 3060 12 GB. Xem bảng đầy đủ (gồm cả `2x NVIDIA L4 24 GB`), giới hạn và script chạy lại tại [SWAGE-BENCH.md](SWAGE-BENCH.md) và [native/BENCHMARKS.md](native/BENCHMARKS.md).
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/swage-benchmarks-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="assets/swage-benchmarks-light.png">
-    <img alt="Kết quả benchmark đo thực tế của swage trên RTX 3060 và 2x NVIDIA L4" src="assets/swage-benchmarks-light.png" width="880">
+    <img alt="So sánh trực tiếp swage với Unsloth, TRL và llama.cpp trên RTX 3060 12 GB" src="assets/swage-benchmarks-light.png" width="880">
   </picture>
 </p>
 
