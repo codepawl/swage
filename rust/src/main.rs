@@ -1015,12 +1015,6 @@ struct ServeCmd {
     chat_template: String,
     #[arg(long, default_value = "auto")]
     backend: String,
-    /// Disable the embedded local web console at GET /
-    #[arg(long)]
-    no_ui: bool,
-    /// Optional directory scanned read-only for training run metrics (metrics.jsonl, metrics.json, summary.json)
-    #[arg(long)]
-    runs_dir: Option<PathBuf>,
     /// Maximum number of host-RAM prefix cache slots (0 disables)
     #[arg(long, default_value_t = 8)]
     prefix_cache_slots: usize,
@@ -1833,8 +1827,6 @@ fn dispatch(cli: Cli) -> Result<()> {
                 no_think: cmd.no_think,
                 chat_template: cmd.chat_template,
                 backend: cmd.backend,
-                no_ui: cmd.no_ui,
-                runs_dir: cmd.runs_dir,
                 prefix_cache_slots: cmd.prefix_cache_slots,
                 prefix_cache_ram_mb: cmd.prefix_cache_ram_mb,
                 prefix_cache_dir: cmd.prefix_cache_dir,

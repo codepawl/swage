@@ -99,7 +99,6 @@ class SwageAiUnitTests(unittest.TestCase):
             port=19191,
             speculative="mtp",
             no_think=True,
-            no_ui=True,
             prefix_cache_slots=4,
             max_batch_size=2,
             api_key="local-key",
@@ -110,7 +109,6 @@ class SwageAiUnitTests(unittest.TestCase):
         self.assertIn("--speculative", command)
         self.assertIn("mtp", command)
         self.assertIn("--no-think", command)
-        self.assertIn("--no-ui", command)
         self.assertIn("--api-key", command)
         self.assertIn("local-key", command)
 

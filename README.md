@@ -19,9 +19,9 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/swage-console-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="assets/swage-console-light.png">
-    <img alt="swage serve web console running Qwen3.5-4B with built-in MTP" src="assets/swage-console-light.png" width="880">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/swage-cli-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/swage-cli-light.png">
+    <img alt="swage CLI training progress and measured NVIDIA GPU benchmarks" src="assets/swage-cli-light.png" width="880">
   </picture>
 </p>
 
@@ -67,14 +67,14 @@ Prebuilt release wheels bundle the native binary and CUDA library directly insid
 
    It prints `"ok": true`, `"torch_imported": false`, and `"python_runtime": false`.
 
-2. Start an interactive chat or launch the OpenAI-compatible server with the built-in web UI.
+2. Start an interactive terminal chat or launch the headless OpenAI/Anthropic-compatible server.
 
    ```sh
    swage chat Qwen/Qwen3.5-4B --speculative mtp --no-think
    swage serve Qwen/Qwen3.5-4B --speculative mtp --no-think --port 8080
    ```
 
-   `swage serve` hosts the chat UI at `http://127.0.0.1:8080/` and OpenAI endpoints under `/v1`.
+   `swage serve` exposes `/v1` API endpoints and returns server discovery JSON at `GET /`. For a full desktop or web chat UI (multi-thread, code highlighting, diffs, and tools), connect [Batten](https://github.com/codepawl/batten) (`templates/providers/swage-local.toml`) or any OpenAI/Anthropic client such as Open WebUI, Cursor, or Codex.
 
 3. Check VRAM usage, run QLoRA training, and test the exported adapter.
 
@@ -145,7 +145,7 @@ These 8K runs used the Windows `-Vendor` build with cuDNN attention and streamed
 ### Inference and serving
 
 - OpenAI-compatible HTTP server (`swage serve`) with streaming SSE, Bearer auth (`--allow-unauthenticated` required to bind non-loopback hosts without `--api-key`), opt-in CORS (`--cors-origin`), `--max-queue`, tool calls, Anthropic `/v1/messages`, OpenAI `/v1/responses`, `/v1/embeddings`, `/v1/rerank`, `/tokenize`, `/detokenize`, and Prometheus `/metrics`.
-- Embedded web console at `GET /` with chat streaming, `<think>` blocks, and read-only `--runs-dir` charts (`--no-ui` disables it).
+- Headless `GET /` JSON discovery listing API routes and client links ([Batten](https://github.com/codepawl/batten) `templates/providers/swage-local.toml` or any OpenAI/Anthropic client). Use `swage chat` for quick terminal chat and `--tensorboard-dir` / `--wandb-project` for live training curves.
 - Speculative decoding via `--speculative mtp` (`Qwen 3.5`), `DFlash` NF4+Marlin, `--draft-model`, or `--speculative suffix`.
 - Structured outputs through `llguidance` (`json_object`, `json_schema`, `regex`, and Lark `grammar`), plus `min_p`, presence/frequency penalties, `logprobs`, and `n > 1`.
 - `--kv-cache-quant q8_0`, PagedAttention GPU Radix block pool (`--paged-kv-pages`), RAM + disk-persisted prefix cache (`SWAGEKV1`, `--prefix-cache-dir`), live per-request Multi-LoRA swapping (`--adapter-spec`, `--adapters-dir`), JIT multi-model router (`--models-dir`, `--keep-alive`), `minijinja` templates (`--chat-template jinja`), and GPU-backed `SigLIP`/`Qwen3.5-VL` `mmproj` vision towers (`--mmproj`).

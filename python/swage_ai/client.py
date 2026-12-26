@@ -442,7 +442,6 @@ class Server:
         draft_model: str | os.PathLike[str] | None = None,
         draft_tokens: int | None = None,
         no_think: bool = False,
-        no_ui: bool = False,
         prefix_cache_slots: int | None = None,
         max_batch_size: int | None = None,
         startup_timeout: float = 120.0,
@@ -461,7 +460,6 @@ class Server:
         self.draft_model = os.fspath(draft_model) if draft_model is not None else None
         self.draft_tokens = draft_tokens
         self.no_think = no_think
-        self.no_ui = no_ui
         self.prefix_cache_slots = prefix_cache_slots
         self.max_batch_size = max_batch_size
         self.startup_timeout = startup_timeout
@@ -497,8 +495,6 @@ class Server:
             args.extend(["--draft-tokens", str(self.draft_tokens)])
         if self.no_think:
             args.append("--no-think")
-        if self.no_ui:
-            args.append("--no-ui")
         if self.prefix_cache_slots is not None:
             args.extend(["--prefix-cache-slots", str(self.prefix_cache_slots)])
         if self.max_batch_size is not None:

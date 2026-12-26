@@ -770,7 +770,7 @@ pub fn print_chat_header(base: &str, model_kind: &str, template: &str, spec: &st
         styled_dim(&format!("spec={spec}")),
         styled_dim(&format!("ctx={context}")),
     );
-    eprintln!("  {}", styled_dim("Commands: /reset, /stats, /quit"));
+    eprintln!("  {}", styled_dim("Commands: /reset, /stats, /help, /quit"));
     eprintln!("{divider}");
 }
 
@@ -823,7 +823,6 @@ pub fn print_serve_header(
     context_length: usize,
     max_queue: usize,
     auth: &str,
-    ui_enabled: bool,
 ) {
     apply_force_colors_if_requested();
     let divider = styled_dim("──────────────────────────────────────────────");
@@ -833,12 +832,10 @@ pub fn print_serve_header(
         styled_prefix("READY", StatusTone::Improved),
         styled_bold(&format!("http://{bind_address}/v1")),
     );
-    if ui_enabled {
-        eprintln!(
-            "  {}",
-            styled_dim(&format!("web=http://{bind_address}/")),
-        );
-    }
+    eprintln!(
+        "  {}",
+        styled_dim("clients: Batten (https://github.com/codepawl/batten) or any OpenAI/Anthropic client"),
+    );
     eprintln!(
         "  {}  {}  {}",
         styled_dim(&format!("model={model_id}")),

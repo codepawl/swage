@@ -19,9 +19,9 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/swage-console-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="assets/swage-console-light.png">
-    <img alt="Giao diện web swage serve chạy Qwen3.5-4B kèm MTP có sẵn" src="assets/swage-console-light.png" width="880">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/swage-cli-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/swage-cli-light.png">
+    <img alt="Tiến độ huấn luyện CLI swage và kết quả benchmark đo thực tế trên GPU NVIDIA" src="assets/swage-cli-light.png" width="880">
   </picture>
 </p>
 
@@ -67,14 +67,14 @@ Các file wheel release đóng gói sẵn binary gốc và thư viện CUDA ngay
 
    Kết quả JSON trả về `"ok": true`, `"torch_imported": false` và `"python_runtime": false`.
 
-2. Mở chat hoặc chạy server tương thích OpenAI kèm giao diện web cục bộ.
+2. Mở chat ngay trên terminal hoặc chạy server headless tương thích OpenAI/Anthropic.
 
    ```sh
    swage chat Qwen/Qwen3.5-4B --speculative mtp --no-think
    swage serve Qwen/Qwen3.5-4B --speculative mtp --no-think --port 8080
    ```
 
-   `swage serve` mở giao diện chat ở `http://127.0.0.1:8080/` và endpoint chuẩn OpenAI dưới `/v1`.
+   `swage serve` mở API dưới `/v1` và trả JSON danh sách endpoint ở `GET /`. Để có giao diện chat đầy đủ (nhiều thread, highlight code, diff và tools), nối vào [Batten](https://github.com/codepawl/batten) (`templates/providers/swage-local.toml`) hoặc bất kỳ client OpenAI/Anthropic nào như Open WebUI, Cursor hay Codex.
 
 3. Xem kế hoạch VRAM, chạy QLoRA và thử adapter vừa xuất.
 
@@ -145,7 +145,7 @@ Các lượt 8K này chạy bản Windows `-Vendor` có cuDNN và stream embeddi
 ### Inference và serving
 
 - Server HTTP tương thích OpenAI (`swage serve`) với SSE streaming, Bearer auth (bắt buộc `--allow-unauthenticated` khi bind ngoài loopback mà không có `--api-key`), CORS tùy chọn (`--cors-origin`), `--max-queue`, tool call, Anthropic `/v1/messages`, OpenAI `/v1/responses`, `/v1/embeddings`, `/v1/rerank`, `/tokenize`, `/detokenize` và Prometheus `/metrics`.
-- Giao diện web nhúng sẵn tại `GET /` gồm chat SSE, `<think>` và chart chỉ đọc cho `--runs-dir` (tắt bằng `--no-ui`).
+- `GET /` headless trả JSON danh sách endpoint kèm gợi ý nối [Batten](https://github.com/codepawl/batten) (`templates/providers/swage-local.toml`) hoặc client OpenAI/Anthropic. Dùng `swage chat` để thử nhanh trên terminal và `--tensorboard-dir` / `--wandb-project` để xem biểu đồ training.
 - Speculative decoding qua `--speculative mtp` (`Qwen 3.5`), `DFlash` NF4+Marlin, `--draft-model` hoặc `--speculative suffix`.
 - Đầu ra có ràng buộc qua `llguidance` (`json_object`, `json_schema`, `regex` và Lark `grammar`), kèm `min_p`, presence/frequency penalty, `logprobs` và `n > 1`.
 - `--kv-cache-quant q8_0`, PagedAttention GPU Radix (`--paged-kv-pages`), prefix cache RAM + đĩa (`SWAGEKV1`, `--prefix-cache-dir`), hoán đổi Multi-LoRA trực tiếp (`--adapter-spec`, `--adapters-dir`), JIT multi-model router (`--models-dir`, `--keep-alive`), template `minijinja` (`--chat-template jinja`) và vision tower `SigLIP`/`Qwen3.5-VL` (`--mmproj`).

@@ -1,6 +1,6 @@
 # Train and test language models with `swage` and `swage-cuda`
 
-Use the standalone Rust `swage` binary (or the Python `swage-cuda` CLI) to fine-tune and run Llama, Mistral, Qwen2, Qwen3, and `Qwen 3.5` Dense models on NVIDIA GPUs without PyTorch. It downloads safetensors checkpoints or single-file GGUF quants (`org/repo:quant`) directly and plans memory for your GPU and RAM. It also trains LoRA or 4-bit QLoRA adapters and runs on-policy GRPO RL. It serves structured OpenAI-compatible HTTP endpoints with an embedded web console and KV-cached speculative generation.
+Use the standalone Rust `swage` binary (or the Python `swage-cuda` CLI) to fine-tune and run Llama, Mistral, Qwen2, Qwen3, and `Qwen 3.5` Dense models on NVIDIA GPUs without PyTorch. It downloads safetensors checkpoints or single-file GGUF quants (`org/repo:quant`) directly and plans memory for your GPU and RAM. It also trains LoRA or 4-bit QLoRA adapters and runs on-policy GRPO RL. It serves structured OpenAI- and Anthropic-compatible headless HTTP endpoints with KV-cached speculative generation for clients such as Batten (`https://github.com/codepawl/batten`).
 
 [Install](#install-swage-and-swage-cuda) | [QLoRA](#native-4-bit-qlora) | [Pre-packed NF4](#pre-packed-nf4-checkpoints-swage-pack) | [GGUF](#native-gguf-loading-and-direct-hugging-face-pull) | [Packing](#sequence-packing) | [DPO](#single-gpu-dpo) | [GRPO](#single-gpu-on-policy-grpo-swage-grpo) | [Chat and speculative](#multi-turn-chat-and-speculative-decoding) | [Structured outputs](#structured-outputs) | [Serve](#openai-compatible-http-server-swage-serve) | [Qwen 3.5](#qwen-35-dense-hybrid-models) | [DiLoCo](#streaming-diloco-over-lan-or-tailscale) | [Benchmarks](../SWAGE-BENCH.md)
 
@@ -244,9 +244,7 @@ Endpoints:
 
 | Endpoint | Behavior |
 | --- | --- |
-| `GET /` | Serves the embedded local web console (Chat SSE with `<think>`, read-only Runs SVG charts, and API snippets). Pass `--no-ui` to disable it. |
-| `GET /ui/runs` | Lists training runs inside `--runs-dir <dir>` (requires Bearer auth when `--api-key` is set) |
-| `GET /ui/runs/{id}` | Returns normalized curves and summary JSON for one run inside `--runs-dir` |
+| `GET /` | Returns headless JSON discovery metadata with API endpoints and client links (Batten `templates/providers/swage-local.toml`, `swage chat`). |
 | `OPTIONS *` | Returns `204` CORS preflight headers without waiting on the GPU worker |
 | `GET /health` | Returns model metadata, `kv_len`, `active_requests`, `queued_requests`, `prefix_cache_slots_used`, `prefix_cache_slots_max`, and `max_batch_size` without blocking |
 | `GET /v1/models` | Lists the advertised `--model-name` (or repo ID) without blocking |
@@ -254,9 +252,9 @@ Endpoints:
 | `POST /v1/completions` | Supports `stream: false` JSON, `stream: true` SSE with `stream_options.include_usage`, `stop`, and `cached_tokens` |
 | `POST /v1/chat/completions` | Supports `stream: false` JSON, `stream: true` SSE with `stream_options.include_usage`, `response_format` (`json_object` and `json_schema`), `stop`, `<think>` `reasoning_content`, and dual `<tool_call>` parsing (`qwen35_xml` and `hermes_json`) |
 
-Pass `--runs-dir <dir>` to browse `metrics.jsonl`, `metrics.json`, and `summary.json` read-only inside the embedded web console. Pass `--no-ui` to serve API routes only. A dedicated GPU worker thread owns the model so metadata endpoints stay responsive under active generation.
+`swage serve` is headless. Connect [Batten](https://github.com/codepawl/batten) (`templates/providers/swage-local.toml`) or any OpenAI/Anthropic client for a graphical interface, or pass `--tensorboard-dir` / `--wandb-project` during training for live curves. A dedicated GPU worker thread owns the model so metadata endpoints stay responsive under active generation.
 
-Generation requests over `--max-queue` (default `8`) receive `503 Service Unavailable`. Sockets enforce a 30-second read timeout. Set `--api-key` or `SWAGE_API_KEY` to enforce Bearer authentication on `/v1/*` and `/ui/runs*`. Consecutive turns that share a token prefix reuse the live KV cache (and Gated DeltaNet state on `Qwen 3.5`, preserving raw multi-parameter tool-call order) and report hits in `usage.prompt_tokens_details.cached_tokens`.
+Generation requests over `--max-queue` (default `8`) receive `503 Service Unavailable`. Sockets enforce a 30-second read timeout. Set `--api-key` or `SWAGE_API_KEY` to enforce Bearer authentication on `/v1/*`. Consecutive turns that share a token prefix reuse the live KV cache (and Gated DeltaNet state on `Qwen 3.5`, preserving raw multi-parameter tool-call order) and report hits in `usage.prompt_tokens_details.cached_tokens`.
 
 Key serving flags for multi-turn and concurrent workloads:
 
