@@ -21,7 +21,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/swage-cli-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="assets/swage-cli-light.png">
-    <img alt="Tiến độ huấn luyện CLI swage và kết quả benchmark đo thực tế trên GPU NVIDIA" src="assets/swage-cli-light.png" width="880">
+    <img alt="Output CLI thật của swage khi chạy doctor, plan --fit và huấn luyện trên GPU NVIDIA" src="assets/swage-cli-light.png" width="880">
   </picture>
 </p>
 
@@ -117,7 +117,15 @@ Context manager `Server` tự đợi `/health` lúc khởi động và tắt ti�
 
 ## Benchmark
 
-Toàn bộ số liệu bên dưới đo trên một card RTX 3060 12 GB. Xem bảng đầy đủ, giới hạn và script chạy lại tại [SWAGE-BENCH.md](SWAGE-BENCH.md) và [native/BENCHMARKS.md](native/BENCHMARKS.md).
+Toàn bộ số liệu bên dưới đo trên RTX 3060 12 GB (hoặc `2x NVIDIA L4 24 GB` khi ghi rõ). Xem bảng đầy đủ, giới hạn và script chạy lại tại [SWAGE-BENCH.md](SWAGE-BENCH.md) và [native/BENCHMARKS.md](native/BENCHMARKS.md).
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/swage-benchmarks-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/swage-benchmarks-light.png">
+    <img alt="Kết quả benchmark đo thực tế của swage trên RTX 3060 và 2x NVIDIA L4" src="assets/swage-benchmarks-light.png" width="880">
+  </picture>
+</p>
 
 ### QLoRA 8K (`Qwen2.5-7B`, 2,10M token Wikipedia tiếng Việt mỗi seed)
 

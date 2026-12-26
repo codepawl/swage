@@ -21,7 +21,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/swage-cli-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="assets/swage-cli-light.png">
-    <img alt="swage CLI training progress and measured NVIDIA GPU benchmarks" src="assets/swage-cli-light.png" width="880">
+    <img alt="Real swage CLI doctor, plan --fit, and training output on NVIDIA GPU" src="assets/swage-cli-light.png" width="880">
   </picture>
 </p>
 
@@ -117,7 +117,15 @@ The `Server` context manager polls `/health` on start and terminates the child p
 
 ## Benchmarks
 
-All numbers below ran on one RTX 3060 12 GB. Full tables, caveats, and reproduction scripts live in [SWAGE-BENCH.md](SWAGE-BENCH.md) and [native/BENCHMARKS.md](native/BENCHMARKS.md).
+All numbers below ran on one RTX 3060 12 GB (or `2x NVIDIA L4 24 GB` where noted). Full tables, caveats, and reproduction scripts live in [SWAGE-BENCH.md](SWAGE-BENCH.md) and [native/BENCHMARKS.md](native/BENCHMARKS.md).
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/swage-benchmarks-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/swage-benchmarks-light.png">
+    <img alt="Measured swage GPU benchmarks across RTX 3060 and 2x NVIDIA L4" src="assets/swage-benchmarks-light.png" width="880">
+  </picture>
+</p>
 
 ### 8K QLoRA (`Qwen2.5-7B`, 2.10M Vietnamese Wikipedia tokens per seed)
 
