@@ -119,11 +119,13 @@ Context manager `Server` tự đợi `/health` lúc khởi động và tắt ti�
 
 Toàn bộ số liệu bên dưới đo trên RTX 3060 12 GB. Xem bảng đầy đủ (gồm cả `2x NVIDIA L4 24 GB`), giới hạn và script chạy lại tại [SWAGE-BENCH.md](SWAGE-BENCH.md) và [native/BENCHMARKS.md](native/BENCHMARKS.md).
 
+### Training và RL (`swage` vs Unsloth / TRL)
+
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/swage-benchmarks-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="assets/swage-benchmarks-light.png">
-    <img alt="So sánh trực tiếp swage với Unsloth, TRL và llama.cpp trên RTX 3060 12 GB" src="assets/swage-benchmarks-light.png" width="880">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/swage-bench-train-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/swage-bench-train-light.png">
+    <img alt="So sánh Training và RL: swage vs Unsloth và TRL trên RTX 3060 12 GB" src="assets/swage-bench-train-light.png" width="880">
   </picture>
 </p>
 
@@ -137,6 +139,16 @@ Toàn bộ số liệu bên dưới đo trên RTX 3060 12 GB. Xem bảng đầy 
 | 37, 43 | Unsloth | 464.5 | 4,776.5 | 10.321 | 3.247 | 1.9151 |
 
 Các lượt 8K này chạy bản Windows `-Vendor` có cuDNN và stream embedding. Gói release chuẩn dùng FlashAttention tự viết.
+
+### Inference và speculative decoding (`swage` vs `llama.cpp`)
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/swage-bench-infer-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/swage-bench-infer-light.png">
+    <img alt="So sánh Inference: swage NF4-64 vs llama.cpp b13604 Q4_K_M trên Qwen3-8B DFlash-b16, RTX 3060 12 GB" src="assets/swage-bench-infer-light.png" width="880">
+  </picture>
+</p>
 
 ### Inference, speculative decoding và RL nổi bật
 

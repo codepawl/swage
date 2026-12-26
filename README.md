@@ -119,11 +119,13 @@ The `Server` context manager polls `/health` on start and terminates the child p
 
 All numbers below ran on one RTX 3060 12 GB. Full tables (including `2x NVIDIA L4 24 GB` runs), caveats, and reproduction scripts live in [SWAGE-BENCH.md](SWAGE-BENCH.md) and [native/BENCHMARKS.md](native/BENCHMARKS.md).
 
+### Training and RL (`swage` vs Unsloth / TRL)
+
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/swage-benchmarks-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="assets/swage-benchmarks-light.png">
-    <img alt="Head-to-head swage benchmarks against Unsloth, TRL, and llama.cpp on RTX 3060 12 GB" src="assets/swage-benchmarks-light.png" width="880">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/swage-bench-train-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/swage-bench-train-light.png">
+    <img alt="Training and RL head-to-head benchmarks: swage vs Unsloth and TRL on RTX 3060 12 GB" src="assets/swage-bench-train-light.png" width="880">
   </picture>
 </p>
 
@@ -137,6 +139,16 @@ All numbers below ran on one RTX 3060 12 GB. Full tables (including `2x NVIDIA L
 | 37, 43 | Unsloth | 464.5 | 4,776.5 | 10.321 | 3.247 | 1.9151 |
 
 These 8K runs used the Windows `-Vendor` build with cuDNN attention and streamed embeddings. The standard release library uses native FlashAttention only.
+
+### Inference and speculative decoding (`swage` vs `llama.cpp`)
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/swage-bench-infer-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/swage-bench-infer-light.png">
+    <img alt="Inference head-to-head benchmarks: swage NF4-64 vs llama.cpp b13604 Q4_K_M on Qwen3-8B DFlash-b16, RTX 3060 12 GB" src="assets/swage-bench-infer-light.png" width="880">
+  </picture>
+</p>
 
 ### Inference, speculative decoding, and RL highlights
 
